@@ -2,12 +2,16 @@ namespace flowscope
 
 priv fn rel_subquery_alias(mut ctx: Context, tokens: Vec<Token>, alias: Option<u64>) {
     let .Some(index) = alias else { return }
-    let name = ""
-    fmt_literal(mut name, tokens[index], ctx.reg.dialect)
+    let .Some(name) = rel_alias_name(tokens, alias, ctx.reg.dialect) else { return }
     let _ = ctx.subquery_aliases.insert(name.clone())
     if !ctx.scopes.is_empty() {
         let last = ctx.scopes.len() - 1
         let _ = ctx.scopes[last].subquery_aliases.insert(name.clone())
+        if tokens[index].kind != "word" {
+            let _ = ctx.scopes[last].subquery_aliases.insert(projection_alias_name(tokens[index], ctx.reg.dialect))
+        } else if ctx.reg.dialect is "bigquery" | "redshift" {
+            let _ = ctx.scopes[last].subquery_aliases.insert(normalize_identifier(ctx.reg, name))
+        }
     }
 }
 
@@ -35,40 +39,33 @@ priv fn rel_best_effort_issue(mut ctx: Context, form: str) {
     })
 }
 
-priv fn rel_arguments(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64,
-                      target: Option<str>, unnest: bool) {
+priv fn rel_pivot_arguments(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64, target: Option<str>) {
     let part = start
-    let i = start
-    while i <= end {
-        if i == end || tokens[i].text == "," {
-            if unnest {
-                let refs = column_refs_with_warning(mut ctx, tokens, part, i)
-                for reference in refs {
-                    let resolved = column_match(ctx, reference, false)
-                    if resolved is .Bound(owner) {
-                        rel_source(mut ctx, tokens, owner.canonical, .None, target)
-                    } else {
-                        column_report(mut ctx, reference, resolved)
-                    }
-                }
-            } else if part < i {
-                let stop = if i >= part + 2 && tokens[i - 2].word("AS") { i - 2 } else { i }
-                rel_known_identifiers(mut ctx, tokens, part, stop, target)
-            }
-            if i == end { break }
-            part = i + 1
-        }
-        i = infer_step(tokens, i, end)
+    while part < end {
+        let i = projection_item_end(tokens, part, end, ctx.reg.dialect)
+        let stop = if i >= part + 2 && tokens[i - 2].word("AS") { i - 2 } else { i }
+        rel_known_identifiers(mut ctx, tokens, part, stop, target)
+        part = i + 1
     }
 }
 
-priv fn rel_function(mut ctx: Context, tokens: Vec<Token>, start: u64, close: u64,
+priv fn rel_function(mut ctx: Context, tokens: Vec<Token>, start: u64, close: u64, end: u64,
                      alias: Option<u64>, target: Option<str>) {
     let first = start + 2
     if tokens[start].word("UNNEST") {
-        rel_arguments(mut ctx, tokens, first, close, target, true)
+        if ctx.reg.dialect == "bigquery" && rel_bigquery_arrays(tokens, first, close) is .Some(arrays) {
+            rel_bigquery_unnest(mut ctx, tokens, arrays, close, end, alias, target)
+        } else { rel_unnest(mut ctx, tokens, first, close, end, alias) }
     } else {
-        rel_known_identifiers(mut ctx, tokens, first, close, target)
+        if ctx.reg.dialect == "generic" {
+            rel_known_identifiers(mut ctx, tokens, first, close, target)
+        } else {
+            let inputs = rel_wrapped_inputs(tokens, first, close, ctx.reg.dialect)
+            if !inputs.is_empty() {
+                rel_inputs(mut ctx, tokens, inputs, alias, target)
+                return
+            }
+        }
         if !ctx.scopes.is_empty() && first + 1 < close && rel_value_function(tokens[first].upper, ctx.reg.dialect) &&
             tokens[first + 1].text == "(" && rel_call_range(tokens, first + 1, close, ctx.reg.dialect).is_some() {
             let index = ctx.scopes.len() - 1
@@ -89,12 +86,12 @@ priv fn rel_pivot(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64, ta
     let part = i
     while i < close {
         if tokens[i].word("FOR") {
-            if pivot { rel_arguments(mut ctx, tokens, part, i, target, false) }
+            if pivot { rel_pivot_arguments(mut ctx, tokens, part, i, target) }
             part = i + 1
         } else if tokens[i].word("IN") && i + 1 < close && tokens[i + 1].text == "(" {
             if pivot {
                 if part < i && tokens[part].text == "(" && matching_paren(tokens, part) == i - 1 {
-                    rel_arguments(mut ctx, tokens, part + 1, i - 1, target, false)
+                    rel_pivot_arguments(mut ctx, tokens, part + 1, i - 1, target)
                 } else {
                     rel_known_identifiers(mut ctx, tokens, part, i, target)
                 }
@@ -106,7 +103,7 @@ priv fn rel_pivot(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64, ta
                 let columns = analyze_query(mut ctx, tokens, first, stop, target)
                 ctx.query_columns.append_move(move columns)
             } else if !pivot || !tokens[first].word("ANY") {
-                rel_arguments(mut ctx, tokens, first, stop, target, false)
+                rel_pivot_arguments(mut ctx, tokens, first, stop, target)
             }
             break
         }

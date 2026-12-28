@@ -1,0 +1,116 @@
+namespace flowscope
+
+priv struct RelGeneratedField {
+    priv position: u64
+    priv name: str
+    priv data_type: Option<str> = .None
+    priv qualifier: Option<str> = .None
+    // A Redshift array element or object value can be iterated again.
+    // Its generated offset or attribute name cannot.
+    priv collection: bool = false
+    // An anonymous JSON_TABLE has no qualifier to distinguish its
+    // wildcard columns from another anonymous input with equal labels.
+    priv sources: Option<Vec<ColumnRef>> = .None
+}
+
+// Generated fields appear in SELECT * at their FROM position. A named
+// record generator also exposes its fields through the record's star.
+priv fn rel_generated_field(mut ctx: Context, name: str, data_type: Option<str> = .None,
+                           qualifier: Option<str> = .None, collection: bool = false,
+                           move sources: Option<Vec<ColumnRef>> = .None) {
+    if ctx.scopes.is_empty() { return }
+    let depth = ctx.scopes.len() - 1
+    let position = ctx.scopes[depth].relations.len()
+    let key: Option<str> = if qualifier is .Some(q) { .Some(normalize_identifier(ctx.reg, q)) } else { .None }
+    ctx.scopes[depth].generated_fields.push(RelGeneratedField {
+        position, name: normalize_identifier(ctx.reg, name), data_type: data_type.clone(), qualifier: key,
+        collection, sources
+    })
+}
+
+// The short and catalog-qualified spellings of an unaliased
+// input refer to the same generated fields. An explicit alias hides both.
+priv fn rel_generated_key(ctx: Context, scope: Scope, qualifier: str) -> str {
+    if (ctx.reg.dialect is "snowflake" | "flink") && !scope.generated_fields.is_empty() &&
+        rel_range_instance(ctx, scope, qualifier) is .Some(i) && i < scope.relations.len() &&
+        scope.relations[i].alias.is_none() {
+        return normalize_identifier(ctx.reg, scope.relations[i].canonical)
+    }
+    normalize_identifier(ctx.reg, qualifier)
+}
+
+// A reference to metadata on a named input must not be validated against
+// the underlying physical table or change the inferred type of its inputs.
+priv fn rel_generated_column(ctx: Context, reference: ColumnRef) -> Option<view RelGeneratedField> {
+    if ctx.scopes.is_empty() { return .None }
+    let index = ctx.scopes.len() - 1
+    if ctx.scopes[index].generated_fields.is_empty() { return .None }
+    let name = normalize_identifier(ctx.reg, reference.column)
+    let key: Option<str> = if reference.table is .Some(q) {
+        .Some(rel_generated_key(ctx, ctx.scopes[index], q))
+    } else { .None }
+    for field in ctx.scopes[index].generated_fields.view_of() {
+        if field.name == name && (key.is_none() || key == field.qualifier) { return .Some(field) }
+    }
+    .None
+}
+
+// Later uses of a derived star may infer unknown physical columns. The
+// generated fields already have independent origins.
+priv fn rel_generated_pending(mut ctx: Context, start: u64) {
+    if start >= ctx.wildcards.len() { return }
+    let depth = ctx.scopes.len() - 1
+    for i in start..ctx.wildcards.len() {
+        for field in ctx.scopes[depth].generated_fields { let _ = ctx.wildcards[i].generated.insert(field.name.clone()) }
+    }
+}
+
+priv fn rel_generated_star(mut ctx: Context, target: Option<str>, position: u64, mut cursor: u64,
+                           mut outputs: Vec<OutputColumn>, names: Set<str>, include: bool,
+                           omitted: (u64, str) -> (), excluded: Set<str> = [], qualifier: Option<str> = .None) {
+    let depth = ctx.scopes.len() - 1
+    while cursor < ctx.scopes[depth].generated_fields.len() {
+        let field = ctx.scopes[depth].generated_fields[cursor]
+        if field.position > position { break }
+        cursor += 1
+        if qualifier.is_some() && qualifier != field.qualifier { continue }
+        if excluded.contains(field.name) { continue }
+        let name = field.name.clone()
+        let ty = field.data_type.clone()
+        if names.contains(name) != include { omitted(outputs.len(), name); continue }
+        let refs = if field.sources is .Some(inputs) { inputs.clone() } else {
+            ctx.scopes[depth].column_aliases.lookup((field.qualifier.clone(), name.clone())) ?? []
+        }
+        if add_output(mut ctx, target, name, refs, .None, ty, .None, false) is .Some(output) {
+            outputs.push(move output)
+        }
+    }
+}
+
+// Determine ambiguity once, after later FROM inputs are known. Unknown
+// schemas provide no evidence of a collision. A star supplies its own
+// position, so only bare name lookup loses a binding.
+priv fn rel_generated_conflicts(mut ctx: Context) {
+    if ctx.scopes.is_empty() { return }
+    let depth = ctx.scopes.len() - 1
+    if ctx.scopes[depth].generated_fields.is_empty() { return }
+    let names: Set<str> = []
+    let conflicts: Set<str> = []
+    for field in ctx.scopes[depth].generated_fields {
+        if !names.insert(field.name.clone()) { let _ = conflicts.insert(field.name.clone()) }
+    }
+    for relation in ctx.scopes[depth].relations {
+        if relation.exposed is .Some(fields) {
+            for field in fields { if names.contains(field.name) { let _ = conflicts.insert(field.name.clone()) } }
+        } else if relation.kind == "cte" {
+            for field in relation.columns { if names.contains(field.name) { let _ = conflicts.insert(field.name.clone()) } }
+        } else if schema_lookup(ctx.reg, relation.canonical) is .Some(table) {
+            for column in table.columns {
+                let key = normalize_identifier(ctx.reg, column.name)
+                if names.contains(key) { let _ = conflicts.insert(key) }
+            }
+        }
+    }
+    for name in conflicts.items_view() { let _ = ctx.scopes[depth].column_aliases.remove((.None, name.clone())) }
+    ctx.scopes[depth].generated_conflicts = move conflicts
+}

@@ -1,0 +1,88 @@
+namespace flowscope
+
+// A bare identifier followed by a dot is a qualifier. A grouped name
+// after the dot or a complete expression before it marks a method call.
+priv fn items_bigquery_chain(t: Vec<Token>, end: u64) -> Option<(bool, str)> {
+    if end < 2 { return .None }
+    if t[end - 1].text == "." && (t[end - 2].text is ")" | "]" || t[end - 2].kind == "string") {
+        return .Some((false, ""))
+    }
+    let start = end
+    if t[end - 1].text == "." && t[end - 2].kind == "word" { start -= 2 }
+    if start < 3 || t[start - 1].text != "(" || t[start - 2].text != "." { return .None }
+    .Some((true, if start == end { "" } else { t[start].upper.clone() }))
+}
+
+priv fn items_bigquery_method(item: CompletionItem, safe: bool) -> bool {
+    if item.label is "CAST" | "SAFE_CAST" | "EXTRACT" | "GROUPING" | "POSITION" | "STRUCT" { return false }
+    if safe && (item.category == "aggregate" || completion_is_window(item.label) ||
+        item.label is "IF" | "IFNULL" | "COALESCE" | "NULLIF") { return false }
+    !(item.detail is .Some(detail) && detail.ends_with("()"))
+}
+
+priv fn items_bigquery_methods(
+    mut entries: Vec<CompletionItem>, t: Vec<Token>, end: u64, grouped: bool, name: str,
+) {
+    let next = if end < t.len() && t[end].ident() { end + 1 } else { end }
+    if grouped && name.is_empty() {
+        entries.retain { item => !bigquery_reserved_word(item.label) }
+    }
+    // Editing the name must leave the second pair of parentheses intact.
+    // A multi-part method always needs parentheses around the whole name.
+    for item in mut entries {
+        let label = item.label
+        if grouped {
+            item.insert_text = if next < t.len() && t[next].text == ")" { label.clone() } else { "$label)(" }
+        } else {
+            let method = if label.contains(".") { "($label)" } else { label.clone() }
+            item.insert_text = if next < t.len() && t[next].text == "(" { method } else { "$method(" }
+        }
+    }
+}
+
+// Find the opening parenthesis at the start of a call argument. Callers
+// check its ordinal using the dialect grammar, even in an unfinished call.
+priv fn items_argument_open(t: Vec<Token>, end: u64) -> Option<u64> {
+    if end == 0 { return .None }
+    if t[end - 1].text == "(" { return .Some(end - 1) }
+    if t[end - 1].text != "," || t[end - 1].depth == 0 { return .None }
+    let pos = end - 1
+    while pos > 0 {
+        pos -= 1
+        if t[pos].depth < t[end - 1].depth {
+            if t[pos].text == "(" { return .Some(pos) }
+            break
+        }
+    }
+    .None
+}
+
+priv fn items_bigquery_part(t: Vec<Token>, end: u64) -> Option<Vec<str>> {
+    let day = end >= 2 && t[end - 2].word("WEEK") && t[end - 1].text == "("
+    let at = if day { end - 2 } else { end }
+    let .Some(open) = items_argument_open(t, at) else { return .None }
+    let (name, ordinal) = bigquery_date_argument(t.view_of(), open)
+    if ordinal == 0 { return .None }
+    let start = open + 1
+    for _ in 1..ordinal {
+        let stop = infer_arg_end(t, start, at, "bigquery")
+        if stop == at || t[stop].text != "," { return .None }
+        start = stop + 1
+    }
+    if start != at { return .None }
+    let key = t[name].upper
+    let calendar = !(key is "TIME_DIFF" | "TIME_TRUNC" | "TIMESTAMP_DIFF")
+    let units: Vec<str> = []
+    if day {
+        if !calendar { return .None }
+        for word in BIGQUERY_WEEKDAYS { units.push(word.clone()) }
+        return .Some(move units)
+    }
+    if calendar { units.append_move(["YEAR", "QUARTER", "MONTH", "WEEK", "ISOYEAR", "ISOWEEK"]) }
+    if key != "LAST_DAY" {
+        if calendar || key == "TIMESTAMP_DIFF" { units.push("DAY") }
+        units.append_move(["HOUR", "MINUTE", "SECOND", "MILLISECOND", "MICROSECOND"])
+    }
+    if key == "EXTRACT" { units.append_move(["DAYOFWEEK", "DAYOFYEAR", "DATE", "TIME", "DATETIME"]) }
+    .Some(move units)
+}

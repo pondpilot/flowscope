@@ -1,0 +1,138 @@
+namespace flowscope_cli
+
+priv struct FixTarget {
+    index: u64
+    path: str
+    id: std.sys.FileId
+    mode: u16
+}
+
+priv fn fix_path(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    match try std.sys.Fs.resolve(path) {
+        .Ok(resolved) => resolved
+        .Err(e) => fail Problem { message: "Failed to resolve $path (${e.kind})" }
+    }
+}
+
+// Only stage independent regular files. Resolve aliases and uncertain targets
+// one at a time so earlier replacements remain visible to subsequent saves.
+priv fn fix_targets(sources: Vec<flowscope.FileSource>, base: u64, fixes: Vec<flowscope.FixResult>)
+    -> Vec<FixTarget> needs { std.sys.Fs } {
+    let targets: Vec<FixTarget> = []
+    if fixes.len() < 2 { return [] }
+    for i in 0..fixes.len() {
+        if !fixes[i].changed { continue }
+        let .Ok(path) = try std.sys.Fs.resolve(sources[base + i].name) else { return [] }
+        let .Ok(info) = try std.sys.Fs.stat(path) else { return [] }
+        let .Some(id) = info.file_id() else { return [] }
+        if info.kind != .File || (targets.any { t => t.id == id || t.path == path }) { return [] }
+        targets.push(FixTarget { index: i, path: move path, id, mode: info.mode })
+    }
+    move targets
+}
+
+priv fn write_staged(fd: std.os.Fd, sql: str, mode: u16) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(sql)
+    std.sys.Fs.write_all(fd, bytes.view_of())?
+    // As with Fs.write, only restore the original 0777 bits after writing.
+    if std.os.target() != .Windows { std.sys.set_file_mode(fd, mode.to_u32() & 511)? }
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+priv fn stage_fix(target: FixTarget, sql: str) -> std.path.OsPath needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stage = std.sys.AtomicFile.create(target.path, 384)? // 0600, exclusive sibling
+    let (temp, fd) = std.sys.AtomicFile.into_parts(move stage)
+    errdefer { let _ = try std.sys.Fs.remove_os(temp) }
+    if (try write_staged(fd, sql, target.mode)) is .Err(error) {
+        std.sys.close_quiet(move fd)
+        fail error
+    }
+    std.sys.Fs.close(move fd)?
+    temp
+}
+
+priv fn publish_fix(source: flowscope.FileSource, target: FixTarget, temp: std.path.OsPath)
+    needs { std.sys.Fs } fails { Problem } {
+    let path = fix_path(source.name)?
+    let .Ok(info) = try std.sys.Fs.stat(path) else {
+        fail Problem { message: "Failed to read file metadata: $path" }
+    }
+    if path != target.path || info.file_id() != .Some(target.id) || info.mode != target.mode ||
+        read_file(path)? != source.content {
+        fail Problem { message: "File changed while applying fixes: ${source.name}" }
+    }
+    if (try std.sys.Fs.rename_os(temp, std.path.OsPath.from_str(path))) is .Err(e) {
+        fail Problem { message: "Failed to write to $path (${e.kind})" }
+    }
+}
+
+priv fn sync_parent(dir: str) -> Option<str> needs { std.sys.Fs } {
+    if (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))) is .Err(e) {
+        return .Some("Failed to sync directory $dir (${e.kind})")
+    }
+    .None
+}
+
+priv fn write_fixes(sources: Vec<flowscope.FileSource>, base: u64, fixes: Vec<flowscope.FixResult>, batch_sync: bool)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Problem } {
+    let targets = fix_targets(sources, base, fixes)
+    if targets.len() < 2 {
+        for i in 0..fixes.len() {
+            if !fixes[i].changed { continue }
+            let source = sources[base + i]
+            let path = fix_path(source.name)?
+            if read_file(path)? != source.content {
+                fail Problem { message: "File changed while applying fixes: ${source.name}" }
+            }
+            save(path, std.bytes.of_str(fixes[i].sql))?
+        }
+        return
+    }
+
+    let pending = std.tasks.run_workers<Result<std.path.OsPath, std.sys.IoError>>(
+        targets.len(), |i: u64| -> Result<std.path.OsPath, std.sys.IoError> {
+            try stage_fix(targets[i], fixes[targets[i].index].sql)
+        })
+    // Publish in input order. After the first failure only clean up unpublished
+    // siblings and flush directories that already contain replacements.
+    let failure: Option<str> = .None
+    let dirs: Set<str> = []
+    for i in 0..targets.len() {
+        let target = targets[i]
+        let temp = match pending[i] {
+            .Ok(path) => path
+            .Err(e) => {
+                if failure.is_none() { failure = .Some("Failed to write to ${target.path} (${e.kind})") }
+                continue
+            }
+        }
+        if failure.is_none() {
+            if (try publish_fix(sources[base + target.index], target, temp)) is .Err(e) {
+                failure = .Some(e.message.clone())
+            } else {
+                let parent = std.path.parent(target.path) ?? "."
+                if batch_sync { dirs.insert(move parent) }
+                else { failure = sync_parent(parent) }
+                continue
+            }
+        }
+        if (try std.sys.Fs.remove_os(temp)) is .Err(e) {
+            let reason = failure ?? "Failed to publish ${target.path}"
+            failure = .Some("$reason. Failed to remove ${temp.display_safe()} (${e.kind})")
+        }
+    }
+    if !dirs.is_empty() {
+        let parents = std.slice.to_vec(dirs.items_view())
+        let errors = std.tasks.run_workers<Option<str>>(parents.len(), |i: u64| -> Option<str> {
+            sync_parent(parents[i])
+        })
+        // A failed rename and a failed sync of an earlier replacement are
+        // both actionable. Report both after waiting for all directories.
+        for error in errors {
+            if error is .Some(reason) {
+                failure = if failure is .Some(previous) { .Some("$previous. $reason") } else { .Some(reason.clone()) }
+            }
+        }
+    }
+    if move failure is .Some(reason) { fail Problem { message: move reason } }
+}

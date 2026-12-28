@@ -1,0 +1,237 @@
+namespace flowscope
+
+test "Alias policies recognize implicit APPLY, SEMI and ANTI names outside join grammar" {
+    let query = "select * from (select 1 as id) apply"
+    for dialect in ["postgres", "bigquery", "duckdb", "mssql"] {
+        assert cp_test_alias_scope(query, dialect, "table_aliases")? == query.replace("apply", "APPLY")
+        assert cp_test_alias_scope(query, dialect, "column_aliases")? == query.replace("id", "ID")
+    }
+    let lateral = "select * from accounts cross apply fn(accounts.id) as a"
+    assert cp_test_alias_scope(lateral, "mssql", "table_aliases")? == lateral.replace("as a", "as A")
+    for modifier in ["semi", "anti"] {
+        let sql = "select * from accounts ${modifier} join map on accounts.id=map.id"
+        assert cp_test_alias_scope(sql, "postgres", "table_aliases")? == sql.replace(modifier, upper(modifier))
+        assert cp_test_alias_scope(sql, "sparksql", "table_aliases")? == sql
+        assert cp_test_alias_scope(sql, "duckdb", "table_aliases")? == sql
+    }
+}
+
+priv fn cp_test_alias_scope(sql: str, dialect: str, policy: str) -> str fails { std.json.Bad } {
+    let config = r#"{"ruleConfigs":{"CP02":{"extended_capitalisation_policy":"upper","unquoted_identifiers_policy":"scope"}}}"#
+    let doc = cp_test_doc(sql, dialect, config.replace("scope", policy))?
+    cp_test_fixed(sql, cp_test_identifiers(doc), "LINT_CP_002")
+}
+
+test "CP02 distinguishes column definitions from CTAS references and dialect-specific declarations" {
+    let ddl = "create table tbl (x integer, y varchar(5))"
+    for dialect in ["duckdb", "vertica", "redshift", "greenplum", "teradata", "exasol", "sparksql"] {
+        assert cp_test_upper_aliases(ddl, dialect)?.is_empty()
+        assert cp_test_upper(ddl, dialect)? == "create table TBL (X integer, Y varchar(5))"
+    }
+    for dialect in ["postgres", "mysql", "snowflake", "sqlite", "mssql", "db2", "trino"] {
+        assert cp_test_alias_scope(ddl, dialect, "column_aliases")? == "create table tbl (X integer, Y varchar(5))"
+    }
+    let ctas = "create table t (a, b) as select x as c, y as d from src"
+    for dialect in ["postgres", "trino", "snowflake", "flink", "vertica"] {
+        assert cp_test_alias_scope(ctas, dialect, "column_aliases")? ==
+            "create table t (a, b) as select x as C, y as D from src"
+    }
+    assert cp_test_alias_scope("create table t (a,b)", "sqlite", "aliases")? == "create table t (A,B)"
+    let view = "create view v (a,b) as select x,y from t"
+    assert cp_test_alias_scope(view, "bigquery", "column_aliases")? == view.replace("(a,b)", "(A,B)")
+    assert cp_test_upper_aliases(view, "postgres")?.is_empty()
+}
+
+test "CP02 ALTER actions check new definitions without visiting the old names as aliases" {
+    for dialect in ["mysql", "mariadb", "doris", "starrocks"] {
+        let sql = "alter table t modify a int, change column b c int, drop column d"
+        assert cp_test_alias_scope(sql, dialect, "column_aliases")? ==
+            "alter table t modify A int, change column b C int, drop column d"
+    }
+    for dialect in ["bigquery", "sqlite", "hive", "impala", "db2", "trino", "athena"] {
+        assert cp_test_alias_scope("alter table t add column x int", dialect, "aliases")? == "alter table t add column X int"
+    }
+    let defs = "alter table t add a int, b int, c as a+b"
+    assert cp_test_alias_scope(defs, "mssql", "column_aliases")? == "alter table t add A int, B int, c as a+b"
+    assert cp_test_upper_aliases("alter table t alter column a add masked with (function = 'default()')", "mssql")?.is_empty()
+    assert cp_test_alias_scope("alter table t alter column x int", "mssql", "aliases")? == "alter table t alter column X int"
+}
+
+test "Spark typed partition names, replacement columns and untyped partition keys have separate roles" {
+    for dialect in ["sparksql", "databricks"] {
+        let sql = "create table t (id string) partitioned by (x int, y string)"
+        assert cp_test_alias_scope(sql, dialect, "aliases")? ==
+            "create table t (id string) partitioned by (X int, Y string)"
+        assert cp_test_upper_aliases("create table t (x int, y string) partitioned by (x, y)", dialect)?.is_empty()
+        assert cp_test_upper_aliases("alter table t add columns (x string, y int)", dialect)?.is_empty()
+    }
+    let replace = "alter table t replace columns (x string, y int)"
+    assert cp_test_alias_scope(replace, "sparksql", "aliases")? == "alter table t replace columns (X string, Y int)"
+}
+
+test "SQL Server rowset schemas are not aliases of the table or its columns" {
+    for sql in [
+        "select * from openjson(@j) with (id int, val varchar(12) '$.val') as obj",
+        "select * from openxml (@doc, '/root', 1) with (customerid int, name nvarchar(100)) as obj",
+        "select * from predict(model=@model, data=d as data) with (prediction float) as obj",
+    ] {
+        assert cp_test_alias_scope(sql, "mssql", "table_aliases")? == sql.replace("as obj", "as OBJ")
+        assert cp_test_alias_scope(sql, "mssql", "column_aliases")? == sql
+    }
+    let table = "create table t (i int, x as i+1, d as func(i), a int)"
+    assert cp_test_alias_scope(table, "mssql", "aliases")? == "create table t (I int, x as i+1, d as func(i), A int)"
+}
+
+test "CP02 DML aliases take their scope from the nearest FROM or SELECT clause" {
+    let update = "update tbl t set a=s.id from src s where s.id=t.id"
+    for dialect in ["postgres", "duckdb", "oracle", "ansi", "mssql", "snowflake"] {
+        assert cp_test_alias_scope(update, dialect, "column_aliases")? == update.replace("tbl t", "tbl T")
+        assert cp_test_alias_scope(update, dialect, "table_aliases")? == update.replace("src s", "src S")
+    }
+    let merge = "merge into dst as d using (select id as x from src t) as s on d.id=s.x when matched then delete"
+    for dialect in ["oracle", "exasol", "duckdb", "postgres", "mssql", "sparksql", "ansi"] {
+        assert cp_test_alias_scope(merge, dialect, "table_aliases")? == merge.replace("src t", "src T")
+        assert cp_test_alias_scope(merge, dialect, "column_aliases")? ==
+            "merge into dst as D using (select id as X from src t) as S on d.id=s.x when matched then delete"
+    }
+}
+
+test "CP02 visits DELETE USING names and aliases outside a FROM list" {
+    let sql = "delete from t using other s where t.id=s.id"
+    for dialect in ["postgres", "duckdb", "redshift", "snowflake", "mysql", "mariadb"] {
+        assert cp_test_upper(sql, dialect)? == "delete from T using OTHER S where T.ID=S.ID"
+        assert cp_test_alias_scope(sql, dialect, "column_aliases")? == sql.replace("other s", "other S")
+        assert cp_test_alias_scope(sql, dialect, "table_aliases")? == sql
+    }
+}
+
+test "CP02 distinguishes DELETE USING relations, INSERT targets, RETURNING items and aliases" {
+    let delete = "delete from tbl t using src s where s.id=t.id"
+    for dialect in ["postgres", "duckdb", "redshift", "snowflake"] {
+        assert cp_test_alias_scope(delete, dialect, "column_aliases")? == "delete from tbl T using src S where s.id=t.id"
+        assert cp_test_alias_scope(delete, dialect, "table_aliases")? == delete
+    }
+    let ordinary = "delete from tbl t where t.id=7"
+    assert cp_test_alias_scope(ordinary, "ansi", "table_aliases")? == ordinary.replace("tbl t", "tbl T")
+    let insert = "insert into tbl as t(a) values (1) returning a, b as other"
+    for dialect in ["postgres", "duckdb", "sqlite"] {
+        assert cp_test_alias_scope(insert, dialect, "column_aliases")? ==
+            "insert into tbl as T(a) values (1) returning a, b as OTHER"
+    }
+    let compare = "select a is distinct from b, x is not distinct from y as flag from t"
+    assert cp_test_alias_scope(compare, "ansi", "column_aliases")? == compare.replace("flag", "FLAG")
+}
+
+test "CP02 uses the enclosing FROM for derived DML and the inner SELECT for its projections" {
+    let sql = "select * from (merge into dst d using src s on d.id=s.id when matched then delete output deleted.id as old_id) as result"
+    assert cp_test_alias_scope(sql, "mssql", "column_aliases")? == sql
+    assert cp_test_alias_scope(sql, "mssql", "table_aliases")? ==
+        "select * from (merge into dst D using src S on d.id=s.id when matched then delete output deleted.id as OLD_ID) as RESULT"
+    let trigger = "create trigger audit_log on dst after update as update d set d.val=i.val from dst d join inserted i on i.id=d.id;"
+    assert cp_test_alias_scope(trigger, "mssql", "table_aliases")? ==
+        trigger.replace("from dst d join inserted i", "from dst D join inserted I")
+    let block = "begin select e.id key_id into val from emp e; end;\n/"
+    assert cp_test_alias_scope(block, "oracle", "column_aliases")? == block.replace("key_id", "KEY_ID")
+    assert cp_test_alias_scope(block, "oracle", "table_aliases")? == block.replace("emp e", "emp E")
+}
+
+test "CP02 checks relation aliases after qualifiers without treating operands as aliases" {
+    for (dialect, sql) in [
+        ("trino", "select * from t for version as of 7 as src"),
+        ("mariadb", "select * from t for system_time as of now() as src"),
+        ("mssql", "select * from t for system_time as of '2021-01-01' as src"),
+        ("redshift", "select * exclude (col2) from foo as src"),
+        ("exasol", "select * from values between 1 and 20 as src(d)"),
+    ] {
+        assert cp_test_alias_scope(sql, dialect, "table_aliases")? == sql.replace("src", "SRC")
+        assert cp_test_alias_scope(sql, dialect, "column_aliases")? == sql
+    }
+    let preference = "select * from t preferring high local.a prior to low local.b partition by local.c"
+    assert cp_test_upper_aliases(preference, "exasol")?.is_empty()
+    let partition = "create table child partition of schema1.parent (id with options not null) for values in (10)"
+    assert cp_test_upper_aliases(partition, "postgres")?.is_empty()
+}
+
+test "CP02 resolves the names following RETURNING, WITH and OLD or NEW by dialect" {
+    let sql = "update tbl set val=col returning with (old as o, new as n) name, o.val as before_v, n.val after_v"
+    assert cp_test_alias_scope(sql, "postgres", "column_aliases")? ==
+        sql.replace("before_v", "BEFORE_V").replace("after_v", "AFTER_V")
+    let returning = "update tbl set n = 1 returning old n, new n into a,b"
+    assert cp_test_upper_aliases(returning, "oracle")?.is_empty()
+    let cte = "with v as (values (1), (2) as ints(num)) select * from v"
+    assert cp_test_alias_scope(cte, "exasol", "column_aliases")? == cte.replace("ints", "INTS")
+    let timeseries = "select avg(price) from t timeseries slice_time as '5 seconds' over (partition by id order by ts)"
+    assert cp_test_alias_scope(timeseries, "vertica", "column_aliases")? == timeseries.replace("slice_time", "SLICE_TIME")
+    assert cp_test_alias_scope("select * from ($timeseries) agg", "vertica", "table_aliases")? ==
+        "select * from (${timeseries.replace("slice_time", "SLICE_TIME")}) AGG"
+}
+
+test "CP02 finds explicit and implicit aliases after expressions in dialect-specific lists" {
+    let semantic = "select * from semantic_view(sales metrics sum(orders.a) as total, orders.b count_b dimensions orders.c as region)"
+    assert cp_test_alias_scope(semantic, "snowflake", "table_aliases")? ==
+        "select * from semantic_view(sales metrics sum(orders.a) as TOTAL, orders.b COUNT_B dimensions orders.c as REGION)"
+    let unpivot = "select * from orders unpivot(sales for month in (jan as january, feb february, mar as 'March', apr))"
+    assert cp_test_alias_scope(unpivot, "snowflake", "table_aliases")? ==
+        unpivot.replace("january", "JANUARY").replace("february", "FEBRUARY")
+    let xml = "select xmlattributes(a as evalname 'attr_' || field, b as label, x||y fullname) from t"
+    assert cp_test_alias_scope(xml, "oracle", "column_aliases")? == xml.replace("label", "LABEL").replace("fullname", "FULLNAME")
+    let pivot = "select * from t pivot(sum(x) n for y in (1 one, 2 two))"
+    for dialect in ["sparksql", "databricks"] {
+        assert cp_test_alias_scope(pivot, dialect, "table_aliases")? ==
+            "select * from t pivot(sum(x) N for y in (1 ONE, 2 TWO))"
+    }
+}
+
+test "Spark LATERAL names and FROM-first INSERT use their own scope" {
+    for dialect in ["sparksql", "databricks"] {
+        let lateral = "select * from t, lateral explode(t.arr) as e(col), u b"
+        assert cp_test_alias_scope(lateral, dialect, "aliases")? == lateral.replace("u b", "u B")
+        let derived = "select * from t, lateral (select x as id from src as newt) as e"
+        assert cp_test_alias_scope(derived, dialect, "table_aliases")? ==
+            "select * from t, lateral (select x as id from src as NEWT) as E"
+    }
+    for dialect in ["sparksql", "hive"] {
+        let source = "from (select id as a from t) src insert into table dst select a"
+        assert cp_test_alias_scope(source, dialect, "column_aliases")? ==
+            "from (select id as A from t) SRC insert into table dst select a"
+    }
+}
+
+test "BigQuery pipe clauses inherit the enclosing scope independently of the input relation" {
+    let aggregate = "from t |> aggregate sum(sales) amount desc group by id as g"
+    let fixed = "from t |> aggregate sum(sales) AMOUNT desc group by id as G"
+    assert cp_test_alias_scope(aggregate, "bigquery", "column_aliases")? == fixed
+    assert cp_test_alias_scope("select * from ($aggregate) result", "bigquery", "table_aliases")? ==
+        "select * from ($fixed) RESULT"
+    let joined = "from t |> join (select col as id from src as inner_src) as p using(id)"
+    assert cp_test_alias_scope(joined, "bigquery", "column_aliases")? ==
+        "from t |> join (select col as ID from src as inner_src) as P using(id)"
+    assert cp_test_alias_scope(joined, "bigquery", "table_aliases")? == joined.replace("inner_src", "INNER_SRC")
+    let pivot = "from t |> pivot(sum(x) as n for y in (1 as one,2 as two)) p"
+    assert cp_test_alias_scope(pivot, "bigquery", "column_aliases")? ==
+        "from t |> pivot(sum(x) as N for y in (1 as ONE,2 as TWO)) P"
+    let aliases = "from t |> extend a b, lower(c) d |> rename b e |> call tvf(d) f"
+    assert cp_test_alias_scope(aliases, "bigquery", "aliases")? ==
+        "from t |> extend a B, lower(c) D |> rename b E |> call tvf(d) F"
+}
+
+test "CP02 alias policy fixes only the matching occurrence and preserves CRLF and ignored aliases" {
+    let prefix = "-- π alias\r\nfrom t |> join (select id as "
+    let sql = "${prefix}duplicate from src duplicate) as item on item.duplicate=t.id |> select t.id;\r\n"
+    let options = r#"{"CP02":{"extended_capitalisation_policy":"upper","unquoted_identifiers_policy":"scope","ignore_words":"item"}}"#
+    for (scope, start) in [("column_aliases", prefix.len()), ("table_aliases", prefix.len() + "duplicate from src ".len())] {
+        let config = lint_test_selection("LINT_CP_002", options.replace("scope", scope))?
+        let issues = lint_source(sql, "bigquery", config, .None)
+        let span = Span { start, end: start + "duplicate".len() }
+        assert issues.len() == 1 && issues[0].code == "LINT_CP_002" && issues[0].span == .Some(span)
+        let .Some(fix) = issues[0].autofix else { fail NotFound {} }
+        assert fix.applicability == "safe" && fix.edits.len() == 1 && fix.edits[0].span == span
+        let expected = "${sql[..span.start]}DUPLICATE${sql[span.end..]}"
+        for unsafe in [false, true] {
+            let mode = FixOptions { include_unsafe: unsafe }
+            let fixed = fix_sql(sql, "bigquery", config, mode, .None)
+            assert fixed.sql == expected
+            assert !fix_sql(fixed.sql, "bigquery", config, mode, .None).changed
+        }
+    }
+}

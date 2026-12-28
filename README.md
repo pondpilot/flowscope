@@ -12,6 +12,63 @@ FlowScope includes a full web application at [flowscope.pondpilot.io](https://fl
 
 The [Blood engine](blood/README.md) tracks how tables, CTEs and columns flow through SQL transformations. It runs natively in the CLI and through WebAssembly in the browser and Node.js. Browser analysis keeps your SQL on your device.
 
+## Performance and compatibility
+
+<!-- sql-benchmark:start -->
+<picture>
+  <source media="(max-width: 600px)" srcset="blood/benchmark/sql/performance-mobile.svg">
+  <img src="blood/benchmark/sql/performance.svg" width="840" alt="FlowScope speedups. Parse 6.3× faster than SQLGlot C. Column lineage 5.5× faster than SQLGlot C. Lint 37.1× faster than SQLFluff Rust. Auto-fix 41.0× faster than SQLFluff Rust. Full timings below.">
+</picture>
+
+These are medians from **7 in-memory runs** on 108 PostgreSQL files (121 statements).
+Parse and lineage compare native FlowScope with SQLGlot 30.41.0 using its C extension.
+Lint and auto-fix compare it with SQLFluff 4.6.1 using its Rust parser.
+Each pair has its own time scale.
+
+FlowScope and SQLFluff matched on all 827 findings and produced byte-identical fixes across 108 files.
+Analyzing the 98 Marketplace views individually, FlowScope and SQLGlot agreed on the source columns
+for **92.34%** of outputs (1,459/1,580).
+They handle window partition and ordering keys differently.
+
+<details>
+<summary>All timings, including the standard Python packages</summary>
+
+| Task | FlowScope | SQLGlot | SQLGlot C | SQLFluff | SQLFluff Rust |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Parse | 4.93 ms | 115.90 ms | 31.25 ms | 6.25 s | 640.69 ms |
+| Column lineage | 26.48 ms | 317.68 ms | 146.86 ms | — | — |
+| Lint | 76.16 ms | — | — | 8.47 s | 2.83 s |
+| Auto-fix | 187.27 ms | — | — | 19.44 s | 7.67 s |
+
+The benchmark ran on Linux (AMD RYZEN AI MAX+ 395, CPython 3.13.11) after one warmup per operation.
+Library timings exclude startup, file I/O and verification. The parsers build different structures.
+
+**Writing fixes to disk.** With 16 jobs on btrfs, the FlowScope CLI replaced 107 files and
+reported 16 remaining findings in **2.38 s** by default and
+**334.75 ms** with [`--batch-directory-sync`](cli/README.md#lint-and-auto-fix).
+Both modes sync every changed file. Batching delays directory syncs, so a failure
+can leave more files replaced. These timings depend on storage and system load.
+
+</details>
+<!-- sql-benchmark:end -->
+
+[Reproduce the benchmark](blood/benchmark/sql/README.md) · [Raw timings](blood/benchmark/sql/baseline.json) · [Compare two runs](blood/benchmark/sql/README.md#reading-and-updating-results)
+
+### Compatibility on the pinned test suites
+
+| What FlowScope matched | Cases | Rate |
+| --- | ---: | ---: |
+| SQLGlot examples accepted by the parser | 27,917 / 28,192 | **99.02%** |
+| SQLGlot direct table lists, including order and duplicates | 4,121 / 4,185 | **98.47%** |
+| SQLFluff files accepted by the parser | 2,578 / 2,699 | **95.52%** |
+| SQLFluff diagnostics on isolated rule cases | 3,144 / 3,144 | **100%** |
+| SQLFluff diagnostics on whole files | 2,671 / 2,699 | **98.96%** |
+| SQLFluff output with FlowScope's safe fixes | 2,575 / 2,699 | **95.41%** |
+| SQLFluff output with unsafe fixes enabled | 2,588 / 2,699 | **95.89%** |
+
+Diagnostics must match codes, positions, messages and duplicate counts. Fixes must match byte for byte.
+These [broader comparisons](docs/dialect-parity.md) use separate inputs from the speed tests. Coverage varies by [dialect](docs/dialect-coverage.md).
+
 ## Getting Started
 
 ### Web Application
@@ -72,11 +129,16 @@ Output formats: `table` (default), `json`, `mermaid`, `html`, `sql`, `csv`, `xls
 
 ### Linting
 
-FlowScope includes a SQL linter with 72 rules covering aliasing, layout, conventions, structure, and more:
+FlowScope supports the 81 standard rule names in SQLFluff 4.6.1. Select
+rules by code, group or pattern. Some checks require a specific dialect or
+an explicit [rule setting](docs/linter-architecture.md).
 
 ```bash
 # Lint SQL files
 flowscope --lint queries/*.sql
+
+# Check layout and keyword case, excluding line length
+flowscope --lint -d trino --rules 'layout,CP01' --exclude-rules LT05 queries/*.sql
 
 # Lint and auto-fix
 flowscope --lint --fix queries/*.sql
@@ -85,7 +147,8 @@ flowscope --lint --fix queries/*.sql
 flowscope --lint -f json queries/*.sql
 ```
 
-See [CLI documentation](cli/README.md) for all lint options and rule configuration.
+See the [CLI examples](cli/README.md#lint-and-auto-fix) and the
+[SQLFluff comparisons](docs/dialect-parity.md) for coverage and differences.
 
 ### Serve Mode (Local Web UI)
 
@@ -109,10 +172,10 @@ See [CLI documentation](cli/README.md) for all options.
 ## Key Features
 
 - Local SQL lineage analysis by default, with explicit provider requests only when Librarian is configured and used
-- Multi-dialect coverage (PostgreSQL, Snowflake, BigQuery, DuckDB, Redshift, and more)
+- [38 SQL dialects](docs/dialect-coverage.md) for analysis, linting and editor completions
 - dbt and Jinja templating support with built-in macro stubs (`ref()`, `source()`, `var()`)
 - Table and column lineage with schema-aware wildcard expansion
-- SQL linting with 72 rules across 9 categories (aliasing, layout, convention, structure, and more)
+- SQL linting with 81 rules across 12 families
 - Auto-fix engine with safe and unsafe fix modes
 - Structured diagnostics with spans for precise highlighting
 - Completion API for SQL authoring workflows

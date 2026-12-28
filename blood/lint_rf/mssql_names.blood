@@ -1,0 +1,79 @@
+namespace flowscope
+
+// FULLTEXT INDEX has a table target, typed columns and a separate key
+// index. LANGUAGE strings and catalog paths are values, never identifiers.
+priv fn rf_mssql_fulltext(tokens: Vec<Token>, kind: u64, end: u64, rules: RfOptions, mut out: RfFindings) {
+    if kind >= end { return }
+    let i = kind + 1
+    if tokens[kind].word("INDEX") {
+        if i >= end || !tokens[i].word("ON") { return }
+        i = rf_relation_path(tokens, i + 1, end, rules, mut out)
+        if i < end && (tokens[i].upper is "ADD" | "DROP") { i += 1 }
+        if i < end && tokens[i].text == "(" {
+            let close = rf_close(tokens, i, end)
+            for (column, stop) in ddl_items(tokens, i, rules.dialect) {
+                if stop > close || column >= stop || !tokens[column].ident() { continue }
+                rf_candidate(tokens[column], .Other, rules, mut out)
+                if column + 3 < stop && tokens[column + 1].word("TYPE") && tokens[column + 2].word("COLUMN") {
+                    rf_candidate(tokens[column + 3], .Other, rules, mut out)
+                }
+            }
+            i = close + 1
+        }
+        if i + 1 < end && tokens[i].word("ALTER") && tokens[i + 1].word("COLUMN") {
+            let _ = rf_relation_path(tokens, i + 2, end, rules, mut out)
+            return
+        }
+        if i + 1 < end && tokens[i].word("KEY") && tokens[i + 1].word("INDEX") {
+            i = rf_relation_path(tokens, i + 2, end, rules, mut out)
+            if i < end && tokens[i].word("ON") {
+                i += 1
+                if i < end && tokens[i].text == "(" { i += 1 }
+                while i < end && !tokens[i].word("WITH") {
+                    if tokens[i].word("FILEGROUP") { i += 1 }
+                    let next = rf_relation_path(tokens, i, end, rules, mut out)
+                    i = next
+                    if i >= end || tokens[i].text != "," { break }
+                    i += 1
+                }
+            }
+        }
+    } else if tokens[kind].upper is "CATALOG" | "STOPLIST" {
+        i = rf_relation_path(tokens, i, end, rules, mut out)
+    } else { return }
+    while i < end {
+        let at = i
+        i += 1
+        if i >= end { break }
+        match tokens[at].upper {
+            "FROM" if !tokens[i].word("SYSTEM") => (),
+            "FILEGROUP" | "AUTHORIZATION" => (),
+            "STOPLIST" | "LIST" if tokens[at].word("STOPLIST") || tokens[at - 1].word("PROPERTY") => {
+                if tokens[i].text == "=" { i += 1 }
+                if i >= end || (tokens[i].upper is "SYSTEM" | "OFF") { continue }
+            },
+            _ => continue,
+        }
+        i = rf_relation_path(tokens, i, end, rules, mut out)
+    }
+}
+
+// Table layout is not an expression list. Only a few options contain
+// identifiers, including a nested HISTORY_TABLE under SYSTEM_VERSIONING.
+priv fn rf_mssql_table_options(tokens: Vec<Token>, open: u64, end: u64, rules: RfOptions, mut out: RfFindings) -> u64 {
+    if open >= end || tokens[open].text != "(" { return open }
+    let close = rf_close(tokens, open, end)
+    for i in open + 1..close {
+        if i + 1 >= close { break }
+        if tokens[i].word("HISTORY_TABLE") && tokens[i + 1].text == "=" {
+            let _ = rf_relation_path(tokens, i + 2, close, rules, mut out)
+        }
+        if tokens[i].depth != tokens[open].depth + 1 { continue }
+        if tokens[i].word("DISTRIBUTION") && i + 2 < close && tokens[i + 1].text == "=" && tokens[i + 2].word("HASH") {
+            let _ = rf_name_list(tokens, i + 3, close, rules, mut out)
+        } else if tokens[i].upper is "INDEX" | "ORDER" | "PARTITION" {
+            let _ = rf_name_list(tokens, i + 1, close, rules, mut out)
+        }
+    }
+    std.num.min(close + 1, end)
+}

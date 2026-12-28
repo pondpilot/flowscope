@@ -1,0 +1,106 @@
+namespace flowscope
+
+test "Spark BIN BY transforms a complete relation or a single pipe stage" {
+    let bins = "BIN BY (RANGE m.lo TO m.hi BIN WIDTH INTERVAL '5' MINUTE ALIGN TO TIMESTAMP '2024-01-01 00:00:00' DISTRIBUTE UNIFORM (m.value, m.volume) BIN_START AS s BIN_END AS e BIN_DISTRIBUTE_RATIO AS r)"
+    for sql in ["SELECT * FROM metrics m $bins",
+        "SELECT z.* FROM metrics m $bins AS z JOIN category c ON z.id=c.id",
+        "SELECT * FROM metrics m JOIN category c ON m.key=c.key $bins z WHERE z.s IS NOT NULL",
+        "SELECT * FROM metrics m JOIN category c USING(id) $bins GROUP BY s ORDER BY e",
+        "SELECT * FROM (metrics m $bins) z", "SELECT * FROM metrics m $bins $bins",
+        "SELECT * FROM VALUES (1,2,3,4) AS m(lo,hi,value,volume) $bins",
+        "FROM metrics m $bins SELECT *", "FROM metrics m |> $bins |> SELECT s,e,r",
+        "TABLE metrics | $bins AS z | SELECT z.*",
+        "SELECT * FROM metrics m $bins PIVOT (sum(value) FOR s IN (1,2))",
+        "SELECT * FROM metrics m PIVOT (sum(v) FOR k IN (1,2)) $bins"] {
+        check_val_accept(sql, "sparksql")
+    }
+    for sql in ["SELECT * FROM t JOIN u $bins ON t.k=u.k", "SELECT * FROM t JOIN u $bins USING(k)",
+        "FROM t |> JOIN u ON x=y $bins", "TABLE t |> $bins WHERE x=1", "TABLE t |> $bins $bins",
+        "SELECT * FROM t $bins AS z(a,b)", "SELECT * FROM t $bins AS", "SELECT x | bin FROM t"] {
+        assert (try parse_sql_with_dialect(sql, "sparksql")).is_err()
+    }
+    check_val_accept("SELECT bin FROM t bin", "sparksql")
+    check_val_accept("SELECT a | b FROM t", "sparksql")
+    for dialect in ["generic", "postgres", "databricks"] {
+        assert (try parse_sql_with_dialect("SELECT * FROM t $bins", dialect)).is_err()
+        assert (try parse_sql_with_dialect("FROM t |> $bins", dialect)).is_err()
+    }
+}
+
+test "Spark BIN BY requires names for boundaries and weighted columns and ordered output aliases" {
+    for body in ["RANGE a TO b BIN WIDTH 1 DISTRIBUTE UNIFORM (c)",
+        "RANGE a TO b BIN WIDTH (SELECT width FROM config) DISTRIBUTE UNIFORM (c)",
+        "RANGE a.b TO c.d BIN WIDTH (2*3) ALIGN TO CAST(1 AS INT) DISTRIBUTE UNIFORM (a.x,c.z) BIN_END AS e",
+        "RANGE IDENTIFIER('m.a') TO m.b BIN WIDTH ? DISTRIBUTE UNIFORM (IDENTIFIER('v')) BIN_START AS IDENTIFIER('s')"] {
+        check_val_accept("SELECT * FROM t BIN BY ($body) AS IDENTIFIER('q')", "sparksql")
+    }
+    for body in ["", "RANGE a TO b", "RANGE a+1 TO b BIN WIDTH 1 DISTRIBUTE UNIFORM (c)",
+        "RANGE a TO b BIN WIDTH DISTRIBUTE UNIFORM (c)", "RANGE a TO b BIN WIDTH 1 DISTRIBUTE (c)",
+        "RANGE a TO b BIN WIDTH 1 ALIGN TO DISTRIBUTE UNIFORM (c)",
+        "RANGE a TO b BIN WIDTH 1 DISTRIBUTE UNIFORM ()", "RANGE a TO b BIN WIDTH 1 DISTRIBUTE UNIFORM (c,)",
+        "RANGE a TO b BIN WIDTH 1 DISTRIBUTE UNIFORM (x+y)",
+        "RANGE a TO b BIN WIDTH 1 DISTRIBUTE UNIFORM (x) BIN_START s",
+        "RANGE a TO b BIN WIDTH 1 DISTRIBUTE UNIFORM (x) BIN_END AS e BIN_START AS s",
+        "RANGE a TO b BIN WIDTH 1 DISTRIBUTE UNIFORM (x) BIN_END AS e BIN_END AS e2",
+        "RANGE a TO b BIN WIDTH 1 DISTRIBUTE UNIFORM (x) BIN_START AS IDENTIFIER('t.s')"] {
+        assert (try parse_sql_with_dialect("SELECT * FROM t BIN BY ($body)", "sparksql")).is_err()
+        assert (try parse_sql_with_dialect("FROM t |> BIN BY ($body)", "sparksql")).is_err()
+    }
+}
+
+test "Spark bin input spans exclude keywords, output labels and the table alias" {
+    let sql = "BIN BY (RANGE m.a TO b BIN WIDTH (n+1) ALIGN TO ts DISTRIBUTE UNIFORM (x,z.v) BIN_END AS finish) AS d WHERE k"
+    let t = lex(sql, "sparksql")
+    let p = ValParser { t: t.view_of(), dialect: "sparksql", sql }
+    let bin = val_spark_bin_by(mut p)?
+    assert bin.lo == Span { start: 4, end: 7 } && bin.hi == Span { start: 8, end: 9 }
+    assert bin.width == Span { start: 11, end: 16 }
+    assert bin.origin == .Some(Span { start: 18, end: 19 })
+    assert bin.columns == Span { start: 22, end: 27 }
+    assert bin.start_alias.is_none() && bin.ratio_alias.is_none()
+    assert bin.end_alias == .Some(30) && bin.alias == .Some(33)
+    assert val_key(p) == "WHERE"
+}
+
+test "Spark PIVOT parses named expressions and restricts keys and aliases to identifiers" {
+    for aggregate in ["year", "sum(v), year", "count(*) AS n, sum(v) total", "v+2",
+        "sum(v) AS IDENTIFIER('amount')", "sum(v) AS (x,y)", "first(v).k", "v[0]"] {
+        let suffix = "PIVOT ($aggregate FOR IDENTIFIER('k') IN ('a' a, 'b' AS IDENTIFIER('b')))"
+        check_val_accept("SELECT * FROM t $suffix", "sparksql")
+        check_val_accept("TABLE t |> $suffix", "sparksql")
+    }
+    check_val_accept("SELECT * FROM t PIVOT (sum(v) FOR name, age IN (('m', 40) AS c))", "sparksql")
+    for body in ["sum(v) FOR t.k IN (1)", "sum(v) FOR 'k' IN (1)", "sum(v) FOR (k+1) IN (1)",
+        "sum(v) FOR IDENTIFIER('t.k') IN (1)", "sum(v) FOR k IN (SELECT x FROM u)",
+        "sum(v) FOR k IN (ANY ORDER BY x)", "sum(v) FOR k IN (1 AS 'x')",
+        "sum(v) AS 'n' FOR k IN (1)", "sum(v), FOR k IN (1)", "sum(v) FOR () IN (1)"] {
+        assert (try parse_sql_with_dialect("SELECT * FROM t PIVOT ($body)", "sparksql")).is_err()
+    }
+    check_val_error("TABLE t |> PIVOT (sum(v) FOR k,j IN (1,2))", "sparksql", "IN, found: ,")
+    check_val_error("SELECT * FROM t PIVOT (year FOR k IN (1,2))", "generic", "Expected: (")
+}
+
+test "Spark UNPIVOT applies the selected column set form to each input" {
+    for body in ["v FOR k IN (a,b)", "(v) FOR k IN ((a),(b))",
+        "(v,n) FOR k IN ((t.a,t.b) AS ab, (t.c,t.d) cd)",
+        "IDENTIFIER('v') FOR IDENTIFIER('k') IN (IDENTIFIER('t.x') AS label)",
+        "(v,n) FOR k IN ((a,b),(c))"] {
+        check_val_accept("SELECT * FROM t UNPIVOT INCLUDE NULLS ($body)", "sparksql")
+        check_val_accept("TABLE t |> UNPIVOT ($body)", "sparksql")
+    }
+    for body in ["v FOR k IN ((a,b))", "(v) FOR k IN (a,b)", "(v,n) FOR k IN ((a,b),c)",
+        "v FOR k IN (a AS 'label')", "'v' FOR k IN (a,b)", "v FOR k IN (a+b,c)", "v FOR k IN (a,)"] {
+        assert (try parse_sql_with_dialect("SELECT * FROM t UNPIVOT ($body)", "sparksql")).is_err()
+    }
+}
+
+test "a Spark pivot can wrap a completed join but cannot split a join from its constraint" {
+    for suffix in ["PIVOT (sum(v) FOR k IN (1,2))", "UNPIVOT (v FOR k IN (a,b))"] {
+        check_val_accept("SELECT * FROM t JOIN u ON t.id=u.id $suffix AS z JOIN w ON z.id=w.id", "sparksql")
+        check_val_accept("SELECT * FROM (t $suffix) z", "sparksql")
+        for sql in ["SELECT * FROM t JOIN u $suffix ON t.id=u.id", "TABLE t |> JOIN u $suffix ON t.id=u.id",
+            "SELECT * FROM t $suffix z(a,b)", "SELECT * FROM t $suffix AS (a,b)"] {
+            assert (try parse_sql_with_dialect(sql, "sparksql")).is_err()
+        }
+    }
+}

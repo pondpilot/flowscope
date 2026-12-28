@@ -1,0 +1,124 @@
+namespace flowscope
+
+test "MySQL object names and modifiers follow their own grammar" {
+    for dialect in ["mysql", "mariadb"] {
+        check_utility("CREATE ALGORITHM=MERGE DEFINER=CURRENT_USER SQL SECURITY INVOKER VIEW v(a,b) AS SELECT 1,2 WITH CASCADED CHECK OPTION", dialect)?
+        check_utility("ALTER ALGORITHM=UNDEFINED VIEW v(a) AS SELECT 1 WITH LOCAL CHECK OPTION", dialect)?
+        check_utility("DROP TABLES IF EXISTS t, d.select CASCADE", dialect)?
+        check_utility("DROP VIEW IF EXISTS d.select, v RESTRICT", dialect)?
+        check_utility("DROP TRIGGER IF EXISTS d.insert", dialect)?
+        for sql in [
+            "CREATE TEMPORARY VIEW v AS SELECT 1", "CREATE VIEW v() AS SELECT 1",
+            "CREATE VIEW v(a INT) AS SELECT 1", "CREATE VIEW v AS SELECT 1 WITH LOCAL CHECK",
+            "CREATE ALGORITHM=MERGE PROCEDURE p() SELECT 1", "CREATE DEFINER=u TABLE t(x INT)",
+            "CREATE SQL SECURITY INVOKER EVENT e ON SCHEDULE AT NOW() DO SELECT 1",
+            "ALTER VIEW IF NOT EXISTS v AS SELECT 1", "ALTER DEFINER=u SQL SECURITY INVOKER EVENT e ENABLE",
+            "CREATE TRIGGER .tr BEFORE INSERT ON t FOR EACH ROW SET @x=1",
+            "DROP TABLE d. select", "DROP TABLE t,", "DROP VIEW v PURGE", "DROP TEMPORARY VIEW v",
+            "DROP EVENT e, f", "DROP FUNCTION f()", "DROP PROCEDURE IF EXISTS d.p()",
+            "DROP TRIGGER tr ON t", "DROP DATABASE d.s", "DROP MATERIALIZED VIEW v",
+        ] {
+            assert (try parse_sql_input(sql, dialect, true)).is_err()
+        }
+    }
+    check_utility("CREATE VIEW IF NOT EXISTS .v AS SELECT 1", "mariadb")?
+    check_utility("DROP SEQUENCE IF EXISTS .s, t", "mariadb")?
+    check_utility("DROP PACKAGE BODY IF EXISTS d.pkg", "mariadb")?
+    check_utility("DROP TEMPORARY TABLES IF EXISTS t, .select NOWAIT CASCADE", "mariadb")?
+    check_utility("DROP TABLES t WAIT 1 RESTRICT", "mariadb")?
+    for sql in [
+        "CREATE VIEW IF NOT EXISTS v AS SELECT 1", "DROP TABLE .t", "DROP SEQUENCE s", "DROP PACKAGE p",
+        "DROP TABLE t WAIT 3", "DROP TABLE t NOWAIT", "CREATE OR REPLACE INDEX i ON t (id)",
+    ] {
+        assert (try parse_sql_input(sql, "mysql", true)).is_err()
+    }
+    for sql in ["DROP TABLE t WAIT", "DROP TABLE t WAIT -1", "DROP TABLE t WAIT 1 NOWAIT",
+        "DROP TABLE t CASCADE WAIT 3", "DROP TABLE t NOWAIT, s", "DROP TABLE . select"] {
+        assert (try parse_sql_input(sql, "mariadb", true)).is_err()
+    }
+}
+
+test "MySQL merge table members are qualified table names" {
+    for dialect in ["mysql", "mariadb"] {
+        check_utility("CREATE TABLE t (id int) UNION=(db.t1,db.t2)", dialect)?
+        check_utility("ALTER TABLE t UNION=(db.t1,db.t2)", dialect)?
+        check_utility("ALTER TABLE t UNION=(d.select, `select`), ENGINE=MERGE", dialect)?
+        check_utility("ALTER TABLE t UNION=()", dialect)?
+        for members in ["(t,)", "(t, select)", "(d. select)", "('t')", "(s.d.t)", "(db.*)", "(d AS t)"] {
+            assert (try parse_sql_input("CREATE TABLE t (id INT) UNION=$members", dialect, true)).is_err()
+            assert (try parse_sql_input("ALTER TABLE t UNION=$members", dialect, true)).is_err()
+        }
+    }
+    check_utility("CREATE TABLE t (x INT) UNION=(t1, .t)", "mariadb")?
+    check_val_error("CREATE TABLE t (x INT) UNION=(t1, .t)", "mysql", "identifier, found: .")
+}
+
+test "MySQL and MariaDB indexes have ordered locking and algorithm clauses" {
+    check_utility("DROP INDEX i ON d.t LOCK=NONE ALGORITHM=INSTANT", "mysql")?
+    check_utility("DROP INDEX IF EXISTS i ON t WAIT 5", "mariadb")?
+    check_utility("CREATE OR REPLACE UNIQUE INDEX idx ON d.t (id) WAIT 1 COMMENT 'x' ALGORITHM=NOCOPY LOCK=NONE", "mariadb")?
+    for dialect in ["mysql", "mariadb"] {
+        check_utility("CREATE INDEX i ON d.select (id) ALGORITHM=INPLACE LOCK=SHARED", dialect)?
+        for sql in [
+            "CREATE INDEX i ON t (x) LOCK=NONE LOCK=SHARED", "CREATE INDEX i ON t (x) ALGORITHM=COPY ALGORITHM=DEFAULT",
+            "CREATE INDEX i ON t (x) COMMENT 'x' WAIT 2", "CREATE INDEX i ON count(x)",
+            "DROP INDEX i", "DROP INDEX i ON", "DROP INDEX d.i ON t", "DROP INDEX i ON t ALGORITHM",
+            "DROP INDEX i ON t ALGORITHM COPY LOCK=NONE LOCK=SHARED", "DROP INDEX i ON t WAIT 1 LOCK=NONE",
+        ] {
+            assert (try parse_sql_input(sql, dialect, true)).is_err()
+        }
+    }
+    check_val_error("DROP INDEX IF EXISTS i ON t", "mysql", "identifier, found: IF")
+    check_val_error("CREATE INDEX IF NOT EXISTS i ON t (x)", "mysql", "identifier, found: IF")
+    for sql in ["DROP INDEX i ON t ALGORITHM=INSTANT", "DROP INDEX i ON t ALGORITHM=NOCOPY",
+        "DROP INDEX i ON t LOCK=NONE ALGORITHM=DEFAULT", "DROP INDEX i ON t WAIT"] {
+        assert (try parse_sql_input(sql, "mariadb", true)).is_err()
+    }
+}
+
+test "MySQL database options and foreign server definitions validate values" {
+    for dialect in ["mysql", "mariadb"] {
+        check_utility("CREATE DATABASE d DEFAULT CHAR SET latin1 DEFAULT COLLATE latin1_bin", dialect)?
+        check_utility("ALTER SCHEMA CHARACTER SET 'utf8mb4' COLLATE utf8mb4_bin", dialect)?
+        check_utility("CREATE SERVER s FOREIGN DATA WRAPPER 'mysql' OPTIONS (HOST 'a', DATABASE 'd', PORT 3306, USER 'u')", dialect)?
+        check_utility("ALTER SERVER 's' OPTIONS (SOCKET 'db.sock', OWNER 'abc')", dialect)?
+        check_utility("DROP SERVER IF EXISTS 's'", dialect)?
+        for sql in [
+            "CREATE DATABASE d.f", "CREATE SCHEMA select", "ALTER DATABASE d", "ALTER DATABASE CHARSET latin1",
+            "CREATE SERVER s FOREIGN DATA WRAPPER mysql", "ALTER SERVER s OPTIONS ()",
+            "ALTER SERVER s OPTIONS (PORT '3306')", "ALTER SERVER s OPTIONS (HOST 'h',)",
+            "CREATE SERVER s FOREIGN DATA WRAPPER mysql OPTIONS (UNKNOWN 'x')", "DROP SERVER s, b",
+        ] {
+            assert (try parse_sql_input(sql, dialect, true)).is_err()
+        }
+    }
+    check_utility("ALTER DATABASE d READ ONLY 01 READ ONLY 1", "mysql")?
+    check_utility("ALTER DATABASE d READ ONLY 0 READ ONLY DEFAULT", "mysql")?
+    check_utility("CREATE OR REPLACE DATABASE d DEFAULT CHARSET DEFAULT COMMENT='x'", "mariadb")?
+    check_utility("ALTER DATABASE d UPGRADE DATA DIRECTORY NAME", "mariadb")?
+    check_utility("ALTER SCHEMA comment COMMENT 'a'", "mariadb")?
+    check_utility("ALTER DATABASE COMMENT='x'", "mariadb")?
+    check_val_error("ALTER DATABASE d READ ONLY 1 READ ONLY DEFAULT", "mysql", "Conflicting READ ONLY")
+    check_val_error("CREATE DATABASE d ENCRYPTION='YES'", "mysql", "'Y' or 'N'")
+    check_val_error("ALTER SERVER s OPTIONS (DATABASE 'd', SCHEMA 'e')", "mariadb", "Duplicate server option")
+}
+
+test "MySQL and MariaDB SQLFluff object variants stay scoped to lint" {
+    for (dialect, sql) in [
+        ("mysql", "CREATE OR REPLACE TABLE IF NOT EXISTS t (x INT)"),
+        ("mysql", "CREATE TEMP TABLE t (x INT)"),
+        ("mysql", "CREATE INDEX idx ON tbl (col) ALGORITHM NOCOPY"),
+        ("mariadb", "CREATE OR REPLACE VIEW IF NOT EXISTS v AS SELECT 1"),
+        ("mariadb", "CREATE OR REPLACE INDEX IF NOT EXISTS i ON t(c)"),
+        ("mariadb", "ALTER DATABASE d READ ONLY=1"),
+        ("mariadb", "CREATE DATABASE d DEFAULT ENCRYPTION='Y'"),
+        ("mariadb", "DROP INDEX IF EXISTS i ON d.t LOCK=SHARED"),
+    ] {
+        assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        let _ = parse_sql_input(sql, dialect, true)?
+    }
+    for sql in ["ALTER DATABASE d READ ONLY", "CREATE DATABASE d DEFAULT ENCRYPTION=",
+        "CREATE OR REPLACE VIEW IF NOT EXISTS v AS", "CREATE OR REPLACE INDEX IF NOT EXISTS i ON"] {
+        assert (try parse_sql_input(sql, "mariadb", true)).is_err()
+    }
+}

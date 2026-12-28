@@ -1,0 +1,118 @@
+namespace flowscope
+
+// Both connector settings and encoding settings accept dotted keys. A
+// connector is mandatory for an external source or sink, while a table
+// may have only local options such as retention_seconds.
+priv fn val_risingwave_options(mut p: ValParser, required: bool) -> bool fails { ValError } {
+    val_need(mut p, "(")?
+    let connector = false
+    loop {
+        if !val_kind(p, "word") && !val_kind(p, "quoted") { fail val_expected(p, "option name") }
+        if val_matches(p, "CONNECTOR") && !val_next_is(p, ".") {
+            if connector { fail val_expected(p, "a single connector") }
+            connector = true
+            p.i += 1
+            val_need(mut p, "=")?
+            val_comment_value(mut p)?
+        } else {
+            val_name(mut p)?
+            val_need(mut p, "=")?
+            if val_take(mut p, "SECRET") || val_take(mut p, "CONNECTION") { val_name(mut p)? }
+            else if val_key(p) is "+" | "-" { val_ddl_number(mut p)? }
+            else { val_value(mut p)? }
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    if required && !connector { fail val_expected(p, "connector setting") }
+    val_need(mut p, ")")?
+    connector
+}
+
+priv fn val_risingwave_encode(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "ENCODE")?
+    if !(val_key(p) is "JSON" | "BYTES" | "AVRO" | "PROTOBUF" | "CSV" | "TEMPLATE" |
+        "NATIVE" | "PARQUET" | "TEXT") { fail val_expected(p, "encoding") }
+    p.i += 1
+    if val_matches(p, "(") { let _ = val_risingwave_options(mut p, false)? }
+}
+
+priv fn val_risingwave_format(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "FORMAT") { return }
+    if !(val_key(p) is "PLAIN" | "UPSERT" | "DEBEZIUM" | "DEBEZIUM_MONGO" | "CANAL" |
+        "MAXWELL" | "NATIVE") { fail val_expected(p, "connector format") }
+    p.i += 1
+    val_risingwave_encode(mut p)?
+    if val_take(mut p, "KEY") { val_risingwave_encode(mut p)? }
+}
+
+priv fn val_risingwave_schema(mut p: ValParser) -> bool fails { ValError } {
+    val_need(mut p, "(")?
+    let wildcard = false
+    let watermark = false
+    loop {
+        if !wildcard && val_take(mut p, "*") { wildcard = true }
+        else if !watermark && val_pair(mut p, "WATERMARK", "FOR") {
+            watermark = true
+            val_ident(mut p)?
+            val_need(mut p, "AS")?
+            val_expr(mut p)?
+        } else if !val_table_constraint(mut p)? {
+            val_ident(mut p)?
+            if !val_matches(p, "AS") { val_type(mut p)? }
+            if val_take(mut p, "AS") { val_expr(mut p)? }
+            else { val_column_options(mut p)? }
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+    wildcard
+}
+
+// A connector-backed table and CREATE SOURCE share the same schema,
+// metadata and format clauses. A plain table can continue into CTAS.
+priv fn val_risingwave_source(mut p: ValParser, table: bool) -> bool fails { ValError } {
+    let wildcard = val_matches(p, "(") && val_risingwave_schema(mut p)?
+    let metadata = val_matches(p, "INCLUDE")
+    while val_take(mut p, "INCLUDE") {
+        if val_take(mut p, "HEADER") {
+            if val_key(p) is "AS" | "INCLUDE" | "WITH" { fail val_expected(p, "header name") }
+            val_ident(mut p)?
+            if !(val_key(p) is "AS" | "INCLUDE" | "WITH") { val_type(mut p)? }
+        } else if val_key(p) is "KEY" | "HEADERS" | "TIMESTAMP" | "PARTITION" | "OFFSET" |
+            "FILENAME" | "SUBJECT" | "PAYLOAD" | "DATABASE_NAME" | "SCHEMA_NAME" | "TABLE_NAME" {
+            p.i += 1
+        } else { fail val_expected(p, "source metadata column") }
+        if val_take(mut p, "AS") { val_ident(mut p)? }
+    }
+    if table { let _ = val_pair(mut p, "APPEND", "ONLY") }
+    let required = !table || wildcard || metadata
+    if !required && !val_matches(p, "WITH") { return false }
+    val_need(mut p, "WITH")?
+    let external = val_risingwave_options(mut p, required)?
+    if external { val_risingwave_format(mut p)? }
+    external
+}
+
+priv fn val_risingwave_create(mut p: ValParser) fails { ValError } {
+    let sink = val_take(mut p, "SINK")
+    if !sink { val_need(mut p, "SOURCE")? }
+    val_if_not_exists(mut p)
+    val_name(mut p)?
+    if !sink {
+        let _ = val_risingwave_source(mut p, false)?
+        return
+    }
+    if val_matches(p, "(") { val_names(mut p)? }
+    let internal = val_take(mut p, "INTO")
+    if internal { val_name(mut p)? }
+    if val_take(mut p, "FROM") { val_table_name(mut p)? }
+    else {
+        val_need(mut p, "AS")?
+        val_query(mut p)?
+    }
+    if !internal {
+        val_need(mut p, "WITH")?
+        let _ = val_risingwave_options(mut p, true)?
+        val_risingwave_format(mut p)?
+    }
+}

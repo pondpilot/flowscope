@@ -1,0 +1,101 @@
+namespace flowscope
+
+// Request headers and Iceberg table properties pair strings. In a routine
+// SECRETS clause the right-hand sides instead name Snowflake objects.
+priv fn val_snow_string_map(mut p: ValParser, secrets: bool) fails { ValError } {
+    val_need(mut p, "(")?
+    loop {
+        val_comment_value(mut p)?
+        val_need(mut p, "=")?
+        if secrets { val_name(mut p)? }
+        else { val_comment_value(mut p)? }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_snow_external_key(key: str) -> bool {
+    key is "API_INTEGRATION" | "HEADERS" | "CONTEXT_HEADERS" | "MAX_BATCH_ROWS" |
+        "REQUEST_TRANSLATOR" | "RESPONSE_TRANSLATOR" | "COMPRESSION"
+}
+
+priv fn val_snow_external_property(mut p: ValParser, key: str) fails { ValError } {
+    val_need(mut p, "=")?
+    match key {
+        "HEADERS" => val_snow_string_map(mut p, false)?,
+        "CONTEXT_HEADERS" => val_names(mut p)?,
+        "MAX_BATCH_ROWS" => val_uint(mut p)?,
+        "COMPRESSION" => {
+            if !(val_key(p) is "AUTO" | "GZIP" | "DEFLATE" | "NONE") {
+                fail val_expected(p, "AUTO, GZIP, DEFLATE or NONE")
+            }
+            p.i += 1
+        },
+        "API_INTEGRATION" | "REQUEST_TRANSLATOR" | "RESPONSE_TRANSLATOR" => val_name(mut p)?,
+        _ => fail val_expected(p, "external function option"),
+    }
+}
+
+priv fn val_snow_external_function(mut p: ValParser) fails { ValError } {
+    val_if_not_exists(mut p)
+    val_name(mut p)?
+    val_need(mut p, "(")?
+    if !val_take(mut p, ")") {
+        loop {
+            val_ident(mut p)?
+            val_snow_routine_type(mut p)?
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+    }
+    val_need(mut p, "RETURNS")?
+    val_snow_routine_type(mut p)?
+    if !val_pair(mut p, "NOT", "NULL") { let _ = val_take(mut p, "NULL") }
+    let _ = val_function_on_null(mut p)
+    if !val_take(mut p, "VOLATILE") { let _ = val_take(mut p, "IMMUTABLE") }
+    if val_take(mut p, "COMMENT") {
+        val_need(mut p, "=")?
+        val_comment_value(mut p)?
+    }
+    let seen = Set.new<str>()
+    while val_snow_external_key(val_key(p)) {
+        let key = val_key(p).to_owned()
+        if !seen.insert(key.clone()) { fail val_expected(p, "distinct external function option") }
+        p.i += 1
+        val_snow_external_property(mut p, key)?
+    }
+    if !seen.contains("API_INTEGRATION") { fail val_expected(p, "API_INTEGRATION") }
+    val_need(mut p, "AS")?
+    val_comment_value(mut p)?
+}
+
+// Unlike ALTER and DROP signatures, the metric declaration binds names
+// both to its table parameters and to the individual columns of each table.
+priv fn val_snow_metric_function(mut p: ValParser) fails { ValError } {
+    val_if_not_exists(mut p)
+    val_name(mut p)?
+    val_need(mut p, "(")?
+    loop {
+        val_ident(mut p)?
+        val_need(mut p, "TABLE")?
+        val_need(mut p, "(")?
+        loop {
+            val_ident(mut p)?
+            val_snow_routine_type(mut p)?
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+    val_need(mut p, "RETURNS")?
+    val_need(mut p, "NUMBER")?
+    if !val_pair(mut p, "NOT", "NULL") { let _ = val_take(mut p, "NULL") }
+    let _ = val_pair(mut p, "LANGUAGE", "SQL")
+    if val_take(mut p, "COMMENT") {
+        val_need(mut p, "=")?
+        val_comment_value(mut p)?
+    }
+    val_need(mut p, "AS")?
+    val_comment_value(mut p)?
+}

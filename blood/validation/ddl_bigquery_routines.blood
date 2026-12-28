@@ -1,0 +1,115 @@
+namespace flowscope
+
+@derive(Copy, Eq)
+priv enum ValBigQueryRoutine { Scalar, Table, Aggregate, Procedure, Signature }
+
+// TABLE types share STRUCT's named and anonymous field syntax. The
+// final field can close both an ARRAY and its parent with one >> token.
+priv fn val_bigquery_table_type(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "TABLE")?
+    val_need(mut p, "<")?
+    loop {
+        if p.i >= p.t.len() || !p.t[p.i].ident() { fail val_expected(p, "a field name") }
+        let pending = val_struct_field(mut p)?
+        if pending || !val_take(mut p, ",") {
+            if val_close_angle(mut p, pending)? { fail val_error(p, "unmatched > in TABLE type") }
+            return
+        }
+    }
+}
+
+// DROP FUNCTION overload signatures may omit argument names. CREATE
+// declares each name before its type, including table-valued arguments.
+priv fn val_bigquery_parameters(mut p: ValParser, kind: ValBigQueryRoutine) fails { ValError } {
+    val_need(mut p, "(")?
+    if val_take(mut p, ")") { return }
+    loop {
+        if kind == .Procedure && (val_key(p) is "IN" | "OUT" | "INOUT") { p.i += 1 }
+        if kind != .Signature || val_named_type_field(p) &&
+            !(val_next(p) is "DEFAULT" | "AS") && !val_matches(p, "ANY") {
+            val_bigquery_identifier(mut p)?
+        }
+        if val_has_pair(p, "TABLE", "<") { val_bigquery_table_type(mut p)? }
+        else if val_take(mut p, "ANY") {
+            if !val_take(mut p, "TABLE") { val_need(mut p, "TYPE")? }
+        } else { val_bigquery_data_type(mut p)? }
+        if kind == .Signature && val_take(mut p, "AS") { val_bigquery_identifier(mut p)? }
+        if kind != .Procedure && val_take(mut p, "DEFAULT") { val_expr(mut p)? }
+        if kind is .Aggregate | .Signature { let _ = val_pair(mut p, "NOT", "AGGREGATE") }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_bigquery_security(mut p: ValParser, prefix: str) fails { ValError } {
+    if !val_take(mut p, prefix) { return }
+    val_need(mut p, "SECURITY")?
+    if !val_take(mut p, "DEFINER") { val_need(mut p, "INVOKER")? }
+}
+
+priv fn val_bigquery_procedure(mut p: ValParser) fails { ValError } {
+    val_bigquery_security(mut p, "EXTERNAL")?
+    if val_pair(mut p, "WITH", "CONNECTION") { val_bigquery_connection(mut p)? }
+    if val_take(mut p, "OPTIONS") { val_sql_options(mut p)? }
+    if val_take(mut p, "LANGUAGE") {
+        val_bigquery_identifier(mut p)?
+        if val_take(mut p, "AS") { val_bigquery_text(mut p)? }
+    } else {
+        // In a routine, BEGIN always opens a script block. A standalone
+        // transaction opener cannot complete the procedure declaration.
+        val_need(mut p, "BEGIN")?
+        val_begin_block(mut p)?
+    }
+}
+
+priv fn val_bigquery_function_body(mut p: ValParser, language: bool) fails { ValError } {
+    val_need(mut p, "AS")?
+    if val_kind(p, "string") {
+        val_bigquery_text(mut p)?
+        if p.lint_extensions && !language && val_take(mut p, "LANGUAGE") { val_need(mut p, "SQL")? }
+        return
+    }
+    // The outer parentheses enclose an expression. A scalar subquery
+    // has another pair of its own. SQLFluff also accepts AS (SELECT ...).
+    val_need(mut p, "(")?
+    if val_matches(p, "SELECT") && p.lint_extensions { val_bigquery_definition(mut p)? }
+    else {
+        if val_key(p) is "SELECT" | "WITH" { fail val_expected(p, "a function expression") }
+        val_bigquery_definition(mut p, true)?
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_bigquery_routine(mut p: ValParser, kind: ValBigQueryRoutine) fails { ValError } {
+    val_if_not_exists(mut p)
+    if kind == .Table && p.lint_extensions { val_table_name(mut p)? }
+    else { val_bigquery_path(mut p)? }
+    val_bigquery_parameters(mut p, kind)?
+    if kind == .Procedure { val_bigquery_procedure(mut p)?; return }
+    if val_take(mut p, "RETURNS") {
+        if kind == .Table { val_bigquery_table_type(mut p)? }
+        else { val_bigquery_data_type(mut p)? }
+    }
+    val_bigquery_security(mut p, "SQL")?
+    if kind == .Table {
+        if val_take(mut p, "OPTIONS") { val_sql_options(mut p)? }
+        val_need(mut p, "AS")?
+        val_bigquery_definition(mut p)?
+        return
+    }
+    if !val_take(mut p, "DETERMINISTIC") { let _ = val_pair(mut p, "NOT", "DETERMINISTIC") }
+    let language = val_take(mut p, "LANGUAGE")
+    if language { val_bigquery_identifier(mut p)? }
+    if kind == .Scalar && val_take(mut p, "REMOTE") {
+        val_need(mut p, "WITH")?
+        val_need(mut p, "CONNECTION")?
+        val_bigquery_connection(mut p)?
+        if val_take(mut p, "OPTIONS") { val_sql_options(mut p)? }
+        return
+    }
+    if language && val_pair(mut p, "WITH", "CONNECTION") { val_bigquery_connection(mut p)? }
+    let options = val_take(mut p, "OPTIONS")
+    if options { val_sql_options(mut p)? }
+    val_bigquery_function_body(mut p, language)?
+    if !options && val_take(mut p, "OPTIONS") { val_sql_options(mut p)? }
+}

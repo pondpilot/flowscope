@@ -1,22 +1,283 @@
 namespace flowscope
 
-// A dialect-specific CONVERT expression has no visited children. If the
-// syntax does not match, SQLParser can still parse an ordinary function.
-priv fn cp_convert_expression(tokens: [Token], open: u64, dialect: str) -> bool {
-    if dialect == "mssql" || dialect == "redshift" { return true }
-    if tokens[open - 1].word("TRY_CONVERT") && dialect != "generic" { return false }
-    let type_seen = false
-    for i in open + 1..tokens.len() {
-        if tokens[i].depth <= tokens[open].depth { break }
-        if tokens[i].depth != tokens[open].depth + 1 { continue }
-        if tokens[i].word("USING") { return true }
-        if type_seen && (tokens[i].kind == "operator" || tokens[i].text == ",") { return false }
-        if tokens[i].text == "," {
-            if i + 1 >= tokens.len() || !tokens[i + 1].ident() { return false }
-            type_seen = true
-        }
+// Most dialects inherit the ANSI expression grammar's unary PRIOR.
+// Without an operand it can still name a column, a table or an alias.
+priv fn cp_prior_operator(dialect: str) -> bool {
+    !(dialect is "generic" | "soql" | "sqlite" | "trino" | "sparksql" | "databricks")
+}
+
+priv fn cp_prior_site(t: [Token], i: u64, dialect: str, in_from: bool) -> bool {
+    if i == 0 || !cp_prior_operator(dialect) { return false }
+    let prev = t[i - 1]
+    if prev.text == "," { return !in_from }
+    (prev.kind == "operator" && !(prev.text is ":" | "@" | "::")) ||
+        (prev.upper is "SELECT" | "DISTINCT" | "ALL" | "BY" | "WHERE" | "HAVING" | "QUALIFY" |
+            "AND" | "OR" | "NOT" | "ON" | "CASE" | "WHEN" | "THEN" | "ELSE" | "BETWEEN" |
+            "NOCYCLE" | "RETURNING" | "PRIOR" | "(" | "[" | "=")
+}
+
+// CONNECT_BY_ROOT is a projection prefix in Oracle and Snowflake.
+// Elsewhere its spelling can be a normal name or a literal datatype.
+priv fn cp_root_column(t: [Token], i: u64, dialect: str, mut words: Map<u64, CpWord>) -> bool {
+    if !(dialect is "oracle" | "snowflake") || i == 0 || i + 1 >= t.len() ||
+        !(t[i - 1].upper is "SELECT" | "DISTINCT" | "ALL" | ",") || !t[i + 1].ident() ||
+        cp_reserved_word(t[i + 1].upper, dialect) || cp_expression_boundary(t[i + 1].upper) ||
+        dialect == "oracle" && (t[i + 1].upper is "TRUE" | "FALSE" | "NULL") { return false }
+    words.insert(t[i].start, .Keyword)
+    let _ = cp_object_name(t, i + 1, .ArgumentName, mut words)
+    true
+}
+
+// Classify the unary operator before a typed literal can consume it.
+// The closing group visitor resolves PRIOR(x) as a call or a predicate.
+priv fn cp_prior_operand(t: [Token], i: u64, dialect: str, projection: bool, mut words: Map<u64, CpWord>) {
+    if i + 1 >= t.len() { return }
+    let arg = t[i + 1]
+    let next = arg.upper
+    if next == "(" || cp_expression_boundary(next) || (next is "INTO" | "OVER" | "COLLATE") { return }
+    if (next is "ASC" | "DESC" | "NULLS") && cp_reserved_word(next, dialect) { return }
+    // Two unary prefixes require a third operand. In a complete
+    // projection they can instead form a column and its label.
+    if next == "PRIOR" && projection && dialect != "snowflake" && !cp_reserved_word(next, dialect) &&
+        (t[i - 1].upper is "SELECT" | "DISTINCT" | "ALL" | ",") && cp_alias_end(t, i + 1, dialect) {
+        words.insert(t[i].start, .Identifier)
+        words.insert(arg.start, .ColumnAlias)
+        return
     }
-    type_seen
+    if projection && dialect == "snowflake" && (next is "TRUE" | "FALSE") &&
+        (t[i - 1].upper is "SELECT" | "DISTINCT" | "ALL" | ",") {
+        words.insert(arg.start, .ArgumentName)
+    } else if next is "NULL" | "TRUE" | "FALSE" {
+        words.insert(arg.start, .Literal)
+    } else if next == "IN" && val_at(t, i + 2) == "(" {
+        words.insert(arg.start, .Function)
+    } else if next is "IS" | "BETWEEN" | "LIKE" | "NOT" {
+        let at = if next == "NOT" { i + 2 } else { i + 1 }
+        if at + 1 >= t.len() || !(t[at].upper is "IS" | "BETWEEN" | "LIKE") ||
+            !(dialect == "clickhouse" || cp_literal_datatype(t[at].upper, dialect, false)) ||
+            !((t[at + 1].kind is "string" | "number") || (t[at + 1].upper is "TRUE" | "FALSE" | "NULL")) { return }
+        if next == "NOT" { words.insert(arg.start, .Keyword) }
+        words.insert(t[at].start, .Type)
+    } else if next is "ASC" | "DESC" | "NULLS" {
+        words.insert(arg.start, .ArgumentName)
+    } else if (next == ":" && (dialect is "snowflake" | "duckdb") || next == "@" && dialect == "duckdb") &&
+        i + 2 < t.len() && t[i + 2].ident() {
+        // The parameter or prefix operator owns its own spelling.
+        words.insert(t[i].start, .Keyword)
+        return
+    } else if !(next is "+" | "-" | "CASE" | "INTERVAL") && !cp_bare_function(next, dialect) &&
+        !val_lint_prior(t, i, dialect) && !(arg.ident() && val_at(t, i + 2) == "(") { return }
+    words.insert(t[i].start, .Keyword)
+}
+
+priv fn cp_exists_query(t: [Token], start: u64) -> bool {
+    let i = start
+    while val_at(t, i) == "(" { i += 1 }
+    val_at(t, i) is "SELECT" | "WITH" | "VALUES"
+}
+
+// At the start of a SELECT item, SQLFluff tries a complete function
+// before an expression. In a predicate or a larger boolean expression
+// the same spelling is a keyword. Check the end when its group closes.
+priv fn cp_projection_function(t: [Token], call: CpCall, after: u64, dialect: str) -> bool {
+    if dialect is "generic" | "soql" { return false }
+    let prev = t[call.open - 2].upper
+    let name = t[call.open - 1].upper
+    if dialect_family(dialect) == "mssql" && name != "PRIOR" { return false }
+    // The first operand of BETWEEN can start with a function. UPDATE
+    // also tries a whole call as the right side of an assignment.
+    if name == "PRIOR" && prev == "BETWEEN" { return true }
+    if dialect == "teradata" && prev == "[" && call.open >= 3 &&
+        t[call.open - 3].ident() && !cp_expression_boundary(t[call.open - 3].upper) { return false }
+    let assignment = name == "PRIOR" && prev == "=" && call.open >= 4 &&
+        !(dialect is "mssql" | "fabric" | "exasol") &&
+        (t[call.open - 4].word("SET") || t[call.open - 4].text == "," && t[0].word("UPDATE"))
+    if !(prev is "SELECT" | "DISTINCT" | "ALL" | "[") && !(prev == "," && call.projection) && !assignment {
+        return false
+    }
+    if name == "ALL" && prev != "," { return false }
+    if name == "EXISTS" && !cp_exists_query(t, call.open + 1) &&
+        !(dialect == "duckdb" && val_at(t, call.open + 1) == "FROM") { return false }
+    let next = val_at(t, after)
+    if name == "PRIOR" && next == "OVER" { return true }
+    if name == "NOT" && (dialect == "db2" && val_db2_duration(next) ||
+        (dialect == "athena" || dialect_family(dialect) == "hive") && cp_date_unit(next, dialect)) { return false }
+    if cp_time_unit(next) && cp_alias_end(t, after, dialect) { return true }
+    (next is "" | ";" | "," | ")" | "]" | "::" | "AS" | "FROM" | "WHERE" | "GROUP" | "ORDER" |
+        "HAVING" | "QUALIFY" | "LIMIT" | "OFFSET" | "UNION" | "EXCEPT" | "INTERSECT" | "FETCH") ||
+        (after < t.len() && t[after].ident() && !cp_syntax_word(t, after))
+}
+
+// Operators and postfix FILTER have a left operand. In a prefix slot
+// these spellings instead introduce calls, including Spark's EXISTS
+// higher-order function with its lambda argument.
+priv fn cp_prefix_function(t: [Token], at: u64, dialect: str) -> bool {
+    if dialect is "generic" | "soql" { return false }
+    let key = t[at].upper
+    let prev = t[at - 1].upper
+    if key == "ON" && prev == "DISTINCT" && cp_distinct_on(dialect) { return false }
+    if cp_page_label(key) && cp_page_operand(t, at) { return true }
+    if (dialect is "sqlite" | "redshift") &&
+        (cp_keyword_at(t, at, dialect) || cp_syntax_word(t, at) || (key is "PIVOT" | "UNPIVOT")) &&
+        !(key is "DISTINCT" | "ALL" | "TOP" | "NOT" | "EXISTS" | "IN" | "VALUES" | "INSERT") &&
+        (t[at - 1].kind == "operator" || (prev is "SELECT" | "DISTINCT" | "ALL" | "WHERE" | "WHEN" | "THEN" |
+            "ELSE" | "BY" | "HAVING" | "AND" | "OR" | "FROM" | "JOIN" | "(" | "," | "=" | "+" | "-" | "/" | "*")) {
+        if prev == "*" && (key == "FROM" || at >= 2 && (t[at - 2].upper is "SELECT" | "ALL" | "DISTINCT" | "." | ",")) {
+            return false
+        }
+        if key == "SELECT" {
+            // A complete expression such as (select(x)) can be a call.
+            // A CTE body or a following predicate requires a SELECT.
+            if prev == "(" && (at < 2 || (t[at - 2].upper is "AS" | "EXISTS" | "ALL" | "ANY")) { return false }
+            let after = cp_group_end(t, at + 1)
+            if prev == "(" { return val_at(t, after) == ")" }
+            return cp_alias_end(t, after - 1, dialect) || (val_at(t, after) is "AS" | "WHEN" | "THEN" | "ELSE" | "END")
+        }
+        if key == "WHERE" && prev == "(" && at > 1 && t[at - 2].word("FILTER") { return false }
+        if key == "CASE" && val_at(t, cp_group_end(t, at + 1)) == "WHEN" { return false }
+        return true
+    }
+    if (dialect is "teradata" | "snowflake") && (key is "BEGIN" | "END" | "NEXT") {
+        return t[at - 1].kind == "operator" || (prev is "SELECT" | "ALL" | "DISTINCT" | "WHERE" | "THEN" |
+            "WHEN" | "ELSE" | "ON" | "BY" | "AND" | "OR" | "NOT" | "BETWEEN" | "HAVING" | "QUALIFY" | "(" | "," | "[")
+    }
+    if key == "ALL" && (prev is "LIKE" | "ILIKE") {
+        return dialect_family(dialect) != "databricks" && !(dialect == "snowflake" && prev == "LIKE")
+    }
+    if !(key is "FILTER" | "LIKE" | "ILIKE" | "INSERT" | "EXISTS" | "ON") { return false }
+    if (key is "LIKE" | "INSERT" | "ON") && dialect_family(dialect) == "mssql" { return false }
+    // A MERGE action's target list follows THEN INSERT directly.
+    if key == "INSERT" && prev == "THEN" && (val_at(t, cp_group_end(t, at + 1)) is "VALUES" | "OVERRIDING" | "DEFAULT") {
+        return false
+    }
+    if key == "EXISTS" && (!(dialect_family(dialect) is "databricks" | "hive") ||
+        cp_exists_query(t, at + 2)) { return false }
+    t[at - 1].kind == "operator" || (prev is "SELECT" | "DISTINCT" | "ALL" | "WHERE" | "HAVING" |
+        "QUALIFY" | "BY" | "THEN" | "ELSE" | "WHEN" | "AND" | "OR" | "RETURN" | "RETURNING" |
+        "(" | "[" | "," | "=" | "+" | "-" | "*" | "/")
+}
+
+// LIKE operators differ by dialect. A spelling outside that grammar
+// may instead be an alias with a column list, or a function in a
+// prefix position. Account for NOT before examining the left operand.
+priv fn cp_pattern(t: [Token], at: u64, dialect: str, projection: bool, in_from: bool,
+    mut words: Map<u64, CpWord>) {
+    if at == 0 { return }
+    let start = if t[at - 1].word("NOT") { at - 1 } else { at }
+    let prev = if start > 0 { t[start - 1].upper } else { "" }
+    let infix = start > 0 && ((prev is ")" | "]" | "END") || (t[start - 1].kind is "string" | "number") ||
+        t[start - 1].ident() && !cp_expression_boundary(prev) && !(prev is "ALL" | "NOT" |
+            "LIKE" | "ILIKE" | "RLIKE" | "REGEXP"))
+    let key = t[at].upper
+    let next = val_at(t, at + 1)
+    let family = dialect_family(dialect)
+    if key == "ILIKE" && prev == "*" && (dialect is "duckdb" | "snowflake") &&
+        at + 1 < t.len() && t[at + 1].kind == "string" {
+        words.insert(t[at].start, .Keyword)
+        return
+    }
+    if !infix {
+        if next == "(" { words.insert(t[at].start, .Function) }
+        else if family == "databricks" && at + 1 < t.len() && t[at + 1].kind == "string" {
+            words.insert(t[at].start, .Identifier)
+        }
+        return
+    }
+    let operator = match key {
+        "RLIKE" => !(family is "postgres" | "redshift" | "mssql" | "duckdb" | "sqlite" | "exasol" | "clickhouse") &&
+            dialect != "trino",
+        "REGEXP" => (family is "databricks" | "hive" | "mysql") || (dialect is "snowflake" | "sqlite" | "clickhouse"),
+        "ILIKE" => !(family is "mysql" | "mssql" | "exasol" | "sqlite") && dialect != "trino",
+        _ => true,
+    }
+    let operand = !(next is "" | "," | ")" | ";" | "FROM" | "WHERE" | "JOIN" | "ORDER" | "GROUP" | "AS")
+    if operator && operand { words.insert(t[at].start, .Keyword) }
+    else if projection && (next == "(" || cp_implicit_column(t, at, dialect)) {
+        words.insert(t[at].start, .ColumnAlias)
+    } else if in_from && !operand { words.insert(t[at].start, .TableAlias) }
+    else if family == "mssql" { words.insert(t[at].start, .Identifier) }
+}
+
+// VALUES starts a row constructor but is also a legal unquoted
+// identifier in dialects such as PostgreSQL and BigQuery.
+priv fn cp_values_operand(t: [Token], i: u64, dialect: str) -> bool {
+    if i == 0 || dialect == "generic" || (rf_keyword_mask(RF_KEYWORDS, "VALUES") & (rf_dialect_bit(dialect) << 32)) != 0 {
+        return false
+    }
+    let prev = t[i - 1].upper
+    let next = val_at(t, i + 1)
+    if prev == "(" {
+        if i < 2 || (t[i - 2].upper is "AS" | "FROM" | "JOIN" | "UNION" | "INTERSECT" | "EXCEPT") { return false }
+        if t[i - 2].word("ARRAY") { return dialect != "bigquery" }
+        if t[i - 2].word("EXISTS") { return true }
+    }
+    if next == "(" || (i + 1 < t.len() && (t[i + 1].kind is "number" | "string")) { return false }
+    if prev == "(" {
+        return next is "," | ")" | "+" | "-" | "*" | "/" | "->" | "IS" | "IN" | "IGNORE" | "RESPECT"
+    }
+    prev is "SELECT" | "DISTINCT" | "AS" | "WHERE" | "HAVING" | "WHEN" | "THEN" | "ELSE" |
+        "AND" | "OR" | "ON" | "BY" | "," | "=" | "+" | "-" | "*" | "/" | "->"
+}
+
+// TRIM's direction is a keyword only when its argument uses FROM at
+// the same depth. Without FROM it can prefix a typed literal instead.
+priv fn cp_trim_argument(t: [Token], i: u64, first: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    if i == first {
+        let typed = i + 1 < t.len() && t[i + 1].kind == "string" &&
+            (dialect_family(dialect) == "postgres" || (dialect is "ansi" | "db2" | "duckdb" | "flink" |
+                "oracle" | "sqlite" | "teradata" | "vertica"))
+        words.insert(t[first].start, if typed { .Type } else { .Identifier })
+    } else if t[i].word("FROM") && !(dialect is "athena" | "bigquery" | "snowflake" | "sqlite") &&
+        !(dialect_family(dialect) is "hive" | "mssql") {
+        words.insert(t[first].start, .Keyword)
+    }
+}
+
+priv fn cp_window_definitions(t: [Token], start: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    let name = start
+    while val_at(t, name + 1) == "AS" && val_at(t, name + 2) == "(" {
+        words.insert(t[name].start, .Identifier)
+        let after = cp_constraint_group(t, name + 2, dialect, mut words)
+        if val_at(t, after) != "," { break }
+        name = after + 1
+    }
+}
+
+// XML attributes, pivot items and semantic view fields can all carry
+// implicit aliases. Parse each argument before looking for its label, so
+// the last operand, a nested CAST or a qualified name isn't an alias.
+priv fn cp_expression_aliases(t: [Token], start: u64, dialect: str, kind: CpWord, mut words: Map<u64, CpWord>) {
+    let p = ValParser { t, i: start, dialect, sql: "", lint_extensions: true }
+    while p.i < t.len() {
+        if (try val_argument_expr(mut p)).is_err() { return }
+        let explicit = val_take(mut p, "AS")
+        if dialect == "oracle" && explicit && val_take(mut p, "EVALNAME") {
+            if (try val_expr(mut p)).is_err() { return }
+        } else if val_ident_at(p) && (val_next(p) is "," | ")" | "FOR" | "DIMENSIONS" | "METRICS" | "FACTS" | "WHERE") {
+            if t[p.i].kind == "word" && words.lookup(t[p.i].start) != .Some(CpWord.Protected) {
+                words.insert(t[p.i].start, kind)
+            }
+            p.i += 1
+        }
+        if !val_take(mut p, ",") { return }
+    }
+}
+
+// In Spark and Snowflake a bare NULL in a VALUES row uses the keyword
+// grammar. NULL inside a call, cast or larger expression is a literal.
+priv fn cp_values_rows(t: [Token], start: u64, mut words: Map<u64, CpWord>) -> u64 {
+    let i = start
+    while val_at(t, i) == "(" {
+        let end = cp_group_end(t, i)
+        if end <= i { return i }
+        for j in i + 1..end {
+            if t[j].depth == t[i].depth + 1 && t[j].word("NULL") && (t[j - 1].text is "(" | ",") &&
+                (val_at(t, j + 1) is "," | ")") { words.insert(t[j].start, .Keyword) }
+        }
+        if val_at(t, end) != "," || val_at(t, end + 1) != "(" { return end }
+        i = end + 1
+    }
+    i
 }
 
 priv fn cp_group_end(tokens: [Token], open: u64) -> u64 {
@@ -58,18 +319,29 @@ priv fn cp_path_end(tokens: [Token], start: u64) -> u64 {
     end
 }
 
+// A colon following a key, a slice bound or lambda parameters starts an
+// expression. At an operand boundary (e.g. [:n]) it starts a parameter.
+priv fn cp_after_colon(t: [Token], i: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    if i < 2 || i >= t.len() || t[i].kind != "word" || words.lookup(t[i].start) != .Some(CpWord.Protected) { return }
+    let before = t[i - 2]
+    if !before.ident() && !(before.kind is "string" | "number") && !(before.text is ")" | "]" | "}") { return }
+    let end = cp_path_end(t, i)
+    let role = if end > i + 1 && val_at(t, end) == "(" { CpWord.Protected } else { cp_default_word(t, i, dialect) }
+    words.insert(t[i].start, if role == .Ordinary { .Identifier } else { role })
+    if end > i + 1 { cp_qualified_word(t, i, dialect, mut words) }
+}
+
 // Types, parameters and field paths can contain words that would otherwise
 // become identifiers or start a clause, such as payload:from:latitude.
 priv fn cp_symbol_end(tokens: [Token], i: u64, dialect: str) -> u64 {
     let token = tokens[i]
     let cursor = i + 1
-    if token.text == "|>" || (token.text == "|" && cursor < tokens.len() && tokens[cursor].text == ">") {
-        // Both visitors stop at the query body before pipe operators.
-        while cursor < tokens.len() && tokens[cursor].depth >= token.depth { cursor += 1 }
-    } else if token.text == "::" {
+    if token.text == "::" {
         let p = ValParser { t: tokens, sql: "", dialect, i: cursor }
         if (try val_type(mut p)).is_ok() { cursor = p.i }
-    } else if token.text == "@" && !(dialect is "postgres" | "redshift") {
+    } else if dialect == "duckdb" && val_duck_named_marker(tokens, i) {
+        cursor += 1
+    } else if token.text == "@" && lint_parameter_prefix(tokens, i, dialect) {
         if cursor < tokens.len() && token.end == tokens[cursor].start && tokens[cursor].ident() { cursor += 1 }
     } else if (token.text == ":" && !(dialect is "postgres" | "mssql")) ||
         (token.text == "." && i > 0 && (tokens[i - 1].text is ")" | "]")) {
@@ -88,25 +360,29 @@ priv fn cp_symbol_end(tokens: [Token], i: u64, dialect: str) -> u64 {
 priv fn cp_mark_path(tokens: [Token], start: u64, clause: CpClause, dialect: str, mut roles: Vec<CpRole>) -> u64 {
     let end = cp_path_end(tokens, start)
     if clause == .Tables && dialect == "bigquery" && end < tokens.len() && tokens[end].text == "-" {
-        let p = ValParser { t: tokens, sql: "", dialect, i: start }
-        if (try val_table_name(mut p)).is_ok() && p.i > end {
-            if val_key(p) == "(" { return p.i }
-            for i in start..p.i {
-                if !tokens[i].ident() || (i > start && tokens[i - 1].text == "-") { continue }
-                roles[i] = if i + 1 < p.i && tokens[i + 1].text == "-" { .HyphenatedName } else { .Name }
+        let after = cp_bigquery_name_end(tokens, start)
+        if after > end {
+            if val_at(tokens, after) == "(" { return after }
+            // The parser consumes this as one path, but each unquoted
+            // word on either side of a hyphen has its own CP02 segment.
+            for i in start..after {
+                if tokens[i].ident() { roles[i] = .Name }
             }
-            return p.i
+            return after
         }
     }
     if end < tokens.len() {
         match tokens[end].text {
-            "(" | "." | "[" | ":" => return end,
+            "(" => return end,
+            "[" if tokens[start].word("ARRAY") => return end,
             _ => (),
         }
     }
+    let target = clause == .Assignment && start > 0 && (tokens[start - 1].upper is "SET" | ",") &&
+        val_at(tokens, end) == "="
     let part = start
     while part < end {
-        roles[part] = if clause == .Tables { .Name } else { .Reference }
+        roles[part] = if clause == .Tables || target { .Name } else { .Reference }
         part += 2
     }
     end
@@ -114,9 +390,9 @@ priv fn cp_mark_path(tokens: [Token], start: u64, clause: CpClause, dialect: str
 
 priv fn cp_value_word(word: str, dialect: str) -> bool {
     match word {
-        "TRUE" | "FALSE" => !(dialect is "mssql" | "oracle"),
-        "NULL" | "CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_TIMESTAMP" |
-        "LOCALTIME" | "LOCALTIMESTAMP" | "INTERVAL" => true,
+        "TRUE" | "FALSE" | "NULL" | "INTERVAL" => true,
+        "CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_TIMESTAMP" | "LOCALTIME" | "LOCALTIMESTAMP" =>
+            dialect == "generic" || cp_bare_function(word, dialect),
         "USER" | "CURRENT_USER" | "SESSION_USER" | "CURRENT_CATALOG" => dialect == "generic" || dialect == "postgres",
         _ => false,
     }
@@ -131,7 +407,8 @@ priv fn cp_syntax_word(tokens: [Token], i: u64) -> bool {
         "UNION" | "EXCEPT" | "INTERSECT" | "MINUS" | "OR" | "AND" | "NOT" | "IS" | "IN" |
         "LIKE" | "ILIKE" | "REGEXP" | "RLIKE" | "ESCAPE" | "EXISTS" | "CASE" | "WHEN" | "THEN" | "ELSE" | "END" |
         "OVER" | "WITHIN" | "FILTER" | "COLLATE" | "SEPARATOR" | "PARTITION" | "IGNORE" | "RESPECT" |
-        "OVERLAPS" | "SIMILAR" | "MATCH" | "CONNECT_BY_ROOT" => true,
+        "OVERLAPS" | "SIMILAR" | "MATCH" | "ROWS" | "RANGE" | "CURRENT" |
+        "ROW" | "PRECEDING" | "FOLLOWING" | "UNBOUNDED" => true,
         "MIN" | "MAX" => i > 0 && tokens[i - 1].word("HAVING"),
         "PERCENT" | "TIES" => i > 0 && (tokens[i - 1].kind == "number" ||
             tokens[i - 1].text == ")" || tokens[i - 1].word("WITH")),
@@ -143,7 +420,7 @@ priv fn cp_syntax_word(tokens: [Token], i: u64) -> bool {
         "FIRST" | "LAST" => i > 0 && tokens[i - 1].word("NULLS"),
         unit if cp_time_unit(unit) => i > 0 && (tokens[i - 1].kind == "number" ||
             tokens[i - 1].kind == "string" || tokens[i - 1].word("TO") || tokens[i - 1].text == ")" ||
-            (i > 1 && tokens[i - 2].word("INTERVAL"))),
+            (i > 1 && tokens[i - 1].ident() && tokens[i - 2].word("INTERVAL"))),
         "TIME" if i > 0 && tokens[i - 1].word("AT") => true,
         "VALUE" => i > 0 && tokens[i - 1].kind == "string",
         _ => false,
@@ -163,30 +440,6 @@ priv fn cp_time_zone(tokens: [Token], start: u64) -> bool {
         tokens[start + 2].word("TIME") && tokens[start + 3].word("ZONE")
 }
 
-priv fn cp_drop_references(mut roles: Vec<CpRole>, start: u64, end: u64) {
-    for i in start..end {
-        if roles[i] == .Reference { roles[i] = .Skip }
-    }
-}
-
-// Subscripts and JSON access hide the underlying expression from the
-// identifier visitor. A bare subquery argument (e.g. ARRAY(SELECT ...))
-// exposes expressions, but the separate relation/alias visitor skips it.
-priv fn cp_group_roles(tokens: [Token], open: u64, close: u64, dialect: str, mut roles: Vec<CpRole>) {
-    if close + 1 < tokens.len() && (tokens[close + 1].text is "[" | ":" | ".") {
-        for i in open + 1..close { roles[i] = .Skip }
-        return
-    }
-    if open == 0 || open + 1 >= close || !(tokens[open + 1].upper is "SELECT" | "WITH") { return }
-    let prev = tokens[open - 1]
-    if (prev.word("ARRAY") && !(dialect is "clickhouse" | "databricks")) ||
-        (dialect == "snowflake" && prev.ident() && !cp_syntax_word(tokens, open - 1)) {
-        for i in open + 1..close {
-            if roles[i] != .Reference { roles[i] = .Skip }
-        }
-    }
-}
-
 priv fn cp_expression_boundary(word: str) -> bool {
     match word {
         "," | ";" | "SELECT" | "DISTINCT" | "AS" | "FROM" | "WHERE" | "GROUP" | "ORDER" | "BY" |
@@ -199,11 +452,15 @@ priv fn cp_expression_boundary(word: str) -> bool {
 // A built-in type followed by a value is one literal. The same word
 // by itself may still be an identifier, e.g. SELECT text.
 priv fn cp_typed_operand_end(tokens: [Token], i: u64, dialect: str, mut roles: Vec<CpRole>) -> u64 {
+    // A following @ can be an operator or introduce a separate stage
+    // path. Keep the left operand visible to the identifier visitor.
+    if val_at(tokens, i + 1) == "@" &&
+        (dialect_family(dialect) == "postgres" || (dialect is "duckdb" | "redshift" | "snowflake")) { return i }
     let p = ValParser { t: tokens, sql: "", dialect, i: i + 1 }
     if val_typed_prefix(mut p, i) { return p.i }
     // MySQL's BINARY [ (length) ] expression is a cast. Its operand can
     // still contribute a reference even when it resembles an implicit alias.
-    if dialect == "mysql" && tokens[i].word("BINARY") {
+    if dialect_family(dialect) == "mysql" && tokens[i].word("BINARY") {
         p.i = i
         if (try val_type(mut p)).is_ok() && p.i < tokens.len() && tokens[p.i].ident() &&
             !cp_syntax_word(tokens, p.i) {
@@ -213,55 +470,57 @@ priv fn cp_typed_operand_end(tokens: [Token], i: u64, dialect: str, mut roles: V
     i
 }
 
-// visit_expr only descends through a subset of SQLParser expression kinds.
-// A suffix like LIKE can turn a whole expression into an unvisited node after
-// the scan has seen its left operand. Forget just those references, retaining
-// any aliases and table names found by the separate select visitor.
-priv fn cp_opaque_end(tokens: [Token], i: u64, dialect: str, mut roles: Vec<CpRole>) -> u64 {
+// Frame syntax belongs to a window specification. In an ordinary
+// expression these same words can name a column, a call or its label.
+priv fn cp_frame_operand(t: [Token], i: u64, dialect: str, projection: bool, groups: Vec<CpCall>,
+    mut words: Map<u64, CpWord>) {
+    let prev = t[i - 1].upper
+    let next = val_at(t, i + 1)
+    let head = projection && (prev is "SELECT" | "DISTINCT" | "ALL" | ",")
+    let argument = (prev is "(" | ",") && !groups.is_empty() &&
+        cp_argument_call(t, groups[groups.len() - 1].open, dialect, words)
+    // An equals sign in a SQL Server WITH option assigns an option
+    // value (DATA_COMPRESSION = ROW). A predicate still accepts a name.
+    if prev == "=" && dialect_family(dialect) == "mssql" {
+        let open = if groups.is_empty() { 0 } else { groups[groups.len() - 1].open }
+        if open > 0 && t[open - 1].word("WITH") || i >= 3 && t[i - 3].word("WITH") { return }
+    }
+    let operand = head || argument || (prev is "+" | "-" | "/" | "%" | "WHERE" | "HAVING" | "ON" | "=") ||
+        prev == "(" && next == ")"
+    if next == "(" {
+        if operand && t[i].word("ROWS") { words.insert(t[i].start, .Function) }
+        return
+    }
+    if next == "." || cp_reserved_word(t[i].upper, dialect) { return }
+    if operand { words.insert(t[i].start, .Identifier) }
+    else if projection && cp_implicit_column(t, i, dialect) { words.insert(t[i].start, .ColumnAlias) }
+}
+
+// Keep references on both sides of a predicate, skipping only the
+// syntactic parts of truth tests and typed expressions. Walk interval
+// magnitudes as normal expressions so their operands remain visible.
+priv fn cp_special_operand_end(tokens: [Token], i: u64, dialect: str, mut roles: Vec<CpRole>) -> u64 {
     let token = tokens[i]
     let end = i + 1
     if end >= tokens.len() { return i }
     let next = tokens[end]
     match token.upper {
-        "INTERVAL" => {
-            if next.kind == "string" { return end + 1 }
-            while end < tokens.len() && tokens[end].depth >= token.depth {
-                if tokens[end].depth == token.depth {
-                    if cp_expression_boundary(tokens[end].upper) { break }
-                    if cp_time_unit(tokens[end].upper) { return end + 1 }
-                }
-                end += 1
-            }
-            return end
-        },
         "IS" => {
             if next.word("NOT") { end += 1 }
-            if end >= tokens.len() || tokens[end].word("NULL") { return i }
+            if end >= tokens.len() { return i }
+            if tokens[end].upper is "TRUE" | "FALSE" | "UNKNOWN" { return end + 1 }
             if tokens[end].word("DISTINCT") && end + 1 < tokens.len() && tokens[end + 1].word("FROM") {
-                end += 2
+                return end + 2
             }
+            return i
         },
-        "AT" if next.word("TIME") => end += 1,
-        "LAMBDA" if dialect is "generic" | "duckdb" | "clickhouse" | "databricks" => {
+        "LAMBDA" if dialect == "duckdb" => return cp_duck_parameter_end(tokens, i),
+        "LAMBDA" if dialect is "generic" | "clickhouse" | "databricks" => {
             let p = ValParser { t: tokens, sql: "", dialect, i: end }
             if (try val_lambda(mut p)).is_ok() { return p.i }
             return i
         },
-        "LIKE" | "ILIKE" | "RLIKE" | "REGEXP" | "SIMILAR" | "COLLATE" | "->" => (),
-        "ANY" | "ALL" | "SOME" if next.text == "(" && i > 0 && tokens[i - 1].kind == "operator" => (),
         word if val_literal_type(word) => return cp_typed_operand_end(tokens, i, dialect, mut roles),
         _ => return i,
     }
-    let start = i
-    while start > 0 {
-        let prev = tokens[start - 1]
-        if prev.depth < token.depth || (prev.depth == token.depth && cp_expression_boundary(prev.upper)) { break }
-        start -= 1
-    }
-    cp_drop_references(mut roles, start, i)
-    while end < tokens.len() && tokens[end].depth >= token.depth {
-        if tokens[end].depth == token.depth && cp_expression_boundary(tokens[end].upper) { break }
-        end += 1
-    }
-    end
 }

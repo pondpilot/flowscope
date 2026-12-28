@@ -6,12 +6,13 @@ priv fn fmt_time_function(word: str) -> bool {
     word is "CURRENT_TIMESTAMP" | "CURRENT_TIME" | "CURRENT_DATE" | "LOCALTIME" | "LOCALTIMESTAMP"
 }
 
-// sqlparser consumes FILTER and an optional opening parenthesis before
-// checking WHERE. Without WHERE those tokens leave no Function.filter.
+// An unfinished FILTER can consume an optional opening parenthesis.
+// DuckDB's complete FILTER predicate does not require the WHERE keyword.
 priv fn fmt_omitted_filter(tokens: Vec<Token>, at: u64, end: u64, dialect: str) -> u64 {
     if at >= end || !tokens[at].word("FILTER") || !val_filter_dialect(dialect) { return 0 }
     if at + 1 >= end || tokens[at + 1].text != "(" { return 1 }
-    if at + 2 < end && tokens[at + 2].word("WHERE") { 0 } else { 2 }
+    if at + 2 < end && (tokens[at + 2].word("WHERE") ||
+        (dialect == "duckdb" && matching_paren(tokens, at + 1) < end)) { 0 } else { 2 }
 }
 
 // Special syntax is optional for many reserved words. Stop at the end of
@@ -69,9 +70,10 @@ priv fn fmt_convert(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> b
 // EXTRACT consumes one field before its delimiter. An ordinary function
 // can have expressions such as f(x), NOT from, or a IS DISTINCT FROM b.
 priv fn fmt_extract_marker(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
+    if dialect == "bigquery" { return infer_separator(tokens, start, end, "FROM", dialect) }
     if start + 2 >= end || !(tokens[start].ident() || tokens[start].text.starts_with("'")) { return end }
     let i = start + 1
-    if tokens[start].word("WEEK") && (dialect is "generic" | "bigquery") &&
+    if tokens[start].word("WEEK") && dialect == "generic" &&
         i + 2 < end && tokens[i].text == "(" && tokens[i + 2].text == ")" { i += 3 }
     if i + 1 >= end { return end }
     if !(tokens[i].word("FROM") || (tokens[i].text == "," && (dialect is "generic" | "snowflake"))) {
@@ -157,9 +159,13 @@ priv fn fmt_call_group(tokens: Vec<Token>, start: u64, end: u64, name: str, dial
     if start >= end { return .Arguments }
     match name {
         "CAST" | "TRY_CAST" | "SAFE_CAST" if fmt_syntax_at(tokens, start, end, "AS") < end => .Cast
+        "TRYCAST" if dialect == "teradata" && fmt_syntax_at(tokens, start, end, "AS") < end => .Cast
+        "WEIGHT_STRING" if dialect_family(dialect) == "mysql" && fmt_syntax_at(tokens, start, end, "AS") < end => .Cast
+        "CEILING" if dialect == "flink" => .CeilFloor
         "TRIM" => .Trim
         "POSITION" if fmt_position(tokens, start, end, dialect) => .Expression
-        "OVERLAY" if fmt_syntax_at(tokens, start, end, "PLACING") < end => .Overlay
+        "OVERLAY" | "OVERLAYUTF8" if (name == "OVERLAY" || dialect == "clickhouse") &&
+            fmt_syntax_at(tokens, start, end, "PLACING") < end => .Overlay
         "EXTRACT" if fmt_extract_marker(tokens, start, end, dialect) < end => .Extract
         "TRY_CONVERT" if !(dialect is "generic" | "mssql") => .Arguments
         "CEIL" | "FLOOR" | "SUBSTRING" | "SUBSTR" | "CONVERT" | "TRY_CONVERT"
@@ -188,14 +194,20 @@ priv fn fmt_call_group(tokens: Vec<Token>, start: u64, end: u64, name: str, dial
 priv fn fmt_call(tokens: Vec<Token>, i: u64, end: u64, dialect: str) -> FmtWord {
     if i + 2 >= end || tokens[i + 2].text == ")" { return .Name }
     match tokens[i].upper {
-        "CAST" | "TRY_CAST" | "SAFE_CAST" | "CEIL" | "FLOOR" | "SUBSTRING" | "SUBSTR" |
-        "OVERLAY" | "TRIM" | "EXTRACT" | "CONVERT" | "TRY_CONVERT" | "POSITION" => {
+        "CAST" | "TRY_CAST" | "TRYCAST" | "SAFE_CAST" | "CEIL" | "CEILING" | "FLOOR" | "SUBSTRING" | "SUBSTR" |
+        "OVERLAY" | "OVERLAYUTF8" | "TRIM" | "EXTRACT" | "CONVERT" | "TRY_CONVERT" | "POSITION" | "WEIGHT_STRING" => {
             let close = std.num.min(end, matching_paren(tokens, i + 1))
             let group = fmt_call_group(tokens, i + 2, close, tokens[i].upper, dialect)
             if group == .Arguments { .Name } else { .Call(group) }
         }
-        "STRUCT" if dialect is "bigquery" | "generic" | "databricks" => .Call(.Expression)
-        "MATCH" if dialect is "generic" | "mysql" => {
+        "TREAT" if dialect == "postgres" => .Call(.Cast)
+        "XMLSERIALIZE" if dialect is "postgres" | "oracle" => .Call(.Cast)
+        "XMLPARSE" | "XMLPI" | "XMLEXISTS" | "XMLELEMENT" | "XMLATTRIBUTES" | "XMLFOREST"
+            if dialect is "postgres" | "oracle" => .Call(.Arguments)
+        "XMLROOT" | "JSON" | "JSON_SCALAR" | "JSON_SERIALIZE"
+            if dialect == "postgres" => .Call(.Arguments)
+        "STRUCT" if dialect is "bigquery" | "generic" | "databricks" | "hive" => .Call(.Expression)
+        "MATCH" if dialect is "generic" | "mysql" | "mariadb" => {
             let close = matching_paren(tokens, i + 1)
             if close + 1 < end && tokens[close + 1].word("AGAINST") { .Keyword } else { .Name }
         }

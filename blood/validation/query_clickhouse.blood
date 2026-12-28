@@ -1,0 +1,197 @@
+namespace flowscope
+
+// Unlike SELECT items, expressions in ClickHouse clauses only accept an
+// explicit AS label. Preserve the expression's token range for consumers.
+priv fn val_click_aliased(mut p: ValParser) -> Span fails { ValError } {
+    let start = p.i
+    let matcher = val_argument_expr(mut p)?
+    let end = p.i
+    if !matcher && val_take(mut p, "AS") { val_click_identifier(mut p)? }
+    Span { start, end }
+}
+
+priv fn val_click_expr_list(mut p: ValParser) fails { ValError } {
+    loop {
+        let _ = val_click_aliased(mut p)?
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+// ClickHouse accepts a top-level alias on a filter. SQLFluff only
+// accepts it inside parentheses, so avoid combining that extension
+// with a lint-only operand in the same filter.
+priv fn val_click_filter(mut p: ValParser) fails { ValError } {
+    if p.lint_extensions { let _ = val_argument_expr(mut p)? }
+    else { let _ = val_click_aliased(mut p)? }
+}
+
+priv fn val_click_select_clauses(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "PREWHERE") { val_click_filter(mut p)? }
+    if val_take(mut p, "WHERE") { val_click_filter(mut p)? }
+    let grouped = val_pair(mut p, "GROUP", "BY")
+    val_click_group(mut p, grouped)?
+    if val_take(mut p, "HAVING") { val_click_filter(mut p)? }
+    if val_take(mut p, "WINDOW") { val_windows(mut p)? }
+    if val_take(mut p, "QUALIFY") { val_click_filter(mut p)? }
+}
+
+// GROUP BY may be omitted, e.g. for SELECT count() FROM t WITH TOTALS.
+// Each modifier can appear once, whether in front of the keys or after.
+priv fn val_click_group(mut p: ValParser, grouped: bool) fails { ValError } {
+    let rollup = grouped && val_take(mut p, "ROLLUP")
+    let cube = grouped && !rollup && val_take(mut p, "CUBE")
+    let totals = false
+    if rollup || cube {
+        val_need(mut p, "(")?
+        val_click_expr_list(mut p)?
+        val_need(mut p, ")")?
+    } else if grouped && val_pair(mut p, "GROUPING", "SETS") {
+        val_need(mut p, "(")?
+        loop {
+            if val_take(mut p, "(") {
+                if !val_take(mut p, ")") {
+                    val_click_expr_list(mut p)?
+                    val_need(mut p, ")")?
+                }
+            } else { let _ = val_click_aliased(mut p)? }
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+    } else if grouped && !val_take(mut p, "ALL") { val_click_expr_list(mut p)? }
+    while val_take(mut p, "WITH") {
+        match val_key(p) {
+            "ROLLUP" if !rollup => rollup = true,
+            "CUBE" if !cube => cube = true,
+            "TOTALS" if !totals => totals = true,
+            _ => fail val_expected(p, "a distinct ROLLUP, CUBE, or TOTALS modifier"),
+        }
+        p.i += 1
+    }
+}
+
+// In the SQLFluff grammar TOP can name the type of a literal followed
+// by an alias. Only use this reading at the end of a select item, so
+// TOP 1.5 * cannot bypass the native range check.
+priv fn val_click_lint_top_literal(p: ValParser) -> bool {
+    if !p.lint_extensions || !val_matches(p, "TOP") { return false }
+    let i = p.i + 1
+    if val_at(p.t, i) is "+" | "-" { i += 1 }
+    if i >= p.t.len() || p.t[i].kind != "number" && !p.t[i].word("NULL") { return false }
+    i += 1
+    while i + 1 < p.t.len() && (p.t[i].text is "+" | "-") && p.t[i + 1].kind == "number" { i += 2 }
+    let alias = ValParser { t: p.t, sql: p.sql, dialect: p.dialect, i }
+    val_ident_at(alias) && !val_click_alias_reserved(alias, false) && val_lint_label_end(alias, false)
+}
+
+// ClickHouse parses one signed numeric literal, with optional
+// parentheses. Floating counts may be integers or positive fractions.
+priv fn val_click_top(mut p: ValParser) fails { ValError } {
+    let grouped = val_take(mut p, "(")
+    // Negative magnitudes past Int64 are parsed as floats. Positive
+    // integers retain all 64 bits when the nearest float would be 2^64.
+    let negative = val_matches(p, "-")
+    let (number, floating) = val_click_number(mut p, "a TOP count", !negative)?
+    if (floating || negative) && (number < -9223372036854775808.0 || number >= 18446744073709551616.0) {
+        p.i -= 1
+        fail val_expected(p, "a 64-bit TOP count")
+    }
+    if floating && number != number.trunc() && (number <= 0.0 || number >= 1.0) {
+        p.i -= 1
+        fail val_expected(p, "a TOP fraction between 0 and 1")
+    }
+    if grouped { val_need(mut p, ")")? }
+    let _ = val_pair(mut p, "WITH", "TIES")
+}
+
+// LIMIT [offset,] count BY keys limits each group. A second LIMIT or
+// OFFSET belongs to the result. Only a standalone OFFSET accepts ROW(S),
+// which is required if FETCH follows an explicit OFFSET.
+priv fn val_click_paging(mut p: ValParser, top: bool, ties: bool, ordered: bool) fails { ValError } {
+    let with_ties = ties
+    let by = false
+    let fetch = true
+    if val_take(mut p, "LIMIT") {
+        let limit = val_click_limit(mut p, true)?
+        by = limit.by
+        if top && !by { fail val_expected(p, "LIMIT BY instead of a result LIMIT after TOP") }
+        fetch = !limit.offset
+    } else if val_take(mut p, "OFFSET") {
+        let _ = val_click_aliased(mut p)?
+        fetch = val_take(mut p, "ROW") || val_take(mut p, "ROWS")
+    }
+    if fetch && val_take(mut p, "FETCH") {
+        if val_take(mut p, "FIRST") {
+            if val_matches(p, "NEXT") { fail val_expected(p, "a single FETCH direction") }
+        } else { val_need(mut p, "NEXT")? }
+        if !p.lint_extensions || !(val_key(p) is "ROW" | "ROWS") { let _ = val_click_aliased(mut p)? }
+        if !val_take(mut p, "ROW") { val_need(mut p, "ROWS")? }
+        with_ties = val_pair(mut p, "WITH", "TIES")
+        if !with_ties { val_need(mut p, "ONLY")? }
+    } else if by && !top {
+        if val_take(mut p, "LIMIT") { let _ = val_click_limit(mut p, false)? }
+        else if val_take(mut p, "OFFSET") { let _ = val_click_aliased(mut p)? }
+    }
+    if top && with_ties && !ordered { fail val_expected(p, "ORDER BY after TOP WITH TIES") }
+}
+
+@derive(Copy)
+priv struct ValClickLimit {
+    priv by: bool = false
+    priv offset: bool = false
+}
+
+priv fn val_click_limit(mut p: ValParser, allow_by: bool) -> ValClickLimit fails { ValError } {
+    if val_click_range_start(p) {
+        val_click_range(mut p)?
+        return ValClickLimit {}
+    }
+    let start = p.i
+    let _ = val_click_aliased(mut p)?
+    let comma = val_take(mut p, ",")
+    let offset = !comma && val_take(mut p, "OFFSET")
+    if comma || offset { let _ = val_click_aliased(mut p)? }
+    let ties = val_pair(mut p, "WITH", "TIES")
+    if allow_by && !ties && val_take(mut p, "BY") {
+        if !val_take(mut p, "ALL") { val_click_expr_list(mut p)? }
+        return ValClickLimit { by: true, offset }
+    }
+    if val_key(p) is "AFTER" | "UNTIL" {
+        if p.i != start + 1 || !val_number_suffix(p.t[start].text, "") {
+            fail val_expected(p, "a range limit with an unsigned row count and no OFFSET")
+        }
+        val_click_range(mut p)?
+    }
+    ValClickLimit { offset }
+}
+
+// AFTER and UNTIL can name a row count. A following clause or count
+// suffix cannot supply the boundary predicate of a range.
+priv fn val_click_range_start(p: ValParser) -> bool {
+    if !(val_key(p) is "AFTER" | "UNTIL") { return false }
+    match val_next(p) {
+        "" | ")" | ";" | "," | "|>" | "AS" | "BY" | "OFFSET" | "FETCH" | "SETTINGS" | "FORMAT" |
+        "UNION" | "EXCEPT" | "INTERSECT" => false,
+        "WITH" => val_at(p.t, p.i + 2) != "TIES",
+        "INTO" => val_at(p.t, p.i + 2) != "OUTFILE",
+        "PARALLEL" => val_at(p.t, p.i + 2) != "WITH",
+        _ => true,
+    }
+}
+
+// ClickHouse uses AFTER to open a range and UNTIL to close it. ALL
+// modifies the start condition, opening another range at every match.
+priv fn val_click_range(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "AFTER") {
+        val_click_range_condition(mut p)?
+        let _ = val_take(mut p, "ALL")
+        if !val_take(mut p, "UNTIL") { return }
+    } else { val_need(mut p, "UNTIL")? }
+    val_click_range_condition(mut p)?
+}
+
+priv fn val_click_range_condition(mut p: ValParser) fails { ValError } {
+    if (val_key(p) is "AFTER" | "UNTIL" | "ALL") || val_reserved(p, false) {
+        fail val_expected(p, "a range condition")
+    }
+    let _ = val_click_aliased(mut p)?
+}

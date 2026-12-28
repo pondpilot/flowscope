@@ -26,9 +26,11 @@ priv fn lt_statements(doc: LintInput) -> Vec<LtStatement> {
         let first = i
         while i < doc.tokens.len() && doc.tokens[i].end <= span.end { i += 1 }
         // Only retry a smaller slice if lexing the entire document failed.
-        // A malformed tail must not hide valid earlier statements.
+        // A malformed tail must not hide valid earlier statements. Never
+        // edit an unfinished token from the original statement slice.
         let failed = doc.tokenizer_fallback && ((span.start == 0 && span.end == doc.sql.len()) ||
-            lex_failed(lex_primary(doc.sql[span.start..span.end], doc.dialect), doc.dialect))
+            (i > first && doc.tokens[i - 1].unterminated(doc.dialect)) ||
+            lex_failed(lint_source_tokens(doc.sql[span.start..span.end], doc.dialect), doc.dialect))
         statements.push(LtStatement { index, start: span.start, end: span.end, first, limit: i, failed })
     }
     statements
@@ -36,52 +38,39 @@ priv fn lt_statements(doc: LintInput) -> Vec<LtStatement> {
 
 pub fn lint_lt(doc: LintInput, mut issues: Vec<Issue>) {
     if doc.sql.is_empty() { return }
-    // Executable MySQL comments expand into SQL. The primary tokenizer
-    // projects their tokens onto the opener, including the version number.
-    // Layout edits need the physical byte positions inside the comment.
-    if (doc.dialect is "mysql" | "generic") && doc.sql.contains("/*!") {
-        let source = doc.clone()
-        source.tokens = lex(doc.sql, doc.dialect)
-        lt_document(source, mut issues)
-    } else {
-        lt_document(doc, mut issues)
-    }
-}
-
-priv fn lt_document(doc: LintInput, mut issues: Vec<Issue>) {
     let statements = lt_statements(doc)
-    let spacing = lt_spacing_config(doc)
-    for st in statements {
-        if !st.failed { lt_spacing(doc, st, spacing, mut issues) }
+    if doc.dialect == "sparksql" && (doc.tokens.any { t => t.kind == "config_value" }) {
+        lt_spark_spacing(doc, mut issues)
+    } else {
+        lt_spacing_document(doc, statements, mut issues)
     }
     lint_indent(doc, mut issues)
-    lt_long_lines(doc, mut issues)
-    let newlines = lint_options(doc, "LINT_LT_015")
     let positions = lt_positions(doc)
-    let multiple = lt_multiple_wildcard(doc)
+    let newline = lt_line_ending(doc.sql)
+    lt_newlines(doc, newline, mut issues)
+    let target_options = lt_target_options(doc)
     let keywords = lt_keyword_options(doc)
     let ranges = lint_query_ranges(doc)
     for st in statements {
         let tokens = doc.tokens.view_of()[st.first..st.limit]
         if st.failed {
-            if positions.operators_leading { lt_template_operators(doc.sql, st, mut issues) }
-            if !doc.spans.is_empty() { lt_newlines(doc, st, [], newlines, mut issues) }
+            if positions.binary.leading { lt_template_operators(doc.sql, st, mut issues) }
             continue
         }
-        lt_operators(doc, tokens, st.index, positions.operators_leading, mut issues)
+        lt_operators(doc, tokens, st.index, positions, newline, mut issues)
         if !doc.spans.is_empty() {
-            lt_commas(doc, st, tokens, positions.commas_leading, mut issues)
+            lt_commas(doc, st, tokens, positions, newline, mut issues)
             let (first, end) = ranges[st.index]
             lt_functions(doc, tokens, doc.tokens.view_of()[first..end], st.index, mut issues)
-            lt_ctes(doc, tokens, st.index, positions.cte_commas_leading, mut issues)
-            lt_select_targets(doc.sql, tokens, st, multiple, mut issues)
-            lt_modifiers(doc.sql, tokens, st, mut issues)
-            lt_set_operators(doc.sql, tokens, st.index, positions.set_position, mut issues)
-            lt_keywords(doc.sql, tokens, st, keywords, mut issues)
-            lt_newlines(doc, st, tokens, newlines, mut issues)
+            lt_ctes(doc, st, positions.cte_commas_leading, newline, mut issues)
+            lt_select_targets(doc, st, target_options, newline, mut issues)
+            lt_modifiers(doc, st, target_options, newline, mut issues)
+            lt_set_operators(doc, st, positions, newline, mut issues)
+            lt_keywords(doc, tokens, st, keywords, positions.styles, newline, mut issues)
         }
     }
-    lt_file_edges(doc, statements, mut issues)
+    lt_long_lines(doc, mut issues)
+    lt_file_edges(doc, statements, newline, mut issues)
 }
 
 priv fn lt_edit(start: u64, end: u64, replacement: str) -> IssuePatchEdit {
@@ -116,6 +105,43 @@ priv fn lt_section(doc: LintInput, name: str) -> std.json.Value {
         if std.text.eq_ignore_ascii_case(keys.get(i), name) { return values.get(i).clone() }
     }
     .Null
+}
+
+// The public adapter flattens layout.type into layout.keyword_newline.
+// Direct callers can also supply SQLFluff's structured layout section.
+priv fn lt_layout_types(doc: LintInput) -> std.json.Value {
+    let nested = lt_field(lt_section(doc, "layout"), "type")
+    if nested.is_object() { return nested }
+    lt_section(doc, "layout.keyword_newline")
+}
+
+// Layout findings point at the first segment. A horizontal run, a
+// physical newline and a comment are distinct, even inside a single gap.
+priv fn lt_first_segment(sql: str, at: u64, limit: u64, dialect: str) -> Span {
+    if at >= limit { return Span { start: at, end: at } }
+    let c = sql.byte(at)
+    let end = if c == '\n' || c == '\r' {
+        if c == '\r' && at + 1 < limit && sql.byte(at + 1) == '\n' { at + 2 } else { at + 1 }
+    } else if lt_inline(c) { std.num.min(lt_skip_inline(sql, at), limit) }
+    else {
+        let (stop, _) = lex_read(sql[..limit], at, dialect, 0, false)
+        // SQLFluff splits block comments into physical lines, with the
+        // whitespace touching each newline in a separate segment.
+        let line = if dialect != "generic" && sql[at..limit].starts_with("/*") {
+            std.bytes.find_byte(sql, at, stop, '\n')
+        } else { stop }
+        if line < stop {
+            if line > at && sql.byte(line - 1) == '\r' { line -= 1 }
+            line = lt_before_inline(sql, line, at)
+        }
+        line
+    }
+    Span { start: at, end }
+}
+
+priv fn lt_line_ending(sql: str) -> str {
+    if (try sql.find("\n")).ok() is .Some(at) && at > 0 && sql.byte(at - 1) == '\r' { return "\r\n" }
+    "\n"
 }
 
 priv fn lt_inline(byte: u8) -> bool {
@@ -153,22 +179,49 @@ priv fn lt_whitespace(text: str) -> bool {
 }
 
 // Physical lines can cross literals, quoted identifiers and block comments.
-// Treat a line comment's trailing padding as part of the following whitespace.
-priv fn lt_whitespace_spans(doc: LintInput, start: u64, end: u64, visit: Span -> ()) {
+// Keep protected comment text distinct from editable source whitespace.
+priv fn lt_whitespace_spans(doc: LintInput, start: u64, end: u64, visit: (Span, bool) -> ()) {
     let i = start
     let prev: u8 = 0
+    let state = LexClient {}
+    let family = dialect_family(doc.dialect)
     while i < end {
-        let (next, kind) = lex_read(doc.sql[..end], i, doc.dialect, prev, true)
-        if kind == "space" { visit(Span { start: i, end: next }) }
-        if kind == "comment" && !doc.sql[i..next].starts_with("/*") {
-            let trimmed = lt_before_inline(doc.sql, next, i)
-            // A bare MySQL -- at EOF would become two minus tokens.
-            if !(doc.dialect == "mysql" && next == doc.sql.len() && trimmed == i + 2 &&
-                doc.sql.byte(i) == '-') { next = trimmed }
+        // Use the same quote boundaries and client script state as the
+        // physical lint stream. Trailing spaces inside a name, COPY row
+        // or language cell are part of the token's contents.
+        let (next, kind) = lex_script_scan(doc.sql[..end], i, doc.dialect, family, prev, false, mut state)
+        if kind == "space" { visit(Span { start: i, end: next }, true) }
+        if kind == "config_value" && doc.sql[i..next].contains("\n") {
+            // Internal spaces are diagnostic-only. Preserve quoted text
+            // even when the configuration value spans several lines.
+            let at = i
+            let previous: u8 = 0
+            while at < next {
+                let (stop, part) = lex_dialect_scan(doc.sql[..next], at, "databricks", "databricks", previous, false)
+                if part == "space" { visit(Span { start: at, end: stop }, false) }
+                previous = lex_previous(doc.sql.byte(at), part)
+                at = stop
+            }
+        }
+        if kind == "comment" {
+            let raw = doc.sql[i..next]
+            // Inline comments own their trailing padding. Only the generic
+            // profile retains the legacy trimming of line comments.
+            if doc.dialect == "generic" && !raw.starts_with("/*") { next = lt_before_inline(doc.sql, next, i) }
+            // SQLFluff exposes whitespace before a block-comment newline.
+            // Report it, but the fixer preserves the comment's literal bytes.
+            if doc.dialect != "generic" && lt_block_padding(raw) {
+                visit(Span { start: i, end: next }, false)
+            }
         }
         prev = lex_previous(doc.sql.byte(i), kind)
         i = next
     }
+}
+
+priv fn lt_block_padding(raw: str) -> bool {
+    raw.starts_with("/*") && raw.ends_with("*/") && !raw.starts_with("/*!") && !raw.starts_with("/*+") &&
+        !raw.starts_with("/*M!") && !raw.starts_with("/*m!") && raw.contains("\n")
 }
 
 priv fn lt_nonspace_start(text: str) -> u64 {

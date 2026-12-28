@@ -1,0 +1,58 @@
+namespace flowscope
+
+test "BigQuery view names and column lists have their own clause boundaries" {
+    check_val_accept("CREATE OR REPLACE VIEW IF NOT EXISTS ds.v(id OPTIONS(description='key'), `group`) OPTIONS(description='view') AS SELECT id, label FROM t", "bigquery")
+    check_utility("CREATE TEMP RECURSIVE VIEW v AS SELECT 1 AS n UNION ALL SELECT n + 1 FROM v WHERE n < 3", "bigquery")?
+    check_utility("CREATE MATERIALIZED RECURSIVE VIEW v(id) SQL SECURITY INVOKER PARTITION BY d CLUSTER BY id AS SELECT id FROM t", "bigquery")?
+    check_utility("CREATE MATERIALIZED VIEW v SQL SECURITY DEFINER OPTIONS(replication_interval_seconds=60) AS REPLICA OF src.v", "bigquery")?
+    check_val_error("CREATE VIEW v IF NOT EXISTS AS SELECT 1", "bigquery", "AS, found: IF")
+    check_val_error("CREATE VIEW v() AS SELECT 1", "bigquery", "identifier, found: )")
+    check_val_error("CREATE VIEW v(a,) AS SELECT 1", "bigquery", "identifier, found: )")
+    check_val_error("CREATE MATERIALIZED VIEW v() AS SELECT 1", "bigquery", "identifier, found: )")
+    check_val_error("CREATE VIEW v(select) AS SELECT 1", "bigquery", "identifier, found: select")
+    check_val_error("CREATE VIEW v(id NOT NULL) AS SELECT 1", "bigquery", "Expected: ), found: NOT")
+    check_val_error("CREATE VIEW v(id INT64) AS SELECT 1", "bigquery", "Expected: ), found: INT64")
+    check_val_error("CREATE VIEW v SQL SECURITY OWNER AS SELECT 1", "bigquery", "INVOKER, found: OWNER")
+    check_val_error("CREATE SECURE VIEW v AS SELECT 1", "bigquery", "a BigQuery object type, found: SECURE")
+    check_val_error("CREATE VIEW v AS INSERT INTO t SELECT 1", "bigquery", "a SELECT query, found: INSERT")
+    check_val_error("CREATE TABLE t AS DELETE FROM src", "bigquery", "a SELECT query, found: DELETE")
+}
+
+test "BigQuery clustering uses up to four column names while generic SQL permits expressions" {
+    check_val_accept("CREATE TABLE t (name STRING) PARTITION BY d CLUSTER BY lower(name), b, c, d, e", "generic")
+    check_val_accept("CREATE TABLE t (name STRING) PARTITION BY d CLUSTER BY name, b, c, d", "bigquery")
+    check_val_error("CREATE TABLE t CLUSTER BY lower(name)", "bigquery", "end of statement, found: (")
+    check_val_error("CREATE TABLE t CLUSTER BY a,b,c,d,e", "bigquery", "end of statement, found: ,")
+    check_val_error("CREATE TABLE t CLUSTER BY a,", "generic", "an expression, found: EOF")
+}
+
+test "BigQuery external table options follow connection and Hive partition clauses" {
+    check_val_accept("CREATE EXTERNAL TABLE t WITH CONNECTION DEFAULT WITH PARTITION COLUMNS (dt DATE) OPTIONS(format='CSV')", "bigquery")
+    check_val_accept("CREATE EXTERNAL TABLE t WITH PARTITION COLUMNS (dt DATE) WITH CONNECTION `p.us.c` OPTIONS(format='CSV')", "bigquery")
+    check_val_accept("CREATE EXTERNAL TABLE t (id INT64) OPTIONS()", "bigquery")
+    check_val_accept("CREATE EXTERNAL TABLE `function`(x INT64) OPTIONS(format='CSV')", "bigquery")
+    check_val_accept("CREATE EXTERNAL TABLE IF NOT EXISTS function OPTIONS(format='CSV')", "bigquery")
+    check_utility("DROP EXTERNAL TABLE IF EXISTS function", "bigquery")?
+    let ranges: Vec<Span> = []
+    for sql in ["CREATE EXTERNAL TABLE function OPTIONS()", "DROP EXTERNAL TABLE function"] {
+        check_val_error(sql, "bigquery", "an external table name, found: function")
+        let _ = val_parse_ranges_with_dialect(sql, lex(sql, "bigquery"), "bigquery", mut ranges, true)?
+        assert ranges.len() == 1
+    }
+    for sql in [
+        "CREATE EXTERNAL TABLE t OPTIONS(format='CSV') WITH PARTITION COLUMNS (dt DATE)",
+        "CREATE EXTERNAL TABLE t OPTIONS(format='CSV') WITH CONNECTION c",
+    ] {
+        check_val_error(sql, "bigquery", "end of statement, found: WITH")
+        let _ = val_parse_ranges_with_dialect(sql, lex(sql, "bigquery"), "bigquery", mut ranges, true)?
+        assert ranges.len() == 1
+    }
+    for sql in [
+        "CREATE EXTERNAL TABLE t OPTIONS(format='CSV') OPTIONS(format='PARQUET')",
+        "CREATE EXTERNAL TABLE t WITH PARTITION COLUMNS () OPTIONS(format='CSV')",
+        "CREATE EXTERNAL TABLE t OPTIONS(format='CSV') WITH CONNECTION",
+        "CREATE EXTERNAL TABLE t OPTIONS(format='CSV') WITH PARTITION COLUMNS (x INT64) WITH PARTITION COLUMNS",
+    ] {
+        assert (try val_parse_ranges_with_dialect(sql, lex(sql, "bigquery"), "bigquery", mut ranges, true)).is_err()
+    }
+}

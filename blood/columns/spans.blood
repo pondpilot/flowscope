@@ -186,7 +186,8 @@ priv fn column_issue_span(ctx: Context, column: str) -> Option<Span> {
     if ctx.diagnostic_sql.is_empty() { return ctx.identifier_spans.lookup(lower(column)) }
     let parts = split_qualified_identifiers(column)
     for part in mut parts {
-        if schema_quoted(part) { part = part[1..part.len() - 1].clone() }
+        let width = lex_quote_width(part)
+        if width > 0 { part = part[width..part.len() - width].clone() }
         if part.is_empty() { return .None }
     }
     let start = column_text_start(ctx, parts)

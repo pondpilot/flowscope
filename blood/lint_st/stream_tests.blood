@@ -1,0 +1,70 @@
+namespace flowscope
+
+test "ST03 sees the input of a BigQuery pipe JOIN and excludes aliases and keys" {
+    let head = "WITH b AS (SELECT 1 k) FROM a |> "
+    let config = fix_config(["LINT_ST_003"])
+    for clause in ["JOIN b USING (k)", "LEFT JOIN b y ON y.k=a.k", "CROSS JOIN b"] {
+        assert lint_source("$head$clause", "bigquery", config, .None).is_empty()
+    }
+    for clause in ["JOIN z b USING (k)", "JOIN z USING (b)", "JOIN s.b ON b.k=a.k"] {
+        let hits = lint_test_findings("$head$clause", "bigquery", "LINT_ST_003")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: 5, end: 6 })
+    }
+}
+
+test "ST05 distinguishes a stream from the selectable inside its JOIN" {
+    let head = "SELECT t.id FROM t JOIN ("
+    let tail = ") z ON z.id=t.id"
+    let config = fix_config(["LINT_ST_005"])
+    let opts = FixOptions { include_unsafe: true }
+    for from in ["FROM a", "FROM a |> SELECT *", "FROM a |> JOIN b USING(id)"] {
+        let sql = "$head$from$tail"
+        assert lint_source(sql, "bigquery", config, .None).is_empty()
+        assert !fix_sql(sql, "bigquery", config, opts).changed
+    }
+    for join in ["FROM a JOIN", "FROM a |> JOIN"] {
+        let sql = "$head$join (SELECT id FROM b) v ON a.id=v.id$tail"
+        let inner = sql.find("(SELECT")?
+        let hits = lint_test_findings(sql, "bigquery", "LINT_ST_005")?
+        assert hits.len() == 2 && hits[0].span == .Some(Span { start: head.len() - 1, end: head.len() })
+        assert hits[1].span == .Some(Span { start: inner, end: inner + 1 })
+        assert hits[0].autofix.is_none() && hits[1].autofix.is_none()
+        assert !fix_sql(sql, "bigquery", config, opts).changed
+        let correlated = sql.replace("SELECT id", "SELECT t.id")
+        assert lint_source(correlated, "bigquery", config, .None).is_empty()
+    }
+    let with_body = "WITH a AS (SELECT * FROM v) SELECT id FROM a |> EXTEND (SELECT t.id FROM b) AS v"
+    assert lint_source("$head$with_body$tail", "bigquery", config, .None).is_empty()
+}
+
+test "ST07 never uses the BigQuery offset column as a table qualifier" {
+    let config = fix_config(["LINT_ST_007"])
+    for value in ["o.products", "UNNEST(o.products)", "fn(o.id)"] {
+        let sql = "SELECT o.id FROM t o LEFT JOIN $value WITH OFFSET AS idx USING(id)"
+        let hits = lint_test_findings(sql, "bigquery", "LINT_ST_007")?
+        let start = sql.find("USING")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + 5 })
+        assert hits[0].autofix.is_none()
+        assert !fix_sql(sql, "bigquery", config, FixOptions { include_unsafe: true }).changed
+    }
+}
+
+test "ST09 and ST11 use an offset name only when no earlier BigQuery alias exists" {
+    let config = fix_config(["LINT_ST_009"])
+    for value in ["o.products", "UNNEST(o.products)", "fn(o.id)"] {
+        let input = "$value WITH OFFSET AS idx"
+        let sql = "SELECT * FROM t o LEFT JOIN $input ON idx.k=o.k"
+        let fixed = fix_sql(sql, "bigquery", config, FixOptions {})
+        assert fixed.sql == sql.replace("idx.k=o.k", "o.k=idx.k")
+        assert !fix_sql(fixed.sql, "bigquery", config, FixOptions {}).changed
+        let named = sql.replace("WITH OFFSET", "AS p WITH OFFSET")
+        assert lint_source(named, "bigquery", config, .None).is_empty()
+        let regular = named.replace("idx.k", "p.k")
+        assert fix_sql(regular, "bigquery", config, FixOptions {}).sql == regular.replace("p.k=o.k", "o.k=p.k")
+        let unused = lint_test_findings(sql, "bigquery", "LINT_ST_011")?
+        if value == "UNNEST(o.products)" {
+            let start = sql.find(input)?
+            assert unused.len() == 1 && unused[0].span == .Some(Span { start, end: start + input.len() })
+        } else { assert unused.is_empty() }
+    }
+}

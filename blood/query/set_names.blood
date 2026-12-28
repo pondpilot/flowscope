@@ -1,0 +1,265 @@
+namespace flowscope
+
+// Discard only wrappers around the whole result. Parentheses around a
+// single set operand still belong to that operand.
+priv fn query_unwrap(t: Vec<Token>, start: u64, end: u64) -> QueryRange {
+    let first = start
+    let limit = end
+    while first < limit && limit <= t.len() && t[first].text == "(" && matching_paren(t, first) == limit - 1 {
+        first += 1
+        limit -= 1
+    }
+    QueryRange { start: first, end: limit }
+}
+
+// A positional compound query exposes the first SELECT's column names
+// even when another branch uses a different name for the same position.
+// Keep the existing per-branch results for top-level queries, name-based
+// operators and projections whose complete width cannot be established.
+priv fn query_position_names(ctx: Context, t: Vec<Token>, start: u64, op: u64, end: u64,
+                             offset: u64) -> Vec<str> {
+    let dialect = ctx.reg.dialect
+    if offset >= ctx.query_columns.len() { return [] }
+    let width = ctx.query_columns.len() - offset
+    if !query_fixed_set(t, start, op, end, width, dialect) { return [] }
+    query_output_names(ctx, offset)
+}
+
+priv fn query_output_names(ctx: Context, offset: u64) -> Vec<str> {
+    let names: Vec<str> = []
+    let seen: Set<str> = []
+    let positional = ctx.reg.dialect == "sparksql" || ctx.projection is .Some(layout) && layout.labelled
+    for i in offset..ctx.query_columns.len() {
+        let name = ctx.query_columns[i].name
+        // Only distinct destination nodes can be aligned separately.
+        let key = if positional { ctx.query_columns[i].node_id } else { name }
+        if !seen.insert(key.clone()) { return [] }
+        names.push(name.clone())
+    }
+    names
+}
+
+// A grouped result can contain another set or carry a query tail. Verify
+// its operands before assigning columns by position. Name-based operators
+// and unexpanded stars do not establish a positional layout.
+priv fn query_fixed_result(tokens: Vec<Token>, query: Span, width: u64, dialect: str) -> bool {
+    let body = query_unwrap(tokens, query.start, query.end)
+    while body.start < body.end {
+        let (first, _) = query_with_ranges(tokens, body.start, body.end, dialect)
+        let p = ValParser { t: tokens.view_of()[..body.end], sql: "", dialect, i: first }
+        if first >= body.end || (try val_set_operand(mut p)).is_err() { return false }
+        if val_key(p) is "UNION" | "INTERSECT" | "EXCEPT" | "MINUS" {
+            return query_fixed_set(tokens, first, p.i, body.end, width, dialect)
+        }
+        if tokens[first].text != "(" { return query_fixed_width(tokens, first, p.i, width, dialect) }
+        // The query's ORDER BY or LIMIT can follow a grouped operand.
+        body = query_unwrap(tokens, first + 1, p.i - 1)
+    }
+    false
+}
+
+// Validate every operand before assigning any later branch to the
+// first one's slots. A single BY NAME or unknown star changes the shape.
+priv fn query_fixed_set(t: Vec<Token>, start: u64, op: u64, end: u64, width: u64, dialect: str) -> bool {
+    if op >= end || !query_fixed_width(t, start, op, width, dialect) { return false }
+    let p = ValParser { t: t.view_of()[..end], i: op, dialect, sql: "" }
+    loop {
+        let before = p.i
+        let .Some(operator) = val_set_operator(mut p) ?? .None else { break }
+        if before != operator || p.i > operator + 2 ||
+            p.i == operator + 2 && !(t[operator + 1].upper is "DISTINCT" | "ALL") { return false }
+        let first = p.i
+        if (try val_set_operand(mut p)).is_err() || !query_fixed_width(t, first, p.i, width, dialect) { return false }
+    }
+    p.i > op && !val_pipe_start(p.t, p.i, dialect)
+}
+
+priv fn query_fixed_width(t: Vec<Token>, start: u64, end: u64, width: u64, dialect: str) -> bool {
+    if start < end && t[start].text == "(" && (dialect is "postgres" | "duckdb") {
+        if t[start].depth > EXPR_MAX_DEPTH { return false }
+        return query_fixed_result(t, Span { start, end }, width, dialect)
+    }
+    let body = query_unwrap(t, start, end)
+    let first = body.start
+    let limit = body.end
+    if first >= limit { return false }
+    if dialect == "sparksql" && t[first].word("VALUES") {
+        let .Some(rows) = query_spark_value_rows(t, first, limit, false) else { return false }
+        return rows.fields.len() == width
+    }
+    if dialect == "sparksql" && t[first].word("FROM") {
+        let .Some(input) = query_spark_parts(t, first, limit) else { return false }
+        return input.bodies.all { part => query_projection_width(t, part.1, dialect) == width }
+    }
+    if !t[first].word("SELECT") && !(dialect == "sparksql" && (t[first].upper is "MAP" | "REDUCE")) { return false }
+    for i in first + 1..limit {
+        // Scalar and derived subqueries have their own projections. A
+        // grouped set at this level still needs more than one SELECT
+        // visitor, including when its next operand is parenthesized.
+        if t[i].depth != t[first].depth { continue }
+        let (_, after) = query_next_branch(t, i, limit, dialect)
+        if after < limit || t[i].word("SELECT") || val_pipe_start(t.view_of()[..limit], i, dialect) { return false }
+    }
+    query_projection_width(t, query_select_parts(t, first, limit, dialect), dialect) == width
+}
+
+priv fn query_projection_width(t: Vec<Token>, parts: QuerySelect, dialect: str) -> u64 {
+    if parts.script is .Some(script) { return query_script_fields(t, script).len() }
+    let projection = parts.projection
+    let i = projection.start
+    let count: u64 = 0
+    while i < projection.end {
+        let stop = projection_item_end(t, i, projection.end, dialect)
+        if i == stop { return 0 }
+        let item = projection_item(t, i, stop, dialect)
+        if item.wildcard { return 0 }
+        if item.aliases is .Some(list) { count += dml_list(t, list.start, list.end).len() }
+        else { count += 1 }
+        i = stop + 1
+    }
+    count
+}
+
+// A set prefix controls the names visible from both inputs. Resolve
+// statically named projections before creating graph nodes, so an omitted
+// right-hand column never appears as an output or an implied source.
+priv fn query_set_names(ctx: Context, t: Vec<Token>, start: u64, prefix: u64, op: u64,
+                        next: u64, end: u64) -> Set<str> {
+    let dialect = ctx.reg.dialect
+    if t[next - 1].text == ")" {
+        // BY NAME ON (...) and CORRESPONDING BY (...) are explicit.
+        let open = query_after_hint(t, op + 1, next, dialect)
+        while open < next && t[open].text != "(" { open += 1 }
+        let selected: Set<str> = []
+        for name in rel_alias_columns(t, open, next, dialect) {
+            let _ = selected.insert(normalize_identifier(ctx.reg, name))
+        }
+        return selected
+    }
+    let corresponding = t[next - 1].word("CORRESPONDING") && !t[next - 2].word("STRICT")
+    if !corresponding && !t[next - 1].word("NAME") { return [] }
+    if t[prefix].word("LEFT") { return query_static_names(ctx, t, start, prefix) }
+    if !t[prefix].word("INNER") && !(prefix == op && corresponding) { return [] }
+    let selected = query_static_names(ctx, t, start, prefix)
+    let p = ValParser { t: t.view_of()[..end], i: next, sql: "", dialect }
+    while !selected.is_empty() {
+        let first = p.i
+        if (try val_set_operand(mut p)).is_err() || p.i <= first { return [] }
+        let right = query_static_names(ctx, t, first, p.i)
+        if right.is_empty() { return [] }
+        selected = query_common_names(selected, right)
+        let before = p.i
+        let .Some(operator) = val_set_operator(mut p) ?? .None else { break }
+        if !t[before].word("INNER") && !(operator == before && t[p.i - 1].word("CORRESPONDING") &&
+            !t[p.i - 2].word("STRICT")) { return [] }
+    }
+    selected
+}
+
+priv fn query_common_names(left: Set<str>, right: Set<str>) -> Set<str> {
+    let common: Set<str> = []
+    for name in left.items_view() {
+        if right.contains(name) { let _ = common.insert(name.clone()) }
+    }
+    common
+}
+
+// This lookahead runs before either operand has a scope. Only a complete
+// projection or a declared schema can determine the shape of a star.
+// Inferred columns may be a partial list from an earlier statement.
+priv fn query_star_names(ctx: Context, t: Vec<Token>, source: QueryRange, qualifier: Option<str>) -> Set<str> {
+    let dialect = ctx.reg.dialect
+    let start = source.start
+    let end = source.end
+    if start >= end || !t[start].ident() { return [] }
+    let p = ValParser { t: t.view_of()[..end], i: start, sql: "", dialect }
+    if (try val_table_name(mut p, true)).is_err() { return [] }
+    let .Some(raw) = rel_static_name(t, start, p.i, dialect) else { return [] }
+    let alias = rel_alias_at(t, p.i, end, dialect)
+    let labels = rel_table_columns(t, alias, end, dialect)
+    if alias is .Some(index) {
+        let stop = expr_identifier_end(t, index, end, dialect, true)
+        if stop != end && (labels.is_empty() || matching_paren(t, stop) + 1 != end) { return [] }
+    } else if p.i != end { return [] }
+    if qualifier is .Some(q) {
+        let key = rel_alias_name(t, alias, dialect) ?? raw.clone()
+        if normalize_table(ctx.reg, q) != normalize_table(ctx.reg, key) &&
+            normalize_identifier(ctx.reg, q) != normalize_identifier(ctx.reg, simple_name(key)) { return [] }
+    }
+    let names: Set<str> = []
+    if rel_cte_reference(ctx, raw) is .Some(cte) {
+        if (ctx.wildcards.any { w => w.target_id == cte.id }) { return [] }
+        let width = std.num.max(cte.column_names.len(), cte.columns.len())
+        if !labels.is_empty() && !rel_alias_width(dialect, labels.len(), width) { return [] }
+        for i in 0..width {
+            let name = if i < labels.len() { normalize_identifier(ctx.reg, labels[i]) }
+                else if i < cte.column_names.len() { normalize_identifier(ctx.reg, cte.column_names[i]) }
+                else { cte.columns[i].name.clone() }
+            let _ = names.insert(move name)
+        }
+    } else {
+        let key = resolve_table(ctx.reg, raw).canonical
+        if !schema_is_imported(ctx.reg, key) && !schema_is_ddl_seeded(ctx.reg, key) { return [] }
+        let .Some(table) = ctx.reg.tables.get_view(key) else { return [] }
+        if !labels.is_empty() && !rel_alias_width(dialect, labels.len(), table.columns.len()) { return [] }
+        for i in 0..table.columns.len() {
+            let name = if i < labels.len() { normalize_identifier(ctx.reg, labels[i]) }
+                else { normalize_identifier(ctx.reg, table.columns[i].name) }
+            let _ = names.insert(move name)
+        }
+    }
+    names
+}
+
+// Unknown stars and unnamed expressions leave both branches available.
+priv fn query_static_names(ctx: Context, t: Vec<Token>, start: u64, end: u64) -> Set<str> {
+    let body = query_unwrap(t, start, end)
+    let first = body.start
+    let limit = body.end
+    if first >= limit { return [] }
+    let dialect = ctx.reg.dialect
+    if t[first].word("TABLE") {
+        return query_star_names(ctx, t, QueryRange { start: first + 1, end: limit }, .None)
+    }
+    if !(t[first].upper is "SELECT" | "FROM") { return [] }
+    let parts = query_select_parts(t, first, limit, dialect)
+    let list = parts.projection
+    if t[first].word("FROM") && list.start == list.end { return query_star_names(ctx, t, parts.source, .None) }
+    let names: Set<str> = []
+    let i = list.start
+    while i < list.end {
+        let stop = projection_item_end(t, i, list.end, dialect)
+        let item = projection_item(t, i, stop, dialect)
+        if item.wildcard {
+            if item.end != stop { return [] }
+            if projection_row_dot(t, item, dialect) is .Some(dot) {
+                for name in rel_alias_columns(t, dot + 3, stop, dialect) {
+                    let _ = names.insert(normalize_identifier(ctx.reg, name))
+                }
+                i = stop + 1
+                continue
+            }
+            let q = wildcard_qualifier(t, item.start, item.end, dialect)
+            let expanded = query_star_names(ctx, t, parts.source, q)
+            if expanded.is_empty() { return [] }
+            for name in expanded.items_view() { let _ = names.insert(name.clone()) }
+            i = stop + 1
+            continue
+        }
+        if item.aliases is .Some(list) {
+            for label in projection_spark_labels(t, list) {
+                if label.is_empty() { return [] }
+                let _ = names.insert(normalize_identifier(ctx.reg, label))
+            }
+            i = stop + 1
+            continue
+        }
+        let name = if item.alias is .Some(alias) { expr_identifier_name(t, alias, dialect) }
+            else if projection_simple(t, item.start, item.end, dialect) {
+                derive_column_name(t, item.start, item.end, 0, dialect)
+            } else { return [] }
+        let _ = names.insert(normalize_identifier(ctx.reg, name))
+        i = stop + 1
+    }
+    names
+}

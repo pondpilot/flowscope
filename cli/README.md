@@ -123,6 +123,9 @@ flowscope --lint --no-respect-gitignore ./queries
 # Apply supported auto-fixes, then report remaining violations
 flowscope --lint --fix queries/*.sql
 
+# On slow storage, sync each affected directory once per batch
+flowscope --lint --fix --batch-directory-sync --jobs 8 ./queries
+
 # Include unsafe patch fixes
 flowscope --lint --fix --unsafe-fixes queries/*.sql
 
@@ -134,7 +137,22 @@ flowscope --lint --fix --show-fixes queries/*.sql
 
 # Exclude specific lint rules
 flowscope --lint --exclude-rules LINT_AM_001,LINT_ST_001 queries/*.sql
+
+# Run the core group and layout rules, except line length
+flowscope --lint -d trino --rules 'core,layout.*' --exclude-rules LT05 queries/*.sql
+
+# Prefer explicit aliases on tables
+flowscope --lint -d postgres --rules AL01 --rule-configs '{"AL01":{"aliasing":"explicit"}}' query.sql
+
+# Treat template markers inside string literals as ordinary text
+flowscope --lint --template raw query.sql
 ```
+
+`--rules` and `--exclude-rules` accept comma-separated codes, SQLFluff
+names, groups, legacy aliases and glob patterns. Quote globs in the shell.
+Exclusions take precedence. The selection applies to both diagnostics and
+edits. A selected rule still needs to apply to the dialect and meet its
+[configuration requirements](../docs/linter-architecture.md).
 
 `--fix` applies safe edits by default and writes changed files in place.
 Safe mode protects comments and template regions, resolves conflicts,
@@ -143,7 +161,24 @@ lower-confidence edits. The compatibility flag `--legacy-ast-fixes` enables
 additional structural rewrites over validated SQL ranges. Rewriting a derived
 table as a CTE requires `--unsafe-fixes`. Review the diff before committing.
 `--show-fixes` reports blocked candidates. `--rule-configs` accepts a JSON
-object of per-rule options.
+object of per-rule options and shared sections such as `core`, `indentation`,
+`layout` and `templater`. Use `--template jinja` or `--template dbt` with
+`--template-var name=value` to pass template variables.
+
+For independent files, the CLI writes and syncs temporary files in parallel,
+then replaces the originals in sorted path order. Where the OS and filesystem
+support directory syncs, the default waits for the parent directory to sync
+after **each replacement**. On filesystems with
+expensive directory syncs, `--batch-directory-sync` lets the CLI replace up
+to `--jobs` files (at most 32) before syncing each affected directory once.
+Every changed file still gets its own data sync.
+
+Each replacement is atomic. A multi-file fix can finish partway through.
+With batching, a directory sync failure can leave the whole batch replaced,
+and a crash can lose more recent renames. The CLI stops on an error and
+still attempts to sync all directories it has changed. An abrupt termination
+may leave temporary files next to the originals. Use `--jobs 1` to process
+one file at a time.
 
 Use `--fix-only` with `--lint --fix` to skip reporting and print fixed stdin
 to stdout (or `-o`). This makes it easy to preview a change.

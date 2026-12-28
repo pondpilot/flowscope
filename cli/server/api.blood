@@ -24,6 +24,10 @@ priv struct ApiAnalysis {
     hide_ctes: Option<bool> = .None
     enable_column_lineage: Option<bool> = .None
     enable_linting: Option<bool> = .None
+    enabled_rules: Option<Vec<str>> = .None
+    disabled_rules: Option<Vec<str>> = .None
+    exclude_rules: Option<Vec<str>> = .None
+    rule_configs: std.json.Value = empty_rule_config()
     template_mode: Option<str> = .None
 }
 
@@ -37,10 +41,12 @@ priv struct ApiCursor {
 @derive(std.Json)
 priv struct ApiFix {
     sql: str
+    template_mode: Option<str> = .None
     unsafe_fixes: Option<bool> = .None
     include_unsafe_fixes: Option<bool> = .None
     legacy_ast_fixes: Option<bool> = .None
     @std.Json(rename: "legacyAstFixes") legacy_alias: Option<bool> = .None
+    enabled_rules: Option<Vec<str>> = .None
     disabled_rules: Option<Vec<str>> = .None
     exclude_rules: Option<Vec<str>> = .None
     rule_configs: std.json.Value = empty_rule_config()
@@ -49,24 +55,26 @@ priv struct ApiFix {
 priv fn empty_rule_config() -> std.json.Value { std.json.object().finish() }
 
 priv fn api_template(state: ServerState, mode: Option<str>) -> Option<std.json.Value> {
-    if mode == .Some("raw") { return .None }
-    if mode == .Some("jinja") || mode == .Some("dbt") {
+    // An explicit raw override must also disable automatic lint retries.
+    if mode is .Some(selected) && (selected is "raw" | "jinja" | "dbt") {
         let config = std.json.object()
-        config.push("mode", .Str((mode ?? "raw").clone()))
-        if state.template is .Some(base) && base.get_view("context") is .Some(context) { config.push("context", context.to_owned()) }
+        config.push("mode", .Str(selected.clone()))
+        if selected != "raw" && state.template is .Some(base) && base.get_view("context") is .Some(context) {
+            config.push("context", context.to_owned())
+        }
         return .Some(config.finish())
     }
     state.template.clone()
 }
 
-priv fn api_analyze(state: ServerState, input: ApiAnalysis, now: i64) -> flowscope.AnalyzeResult {
+priv fn api_analyze(state: ServerState, input: ApiAnalysis, now: i64) -> flowscope.AnalyzeResult fails { Problem } {
     let options = flowscope.AnalysisOptions {
         hide_ctes: input.hide_ctes, enable_column_lineage: input.enable_column_lineage
     }
-    if input.enable_linting is .Some(enabled) {
-        let lint = std.json.object()
-        lint.push("enabled", .Bool(enabled))
-        options.lint = .Some(lint.finish())
+    if input.enable_linting.is_some() || input.enabled_rules.is_some() || input.disabled_rules.is_some() ||
+        input.exclude_rules.is_some() || input.rule_configs.len() > 0 || !input.rule_configs.is_object() {
+        let disabled = input.disabled_rules ?? input.exclude_rules ?? []
+        options.lint = .Some(lint_config(input.enabled_rules, disabled, input.rule_configs, input.enable_linting ?? true)?)
     }
     flowscope.analyze_at(flowscope.AnalyzeRequest {
         sql: input.sql.clone(), files: input.files.clone(), dialect: state.dialect.clone(),
@@ -78,17 +86,22 @@ priv fn bad_payload() -> http.Response {
     http.Response.text(400, "Invalid request payload")
 }
 
-priv fn api_fix(dialect: str, input: ApiFix) -> http.Response {
+priv fn api_rule_error(e: Problem) -> http.Response {
+    http.Response.text(400, e.message.replace("--rule-configs", "'rule_configs'"))
+}
+
+priv fn api_fix(state: ServerState, input: ApiFix) -> http.Response {
     let disabled = input.disabled_rules ?? input.exclude_rules ?? []
-    let config = match try lint_config(disabled, input.rule_configs) {
+    let config = match try lint_config(input.enabled_rules, disabled, input.rule_configs) {
         .Ok(cfg) => cfg
-        .Err(e) => return http.Response.text(400, e.message.replace("--rule-configs", "'rule_configs'"))
+        .Err(e) => return api_rule_error(e)
     }
     let options = flowscope.FixOptions {
         include_unsafe: input.unsafe_fixes ?? input.include_unsafe_fixes ?? false,
         legacy: input.legacy_ast_fixes ?? input.legacy_alias ?? false
     }
-    http.Response.json(200, flowscope.fix_sql(input.sql, dialect, config, options))
+    let template = api_template(state, input.template_mode)
+    http.Response.json(200, flowscope.fix_sql(input.sql, state.dialect, config, options, template))
 }
 
 priv fn api_export(state: ServerState, payload: ApiAnalysis, format: str, now: i64) -> http.Response {
@@ -101,7 +114,10 @@ priv fn api_export(state: ServerState, payload: ApiAnalysis, format: str, now: i
         "sql" => "application/sql"
         _ => return http.Response.text(400, "Unknown export format: $format")
     }
-    let result = api_analyze(state, payload, now)
+    let result = match try api_analyze(state, payload, now) {
+        .Ok(value) => value
+        .Err(e) => return api_rule_error(e)
+    }
     let opts = flowscope.ExportOptions { format: format.clone() }
     match try flowscope.export_report(result, opts, "lineage", now) {
         .Ok(bytes) => http.Response.bytes(200, move bytes).with_content_type(mime)
@@ -126,11 +142,16 @@ priv fn api_post(state: ServerState, path: str, body: [u8]) -> http.Response nee
     }
     if path == "/api/lint-fix" {
         let .Ok(input) = try std.json.decode_bytes<ApiFix>(body) else { return bad_payload() }
-        return api_fix(state.dialect, input)
+        return api_fix(state, input)
     }
     let .Ok(input) = try std.json.decode_bytes<ApiAnalysis>(body) else { return bad_payload() }
     let now = std.time.wall_ns()
-    if path == "/api/analyze" { return http.Response.json(200, api_analyze(state, input, now)) }
+    if path == "/api/analyze" {
+        return match try api_analyze(state, input, now) {
+            .Ok(result) => http.Response.json(200, result)
+            .Err(e) => api_rule_error(e)
+        }
+    }
     if path.starts_with("/api/export/") { return api_export(state, input, path[12..path.len()], now) }
     http.Response.status(404)
 }

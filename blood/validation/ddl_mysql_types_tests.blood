@@ -1,0 +1,61 @@
+namespace flowscope
+
+test "MySQL field types distinguish integer widths, floating precision and member lists" {
+    for dialect in ["mysql", "mariadb"] {
+        for sql in [
+            "CREATE TABLE t (x INT1(3) UNSIGNED ZEROFILL, y MIDDLEINT, z FIXED(9,2), v DOUBLE PRECISION(8,3))",
+            "CREATE TABLE t (x NATIONAL CHAR VARYING(10) BINARY, y LONG VARBINARY, z LONG CHARACTER SET latin1)",
+            "CREATE TABLE t (j JSON, v VARCHARACTER(7), name NCHAR VARCHAR(5), p POINT)",
+            "CREATE TABLE t (x BLOB(4.2), y DEC(4), z REAL(8,2), b BIT(1))",
+            "CREATE TABLE t (a ENUM('a',X'42',B'11'), b SET('x',0x79))",
+            "CREATE PROCEDURE p(IN n INTEGER UNSIGNED, OUT s LONG CHARACTER SET latin1) SELECT 1",
+            "ALTER TABLE t MODIFY a LONG CHAR VARYING, ADD b CHAR(4) BYTE",
+        ] {
+            check_utility(sql, dialect)?
+        }
+        for decl in [
+            "INT(1,2)", "INT(1e2)", "BOOL(1)", "DOUBLE(12)", "REAL(3,)", "DEC(3.5,2)", "FLOAT(-3)",
+            "BIT(0x10)", "VARCHAR(MAX)", "DATE(2)", "YEAR(1,2)", "JSON(2)", "LONG CHAR", "SIGNED",
+            "NCHAR(3) UNICODE", "NATIONAL VARYING(80)", "SET()", "SET('a',)", "ENUM(1)", "ENUM('a',NULL)",
+            "ENUM(X'1')", "SET(B'22')", "ENUM('a' 'b')", "ENUM('a' COLLATE utf8mb4_bin)",
+        ] {
+            assert (try parse_sql_input("CREATE TABLE t (x $decl)", dialect, true)).is_err()
+        }
+        // Unbounded VARCHAR is part of the existing column API. Routine
+        // arguments still require a width, including on a lint retry.
+        check_utility("CREATE TABLE t (x VARCHAR)", dialect)?
+        for decl in ["NVARCHAR", "VARBINARY", "CHAR VARYING"] {
+            let sql = "CREATE TABLE t (x $decl)"
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+            let _ = parse_sql_input(sql, dialect, true)?
+        }
+        for decl in ["VARCHAR", "NVARCHAR", "VARBINARY", "CHAR VARYING"] {
+            assert (try parse_sql_input("CREATE PROCEDURE p(x $decl) SELECT 1", dialect, true)).is_err()
+        }
+    }
+}
+
+test "MariaDB schema-qualified fields, compression and plugin types are column-specific" {
+    for sql in [
+        "CREATE TABLE t (id UUID, a INET4, v INET6, p POINT REF_SYSTEM_ID=4326)",
+        "ALTER TABLE t CHANGE x y oracle_schema.DATE",
+        "CREATE TABLE t (x mariadb_schema.TIMESTAMP(3), y maxdb_schema.DATE)",
+        "CREATE TABLE t (a VARCHAR(100) COMPRESSED=zlib CHARACTER SET latin1, b BLOB COMPRESSED, c JSON COMPRESSED)",
+    ] {
+        check_utility(sql, "mariadb")?
+        assert (try parse_sql_with_dialect(sql, "mysql")).is_err()
+    }
+    for sql in [
+        "CREATE TABLE t (x mariadb_schema.)", "CREATE TABLE t (x mariadb_schema.a.DATE)",
+        "CREATE TABLE t (x POINT REF_SYSTEM_ID=)", "CREATE TABLE t (x POINT REF_SYSTEM_ID=1.5)",
+        "CREATE TABLE t (x BLOB COMPRESSED=)", "CREATE TABLE t (x INT COMPRESSED)",
+        "CREATE PROCEDURE p(IN x mariadb_schema.DATE) SELECT 1",
+    ] {
+        assert (try parse_sql_input(sql, "mariadb", true)).is_err()
+    }
+    for sql in ["CREATE PROCEDURE p(IN x SERIAL) SELECT 1", "CREATE TABLE t (x INT SIGNED UNSIGNED ZEROFILL)"] {
+        check_utility(sql, "mysql")?
+        assert (try parse_sql_with_dialect(sql, "mariadb")).is_err()
+    }
+    check_val_error("CREATE TABLE t (x TIMESTAMPTZ)", "mysql", "a data type name, found: TIMESTAMPTZ")
+}

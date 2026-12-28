@@ -1,0 +1,54 @@
+namespace flowscope
+
+// A whitespace gap around a dot ends a column reference. What follows
+// is a case-sensitive member of a semi-structured expression.
+priv fn cp_snow_gap(t: [Token], dot: u64) -> bool {
+    dot > 0 && dot + 1 < t.len() && (t[dot - 1].end != t[dot].start || t[dot].end != t[dot + 1].start)
+}
+
+// IDENTIFIER with a quoted name or session variable represents a
+// component of an object path. A column index ($1) is an expression.
+// A bound variable can name an object too, but an isolated expression
+// IDENTIFIER(:param) resolves as an ordinary function.
+priv fn cp_snow_generated_end(t: [Token], start: u64, expression: bool) -> u64 {
+    if val_at(t, start) != "IDENTIFIER" || val_at(t, start + 1) != "(" || start + 3 >= t.len() { return start }
+    let value = t[start + 2]
+    if value.text == ":" && (t[start + 3].kind is "word" | "number") && value.end == t[start + 3].start &&
+        val_at(t, start + 4) == ")" && (!expression || val_at(t, start + 5) == ".") { return start + 5 }
+    if t[start + 3].text != ")" || value.kind != "string" { return start }
+    if value.text.starts_with("'") || (value.text.starts_with("$") && value.text.len() > 1 &&
+        (std.text.is_ascii_alpha(value.text.byte(1)) || value.text.byte(1) == '_')) { return start + 4 }
+    start
+}
+
+// A dynamically named table can still have ordinary qualifiers and a
+// column list. When the same path is called as a function the complete
+// name is opaque to CP01-03.
+priv fn cp_snow_name(t: [Token], start: u64, mut words: Map<u64, CpWord>, expression: bool = false) -> u64 {
+    let i = start
+    while i < t.len() && t[i].ident() {
+        let end = cp_snow_generated_end(t, i, expression)
+        if end > i {
+            words.insert(t[i].start, .Keyword)
+            cp_mark_words(t[i + 2..end], .Protected, mut words)
+            i = end
+        } else {
+            if t[i].kind == "word" { words.insert(t[i].start, .Identifier) }
+            i += 1
+        }
+        if val_at(t, i) != "." || (expression && cp_snow_gap(t, i)) { break }
+        let part = if val_at(t, i + 1) == "." { i + 2 } else { i + 1 }
+        if part >= t.len() || !t[part].ident() ||
+            (expression && t[part].kind == "word" && cp_reserved_word(t[part].upper, "snowflake")) { break }
+        i = part
+    }
+    if expression && val_at(t, i) == "(" { cp_mark_words(t[start..i], .Protected, mut words) }
+    i
+}
+
+priv fn cp_snow_generated_path(t: [Token], i: u64, expression: bool) -> bool {
+    if i >= t.len() || !t[i].ident() { return false }
+    let name = cp_path_end(t, i) - 1
+    if val_at(t, name + 1) == "." && val_at(t, name + 2) == "." { name += 3 }
+    cp_snow_generated_end(t, name, expression) > name
+}

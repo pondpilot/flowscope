@@ -1,5 +1,80 @@
 namespace flowscope
 
+test "BigQuery date parts are syntax only in their own argument" {
+    let dialect = "bigquery"
+    assert expr_test_refs("DATE_DIFF(day, month, WEEK(SATURDAY))", dialect) == ["day", "month"]
+    assert expr_test_refs("SAFE.DATE_TRUNC(t.ts, MONTH, t.tz)", dialect) == ["t.ts", "t.tz"]
+    assert expr_test_refs("TIMESTAMP_DIFF(x, y, HOUR) + TIME_DIFF(a, b, SECOND)", dialect) == ["x", "y", "a", "b"]
+    assert expr_test_refs("LAST_DAY(ts, ISOYEAR) + DATETIME_TRUNC(t.d, QUARTER)", dialect) == ["ts", "t.d"]
+    assert expr_test_refs("udf.DATE_TRUNC(x, month) + other.DATE_DIFF(a, b, day)", dialect) ==
+        ["x", "month", "a", "b", "day"]
+    assert expr_test_refs("DATE_DIFF(a, b, t.day) + DATE_TRUNC(c, month + 1)", dialect) ==
+        ["a", "b", "t.day", "c", "month"]
+}
+
+test "BigQuery chained calls visit each receiver and explicit argument once" {
+    let dialect = "bigquery"
+    assert expr_test_refs("(t.x).(SAFE.LEFT)(n).UPPER().REPLACE(a, b)", dialect) == ["t.x", "n", "a", "b"]
+    assert expr_test_refs("(t.d).DATE_DIFF(b, WEEK(THURSDAY))", dialect) == ["t.d", "b"]
+    assert expr_test_refs("t.d.(SAFE.DATE_TRUNC)(MONTH, tz)", dialect) == ["t.d", "tz"]
+    assert expr_test_refs("arr[OFFSET(i)].(lib.fn)(x).(pkg.g)(y).field", dialect) == ["arr", "i", "x", "y"]
+    assert expr_test_refs("s.x.(pkg.ext)", dialect) == ["s.x"]
+    assert expr_test_refs("UPPER(t.name).(SAFE.SUBSTR)(start, len)", dialect) == ["t.name", "start", "len"]
+    assert expr_test_refs("(t.d).(lib.DATE_TRUNC)(month)", dialect) == ["t.d", "month"]
+    assert expr_test_refs("t.fn(x, y)", dialect) == ["x", "y"]
+}
+
+test "BigQuery chained aggregates keep DISTINCT, qualification and window boundaries" {
+    for (expr, ordinary) in [
+        ("(x).COUNT(DISTINCT)", "COUNT(DISTINCT x)"),
+        ("(t.x).(count)(DISTINCT)", "COUNT(DISTINCT t.x)"),
+        ("(x).SUM() OVER (PARTITION BY y)", "SUM(x) OVER (PARTITION BY y)"),
+        ("arr[OFFSET(i)].MAX().ABS()", "ABS(MAX(arr[OFFSET(i)]))"),
+        ("(x).(pkg.MAX)()", "pkg.MAX(x)"),
+        ("(x).`SUM`()", "`SUM`(x)"),
+        ("(x).(lib.f)(MAX(y))", "lib.f(x, MAX(y))"),
+    ] {
+        let chained = lex(expr, "bigquery")
+        let call = lex(ordinary, "bigquery")
+        assert detect_aggregation(chained, 0, chained.len(), "bigquery") ==
+            detect_aggregation(call, 0, call.len(), "bigquery")
+    }
+    let ctx = query_test_context("bigquery")
+    let _ = query_test_sql(mut ctx, "SELECT (t.x).COUNT(DISTINCT) AS n FROM src t")
+    assert query_source_flow(ctx, "src", "x", "n")
+    let index = ctx.node_index.get(column_id(ctx.sink, "n"))?
+    assert ctx.nodes[index].aggregation == .Some(AggregationInfo {
+        is_grouping_key: false, function: .Some("COUNT"), distinct: .Some(true),
+    })
+}
+
+test "T-SQL graph predicates reference aliases and aggregates read their inputs" {
+    for dialect in ["mssql", "fabric"] {
+        assert expr_test_refs("MATCH(a-(e)->b)", dialect).is_empty()
+        assert expr_test_refs("MATCH(SHORTEST_PATH(a(-(e)->b){1,3})) AND b.val=a.id", dialect) == ["b.val", "a.id"]
+        assert expr_test_refs("SUM(n.val) WITHIN GROUP (GRAPH PATH)", dialect) == ["n.val"]
+        assert expr_test_refs("MATCH(n.val)", dialect) == ["n.val"]
+    }
+}
+
+test "T-SQL expressions retain scalar sources and skip type and error keywords" {
+    for dialect in ["mssql", "fabric"] {
+        assert expr_test_refs("PARSE(t.x AS decimal(10, 2) USING t.culture)", dialect) == ["t.x", "t.culture"]
+        assert expr_test_refs("TRY_PARSE(t.x AS int)", dialect) == ["t.x"]
+        assert expr_test_refs("{fn convert(t.x, SQL_INTEGER)}", dialect) == ["t.x"]
+        assert expr_test_refs("{fn extract(month FROM t.date_col)}", dialect) == ["t.date_col"]
+        assert expr_test_refs("{GUID N'0000'}", dialect).is_empty()
+        assert expr_test_refs("a LIKE b ESCAPE c", dialect) == ["a", "b", "c"]
+        assert expr_test_refs("t.a NOT LIKE t.b {ESCAPE t.c}", dialect) == ["t.a", "t.b", "t.c"]
+        assert expr_test_refs("a IS NOT DISTINCT FROM b", dialect) == ["a", "b"]
+        assert expr_test_refs("a IS DISTINCT FROM ANY (SELECT b FROM src)", dialect) == ["a"]
+    }
+    assert expr_test_refs("AI_CLASSIFY(t.error, t.category DEFAULT N'none' ON ERROR)", "fabric") ==
+        ["t.error", "t.category"]
+    assert expr_test_refs("AI_SUMMARIZE(AI_TRANSLATE(t.body, t.lang NULL ON ERROR) ERROR ON ERROR)", "fabric") ==
+        ["t.body", "t.lang"]
+}
+
 priv fn expr_test_refs(sql: str, dialect: str) -> Vec<str> {
     let tokens = lex(sql, dialect)
     let refs = column_refs(tokens, 0, tokens.len(), dialect)
@@ -19,12 +94,122 @@ priv fn expr_test_name(sql: str) -> str {
 }
 
 test "column references preserve source order and identifier spelling" {
+    assert expr_test_refs("CASE WHEN flag THEN t.x ELSE CASE ELSE t.y + 1 END END", "ansi") == ["flag", "t.x", "t.y"]
+    assert expr_test_refs("get_sum_multiples(t.m,t.sn)(t.n)", "oracle") == ["t.m", "t.sn", "t.n"]
+    assert expr_test_refs("JSON(t.doc::bytea FORMAT JSON ENCODING UTF8 WITH UNIQUE KEYS)", "postgres") == ["t.doc"]
+    assert expr_test_refs("JSON_SERIALIZE(JSON_SCALAR(t.val) RETURNING text FORMAT JSON)", "postgres") == ["t.val"]
+    assert expr_test_refs("f(VARIADIC t.arr)", "redshift") == ["t.arr"]
+    assert expr_test_refs("r::LIST<STRUCT<id: INT, v: UUID>>", "dremio") == ["r"]
+    assert expr_test_refs("items::ARRAY<int>[4]", "hive") == ["items"]
+    assert expr_test_refs("pkg.matrix(t.m)(t.i)(t.j+1)", "oracle") == ["t.m", "t.i", "t.j"]
     let sql = "CASE t.status WHEN 'paid' THEN CAST(t.amount AS DECIMAL(9, 2)) ELSE COALESCE(t.amount, fallback) END"
     assert expr_test_refs(sql, "generic") == ["t.status", "t.amount", "t.amount", "fallback"]
     assert expr_test_refs("db.sch.\"T\".\"a\"\"b\" + [Other Name]", "mssql") == ["db.sch.T.a\"b", "Other Name"]
     assert expr_test_refs("(x, y::int, (t.a + b) * -c)", "postgres") == ["x", "y", "t.a", "b", "c"]
     assert expr_test_refs("t.'a b' + t.'x'.'it''s' + 'literal'", "generic") == ["t.a b", "t.x.it's"]
     assert expr_test_refs("t.not IS NULL AND t.not IN (x, y)", "generic") == ["t.not", "t.not", "x", "y"]
+}
+
+test "PostgreSQL keyword values, field labels and conversion targets have separate roles" {
+    for name in ["CURRENT_ROLE", "CURRENT_SCHEMA", "SYSTEM_USER", "CURRENT_DATE", "USER"] {
+        let bare = lex(name, "postgres")
+        assert column_refs(bare, 0, bare.len(), "postgres").is_empty()
+        assert derive_column_name(bare, 0, bare.len(), 0, "postgres") == lower(name)
+        assert expr_test_refs("t.$name", "postgres") == ["t.$name"]
+    }
+    assert expr_test_refs("NORMALIZE(t.s, NFC)", "postgres") == ["t.s"]
+    assert expr_test_refs("t.name NOT ILIKE SOME (t.patterns)", "postgres") == ["t.name", "t.patterns"]
+    assert fmt_test("t.name like all (t.patterns)", "postgres") == "t.name LIKE ALL (t.patterns)"
+    assert fmt_test("trim(from z)", "postgres") == "TRIM(FROM z)"
+    assert expr_test_refs("TREAT(t.x + t.y AS public.widget)", "postgres") == ["t.x", "t.y"]
+    assert expr_test_refs("exists.x + trim.y + interval.z", "postgres") == ["exists.x", "trim.y", "interval.z"]
+    let cast = lex("treat(t.amount as text)", "postgres")
+    assert infer_expr_type(cast, 0, cast.len(), "postgres") == .Some("TEXT")
+    assert fmt_test("treat(t.amount as text)", "postgres") == "TREAT(t.amount AS TEXT)"
+}
+
+test "PostgreSQL prefix operators skip the operator name and retain the operand" {
+    assert expr_test_refs("OPERATOR(pg_catalog.|/) 16", "postgres").is_empty()
+    for op in ["OPERATOR(ext.|@|)", "|@|"] {
+        let sql = "SELECT $op t.arr AS value FROM t"
+        assert extract_tables(parse_sql_with_dialect(sql, "postgres")?) == ["t"]
+        let ctx = query_test_context("postgres")
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.issues.is_empty() && query_source_flow(ctx, "t", "arr", "value")
+        assert expr_test_refs("$op t.arr + t.extra", "postgres") == ["t.arr", "t.extra"]
+        let sub = lex("$op (SELECT arr FROM x)", "postgres")
+        let scan = expr_scan(sub, 0, sub.len(), "postgres", .Subqueries)
+        assert scan.queries.len() == 1 && sub[scan.queries[0].start].word("SELECT")
+    }
+    assert expr_test_refs("t.x OPERATOR(ext.|@|) t.arr", "postgres") == ["t.x", "t.arr"]
+}
+
+test "PostgreSQL COLLATION FOR follows its argument with the same boundaries as pg_collation_for" {
+    for arg in ["t.x", "COALESCE(t.x,t.y)", "MAX(t.label)", "(SELECT name FROM src)"] {
+        let sql = "COLLATION FOR ($arg)"
+        let ordinary = "pg_collation_for($arg)"
+        let t = lex(sql, "postgres")
+        let call = lex(ordinary, "postgres")
+        assert expr_test_refs(sql, "postgres") == expr_test_refs(ordinary, "postgres")
+        assert detect_aggregation(t, 0, t.len(), "postgres") == detect_aggregation(call, 0, call.len(), "postgres")
+        assert derive_column_name(t, 0, t.len(), 0, "postgres") == "pg_collation_for"
+        let queries = expr_scan(t, 0, t.len(), "postgres", .Subqueries).queries
+        assert queries.len() == expr_scan(call, 0, call.len(), "postgres", .Subqueries).queries.len()
+    }
+    assert expr_test_refs("t.collation + collation", "postgres") == ["t.collation", "collation"]
+    assert expr_test_refs("t.created AT TIME ZONE t.tz", "postgres") == ["t.created", "t.tz"]
+    assert expr_test_refs("t.created AT LOCAL", "postgres") == ["t.created"]
+    let sql = "SELECT COLLATION FOR (t.name), t.created AT LOCAL AS local_ts FROM t"
+    assert extract_tables(parse_sql_with_dialect(sql, "postgres")?) == ["t"]
+    let ctx = query_test_context("postgres")
+    let _ = query_test_sql(mut ctx, sql)
+    assert query_source_flow(ctx, "t", "name", "pg_collation_for")
+    assert query_source_flow(ctx, "t", "created", "local_ts")
+}
+
+test "PostgreSQL XML keywords, aliases and target types are not column references" {
+    assert expr_test_refs("XMLPARSE(DOCUMENT t.raw PRESERVE WHITESPACE)", "postgres") == ["t.raw"]
+    assert expr_test_refs("XMLSERIALIZE(CONTENT t.doc AS VARCHAR(10) INDENT)", "postgres") == ["t.doc"]
+    assert expr_test_refs("XMLELEMENT(NAME entry, XMLATTRIBUTES(t.id AS id), XMLFOREST(t.k, t.v AS value))", "postgres") ==
+        ["t.id", "t.k", "t.v"]
+    assert expr_test_refs("XMLEXISTS(t.path PASSING BY VALUE t.doc BY REF)", "postgres") == ["t.path", "t.doc"]
+    assert expr_test_refs("XMLROOT(t.doc, VERSION t.ver, STANDALONE YES)", "postgres") == ["t.doc", "t.ver"]
+    assert expr_test_refs("XMLPI(NAME style, t.style)", "postgres") == ["t.style"]
+    assert expr_test_refs("t.doc IS NOT DOCUMENT", "postgres") == ["t.doc"]
+}
+
+test "Oracle XML evaluates dynamic names without treating static names as columns" {
+    let sql = "XMLELEMENT(EVALNAME COALESCE(t.tag, 'r'), XMLATTRIBUTES(t.x AS EVALNAME t.attr, t.y AS y), t.v AS contents)"
+    assert expr_test_refs(sql, "oracle") == ["t.tag", "t.x", "t.attr", "t.y", "t.v"]
+    assert expr_test_refs("XMLELEMENT(\"r\", XMLFOREST(t.a AS EVALNAME t.k, t.b AS b))", "oracle") == ["t.a", "t.k", "t.b"]
+    assert expr_test_refs("XMLELEMENT(NOENTITYESCAPING NAME r, XMLATTRIBUTES(SCHEMACHECK t.x x), t.v)", "oracle") == ["t.x", "t.v"]
+    assert expr_test_refs("XMLPI(NAME style, t.style)", "oracle") == ["t.style"]
+    assert expr_test_refs("XMLPI(EVALNAME t.style, t.doc)", "oracle") == ["t.style", "t.doc"]
+    assert expr_test_refs("XMLEXISTS('/r' PASSING BY VALUE t.x, t.y AS \"v\")", "oracle") == ["t.x", "t.y"]
+    assert expr_test_refs("XMLSERIALIZE(CONTENT XMLPARSE(DOCUMENT t.x WELLFORMED) AS CLOB INDENT SIZE = 2)", "oracle") == ["t.x"]
+    let ctx = query_test_context("oracle")
+    let _ = query_test_sql(mut ctx, "SELECT $sql AS result FROM t")
+    assert ctx.issues.is_empty()
+    for input in ["TAG", "X", "ATTR", "Y", "V"] { assert query_source_flow(ctx, "T", input, "RESULT") }
+    assert !query_source_flow(ctx, "T", "CONTENTS", "RESULT")
+}
+
+test "SQL/XML aggregation distinguishes built-ins from qualified functions" {
+    for dialect in ["postgres", "oracle"] {
+        let t = lex("XMLAGG(XMLELEMENT(NAME item, t.x) ORDER BY t.k)", dialect)
+        let .Some(agg) = detect_aggregation(t, 0, t.len(), dialect) else { assert false; return }
+        assert agg.function == .Some("XMLAGG")
+        assert !aggregate_function("app.xmlagg", dialect)
+    }
+    assert !aggregate_function("XMLAGG", "sqlite")
+}
+
+test "Spark comparisons in BETWEEN retain both bounds and the outer conjunction" {
+    let sql = "x NOT BETWEEN a = b AND c < d AND enabled"
+    assert expr_test_refs(sql, "sparksql") == ["x", "a", "b", "c", "d", "enabled"]
+    let t = lex(sql, "databricks")
+    assert infer_root(t, 0, t.len() - 2, "databricks") == 2
+    assert infer_root(t, 0, t.len(), "databricks") == t.len() - 2
 }
 
 test "geometric literal parameters are values and qualified operators still have two sources" {
@@ -53,7 +238,7 @@ test "qualified names stay intact inside CASE and NOT expressions" {
     assert expr_test_refs("COALESCE(not = NULL, true)", "generic") == ["not"]
     assert expr_test_refs("CASE WHEN NOT then THEN x ELSE y END", "generic") == ["then", "x", "y"]
     assert expr_test_refs("CASE WHEN NOT end THEN x ELSE y END", "postgres") == ["end", "x", "y"]
-    assert expr_test_refs("NOT interval in (t.x,t.y)", "postgres").is_empty()
+    assert expr_test_refs("NOT interval in (t.x,t.y)", "postgres") == ["interval", "t.x", "t.y"]
 }
 
 test "a row wildcard completes a CASE arm while multiplication needs an operand" {
@@ -81,13 +266,55 @@ test "an interval captures the signed value and leaves outer operators visible" 
     assert expr_test_refs("INTERVAL -? DAY + t.z", "mysql") == ["t.z"]
 }
 
+test "MySQL escape and keyword argument lineage follows value positions" {
+    for dialect in ["mysql", "mariadb"] {
+        assert expr_test_refs("{fn CAST(t.v AS BINARY)}", dialect) == ["t.v"]
+        assert expr_test_refs("{fn TRIM(LEADING t.ch FROM t.v)}", dialect) == ["t.ch", "t.v"]
+        assert expr_test_refs("{d t.x + t.y}", dialect) == ["t.x", "t.y"]
+        assert expr_test_refs("POSITION(BINARY t.x IN t.y)", dialect) == ["t.x", "t.y"]
+        assert expr_test_refs("SUBSTRING(t.x FROM t.pos FOR t.n)", dialect) == ["t.x", "t.pos", "t.n"]
+        assert expr_test_refs("MID(t.x, t.pos, t.n)", dialect) == ["t.x", "t.pos", "t.n"]
+        assert expr_test_refs("TIMESTAMPDIFF(SQL_TSI_MONTH,t.start,t.end)", dialect) == ["t.start", "t.end"]
+        assert expr_test_refs("GET_FORMAT(DATE,t.style)", dialect) == ["t.style"]
+    }
+    assert expr_test_refs("oracle_schema.SUBSTR(t.x FROM t.pos FOR 2)", "mariadb") == ["t.x", "t.pos"]
+    assert expr_test_refs("mariadb_schema.TRIM(BOTH FROM t.x)", "mariadb") == ["t.x"]
+    assert expr_test_refs("db.TRIM(t.x,t.y)", "mariadb") == ["t.x", "t.y"]
+    assert expr_test_refs("WEIGHT_STRING(t.level LEVEL 1-3)", "mariadb") == ["t.level"]
+    assert expr_test_refs("WEIGHT_STRING(t.v AS CHAR(8) LEVEL 1 ASC, 2 DESC REVERSE)", "mariadb") == ["t.v"]
+    assert expr_test_refs("COLUMN_CREATE(t.k,t.v AS CHAR CHARACTER SET utf8)", "mariadb") == ["t.k", "t.v"]
+    assert expr_test_refs("NEXTVAL(s) + LASTVAL(db.s) + SETVAL(db.s,2)", "mariadb").is_empty()
+    assert expr_test_refs("db.NEXTVAL(t.x)", "mariadb") == ["t.x"]
+    assert expr_test_refs("NEXTVAL(t.x)", "mysql") == ["t.x"]
+}
+
 test "MySQL BINARY length is a type parameter only before a cast operand" {
+    assert expr_test_refs("WEIGHT_STRING(t.v AS BINARY(4))", "mysql") == ["t.v"]
+    assert expr_test_refs("WEIGHT_STRING(t.v, 0, t.n, 0)", "mysql") == ["t.v", "t.n"]
     assert expr_test_refs("BINARY(16) t.x + t.y", "mysql") == ["t.x", "t.y"]
     assert expr_test_refs("BINARY(16) SUM(t.x)", "mysql") == ["t.x"]
     assert expr_test_refs("BINARY(x) + t.y", "mysql") == ["x", "t.y"]
     assert expr_test_refs("BINARY = t.x", "mysql") == ["BINARY", "t.x"]
     assert expr_test_refs("BINARY.id = t.x", "mysql") == ["BINARY.id", "t.x"]
     assert expr_test_refs("binary(x) ? AS", "generic") == ["x", "AS"]
+}
+
+test "nested type arguments stay inside a single projection and function argument" {
+    for (dialect, data_type) in [
+        ("hive", "MAP<STRING, INT>"),
+        ("flink", "ROW<id INT, tag STRING>"),
+        ("flink", "STRUCTURED<'pkg.A', id INT, attr MAP<STRING, INT>>"),
+        ("hive", "UNIONTYPE<STRING, INT>"),
+        ("risingwave", "STRUCT<x INT, attrs MAP<VARCHAR, INT>>"),
+    ] {
+        let sql = "t.v::$data_type AS obj, t.other"
+        let tokens = lex(sql, dialect)
+        let stop = projection_item_end(tokens, 0, tokens.len(), dialect)
+        assert stop == tokens.len() - 4
+        let item = projection_item(tokens, 0, stop, dialect)
+        assert item.alias == .Some(stop - 1)
+        assert expr_test_refs("coalesce(t.v::$data_type, t.other)", dialect) == ["t.v", "t.other"]
+    }
 }
 
 test "postfix STRUCT casts preserve comparison operands outside type arguments" {
@@ -150,6 +377,164 @@ test "window, filter and function argument clauses are not column arguments" {
     assert expr_test_refs("COUNT(t.*)", "generic").is_empty()
 }
 
+test "dialect aggregate modifiers keep only argument sources" {
+    assert expr_test_refs("SUM(t.price) FILTER (t.qty > 1)", "duckdb") == ["t.price"]
+    assert expr_test_refs("MAX(t.salary) KEEP (DENSE_RANK LAST ORDER BY t.start_date)", "oracle") == ["t.salary"]
+    assert expr_test_refs("NTH_VALUE(t.price, 2) FROM LAST IGNORE NULLS OVER (ORDER BY t.day)", "snowflake") == ["t.price"]
+    assert expr_test_refs("concat(t.x, VARIADIC t.parts)", "postgres") == ["t.x", "t.parts"]
+}
+
+test "conditional branches and dialect predicates preserve source order" {
+    assert expr_test_refs("x IS ? AND y IS NOT :bool", "generic") == ["x", "y"]
+    assert expr_test_refs("interval <> t.cutoff", "generic") == ["interval", "t.cutoff"]
+    assert expr_test_refs("t.a > 1 ? t.b ? t.c : t.d : t.e", "clickhouse") ==
+        ["t.a", "t.b", "t.c", "t.d", "t.e"]
+    assert expr_test_refs("x GLOBAL NOT IN (t.a, t.b)", "clickhouse") == ["x", "t.a", "t.b"]
+    assert expr_test_refs("t.doc IS JSON ARRAY WITH UNIQUE KEYS", "postgres") == ["t.doc"]
+    for dialect in ["generic", "postgres", "ansi", "dremio"] {
+        assert expr_test_refs("x NOT BETWEEN SYMMETRIC low AND high", dialect) == ["x", "low", "high"]
+    }
+    assert expr_test_refs("x BETWEEN symmetric AND asymmetric", "generic") == ["x", "symmetric", "asymmetric"]
+    assert expr_test_refs("a ISNULL OR b IS NOT c", "sqlite") == ["a", "b", "c"]
+    assert expr_test_refs("payload:items[*].name?::STRING", "databricks") == ["payload"]
+}
+
+test "comprehensions and scalar WITH expressions resolve local references in scope" {
+    assert expr_test_refs("[x + i + cost FOR x, i IN t.items IF x > t.min]", "duckdb") == ["cost", "t.items", "t.min"]
+    assert expr_test_refs("[x FOR x IN x IF x > 0] || x", "duckdb") == ["x", "x"]
+    assert expr_test_refs("WITH(a AS t.x, unused AS t.y, b AS a * t.z, a + b)", "bigquery") == ["t.x", "t.z"]
+    assert expr_test_refs("WITH(x AS x + 1, y AS WITH(x AS x * 2, x + t.a), y)", "bigquery") == ["x", "t.a"]
+    assert expr_test_refs("ARRAY<STRUCT<id INT64, x STRING>>[STRUCT(t.id AS id, t.x AS x)]", "bigquery") == ["t.id", "t.x"]
+    assert expr_test_refs("STRUCT(t.a AS x, t.b + t.c AS y)", "hive") == ["t.a", "t.b", "t.c"]
+}
+
+test "SQL JSON value arguments include defaults and exclude aliases and types" {
+    assert expr_test_refs("JSON_EXISTS(t.doc, '$.a' PASSING t.n AS x DEFAULT t.fallback ON ERROR TRUE ON EMPTY)", "oracle") ==
+        ["t.doc", "t.n", "t.fallback"]
+    assert expr_test_refs("JSON_OBJECTAGG(t.k:t.v ABSENT ON NULL RETURNING JSON)", "mssql") == ["t.k", "t.v"]
+    assert expr_test_refs("JSON_QUERY(doc, path WITH ARRAY WRAPPER)", "mssql") == ["doc", "path"]
+    let lookup = "JSON_VALUE(t.doc FORMAT JSON, t.path PASSING a AS x, t.b AS y RETURNING INT DEFAULT fallback ON ERROR)"
+    assert expr_test_refs(lookup, "postgres") == ["t.doc", "t.path", "a", "t.b", "fallback"]
+    let object = "JSON_OBJECT(KEY t.key VALUE t.value, 'extra' : t.extra FORMAT JSON NULL ON NULL RETURNING CLOB)"
+    assert expr_test_refs(object, "oracle") == ["t.key", "t.value", "t.extra"]
+    assert expr_test_refs("JSON_ARRAYAGG(t.x ORDER BY k ABSENT ON NULL)", "trino") == ["t.x"]
+    assert expr_test_refs("JSON_OBJECT('x': t.x, 'y': t.y ABSENT ON NULL RETURNING VARCHAR(100))", "generic") == ["t.x", "t.y"]
+    assert expr_test_refs("JSON_OBJECT('x', t.x, 'y', t.y)", "generic") == ["t.x", "t.y"]
+}
+
+test "T-SQL static call names do not become source columns" {
+    assert expr_test_refs("::FOO(t.a, t.b)", "mssql") == ["t.a", "t.b"]
+    assert expr_test_refs("[udt]::t1.f(t.a).g(t.b)", "mssql") == ["t.a", "t.b"]
+    assert expr_test_refs("[udt]::point.value.calc(t.x)", "fabric") == ["t.x"]
+    assert expr_test_refs("GEOGRAPHY::Point(t.lat, t.lon + 1, 4326).STDistance(t.dst)", "mssql") ==
+        ["t.lat", "t.lon", "t.dst"]
+    assert expr_test_refs("geography::STGeomFromText('POINT(1 2)', 4326)", "fabric").is_empty()
+    assert expr_test_refs("t.amount::DECIMAL(10, 2)", "mssql") == ["t.amount"]
+}
+
+test "tuple access and dialect argument clauses expose only their input expressions" {
+    assert expr_test_refs("t.a.1.2", "clickhouse") == ["t.a"]
+    assert expr_test_refs("t.arr[1].2", "clickhouse") == ["t.arr"]
+    assert expr_test_refs("t.payload.^nested.twice", "clickhouse") == ["t.payload"]
+    assert expr_test_refs("t.payload.:Int64", "clickhouse") == ["t.payload"]
+    assert expr_test_refs("X((t.x AS y)).1", "generic") == ["t.x"]
+    assert expr_test_refs("((a, b) AS c)", "generic") == ["a", "b"]
+    assert expr_test_refs("AVG(SUM(x) - SUM(y) PER (d))", "generic") == ["x", "y"]
+    assert expr_test_refs("AI_GENERATE_EMBEDDINGS(d.body USE MODEL models.embed PARAMETERS d.opts)", "mssql") == ["d.body", "d.opts"]
+    assert expr_test_refs("(t.stop - t.start) DAY(9) TO SECOND(3)", "oracle") == ["t.stop", "t.start"]
+}
+
+test "Snowflake lambda names and method receivers are local to the enclosing call" {
+    assert expr_test_refs("transform(t.items, a int -> a + t.x) + a", "snowflake") == ["t.items", "t.x", "a"]
+    assert expr_test_refs("reduce(t.items, 0, (a NUMBER(8,2), b INT) -> a + b + t.x)", "snowflake") == ["t.items", "t.x"]
+    assert expr_test_refs("model!PREDICT(t.x, t.y)", "snowflake") == ["t.x", "t.y"]
+    assert expr_test_refs("db.sch.model!PREDICT(t.x, t.y)", "snowflake") == ["t.x", "t.y"]
+    assert expr_test_refs("IF(cond, foo AS bar, bla AS baz)", "databricks") == ["cond", "foo", "bla"]
+}
+
+test "Spark row fields and function argument names do not supply input columns" {
+    assert expr_test_refs("(a x, t.b AS y, t.c + d z)", "sparksql") == ["a", "t.b", "t.c", "d"]
+    assert expr_test_refs("STRUCT(cond, foo AS bar, bla baz)", "sparksql") == ["cond", "foo", "bla"]
+    assert expr_test_refs("(t.a + t.b x, t.c AS y).x", "sparksql") == ["t.a", "t.b", "t.c"]
+    assert expr_test_refs("STRUCT(t.v items, t.s AS flag).items[t.i]", "sparksql") == ["t.v", "t.s", "t.i"]
+    assert expr_test_refs("STRUCT(t.a AS (x, y), t.b IDENTIFIER('z'))", "sparksql") == ["t.a", "t.b"]
+    assert expr_test_refs("f(IDENTIFIER('label') => t.a, k => (t.b x, c y))", "sparksql") == ["t.a", "t.b", "c"]
+    assert expr_test_refs("STRUCT(k => a, b => t.c)", "sparksql") == ["a", "t.c"]
+    assert expr_test_refs("f(IDENTIFIER('x' :label) => t.a, IDENTIFIER(?) => t.b)", "sparksql") == ["t.a", "t.b"]
+    assert expr_test_refs("q.IDENTIFIER('x' :suffix)(t.a, t.b)", "sparksql") == ["t.a", "t.b"]
+    assert expr_test_refs("q.IDENTIFIER('x' :suffix).fn(t.a, t.b)", "sparksql") == ["t.a", "t.b"]
+    assert expr_test_refs("IDENTIFIER(:q).IDENTIFIER(:fn)(t.x)", "sparksql") == ["t.x"]
+    assert expr_test_refs("IDENTIFIER('t.item').IDENTIFIER('field')", "sparksql") == ["t.item"]
+    assert expr_test_refs("STRUCT(IDENTIFIER('t.item').f(label))", "sparksql") == ["t.item"]
+    assert expr_test_refs("f(t.value).IDENTIFIER('x')", "sparksql") == ["t.value"]
+    assert expr_test_refs("t.a[t.i].IDENTIFIER('x' 'y')", "sparksql") == ["t.a", "t.i"]
+    assert expr_test_refs("STRUCT(x -> x + t.a AS inc, t.b AS b)", "sparksql") == ["t.a", "t.b"]
+}
+
+test "Oracle multiset predicates and conversion defaults expose value sources" {
+    assert expr_test_refs("t.a MULTISET EXCEPT DISTINCT t.b", "oracle") == ["t.a", "t.b"]
+    assert expr_test_refs("t.x NOT MEMBER OF t.items", "oracle") == ["t.x", "t.items"]
+    assert expr_test_refs("t.a SUBMULTISET OF t.b", "oracle") == ["t.a", "t.b"]
+    assert expr_test_refs("t.a IS NOT EMPTY", "oracle") == ["t.a"]
+    assert expr_test_refs("CHR(t.x USING NCHAR_CS)", "oracle") == ["t.x"]
+    let sql = "TO_NUMBER(t.x DEFAULT t.fallback ON CONVERSION ERROR, t.fmt)"
+    assert expr_test_refs(sql, "oracle") == ["t.x", "t.fallback", "t.fmt"]
+    let tokens = lex(sql, "oracle")
+    assert derive_column_name(tokens, 0, tokens.len(), 0, "oracle") == "to_number"
+}
+
+test "dialect paths, type names, parameters and analyzers are not source columns" {
+    assert expr_test_refs(r"t.id IN ${hivevar:list}", "hive") == ["t.id"]
+    assert expr_test_refs(r"t.qty + ${cost}", "sparksql") == ["t.qty"]
+    assert expr_test_refs("t.qty + : cost + :`rate` + ?", "sparksql") == ["t.qty"]
+    assert expr_test_refs("CURRENT DATE + t.n DAYS", "db2") == ["t.n"]
+    assert expr_test_refs("CURRENT MEMBER = t.member_id AND CURRENT_USER = t.owner", "db2") == ["t.member_id", "t.owner"]
+    assert expr_test_refs(r"t.id = $app::item(other.key,id)", "sqlite") == ["t.id"]
+    assert expr_test_refs(r"t.doc::items::2::$name", "singlestore") == ["t.doc"]
+    assert expr_test_refs("t.x !:> DECIMAL(8,2) + t.y", "singlestore") == ["t.x", "t.y"]
+    assert expr_test_refs("t.obj IS NOT OF TYPE (ONLY t.item)", "oracle") == ["t.obj"]
+    assert expr_test_refs("amount MOD divisor", "oracle") == ["amount", "divisor"]
+    assert expr_test_refs("PREDICT(t.cost USING PARAMETERS model_name='test', n=2)", "vertica") == ["t.cost"]
+    assert expr_test_refs("t.key NOT MATCH_ALL pattern USING ANALYZER std", "doris") == ["t.key", "pattern"]
+}
+
+test "collection constructors and Teradata conversions expose their value expressions" {
+    for dialect in ["postgres", "trino", "athena"] {
+        assert expr_test_refs("ARRAY[t.a, t.b + 1]", dialect) == ["t.a", "t.b"]
+    }
+    for dialect in ["duckdb", "clickhouse", "snowflake", "ansi", "generic"] {
+        assert expr_test_refs("{name: t.x, other: {nested: t.y}}", dialect) == ["t.x", "t.y"]
+    }
+    assert expr_test_refs("MAP{t.k: t.v}", "duckdb") == ["t.k", "t.v"]
+    assert expr_test_refs("MAP[t.k => LIST[t.a, t.b]]", "materialize") == ["t.k", "t.a", "t.b"]
+    assert expr_test_refs("MAP{t.k: t.v}['key']", "starrocks") == ["t.k", "t.v"]
+    assert expr_test_refs("MAP[t.k, t.v]", "flink") == ["t.k", "t.v"]
+    assert expr_test_refs("MAP[ARRAY(t.k), ARRAY(t.v)]['k']", "generic") == ["t.k", "t.v"]
+    assert expr_test_refs("MAP[ARRAY(t.k), ARRAY(t.v)][t.i]", "generic") == ["t.k", "t.v", "t.i"]
+    assert expr_test_refs("t.grid[t.i, f(t.j, t.k)]", "generic") == ["t.grid", "t.i", "t.j", "t.k"]
+    assert expr_test_refs("matrix(a)[b][i, j]", "generic") == ["a", "b", "i", "j"]
+    assert expr_test_refs("t.x (FORMAT '999') (NAMED result) (TITLE 'Heading')", "teradata") == ["t.x"]
+    assert expr_test_refs("SUM(t.x) (DECIMAL(10,2)) (BIGINT)", "teradata") == ["t.x"]
+    assert expr_test_refs("a NOT= b OR c ^= d", "teradata") == ["a", "b", "c", "d"]
+    let named = lex("t.x (FORMAT '999') (NAMED result) (TITLE 'Heading')", "teradata")
+    assert derive_column_name(named, 0, named.len(), 0, "teradata") == "result"
+}
+
+test "DuckDB aggregate states retain the aggregate and its arguments through FINALIZE" {
+    let sql = "finalize(sum(t.i) EXPORT_STATE)"
+    let tokens = lex(sql, "duckdb")
+    assert expr_test_refs(sql, "duckdb") == ["t.i"]
+    assert detect_aggregation(tokens, 0, tokens.len(), "duckdb") is .Some(info) && info.function == .Some("SUM")
+    assert !expr_call_tail(tokens, tokens.len() - 2, tokens.len() - 1, "postgres")
+    let query = "SELECT $sql AS total FROM t"
+    assert extract_tables(parse_sql_with_dialect(query, "duckdb")?) == ["t"]
+    let ctx = query_test_context("duckdb")
+    let _ = query_test_sql(mut ctx, query)
+    assert query_source_flow(ctx, "t", "i", "total")
+    let index = ctx.node_index.get(column_id(ctx.sink, "total"))?
+    assert ctx.nodes[index].aggregation is .Some(aggregate) && aggregate.function == .Some("SUM")
+}
+
 test "a consumed FILTER without WHERE leaves the original aggregate intact" {
     for dialect in ["postgres", "generic", "duckdb", "sqlite", "hive", "databricks"] {
         let tokens = lex("COUNT(*) FILTER", dialect)
@@ -181,6 +566,8 @@ test "alias identifiers and lineage sources use different expression variants" {
     let tokens = lex(sql, "postgres")
     assert simple_identifiers(tokens, 0, tokens.len(), "postgres") == ["name", "off", "len", "val", "year", "d"]
     assert expr_test_refs(sql, "postgres") == ["d", "t.id", "name"]
+    let similar = lex("SUBSTRING(name SIMILAR pattern ESCAPE marker)", "postgres")
+    assert simple_identifiers(similar, 0, similar.len(), "postgres") == ["name", "pattern", "marker"]
     let quantified = lex("outer_key = ANY(SELECT inner_key FROM s) + offset_key", "postgres")
     assert simple_identifiers(quantified, 0, quantified.len(), "postgres") == ["outer_key", "offset_key"]
     assert column_refs(quantified, 0, quantified.len(), "postgres").is_empty()
@@ -192,11 +579,44 @@ test "visitors distinguish NOT, positional arguments and dialect-specific named 
     assert expr_test_refs("SUM(t.value) + fn(arg => n)", "postgres") == ["t.value"]
     assert expr_test_refs("fn(arg := t.x)", "generic") == ["t.x"]
     assert expr_test_refs("fn(arg := t.x)", "snowflake") == ["arg", "t.x"]
+    assert expr_test_refs("IDENTIFIER('db.fn')(t.a, t.b)", "snowflake") == ["t.a", "t.b"]
+    for call in ["IDENTIFIER(:catalog '.' :schema '.' :fn)", "s.IDENTIFIER(:fn)",
+        "IDENTIFIER(:catalog).s.IDENTIFIER(:fn)", "IDENTIFIER(:db).f"] {
+        assert expr_test_refs("$call(t.a, t.b)", "databricks") == ["t.a", "t.b"]
+    }
+    assert expr_test_refs("DBMS_LOB.SUBSTR(t.info)", "oracle") == ["t.info"]
+    assert expr_test_refs("PRIOR t.name", "oracle") == ["t.name"]
+    assert expr_test_refs("IF a NOT REGEXP_LIKE pat THEN IF b THEN c ELSE d ENDIF ELSE e ENDIF + f", "exasol") ==
+        ["a", "pat", "b", "c", "d", "e", "f"]
+    assert expr_test_refs("t.a + t.b ! < t.c AND t.x < > t.y", "mssql") == ["t.a", "t.b", "t.c", "t.x", "t.y"]
     assert expr_test_refs("t.user + t.\"user\" + t.current_date + t.true", "generic") == ["t.user"]
     assert expr_test_name("u.current_user") == "u.current_user"
 }
 
+test "Spark scalar and EXISTS pipes isolate their inputs from the parent expression" {
+    for dialect in ["sparksql", "databricks"] {
+        for sql in ["(VALUES (0) tab(col) |> SELECT col)", "(FROM t |> SELECT id)", "EXISTS (TABLE t |> SELECT *)"] {
+            let tokens = lex(sql, dialect)
+            let scan = expr_scan(tokens, 0, tokens.len(), dialect, .Subqueries)
+            assert scan.queries.len() == 1 && scan.queries[0].end == tokens.len() - 1
+            assert expr_test_refs(sql, dialect).is_empty()
+        }
+        let lambda = lex("exists(items, x -> x > 0)", dialect)
+        assert expr_scan(lambda, 0, lambda.len(), dialect, .Subqueries).queries.is_empty()
+    }
+}
+
 test "subqueries are separate scopes and have distinct traversal boundaries" {
+    for sql in ["(TABLE ONLY s.items LIMIT 1)", "((TABLE t) UNION (TABLE u))", "((SELECT 1) ORDER BY 1)"] {
+        let tokens = lex(sql, "postgres")
+        let scan = expr_scan(tokens, 0, tokens.len(), "postgres", .Subqueries)
+        assert scan.queries.len() == 1 && scan.queries[0].start == 1 && scan.queries[0].end == tokens.len() - 1
+        assert expr_test_refs(sql, "postgres").is_empty()
+    }
+    assert expr_test_refs("(table + 1) + ((SELECT 1) + x)", "postgres") == ["table", "x"]
+    let duck = lex("(FROM (SELECT x FROM t) AS sub)", "duckdb")
+    let sub = expr_scan(duck, 0, duck.len(), "duckdb", .Subqueries)
+    assert sub.queries.len() == 1 && sub.queries[0].start == 1 && sub.queries[0].end == duck.len() - 1
     for sql in ["a IN ((SELECT x FROM t))", "a IN (VALUES (1), (2))", "EXISTS (SELECT 1 FROM t)"] {
         assert expr_test_refs(sql, "generic").is_empty()
     }
@@ -209,7 +629,37 @@ test "subqueries are separate scopes and have distinct traversal boundaries" {
     assert expr_test_name("EXISTS (VALUES(1))") == "col_7"
 }
 
+test "quantifier spellings retain source columns when they are names or SQLite calls" {
+    for dialect in ["sqlite", "ansi"] {
+        assert expr_test_refs("t.id = any.id AND t.name LIKE any.pattern", dialect) ==
+            ["t.id", "any.id", "t.name", "any.pattern"]
+        assert fmt_test("t.name like any.pattern", dialect) == "t.name LIKE any.pattern"
+    }
+    assert expr_test_refs("x = any(t.a, t.b) OR y LIKE some(z)", "sqlite") == ["x", "t.a", "t.b", "y", "z"]
+    assert fmt_test("x=any(t.y)", "sqlite") == "x = any(t.y)"
+}
+
+test "quantified comparisons and window keys expose independent query scopes" {
+    let predicate = "a = ANY (SELECT id FROM b) AND c > SOME (SELECT qty FROM d)"
+    let window = "SUM((SELECT v FROM a)) OVER(PARTITION BY (SELECT k FROM b) ORDER BY coalesce((SELECT n FROM c), 0))"
+    for dialect in ["mssql", "fabric", "postgres"] {
+        let p = lex(predicate, dialect)
+        let queries = expr_scan(p, 0, p.len(), dialect, .Subqueries).queries
+        assert queries.map { q => format_sql(p, q.start, q.end, dialect) } == ["SELECT id FROM b", "SELECT qty FROM d"]
+        let w = lex(window, dialect)
+        let inputs = expr_scan(w, 0, w.len(), dialect, .Subqueries).queries
+        assert inputs.map { q => format_sql(w, q.start, q.end, dialect) } ==
+            ["SELECT v FROM a", "SELECT k FROM b", "SELECT n FROM c"]
+        assert expr_test_refs(window, dialect).is_empty()
+    }
+}
+
 test "IN and ARRAY distinguish query bodies from ordinary list arguments" {
+    let mixed = "x IN ((SELECT id FROM a), y, (SELECT id FROM b))"
+    assert expr_test_refs(mixed, "generic") == ["x", "y"]
+    let items = lex(mixed, "generic")
+    let inner = expr_scan(items, 0, items.len(), "generic", .Subqueries)
+    assert inner.queries.map { q => format_sql(items, q.start, q.end, "generic") } == ["SELECT id FROM a", "SELECT id FROM b"]
     for sql in ["z IN (VALUE(x))", "z IN (VALUES ROW(x), ROW(y))", "z IN (TABLE db.items)", "ARRAY(VALUES(x))"] {
         assert expr_test_refs(sql, "generic").is_empty()
     }
@@ -218,6 +668,11 @@ test "IN and ARRAY distinguish query bodies from ordinary list arguments" {
     assert expr_test_refs("z IN (FROM items SELECT id)", "duckdb").is_empty()
     assert expr_test_refs("f(with, other)", "generic") == ["with", "other"]
     assert expr_test_refs("ARRAY(values(x))", "databricks") == ["x"]
+    for sql in ["ARRAY(TABLE s.items)", "ARRAY(SELECT x FROM items)", "f(ARRAY(TABLE s.items))"] {
+        let t = lex(sql, "postgres")
+        let visit = expr_scan(t, 0, t.len(), "postgres", .Subqueries)
+        assert visit.queries.len() == 1 && expr_test_refs(sql, "postgres").is_empty()
+    }
     let sql = "ARRAY((SELECT id FROM a)) + f((SELECT id FROM b))"
     let tokens = lex(sql, "generic")
     let scan = expr_scan(tokens, 0, tokens.len(), "generic", .Subqueries)
@@ -250,6 +705,14 @@ test "type positions distinguish CONVERT syntax from ordinary function arguments
 
 test "custom operators, PostgreSQL prefix operators and SQL parameters" {
     assert expr_test_refs("x OPERATOR(pg_catalog.+) y", "postgres") == ["x", "y"]
+    assert expr_test_refs(r#"t.x = :'status' OR t.y = :"identifier""#, "postgres") == ["t.x", "t.y"]
+    assert expr_test_refs(r#"t.U&"x" UESCAPE '!' = U&'a!0062' UESCAPE '!'"#, "postgres") == ["t.x"]
+    assert expr_test_refs(r#"U&"\0062ases""#, "postgres") == ["bases"]
+    assert expr_test_refs(r#"U&"t!0061" UESCAPE '!'.U&"i#0064" UESCAPE '#'"#, "postgres") == ["ta.id"]
+    let tokens = lex(r#"t.x AS U&"l!0061bel" UESCAPE '!'"#, "postgres")
+    let item = projection_item(tokens, 0, tokens.len(), "postgres")
+    assert item.end == 3 && item.alias == .Some(4)
+    assert expr_identifier_name(tokens, 4, "postgres") == "label"
     assert expr_test_refs("x ?| y AND z ?& w", "generic") == ["x", "y", "z", "w"]
     assert expr_test_refs("(a,b) OVERLAPS (x,y)", "generic") == ["a", "b", "x", "y"]
     assert expr_test_refs("a ILIKE ANY b", "generic") == ["a", "b"]
@@ -329,4 +792,149 @@ test "CONNECT_BY_ROOT wraps the complete select item" {
         assert expr_test_refs("f(connect_by_root(t.x))", dialect) == ["t.x"]
     }
     assert expr_test_refs("connect_by_root(t.x)", "generic") == ["t.x"]
+    assert expr_test_refs("CONNECT_BY_ROOT t.x + y", "generic") == ["t.x", "y"]
+    assert expr_test_refs("connect_by_root", "generic") == ["connect_by_root"]
+    assert expr_test_refs("connect_by_root + y", "generic") == ["connect_by_root", "y"]
+}
+
+test "function arguments retain set operations and Snowflake query bodies" {
+    for (dialect, sql) in [
+        ("generic", "f((SELECT id FROM a) UNION (SELECT id FROM b))"),
+        ("snowflake", "f(SELECT id FROM a)"),
+    ] {
+        let tokens = lex(sql, dialect)
+        let inputs = expr_scan(tokens, 0, tokens.len(), dialect, .Subqueries)
+        assert inputs.queries.len() == 1
+        assert inputs.queries[0].start == 2 && inputs.queries[0].end == tokens.len() - 1
+        assert expr_test_refs(sql, dialect).is_empty()
+    }
+}
+
+test "coalescing, range adjacency and globbing retain both inputs" {
+    assert expr_test_refs("a ?? b + c ?? d", "generic") == ["a", "b", "c", "d"]
+    assert expr_test_refs("a -|- b", "generic") == ["a", "b"]
+    assert expr_test_refs("a NOT GLOB t.pattern", "duckdb") == ["a", "t.pattern"]
+}
+
+test "Trino predicates, processing modes and interval qualifiers preserve source operands" {
+    let sql = "CASE t.x WHEN > p.high THEN a.y WHEN BETWEEN z.low AND z.high THEN a.z ELSE a.default_value END"
+    assert expr_test_refs(sql, "trino") == ["t.x", "p.high", "a.y", "z.low", "z.high", "a.z", "a.default_value"]
+    assert expr_test_refs("t.name LIKE p.pattern ESCAPE p.esc", "trino") == ["t.name", "p.pattern", "p.esc"]
+    assert expr_test_refs("FINAL app.f(t.x)", "trino") == ["t.x"]
+    assert expr_test_refs("PREV(RUNNING LAST(t.value))", "trino") == ["t.value"]
+    assert expr_test_refs("t.ts AT LOCAL", "trino") == ["t.ts"]
+    assert expr_test_refs("(t.stop-t.start) DAY(2) TO SECOND(5)", "trino") == ["t.stop", "t.start"]
+    for name in ["CURRENT_USER", "CURRENT_PATH", "CURRENT_CATALOG", "CURRENT_SCHEMA"] {
+        assert expr_test_refs(name, "trino").is_empty()
+    }
+    let predicate = "t.x MATCH UNIQUE FULL (SELECT a FROM s) OR UNIQUE (SELECT b FROM u)"
+    assert expr_test_refs(predicate, "trino") == ["t.x"]
+    let tokens = lex(predicate, "trino")
+    let inputs = expr_scan(tokens, 0, tokens.len(), "trino", .Subqueries).queries
+    assert inputs.map { q => format_sql(tokens, q.start, q.end, "trino") } == ["SELECT a FROM s", "SELECT b FROM u"]
+}
+
+test "Trino subscript and measure lineage visits only contributing expressions" {
+    assert expr_test_refs("t.doc[*].x", "trino") == ["t.doc"]
+    assert expr_test_refs("t.doc[t.i].field[t.j]", "trino") == ["t.doc", "t.i", "t.j"]
+    assert expr_test_refs("[t.x, t.y][t.z]", "trino") == ["t.x", "t.y", "t.z"]
+    assert expr_test_refs("ARRAY[t.x, t.y][*]", "trino") == ["t.x", "t.y"]
+    let sql = "m OVER (MEASURES FIRST(t.y) AS other, LAST(t.x) AS m ROWS CURRENT ROW PATTERN (A) DEFINE A AS t.v > 0)"
+    assert expr_test_refs(sql, "trino") == ["t.x"]
+    assert expr_test_refs("m OVER w", "trino").is_empty()
+}
+
+test "Trino lambda parameters and static method names stay local to the expression" {
+    assert expr_test_refs("transform(t.arr, x -> x + t.y)", "trino") == ["t.arr", "t.y"]
+    assert expr_test_refs("(x,y) -> x + y + t.z", "trino") == ["t.z"]
+    assert expr_test_refs("() -> t.v", "trino") == ["t.v"]
+    assert expr_test_refs("app.my_type::lookup(t.v).f(t.i)", "trino") == ["t.v", "t.i"]
+    assert expr_test_refs("app.my_type::lookup(t.v)[t.i].f(t.z)", "trino") == ["t.v", "t.i", "t.z"]
+}
+
+test "Trino JSON lineage distinguishes member expressions from path and PASSING aliases" {
+    assert expr_test_refs("JSON_VALUE(t.doc, '$.x' AS name PASSING t.v AS x DEFAULT t.d ON EMPTY)", "trino") ==
+        ["t.doc", "t.v", "t.d"]
+    assert expr_test_refs("JSON_OBJECT(t.x = t.y : t.value)", "trino") == ["t.x", "t.y", "t.value"]
+    assert expr_test_refs("JSON_ARRAY(returning, absent)", "trino") == ["returning", "absent"]
+    assert expr_test_refs("JSON(label => t.x)", "trino") == ["t.x"]
+    assert expr_test_refs("JSON_ARRAYAGG(ALL, t.y)", "trino") == ["ALL", "t.y"]
+    assert expr_test_refs("JSON_OBJECTAGG(k => t.a, v => t.b)", "trino") == ["t.a", "t.b"]
+}
+
+test "Spark lambda parameters, exclusions and extract fields are local" {
+    for dialect in ["sparksql", "databricks"] {
+        assert expr_test_refs("transform(t.ys, (all,i) -> all + t.x + i)", dialect) == ["t.ys", "t.x"]
+        assert expr_test_refs("coalesce(t.* EXCEPT (x, y.z), t.v)", dialect) == ["t.v"]
+        assert expr_test_refs("t.a >>> t.b", dialect) == ["t.a", "t.b"]
+        assert expr_test_refs("extract(yr FROM t.d)", dialect) == ["t.d"]
+        assert expr_test_refs("extract(t.a, t.b)", dialect) == ["t.a", "t.b"]
+    }
+}
+
+test "Ordinary calls preserve scalar arguments in lineage" {
+    for dialect in ["sparksql", "databricks", "trino", "clickhouse"] {
+        assert expr_test_refs("t.x + all(t.y, t.z)", dialect) == ["t.x", "t.y", "t.z"]
+        assert expr_test_refs("t.x = any(t.y)", dialect) == ["t.x", "t.y"]
+    }
+    assert expr_test_refs("timestampadd(day, t.n, t.ts)", "sparksql") == ["t.n", "t.ts"]
+    assert expr_test_refs("date_add(day, t.n)", "sparksql") == ["day", "t.n"]
+    assert expr_test_refs("db.dateadd(day, t.n, t.ts)", "sparksql") == ["day", "t.n", "t.ts"]
+}
+
+test "ClickHouse collection indices and lambda bodies expose value sources only" {
+    assert expr_test_refs("arrayMap((x,) -> x+t.n,t.a)", "clickhouse") == ["t.n", "t.a"]
+    assert expr_test_refs("f(x,y -> x+y+t.k,z)", "clickhouse") == ["t.k", "z"]
+    assert expr_test_refs("[t.x AS a,t.y AS b]", "clickhouse") == ["t.x", "t.y"]
+    assert expr_test_refs("[t.x,t.y]::Array(Int8)[t.i]", "clickhouse") == ["t.x", "t.y", "t.i"]
+    assert expr_test_refs("t.a[t.i AS idx][t.j]", "clickhouse") == ["t.a", "t.i", "t.j"]
+    assert expr_test_refs("t.items.-1 + t.n", "clickhouse") == ["t.items", "t.n"]
+    assert expr_test_refs("t.items.(t.i AS k)", "clickhouse") == ["t.items", "t.i"]
+    assert expr_test_refs("t.items.-t.i", "clickhouse") == ["t.items", "t.i"]
+    assert expr_test_refs(r"t.payload.{p:Identifier}[][].b", "clickhouse") == ["t.payload"]
+    assert expr_test_refs("(from IN (1))", "clickhouse") == ["from"]
+    let query = lex("(FROM t |> SELECT n)", "clickhouse")
+    let scan = expr_scan(query, 0, query.len(), "clickhouse", .Subqueries)
+    assert scan.queries.len() == 1 && scan.queries[0].start == 1 && scan.queries[0].end == query.len() - 1
+    assert expr_test_refs("(FROM t |> SELECT n)", "clickhouse").is_empty()
+    assert expr_test_refs("t.payload.@a.^b.:String[t.i]", "clickhouse") == ["t.payload", "t.i"]
+    assert expr_test_refs(r"{p:Nullable(UInt64)} + t.x", "clickhouse") == ["t.x"]
+    assert expr_test_refs("t.x DIV t.y MOD t.z", "clickhouse") == ["t.x", "t.y", "t.z"]
+    assert expr_test_refs("t.ts AT LOCAL", "clickhouse") == ["t.ts"]
+}
+
+test "ClickHouse window and FILTER keys stay separate from aggregate inputs" {
+    assert expr_test_refs("sum(t.x) FILTER (WHERE t.ok AS k) IGNORE NULLS OVER (PARTITION BY t.y AS z)", "clickhouse") == ["t.x"]
+}
+
+test "ClickHouse nonfinite literals remain identifiers after a qualifier" {
+    assert expr_test_refs("nan + INF + Infinity + t.nan + t.inf", "clickhouse") == ["t.nan", "t.inf"]
+    assert expr_test_refs("0x_1 + 1e5_ + t.1e2 + 1e5 + 0x1p2", "clickhouse") == ["0x_1", "1e5_", "t.1e2"]
+}
+
+test "ClickHouse special operators visit operand values and skip local aliases and fields" {
+    assert expr_test_refs("overlayUTF8(t.s text PLACING t.x AS repl FROM t.i FOR t.n)", "clickhouse") ==
+        ["t.s", "t.x", "t.i", "t.n"]
+    assert expr_test_refs("CASE WHEN t.a AS a THEN t.b b ELSE t.c AS c END", "clickhouse") == ["t.a", "t.b", "t.c"]
+    assert expr_test_refs("sum((t.x AS a) IN [t.y] AS c = TRUE)", "clickhouse") == ["t.x", "t.y"]
+    assert expr_test_refs("f(t.x AS a + t.y)", "clickhouse") == ["t.x", "t.y"]
+    assert expr_test_refs("substring(t.s AS text FROM t.pos AS i FOR t.n AS size)", "clickhouse") == ["t.s", "t.pos", "t.n"]
+    assert expr_test_refs("substring(t.s text, t.pos i, t.n size)", "clickhouse") == ["t.s", "t.pos", "t.n"]
+    assert expr_test_refs("substring(t.s FOR FROM t.pos FOR t.n FOR)", "clickhouse") == ["t.s", "t.pos", "t.n"]
+    assert expr_test_refs(r"trim(t.s {label:Identifier})", "clickhouse") == ["t.s"]
+    assert expr_test_refs(r"f(t.s AS {label:Identifier})", "clickhouse") == ["t.s"]
+    assert expr_test_refs(r"CASE WHEN t.a {label:Identifier} THEN t.b END", "clickhouse") == ["t.a", "t.b"]
+    assert expr_test_refs("CASE t.a ELSE t.b END + t.c", "clickhouse") == ["t.a", "t.b", "t.c"]
+    assert expr_test_refs("CASE WHEN t.a END THEN t.b AS WHEN ELSE t.c THEN END", "clickhouse") == ["t.a", "t.b", "t.c"]
+    assert expr_test_refs("CASE WHEN a THEN b END + CASE WHEN c THEN d END", "clickhouse") == ["a", "b", "c", "d"]
+    assert expr_test_refs("substring(s, x -> x + s + t.n)", "clickhouse") == ["t.n"]
+    assert expr_test_refs("position(t.a needle IN t.b haystack)", "clickhouse") == ["t.a", "t.b"]
+    assert expr_test_refs("trim(LEADING t.ch c FROM t.s AS input)", "clickhouse") == ["t.ch", "t.s"]
+    assert expr_test_refs("extract(DAY FROM t.d AS value)", "clickhouse") == ["t.d"]
+    assert expr_test_refs("extract(t.text haystack, t.regex pattern)", "clickhouse") == ["t.text", "t.regex"]
+    assert expr_test_refs("datePart('year' field, t.d dt)", "clickhouse") == ["t.d"]
+    assert expr_test_refs("dateDiff(day, t.d x, t.e y, t.zone tz)", "clickhouse") == ["t.d", "t.e", "t.zone"]
+    assert expr_test_refs("CAST(t.n lhs AS String)", "clickhouse") == ["t.n"]
+    assert expr_test_refs("CAST(t.n lhs, t.type rhs)", "clickhouse") == ["t.n", "t.type"]
+    assert expr_test_refs("t.NaN(t.n)", "clickhouse") == ["t.n"]
 }

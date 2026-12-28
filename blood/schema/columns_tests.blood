@@ -32,3 +32,44 @@ test "schema type lookup and validation use the first normalized name and preser
         statement_index: .Some(4)
     })
 }
+
+test "wide schema lookups keep the first field and follow replacement and removal" {
+    let issues: Vec<Issue> = []
+    let reg = schema_new(.None, "postgres", mut issues)
+    let columns: Vec<ColumnSchema> = [ColumnSchema { name: "ID" }, ColumnSchema { name: "id", data_type: .Some("integer") }]
+    for i in 2..32 { columns.push(ColumnSchema { name: "c$i", data_type: .Some("text") }) }
+    let wide = ResolvedSchemaTable { name: "t", columns: move columns }
+    schema_register(mut reg, wide, false, mut issues)
+    assert schema_validate_column(reg, "t", "id", 0).is_none()
+    assert schema_lookup_column_type(reg, "t", "id").is_none()
+    assert schema_lookup_column_type(reg, "t", "C31") == .Some("text")
+    assert schema_validate_column(reg, "t", "other", 0).is_some()
+    let narrow = ResolvedSchemaTable { name: "t", columns: [ColumnSchema { name: "other", data_type: .Some("real") }] }
+    schema_register(mut reg, narrow, false, mut issues)
+    assert schema_validate_column(reg, "t", "c31", 1).is_some()
+    assert schema_lookup_column_type(reg, "t", "other") == .Some("real")
+    schema_register(mut reg, wide, false, mut issues)
+    schema_remove(mut reg, "t")
+    assert !reg.field_indexes.contains("t")
+    assert issues.is_empty()
+}
+
+test "wide schema indexes respect exact, quoted and DuckDB field names" {
+    let issues: Vec<Issue> = []
+    let columns: Vec<ColumnSchema> = [
+        ColumnSchema { name: "Ä", data_type: .Some("int") }, ColumnSchema { name: "ä", data_type: .Some("text") },
+        ColumnSchema { name: "Code", data_type: .Some("real") }, ColumnSchema { name: "\"Id\"", data_type: .Some("date") }
+    ]
+    for i in 0..32 { columns.push(ColumnSchema { name: "c$i" }) }
+    let schema = SchemaMetadata { tables: [SchemaTable { name: "t", columns: move columns }] }
+    let duck = schema_new(.Some(schema.clone()), "duckdb", mut issues)
+    assert schema_lookup_column_type(duck, "t", "Ä") == .Some("int")
+    assert schema_lookup_column_type(duck, "t", "ä") == .Some("text")
+    assert schema_lookup_column_type(duck, "t", "code") == .Some("real")
+    let exact = schema_new(.Some(schema.clone()), "clickhouse", mut issues)
+    assert schema_lookup_column_type(exact, "t", "code").is_none()
+    assert schema_lookup_column_type(exact, "t", "Code") == .Some("real")
+    let pg = schema_new(.Some(move schema), "postgres", mut issues)
+    assert schema_lookup_column_type(pg, "t", "id").is_none()
+    assert schema_lookup_column_type(pg, "t", "\"Id\"") == .Some("date")
+}

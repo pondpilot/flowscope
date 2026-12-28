@@ -1,0 +1,67 @@
+namespace flowscope
+
+test "StarRocks and MariaDB separate LATERAL relation aliases from table functions" {
+    for dialect in ["starrocks", "mariadb"] {
+        let sql = "select id from src cross join lateral unnest(a,b)"
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") == "SELECT id FROM src CROSS JOIN lateral unnest(a,b)"
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") == "select ID from SRC cross join LATERAL UNNEST(A,B)"
+        assert cp_test_alias_scope(sql, dialect, "table_aliases")? == sql.replace("unnest", "UNNEST")
+        let derived = "select * from src, lateral (select id from other) q"
+        assert cp_test_fixed(derived, cp_object_issues(derived, dialect)?, "LINT_CP_003") ==
+            derived.replace("lateral", "LATERAL")
+    }
+    let alias = "select * from db.src lateral(x,y) where id > 1"
+    assert cp_test_alias_scope(alias, "mariadb", "table_aliases")? == alias.replace("lateral", "LATERAL")
+    let label = "select 1 lateral from t"
+    assert cp_test_alias_scope(label, "mariadb", "column_aliases")? == "select 1 LATERAL from t"
+}
+
+test "StarRocks partition functions and range bounds have different roles" {
+    let sql = "create table test_table (col2 date) partition by date_trunc('DAY', col2)"
+    let issues = cp_object_issues(sql, "starrocks")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("date_trunc", "DATE_TRUNC")
+    let range = "create table t (dt datetime) partition by range (dt) (start ('2024-01-01') end ('2024-01-31') every (interval 1 day)) distributed by hash (dt)"
+    let bounds = cp_object_issues(range, "starrocks")?
+    assert cp_test_fixed(range, bounds, "LINT_CP_003") == range
+    assert cp_test_fixed(range, bounds, "LINT_CP_001") ==
+        "CREATE TABLE t (dt DATETIME) PARTITION BY RANGE (dt) (START ('2024-01-01') END ('2024-01-31') EVERY (INTERVAL 1 DAY)) DISTRIBUTED BY HASH (dt)"
+}
+
+test "StarRocks distribution columns and nested type parameters have distinct roles" {
+    let sql = "create table logs(id int, data array<map<int,int>>, item struct<name string, age int>) engine=olap duplicate key(id) distributed by hash(id)"
+    let issues = cp_object_issues(sql, "starrocks")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "CREATE TABLE logs(id int, data ARRAY<map<int,int>>, item struct<name string, age int>) ENGINE=olap DUPLICATE KEY(id) DISTRIBUTED BY HASH(id)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "create table LOGS(ID int, DATA array<map<int,int>>, ITEM struct<name string, age int>) engine=olap duplicate key(ID) distributed by hash(ID)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") ==
+        "create table logs(id INT, data array<MAP<INT,INT>>, item STRUCT<name STRING, age INT>) engine=olap duplicate key(id) distributed by hash(id)"
+    let generated = "create table t (id int, vals array, total double as array_avg(vals)) primary key(id) distributed by hash(id)"
+    assert cp_test_fixed(generated, cp_object_issues(generated, "starrocks")?, "LINT_CP_003") ==
+        generated.replace("array_avg", "ARRAY_AVG")
+}
+
+test "Doris INSERT keeps its label separate from the destination column list" {
+    let sql = "insert into test partition(p1, p2) with label job1 (name, id) select name, id from src"
+    let issues = cp_object_issues(sql, "doris")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "INSERT INTO test PARTITION(p1, p2) WITH LABEL job1 (name, id) SELECT name, id FROM src"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "insert into TEST partition(P1, P2) with label JOB1 (NAME, ID) select NAME, ID from SRC"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql
+    let partition = "create table t(id int, dt date) duplicate key(id) partition by range(dt)(partition p0 values less than ('2024-01-01')) distributed by hash(id) buckets 5"
+    assert cp_test_upper(partition, "doris")? ==
+        "create table T(ID int, DT date) duplicate key(ID) partition by range(DT)(partition P0 values less than ('2024-01-01')) distributed by hash(ID) buckets 5"
+}
+
+test "StarRocks load names and assignment expressions leave broker options intact" {
+    let sql = r#"create routine load db.job on events columns (name, ts, dt=from_unixtime(ts, '%Y%m%d')) from kafka ("kafka_topic"="MyTopic")"#
+    let issues = cp_object_issues(sql, "starrocks")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("from_unixtime", "FROM_UNIXTIME")
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        r#"create routine load DB.JOB on EVENTS columns (NAME, TS, DT=from_unixtime(TS, '%Y%m%d')) from kafka ("kafka_topic"="MyTopic")"#
+    let load = r#"load label db.task (data infile("s3://Bucket/A.csv") into table tab format as "csv" (name, id)) with broker ("file"="Test")"#
+    assert cp_test_upper(load, "starrocks")? ==
+        r#"load label DB.TASK (data infile("s3://Bucket/A.csv") into table TAB format as "csv" (NAME, ID)) with broker ("file"="Test")"#
+}

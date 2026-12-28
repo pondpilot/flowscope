@@ -99,3 +99,68 @@ it('preserves UTF-16 ranges between editor splitting and completion', async () =
   expect(result.token?.span).toEqual({ start: cursorOffset - 2, end: cursorOffset });
   expect(result.items).toContainEqual(expect.objectContaining({ label: 'name' }));
 });
+
+it('recovers a DuckDB CASE gap without inventing an alias or replacement span', async () => {
+  const sql = "SELECT '🚀' AS prev, CASE WHEN d.id > 0 THEN  END FROM (SELECT 1 AS id) d";
+  const cursorOffset = sql.indexOf(' END');
+  const request = { dialect: 'duckdb', encoding: 'utf16' } as const;
+  const result = await completionItems({ ...request, sql, cursorOffset });
+  const columns = result.items.filter((item) => item.kind === 'column');
+  expect(columns.map((item) => item.insertText)).toEqual(['id', 'prev']);
+  expect(result.token?.span).toBeUndefined();
+
+  const edited = sql.slice(0, cursorOffset) + columns[1].insertText + sql.slice(cursorOffset);
+  const inside = await completionItems({ ...request, sql: edited, cursorOffset: cursorOffset + 2 });
+  expect(inside.token?.span).toEqual({ start: cursorOffset, end: cursorOffset + 4 });
+  expect(inside.items[0].insertText).toBe('prev');
+});
+
+it('replaces the physical identifier inside an executable MySQL comment', async () => {
+  const sql = "SELECT '🚀', /*!50000 u.email */ FROM users u";
+  for (const cursorOffset of [sql.indexOf('email'), sql.indexOf('ail')]) {
+    const result = await completionItems({
+      dialect: 'mysql',
+      sql,
+      encoding: 'utf16',
+      cursorOffset,
+      schema: { tables: [{ name: 'users', columns: [{ name: 'employee' }] }] },
+    });
+    const span = result.token!.span;
+    expect(sql.slice(span.start, span.end)).toBe('email');
+    const edited = sql.slice(0, span.start) + result.items[0].insertText + sql.slice(span.end);
+    expect(edited).toBe("SELECT '🚀', /*!50000 u.employee */ FROM users u");
+  }
+});
+
+it('keeps a dialect-specific function replacement within its UTF-16 token', async () => {
+  const sql = "SELECT '🚀', DATE_FOO(ts, '%Y')";
+  const result = await completionItems({
+    dialect: 'mysql',
+    sql,
+    encoding: 'utf16',
+    cursorOffset: sql.indexOf('OO('),
+  });
+  const span = result.token!.span;
+  expect(sql.slice(span.start, span.end)).toBe('DATE_FOO');
+  const replacement = result.items[0].insertText;
+  expect(sql.slice(0, span.start) + replacement + sql.slice(span.end)).toBe(
+    "SELECT '🚀', DATE_FORMAT(ts, '%Y')"
+  );
+});
+
+it('resolves the current batch and escapes Fabric column names in the editor', async () => {
+  const sql = "SELECT '🚀' FROM stale u\nGO\nSELECT u. FROM users u";
+  const result = await completionItems({
+    dialect: 'fabric',
+    sql,
+    encoding: 'utf16',
+    cursorOffset: sql.indexOf('u.') + 2,
+    schema: {
+      tables: [
+        { name: 'stale', columns: [{ name: 'old' }] },
+        { name: 'users', columns: [{ name: 'user id' }] },
+      ],
+    },
+  });
+  expect(result.items.map((item) => item.insertText)).toEqual(['[user id]']);
+});

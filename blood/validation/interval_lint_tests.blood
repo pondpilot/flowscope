@@ -1,0 +1,60 @@
+namespace flowscope
+
+test "standalone lint distinguishes unitless constants, interval expressions and aliases" {
+    for (dialect, sql) in [
+        ("ansi", "SELECT x + INTERVAL 1 FROM t"),
+        ("ansi", "SELECT INTERVAL -1 AS amount"),
+        ("mysql", "SELECT INTERVAL 'label' FROM t"),
+        ("redshift", "SELECT x + interval FROM t"),
+        ("clickhouse", "SELECT INTERVAL 's' AS label"),
+        ("duckdb", "SELECT INTERVAL t.k DAY FROM t"),
+        ("trino", "SELECT f(INTERVAL 1) FROM t"),
+        ("sparksql", "SELECT INTERVAL 1 FROM t"),
+        ("databricks", "SELECT INTERVAL 1 FROM t"),
+        ("sparksql", "SELECT INTERVAL 's' FROM t"),
+    ] { check_query_lint_only(sql, dialect) }
+    let config = fix_config(["LINT_LT_001"])
+    for (dialect, sql) in [
+        ("bigquery", "SELECT INTERVAL 1 + FROM t"),
+        ("ansi", "SELECT f(INTERVAL +1)"),
+        ("clickhouse", "SELECT * FROM t WHERE INTERVAL 'x' AS label"),
+        ("mysql", "SELECT x + INTERVAL 's' FROM t"),
+        ("mysql", "SELECT INTERVAL 'x' AS label"),
+        ("sparksql", "SELECT f(INTERVAL '1 YEAR 2 DAYS 3') FROM t"),
+        ("sparksql", "SELECT INTERVAL '2147483647 MONTHS 2 DAYS 1 MONTH'"),
+        ("duckdb", "SELECT INTERVAL t.k BAD FROM t"),
+    ] { assert fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR") }
+    check_val_accept("SELECT * FROM t WHERE INTERVAL 1 DAY AS label", "clickhouse")
+}
+
+test "Snowflake lint accepts interval parameters and numeric units without weakening strict analysis" {
+    let config = fix_config(["LINT_CV_004"])
+    for literal in [r"$duration", "2 DAYS"] {
+        let sql = "SELECT COUNT(1), d + INTERVAL $literal FROM t"
+        assert (try parse_sql_with_dialect(sql, "snowflake")).is_err()
+        assert !fix_errors(lint_source(sql, "snowflake", config, .None), "PARSE_ERROR")
+        assert fix_sql(sql, "snowflake", config, FixOptions {}).sql == "SELECT COUNT(*), d + INTERVAL $literal FROM t"
+    }
+    for value in ["1", "?", "1 + 2"] {
+        assert fix_errors(lint_source("SELECT d + INTERVAL $value FROM t", "snowflake", config, .None), "PARSE_ERROR")
+    }
+}
+
+test "Spark lint can visit mixed calendar intervals without changing native diagnostics" {
+    let ranges: Vec<Span> = []
+    for literal in ["'1 YEAR 2 DAYS 3 HOURS'", "1 YEAR 2 MONTHS 3 WEEKS 4 DAY", "1 DAY 1 MONTH 1 SECOND"] {
+        let sql = "SELECT COUNT(1), INTERVAL $literal"
+        let tokens = lex(sql, "sparksql")
+        assert (try val_parse_attempt(sql, tokens.view_of(), "sparksql", mut ranges)).is_err()
+        val_parse_attempt(sql, tokens.view_of(), "sparksql", mut ranges, true)?
+        assert ranges == [Span { start: 0, end: tokens.len() }]
+        let fixed = fix_sql(sql, "sparksql", fix_config(["LINT_CV_004"]), FixOptions {})
+        assert fixed.sql == "SELECT COUNT(*), INTERVAL $literal"
+    }
+    for literal in ["'1 YEAR 2 DAYS 3'", "1 YEAR '1 12' DAY TO HOUR", "1 YEAR 3.4 DAYS",
+        "'2147483647 MONTHS 2 DAYS 1 MONTH'", "9223372036854775807 MICROSECONDS 1 MONTH 1 MICROSECOND"] {
+        let sql = "SELECT INTERVAL $literal"
+        let tokens = lex(sql, "sparksql")
+        assert (try val_parse_attempt(sql, tokens.view_of(), "sparksql", mut ranges, true)).is_err()
+    }
+}

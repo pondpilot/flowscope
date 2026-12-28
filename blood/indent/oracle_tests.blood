@@ -1,0 +1,72 @@
+namespace flowscope
+
+test "LT02 recovered Oracle assignments cannot open a declaration scope" {
+    let query = "SELECT 1 FROM dual;"
+    indent_check_reflow("DECLARE\n    rec.total := 1;\n$query", "DECLARE\nrec.total := 1;\n$query", "oracle")
+    assert indent_run("DECLARE\n    v NUMBER := 1;\nBEGIN\n    NULL;\nEND;\n/", "oracle", .Null).is_empty()
+}
+
+test "LT02 references on Oracle triggers stay in the header until DECLARE or BEGIN" {
+    let head = "CREATE TRIGGER trg\nBEFORE INSERT ON t\nREFERENCING NEW AS n OLD AS o\nFOR EACH ROW"
+    indent_check_reflow("$head\nDECLARE\nv number;\nBEGIN\nv := :n.val;\nEND;\n/",
+        "$head\nDECLARE\n    v number;\nBEGIN\n    v := :n.val;\nEND;\n/", "oracle")
+    assert indent_run("$head\nBEGIN\n    NULL;\nEND;\n/", "oracle", .Null).is_empty()
+}
+
+test "LT02 Oracle compound trigger declarations release before a timing section" {
+    let head = "CREATE TRIGGER trg\nFOR INSERT ON t\nCOMPOUND TRIGGER"
+    let section = "BEFORE STATEMENT IS\nBEGIN\nNULL;\nEND BEFORE STATEMENT;\nEND trg;\n/"
+    let sql = "$head\nv number;\nPROCEDURE record_change IS\nx number;\nBEGIN\nx := 1;\nEND record_change;\n$section"
+    let fixed = "$head\n    v number;\n    PROCEDURE record_change IS\n        x number;\n    BEGIN\n        x := 1;\n    END record_change;\n$section"
+    indent_check_reflow(sql, fixed, "oracle")
+    assert indent_run("$head\n$section", "oracle", .Null).is_empty()
+}
+
+test "LT02 Oracle procedural CASE distinguishes a following WHEN from the last branch" {
+    let sql = "BEGIN\nCASE\nWHEN a THEN\nNULL;\nNULL;\nWHEN b THEN\nNULL;\nEND CASE;\nEND;\n/"
+    let fixed = "BEGIN\n    CASE\n        WHEN a\n            THEN\n                NULL;\n                NULL;\n        WHEN b THEN\n            NULL;\n    END CASE;\nEND;\n/"
+    let issues = indent_run(sql, "oracle", .Null)
+    assert issues[2].message == "Expected line break and indent of 8 spaces before 'THEN'."
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "oracle", .Null).is_empty()
+}
+
+test "LT02 Oracle dynamic SQL and bulk collection targets have separate margins" {
+    indent_check_reflow("BEGIN\nEXECUTE IMMEDIATE cmd\nBULK COLLECT INTO\nrows_out\nUSING val;\nEND;\n/",
+        "BEGIN\n    EXECUTE IMMEDIATE\n        cmd\n        BULK COLLECT INTO\n            rows_out\n        USING val;\nEND;\n/",
+        "oracle")
+    assert indent_run("BEGIN\n    EXECUTE IMMEDIATE\n        stmt\n        INTO val\n        USING id;\nEND;\n/",
+        "oracle", .Null).is_empty()
+}
+
+test "LT02 Oracle cursor argument lists pass their margin to the query after IS" {
+    let sql = "DECLARE\nCURSOR c(p_id number,\np_name varchar2) RETURN t%ROWTYPE IS\nSELECT * FROM t;\nBEGIN\nNULL;\nEND;\n/"
+    let fixed = "DECLARE\n    CURSOR c(\n        p_id number,\n        p_name varchar2) RETURN t%ROWTYPE IS\n        SELECT * FROM t;\nBEGIN\n    NULL;\nEND;\n/"
+    let issues = indent_run(sql, "oracle", .Null)
+    assert issues[3].message == "Expected indent of 12 spaces."
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "oracle", .Null).is_empty()
+    assert indent_run("FUNCTION f(s IN VARCHAR2) RETURN VARCHAR2 AS LANGUAGE JAVA NAME 'Cls.m()';\nSELECT 1 FROM dual;",
+        "oracle", .Null).is_empty()
+}
+
+test "LT02 Oracle MULTISET operators remain inside a projection" {
+    for op in ["EXCEPT", "INTERSECT ALL", "UNION DISTINCT"] {
+        let expr = "xs\n    MULTISET $op ys\n        AS combined"
+        assert indent_run("SELECT\n    $expr\nFROM data", "oracle", .Null).is_empty()
+    }
+    assert indent_run("SELECT xs FROM data\nUNION\nSELECT ys FROM src", "oracle", .Null).is_empty()
+}
+
+test "LT02 Oracle RETURNING closes the SET list inside its MERGE action" {
+    let query = "MERGE INTO dst d USING src s ON (d.k=s.k)\nWHEN MATCHED THEN"
+    let action = "UPDATE SET d.x=s.x"
+    let result = "RETURNING id BULK COLLECT INTO"
+    indent_check_reflow("$query $action\n$result\nids;", "$query\n    $action\n    $result\n        ids;", "oracle")
+    indent_check_reflow("$query UPDATE SET\nd.x=s.x\nRETURNING id INTO k;",
+        "$query UPDATE\n    SET\n        d.x=s.x\nRETURNING id INTO k;", "oracle")
+    let trailing = "$query UPDATE SET\nd.x=s.x RETURNING id INTO k;"
+    let issues = indent_run(trailing, "oracle", .Null)
+    assert issues.len() == 2 && issues[1].message == "Expected line break and no indent before 'RETURNING'."
+    assert lt_fixed(trailing, issues) == "$query UPDATE\n    SET\n        d.x=s.x\nRETURNING id INTO k;"
+    assert indent_run("DELETE FROM dst\nRETURNING\nx,\ny\nINTO\na,\nb;", "oracle", .Null).is_empty()
+    assert indent_run("UPDATE t SET x=1\nRETURN id INTO\nk;", "oracle", .Null).is_empty()
+}

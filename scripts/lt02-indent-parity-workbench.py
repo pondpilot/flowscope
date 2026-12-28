@@ -10,8 +10,8 @@ reports:
 - per-file/line divergences vs SQLFluff after fix
 
 Example:
-  python3 scripts/lt02-indent-parity-workbench.py \
-      --sql-dir /tmp/sql2 \
+  uv run --no-project python scripts/lt02-indent-parity-workbench.py \
+      --sql-dir /path/to/sql \
       --sqlfluff-bin /path/to/sqlfluff \
       --dialect postgres
 """
@@ -33,80 +33,6 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_FLOWSCOPE_BIN = REPO_ROOT / "cli" / "flowscope"
 TARGET_RULE = "LT02"
-ALL_RULE_CODES: set[str] = {
-    "AM01",
-    "AM02",
-    "AM03",
-    "AM04",
-    "AM05",
-    "AM06",
-    "AM07",
-    "AM08",
-    "AM09",
-    "CP01",
-    "CP02",
-    "CP03",
-    "CP04",
-    "CP05",
-    "CV01",
-    "CV02",
-    "CV03",
-    "CV04",
-    "CV05",
-    "CV06",
-    "CV07",
-    "CV08",
-    "CV09",
-    "CV10",
-    "CV11",
-    "CV12",
-    "JJ01",
-    "LT01",
-    "LT02",
-    "LT03",
-    "LT04",
-    "LT05",
-    "LT06",
-    "LT07",
-    "LT08",
-    "LT09",
-    "LT10",
-    "LT11",
-    "LT12",
-    "LT13",
-    "LT14",
-    "LT15",
-    "RF01",
-    "RF02",
-    "RF03",
-    "RF04",
-    "RF05",
-    "RF06",
-    "ST01",
-    "ST02",
-    "ST03",
-    "ST04",
-    "ST05",
-    "ST06",
-    "ST07",
-    "ST08",
-    "ST09",
-    "ST10",
-    "ST11",
-    "ST12",
-    "AL01",
-    "AL02",
-    "AL03",
-    "AL04",
-    "AL05",
-    "AL06",
-    "AL07",
-    "AL08",
-    "AL09",
-    "TQ01",
-    "TQ02",
-    "TQ03",
-}
 
 
 @dataclass(frozen=True)
@@ -197,10 +123,6 @@ def _parse_flowscope_lt02(lint_json: str, root: Path) -> list[RuleViolation]:
     return violations
 
 
-def _flowscope_exclude_rules_for_lt02() -> str:
-    return ",".join(sorted(ALL_RULE_CODES - {TARGET_RULE}))
-
-
 def _parse_sqlfluff_lt02(lint_json: str, root: Path) -> tuple[list[RuleViolation], int, int]:
     violations: list[RuleViolation] = []
     fixable = 0
@@ -227,8 +149,8 @@ def _run_flowscope_lint(flowscope_bin: Path, dialect: str, sql_dir: Path) -> tup
         "--dialect",
         dialect,
         "--lint",
-        "--exclude-rules",
-        _flowscope_exclude_rules_for_lt02(),
+        "--rules",
+        TARGET_RULE,
         "--format",
         "json",
         str(sql_dir),
@@ -289,8 +211,8 @@ def _run_flowscope_fix(
         "--lint",
         "--fix",
         "--show-fixes",
-        "--exclude-rules",
-        _flowscope_exclude_rules_for_lt02(),
+        "--rules",
+        TARGET_RULE,
         str(sql_dir),
     ]
     if unsafe_fixes:

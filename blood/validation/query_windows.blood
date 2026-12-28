@@ -1,0 +1,247 @@
+namespace flowscope
+
+// SQLite's lookahead admits strings and join modifiers as window
+// names but excludes FILTER and INDEXED, even though both can be nm.
+priv fn val_over_name(p: ValParser) -> bool {
+    if p.dialect == "sqlite" { return val_sqlite_ident_at(p) && !(val_key(p) is "FILTER" | "INDEXED") }
+    p.i < p.t.len() && p.t[p.i].ident() && !val_trino_reserved(p)
+}
+
+// In SQLite and Trino, OVER can be a projection alias. Trino also
+// accepts it after a measure name as well as a function call.
+priv fn val_contextual_over(mut p: ValParser) -> bool fails { ValError } {
+    if !val_take(mut p, "OVER") { return false }
+    if val_matches(p, "(") { val_window(mut p)? }
+    else if val_over_name(p) { p.i += 1 }
+    else {
+        p.i -= 1
+        return false
+    }
+    true
+}
+
+@derive(Copy, Eq)
+priv enum ValWindowContext { Over, Definition, PartitionOnly }
+
+// The standalone linter accepts quoted window names in profiles where
+// the native lexer treats double quotes as string delimiters.
+priv fn val_lint_window_name(p: ValParser) -> bool {
+    if !p.lint_extensions || p.i >= p.t.len() { return false }
+    let t = p.t[p.i]
+    if t.kind == "string" && t.text.len() > 2 {
+        if val_in_family(p, "databricks") { return val_plain_literal(p) }
+        return val_in_family(p, "hive") && t.text.starts_with("\"")
+    }
+    if !(p.dialect is "postgres" | "duckdb") || t.kind != "word" { return false }
+    (rf_keyword_mask(RF_KEYWORDS, t.upper) & (rf_dialect_bit(p.dialect) << 32)) == 0
+}
+
+// An inherited window can be called id, rank or month. Apply the dialect's
+// identifier grammar independently of keywords suggested by the editor.
+// In some grammars a frame word can also be a name before another clause.
+priv fn val_window_parent(p: ValParser) -> bool {
+    // Keep the first unexpected token for diagnostics in unfinished
+    // windows. A parent can only precede another clause or the close.
+    if !(val_next(p) is ")" | "ORDER" | "PARTITION" | "ROWS" | "RANGE" | "GROUPS" |
+        "CLUSTER" | "DISTRIBUTE" | "SORT" | "MEASURES") { return false }
+    if val_kind(p, "string") { return val_lint_window_name(p) }
+    if p.i >= p.t.len() || !p.t[p.i].ident() || !val_ident_at(p) { return false }
+    let key = val_key(p)
+    if p.dialect == "duckdb" && !p.lint_extensions {
+        return !val_duck_colid_reserved(p) && val_duck_window_base(p.t, p.i)
+    }
+    if p.dialect == "bigquery" && !p.lint_extensions { return val_bigquery_identifier_at(p) }
+    if val_kind(p, "quoted") { return p.t[p.i].text.len() > 2 }
+    let frame = key is "ROWS" | "GROUPS" | "RANGE"
+    if frame && !(val_next(p) is ")" | "ORDER" | "PARTITION" | "ROWS" | "RANGE" | "GROUPS") { return false }
+    if !p.lint_extensions {
+        if p.dialect == "clickhouse" { return true }
+        if p.dialect == "trino" { return !val_trino_reserved(p) }
+        if frame || key == "PARTITION" { return false }
+        if p.dialect == "postgres" { return !val_pg_reserved(p) && !val_pg_type_function_word(p) }
+    }
+    if key is "PARTITION" | "ORDER" { return false }
+    let mask = rf_dialect_bit(p.dialect) << 32
+    if mask != 0 { return (rf_keyword_mask(RF_KEYWORDS, key) & mask) == 0 }
+    !val_reserved(p, false) && !(key is "SELECT" | "AND" | "OR" | "AS" | "NULL" | "TRUE" | "FALSE")
+}
+
+priv fn val_window(mut p: ValParser, context: ValWindowContext = .Over) fails { ValError } {
+    val_need(mut p, "(")?
+    if p.lint_extensions && p.dialect == "duckdb" && context == .Definition && val_matches(p, ")") {
+        fail val_expected(p, "a window definition")
+    }
+    let mssql = val_in_family(p, "mssql")
+    if p.dialect == "trino" && val_matches(p, "MEASURES") {
+        if val_next_is(p, ")") { p.i += 1 }
+    } else if p.lint_extensions && !mssql && val_window_parent(p) {
+        p.i += 1
+    } else if p.dialect == "sqlite" {
+        if val_sqlite_ident_at(p) && !(val_key(p) is "PARTITION" | "ROWS" | "RANGE" | "GROUPS") { p.i += 1 }
+    } else if val_in_family(p, "databricks") {
+        // A reference is the complete specification. Spark cannot
+        // extend an existing window with a new order or frame.
+        if (val_ident_at(p) && val_next_is(p, ")")) || (val_has_pair(p, "IDENTIFIER", "(")) {
+            val_spark_name_part(mut p)?
+            val_need(mut p, ")")?
+            return
+        }
+    } else if p.dialect is "mysql" | "mariadb" {
+        // SQLFluff also admits ROWS as a name in OVER (rows).
+        if val_mysql_label_at(p) && (!val_matches(p, "ROWS") || val_next_is(p, ")")) { p.i += 1 }
+    } else if mssql {
+        if context != .PartitionOnly || p.dialect == "fabric" { val_mssql_window_base(mut p, context == .Definition)? }
+    } else if !p.lint_extensions && val_window_parent(p) { p.i += 1 }
+    let spark = dialect_family(p.dialect) is "databricks" | "hive"
+    let cluster = val_in_family(p, "databricks") && val_pair(mut p, "CLUSTER", "BY")
+    if cluster || val_hinted_by(mut p, "PARTITION")? || (spark && val_pair(mut p, "DISTRIBUTE", "BY")) {
+        if p.dialect == "generic" && val_matches(p, "EXCLUDING") && p.i + 1 < p.t.len() &&
+            p.t[p.i + 1].ident() && !(val_next(p) is "ORDER" | "RANGE" | "ROWS" | "GROUPS") { p.i += 1 }
+        if p.dialect == "clickhouse" { val_click_expr_list(mut p)? }
+        else if p.dialect == "mariadb" { val_mariadb_group_list(mut p)? }
+        else if val_in_family(p, "mssql") {
+            val_mssql_key_expr(mut p)?
+            while val_take(mut p, ",") { val_mssql_key_expr(mut p)? }
+        } else { val_expr_list(mut p)? }
+    }
+    if context == .PartitionOnly { val_need(mut p, ")")?; return }
+    if !cluster && (val_hinted_by(mut p, "ORDER")? || (spark && val_pair(mut p, "SORT", "BY"))) {
+        if p.dialect == "duckdb" {
+            loop {
+                if val_matches(p, "ALL") { fail val_error(p, "ORDER BY ALL is not allowed in a window") }
+                let first = p.i
+                val_expr(mut p)?
+                if !p.lint_extensions && val_duck_window_star(p.t, first, p.i) {
+                    fail val_duck_window_error(p, first, "ORDER BY ALL is not allowed in a window")
+                }
+                val_order_options(mut p)
+                if !val_take(mut p, ",") || val_list_end(p) { break }
+            }
+        } else { val_order_list(mut p)? }
+        // SQLFluff also uses the query ORDER BY grammar inside a window.
+        if mssql && p.lint_extensions && val_take(mut p, "OFFSET") { val_mssql_paging(mut p)? }
+    }
+    if val_take(mut p, ")") { return }
+    if p.dialect == "trino" { val_match_measures(mut p)? }
+    let range = val_matches(p, "RANGE")
+    match val_key(p) {
+        "GROUPS" if val_in_family(p, "databricks") || (p.dialect is "mariadb" | "bigquery") ||
+            mssql && !p.lint_extensions => fail val_expected(p, "ROWS or RANGE"),
+        "ROWS" | "RANGE" | "GROUPS" => p.i += 1,
+        _ => fail val_read_expected(mut p, "ROWS, RANGE, GROUPS"),
+    }
+    if p.dialect == "duckdb" { p.duck_windows.push(p.i) }
+    let between = val_take(mut p, "BETWEEN")
+    let first = p.i
+    let start = val_window_bound(mut p, range)?
+    if (p.dialect is "mysql" | "mariadb") && !p.lint_extensions && !between &&
+        (start is .Following | .UnboundedFollowing) {
+        p.i = first
+        fail val_expected(p, "a PRECEDING bound or CURRENT ROW")
+    }
+    if between { val_need(mut p, "AND")? }
+    let last = p.i
+    let end: ValWindowBound = if between { val_window_bound(mut p, range)? } else { .Current }
+    // Without BETWEEN, the frame ends at CURRENT ROW. Offsets in the
+    // same direction can be arbitrary expressions, so compare only kinds.
+    if (p.dialect is "duckdb" | "postgres" | "sqlite" | "clickhouse") || mssql && !p.lint_extensions {
+        // ClickHouse and SQLFluff's PostgreSQL and DuckDB grammars allow reversed
+        // finite endpoints. Unbounded endpoints still have a fixed order.
+        let compare = p.dialect != "clickhouse" && !(p.lint_extensions && (p.dialect is "postgres" | "duckdb"))
+        if start == .UnboundedFollowing || (compare && !between && start == .Following) {
+            p.i = first
+            fail val_error(p, "Invalid window frame start")
+        }
+        if end == .UnboundedPreceding || (compare && ((end == .Preceding && (start is .Current | .Following)) ||
+            (end == .Current && start == .Following))) {
+            p.i = last
+            fail val_error(p, "Invalid window frame end")
+        }
+    }
+    if ((dialect_family(p.dialect) is "generic" | "postgres" | "sqlite" | "duckdb" | "ansi" | "exasol" | "oracle") ||
+        p.dialect == "trino" || p.dialect == "redshift" && p.lint_extensions) &&
+        val_take(mut p, "EXCLUDE") {
+        if val_take(mut p, "CURRENT") { val_need(mut p, "ROW")? }
+        else if val_take(mut p, "NO") { val_need(mut p, "OTHERS")? }
+        else if !val_take(mut p, "GROUP") && !val_take(mut p, "TIES") {
+            fail val_expected(p, "CURRENT ROW, GROUP, TIES or NO OTHERS")
+        }
+    }
+    if p.dialect == "mariadb" && val_pair(mut p, "EXCLUDE", "NO") { val_need(mut p, "OTHERS")? }
+    if p.dialect == "trino" { val_match_pattern(mut p, true)? }
+    val_need(mut p, ")")?
+}
+
+@derive(Copy, Eq)
+priv enum ValWindowBound { UnboundedPreceding, Preceding, Current, Following, UnboundedFollowing }
+
+// SQLFluff's frame grammar is narrower than the expression grammar for a
+// partition or ordering key. A retry for a named window must keep this
+// distinction, including the dialects which omit column offsets.
+priv fn val_lint_frame_offset(mut p: ValParser) fails { ValError } {
+    let d = p.dialect
+    if val_kind(p, "number") { p.i += 1; return }
+    if d == "snowflake" {
+        if val_key(p).starts_with("$") && val_key(p).len() > 1 { p.i += 1; return }
+        if val_take(mut p, "INTERVAL") && val_plain_literal(p) { p.i += 1; return }
+        fail val_expected(p, "a number, variable or interval")
+    }
+    if val_matches(p, "INTERVAL") {
+        if d == "trino" && (p.i + 1 >= p.t.len() || p.t[p.i + 1].kind != "string") {
+            fail val_expected(p, "a quoted interval value")
+        }
+        if dialect_family(d) == "databricks" && (p.i + 1 >= p.t.len() ||
+            !(p.t[p.i + 1].kind is "number" | "string") || (val_at(p.t, p.i + 2) is "+" | "-" | "*" | "/")) {
+            fail val_expected(p, "a literal interval value")
+        }
+        if val_at(p.t, p.i + 2) is "PRECEDING" | "FOLLOWING" &&
+            p.t[p.i + 1].kind == "string" && !(dialect_family(d) is "bigquery" | "trino" | "hive") {
+            p.i += 2
+        } else { val_interval(mut p)? }
+        return
+    }
+    if dialect_family(d) == "databricks" || d == "trino" {
+        fail val_expected(p, "a number or interval")
+    }
+    if d == "bigquery" && (val_matches(p, "?") || val_key(p).starts_with("@")) {
+        val_expr(mut p)?
+        return
+    }
+    if p.i < p.t.len() && val_lint_row_name(p.t[p.i], d) && val_ident_at(p) {
+        val_name(mut p)?
+        return
+    }
+    fail val_expected(p, "a window offset")
+}
+
+priv fn val_window_bound(mut p: ValParser, range: bool) -> ValWindowBound fails { ValError } {
+    if val_pair(mut p, "CURRENT", "ROW") { return .Current }
+    // An offset may itself be a cast or another expression.
+    let expression = p.dialect is "postgres" | "duckdb" | "trino" | "clickhouse"
+    let unbounded = val_matches(p, "UNBOUNDED") && (!expression || (val_next(p) is "PRECEDING" | "FOLLOWING"))
+    if unbounded {
+        p.i += 1
+    } else if val_in_family(p, "mssql") && !p.lint_extensions {
+        if range { fail val_expected(p, "UNBOUNDED or CURRENT ROW with RANGE") }
+        val_mssql_integer(mut p, "an integer row offset")?
+    } else if p.lint_extensions && (p.dialect is "mysql" | "mariadb") && val_mysql_label_at(p) && val_next_is(p, ".") {
+        val_name(mut p)?
+    } else if p.dialect is "mysql" | "mariadb" {
+        val_mysql_window_offset(mut p, range)?
+    } else if p.lint_extensions && !(dialect_family(p.dialect) is "sqlite" | "mssql" | "vertica") {
+        val_lint_frame_offset(mut p)?
+    } else if !(dialect_family(p.dialect) is "sqlite" | "databricks") && val_plain_literal(p) && p.t[p.i].text.starts_with("'") &&
+        (!expression || val_interval_field(val_next(p), p.dialect)) {
+        val_interval_value(mut p)?
+    } else {
+        let first = p.i
+        val_expr(mut p)?
+        if p.dialect == "sparksql" && !val_spark_frame_literal(p.t[first..p.i]) {
+            p.i = first
+            fail val_expected(p, "a literal window frame bound")
+        }
+    }
+    if val_take(mut p, "PRECEDING") { return if unbounded { .UnboundedPreceding } else { .Preceding } }
+    if val_take(mut p, "FOLLOWING") { return if unbounded { .UnboundedFollowing } else { .Following } }
+    fail val_expected(p, "PRECEDING or FOLLOWING")
+}

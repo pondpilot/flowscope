@@ -1,0 +1,142 @@
+namespace flowscope
+
+// A dotted name after a column base is a qualified reference unless
+// it introduces a call. Generated columns and PIVOT keys check this
+// after typed literals so s.typ 'x' and main.f(s).a remain distinct.
+priv fn val_duck_qualified_reference(p: ValParser) -> bool {
+    if !val_matches(p, ".") || val_next_is(p, "*") { return false }
+    let i = p.i
+    while i + 1 < p.t.len() && p.t[i].text == "." && p.t[i + 1].ident() { i += 2 }
+    val_at(p.t, i) != "("
+}
+
+priv fn val_duck_column_names(mut p: ValParser) -> u64 fails { ValError } {
+    val_need(mut p, "(")?
+    let count: u64 = 0
+    loop {
+        val_duck_command_name(mut p)?
+        count += 1
+        if !val_take(mut p, ",") || val_matches(p, ")") { break }
+    }
+    val_need(mut p, ")")?
+    count
+}
+
+priv fn val_duck_references(mut p: ValParser, columns: u64 = 0) fails { ValError } {
+    val_duck_qualified(mut p, .Relation)?
+    if val_matches(p, "(") {
+        let referenced = val_duck_column_names(mut p)?
+        if columns > 0 && columns != referenced { fail val_error(p, "Mismatched foreign key column counts") }
+    }
+    let update = false
+    let delete = false
+    while val_take(mut p, "ON") {
+        if !update && val_take(mut p, "UPDATE") { update = true }
+        else if !delete && val_take(mut p, "DELETE") { delete = true }
+        else { fail val_expected(p, "a distinct UPDATE or DELETE action") }
+        if !val_take(mut p, "RESTRICT") && !val_pair(mut p, "NO", "ACTION") {
+            fail val_expected(p, "RESTRICT or NO ACTION")
+        }
+    }
+}
+
+priv fn val_duck_table_constraint(mut p: ValParser) -> bool fails { ValError } {
+    let named = val_take(mut p, "CONSTRAINT")
+    if named { val_duck_command_name(mut p, true)? }
+    if val_take(mut p, "CHECK") { val_stored_column_expr(mut p, true)? }
+    else if val_take(mut p, "FOREIGN") {
+        val_need(mut p, "KEY")?
+        let columns = val_duck_column_names(mut p)?
+        val_need(mut p, "REFERENCES")?
+        val_duck_references(mut p, columns)?
+    } else if val_take(mut p, "UNIQUE") || val_pair(mut p, "PRIMARY", "KEY") {
+        let _ = val_duck_column_names(mut p)?
+    } else if named { fail val_expected(p, "a table constraint") }
+    else { return false }
+    true
+}
+
+// COLLATE is a column property, outside the type and its optional
+// length. Only scalar aliases of VARCHAR can carry a collation.
+priv fn val_duck_collatable(t: [Token], start: u64, stop: u64) -> bool {
+    if stop == start || (t[stop - 1].upper is "]" | "ARRAY") { return false }
+    let i = start
+    while i + 2 < stop && t[i + 1].text == "." { i += 2 }
+    upper(unquote(t[i].text)) is "CHAR" | "CHARACTER" | "NATIONAL" | "VARCHAR" | "TEXT" |
+        "STRING" | "NCHAR" | "NVARCHAR" | "BPCHAR"
+}
+
+// Column defaults stop before NOT NULL. A direct IS test needs
+// parentheses, but IS DISTINCT FROM and AND/OR are allowed here.
+// ALTER COLUMN SET DEFAULT has no following constraints and takes
+// the full expression grammar.
+priv fn val_duck_column_default(mut p: ValParser) fails { ValError } {
+    if p.lint_extensions { val_expr(mut p)?; return }
+    loop {
+        val_subexpr(mut p, 17)?
+        if val_matches(p, "IS") && (val_next_is(p, "DISTINCT") ||
+            val_next_is(p, "NOT") && val_at(p.t, p.i + 2) == "DISTINCT") {
+            val_is(mut p)?
+        }
+        if val_take(mut p, "->") { val_expr(mut p)?; return }
+        if !val_take(mut p, "AND") && !val_take(mut p, "OR") { break }
+    }
+}
+
+// Column discovery also calls this after the declared type. Keep it
+// aligned with validation so a storage option cannot hide a later key.
+priv fn val_duck_column_option(mut p: ValParser) -> bool fails { ValError } {
+    if val_take(mut p, "AS") || val_triple(mut p, "GENERATED", "ALWAYS", "AS") {
+        val_stored_column_expr(mut p)?
+        let _ = val_take(mut p, "VIRTUAL")
+    } else if val_take(mut p, "DEFAULT") { val_duck_column_default(mut p)? }
+    else if val_take(mut p, "CHECK") { val_stored_column_expr(mut p, true)? }
+    else if val_take(mut p, "REFERENCES") { val_duck_references(mut p)? }
+    else if val_take(mut p, "COLLATE") { val_duck_qualified(mut p, .Identifier)? }
+    else if val_take(mut p, "USING") {
+        val_need(mut p, "COMPRESSION")?
+        // DuckDB recognizes a name or string here before checking codec
+        // availability. Unknown codecs can report Not implemented.
+        val_duck_command_name(mut p, true)?
+    } else if !val_take(mut p, "UNIQUE") && !val_pair(mut p, "PRIMARY", "KEY") &&
+        !val_pair(mut p, "NOT", "NULL") && !val_take(mut p, "NULL") { return false }
+    true
+}
+
+priv fn val_duck_column(mut p: ValParser, add: bool = false) fails { ValError } {
+    if add { val_duck_qualified(mut p, .Identifier)? }
+    else { val_duck_command_name(mut p)? }
+    let start = p.i
+    if !(val_key(p) is "AS" | "GENERATED") { val_type(mut p)? }
+    let stop = p.i
+    let generated = val_key(p) is "AS" | "GENERATED"
+    if generated {
+        if add { fail val_expected(p, "an added column without a generated expression") }
+        if !val_duck_column_option(mut p)? { fail val_expected(p, "GENERATED ALWAYS AS") }
+    }
+    let collated = false
+    let defaulted = false
+    loop {
+        let named = val_take(mut p, "CONSTRAINT")
+        if named { val_duck_command_name(mut p, true)? }
+        if (val_key(p) is "GENERATED" | "AS") || generated && (val_key(p) is "DEFAULT" | "COLLATE") {
+            fail val_expected(p, "generated column constraint")
+        }
+        if add && (val_key(p) is "CHECK" | "PRIMARY" | "REFERENCES") {
+            fail val_expected(p, "a constraint supported by ADD COLUMN")
+        }
+        if val_matches(p, "COLLATE") {
+            if named || collated && !add || !val_duck_collatable(p.t, start, stop) {
+                fail val_expected(p, "a VARCHAR column with a single collation")
+            }
+            collated = true
+        }
+        if val_matches(p, "DEFAULT") {
+            if defaulted { fail val_expected(p, "a single default") }
+            defaulted = true
+        }
+        if val_duck_column_option(mut p)? { continue }
+        if named { fail val_expected(p, "a column constraint") }
+        break
+    }
+}

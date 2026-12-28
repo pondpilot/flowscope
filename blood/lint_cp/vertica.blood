@@ -1,0 +1,135 @@
+namespace flowscope
+
+// Vertica's date constructor may omit its quoted value. An unqualified
+// date word in an operand slot therefore remains a keyword on its own.
+priv fn cp_vertica_temporal(t: [Token], i: u64, projection: bool, groups: Vec<CpCall>) -> bool {
+    if i == 0 || !(t[i].upper is "DATE" | "TIME" | "TIMESTAMP") || (val_at(t, i + 1) is "(" | ".") { return false }
+    let prev = t[i - 1].upper
+    if (prev is "LIMIT" | "OFFSET") || cp_fetch_count(t, i) { return true }
+    if prev == "FROM" { return i >= 2 && t[i - 2].word("DISTINCT") }
+    if prev == "BY" { return i >= 2 && (t[i - 2].upper is "PARTITION" | "ORDER" | "GROUP") }
+    if prev is "(" | "," {
+        if groups.is_empty() { return projection }
+        let open = groups[groups.len() - 1].open
+        if open > 1 && (t[open - 2].upper is "INTO" | "TABLE" | "VIEW" | "AS") { return false }
+        return true
+    }
+    t[i - 1].kind == "operator" || (prev is "SELECT" | "DISTINCT" | "ALL" | "WHERE" | "HAVING" | "ON" |
+        "THEN" | "ELSE" | "WHEN" | "CASE" | "AND" | "OR" | "BETWEEN" | "PRIOR" | "RETURN" |
+        "RETURNING" | "[" | "=" | "+" | "-" | "*" | "/")
+}
+
+// Parameter names are opaque values in SET, even when they look like
+// ordinary identifiers. The boolean session switches have keyword values.
+priv fn cp_vertica_setting(t: [Token], mut words: Map<u64, CpWord>) {
+    let option: u64 = if val_at(t, 1) == "SESSION" { 2 } else { 1 }
+    if option >= t.len() { return }
+    let key = t[option].upper
+    let i = option + 1
+    if key == "ROLE" {
+        if val_at(t, i) is "ALL" | "DEFAULT" | "NONE" {
+            i += 1
+            if val_at(t, i) == "EXCEPT" { i += 1 }
+        }
+    } else if key is "DATESTYLE" | "ESCAPE_STRING_WARNING" | "INTERVALSTYLE" | "LOCALE" |
+        "SEARCH_PATH" | "STANDARD_CONFORMING_STRINGS" | "TIME" | "RESOURCE_POOL" | "AUTHORIZATION" |
+        "CHARACTERISTICS" | "WORKLOAD" {
+        if key == "TIME" && val_at(t, i) == "ZONE" { i += 1 }
+        if key == "CHARACTERISTICS" && val_at(t, i) == "AS" && val_at(t, i + 1) == "TRANSACTION" { i += 2 }
+        if val_at(t, i) is "TO" | "=" { i += 1 }
+    } else if key is "AUTOCOMMIT" | "MULTIPLEACTIVERESULTSETS" | "GRACEPERIOD" | "IDLESESSIONTIMEOUT" |
+        "RUNTIMECAP" | "MEMORYCAP" | "TEMPSPACECAP" { i = t.len() }
+    cp_mark_words(t[..i], .Keyword, mut words)
+    cp_mark_words(t[i..], .Protected, mut words)
+}
+
+priv fn cp_vertica_alter(t: [Token], mut words: Map<u64, CpWord>) {
+    let kind = val_at(t, 1)
+    if !(kind is "TABLE" | "VIEW" | "SCHEMA") { return }
+    let first: u64 = if val_at(t, 2) == "IF" && val_at(t, 3) == "EXISTS" { 4 } else { 2 }
+    let start = cp_name_list(t, first, mut words)
+    if val_at(t, start) == "RENAME" && val_at(t, start + 1) == "TO" {
+        cp_mark_words(t[start..start + 2], .Keyword, mut words)
+        if kind == "VIEW" { cp_mark_words(t[start + 2..], .Protected, mut words) }
+        else { let _ = cp_name_list(t, start + 2, mut words) }
+        return
+    }
+    for i in start..t.len() {
+        if t[i].depth != t[0].depth || t[i].kind != "word" { continue }
+        let next = val_at(t, i + 1)
+        if t[i].word("OWNER") && next == "TO" {
+            let _ = cp_object_name(t, i + 2, if kind == "SCHEMA" { .Identifier } else { .Protected }, mut words)
+        } else if t[i].word("ALTER") && next == "CONSTRAINT" {
+            let _ = cp_object_name(t, i + 2, .Protected, mut words)
+        } else if t[i].word("SET") && next == "SCHEMA" {
+            let _ = cp_object_name(t, i + 2, .Identifier, mut words)
+        } else if t[i].word("PROJECTIONS") && next == "(" {
+            let _ = cp_name_list(t, i + 2, mut words)
+        }
+    }
+}
+
+// COPY can give a column a FILLER type and per-column format options.
+// Nested precision commas belong to that type rather than the column list.
+priv fn cp_vertica_copy(t: [Token], mut words: Map<u64, CpWord>) {
+    cp_mark_words(t, .Keyword, mut words)
+    let start = cp_object_name(t, 1, .Identifier, mut words)
+    if val_at(t, start) == "COLUMN" && val_at(t, start + 1) == "OPTION" { start += 2 }
+    for i in start..t.len() {
+        if t[i].depth == t[0].depth && t[i].word("VERTICA") && t[i - 1].word("FROM") {
+            let _ = cp_object_name(t, i + 1, .Identifier, mut words)
+        } else if t[i].depth == t[0].depth + 1 && t[i].ident() {
+            if t[i - 1].text is "(" | "," { let _ = cp_object_name(t, i, .Identifier, mut words) }
+            else if t[i].word("FILLER") { let _ = cp_declared_type(t, i + 1, "vertica", mut words) }
+        }
+    }
+}
+
+priv fn cp_vertica_projection(t: [Token], after: u64, mut words: Map<u64, CpWord>) {
+    let start = after
+    if val_at(t, start) == "(" {
+        cp_columns(t, start, "vertica", true, mut words)
+        start = cp_group_end(t, start)
+    }
+    if val_at(t, start) != "AS" { return }
+    start += 1
+    let end = t.len()
+    for i in start..t.len() {
+        if t[i].depth != t[0].depth || t[i - 1].text == "." { continue }
+        if t[i].upper is "SEGMENTED" | "UNSEGMENTED" {
+            let p = ValParser { t, i, sql: "", dialect: "vertica" }
+            if (try val_vertica_segment(mut p)).is_err() { continue }
+            end = std.num.min(i, end)
+            words.insert(t[i].start, .Keyword)
+            cp_mark_words(t[p.i - 2..p.i], .Keyword, mut words)
+            if t[i].word("SEGMENTED") {
+                words.insert(t[i + 1].start, .Keyword)
+                cp_ddl_expression(t, i + 2, p.i - 2, "vertica", mut words)
+            }
+        } else if t[i].word("KSAFE") && (i + 1 == t.len() || t[i + 1].kind == "number") {
+            end = std.num.min(i, end)
+            words.insert(t[i].start, .Keyword)
+        }
+    }
+    cp_query_names(t[start..end], "vertica", mut words)
+}
+
+priv fn cp_vertica_statement(t: [Token], mut words: Map<u64, CpWord>) -> bool {
+    match t[0].upper {
+        "SET" => { cp_vertica_setting(t, mut words); return true },
+        "COPY" => { cp_vertica_copy(t, mut words); return true },
+        "ALTER" => cp_vertica_alter(t, mut words),
+        "COMMENT" if val_at(t, 1) == "ON" => {
+            let kind = val_at(t, 2)
+            if kind == "NODE" { let _ = cp_object_name(t, 3, .Protected, mut words) }
+            else if kind is "SCHEMA" | "TABLE" | "COLUMN" | "VIEW" | "PROJECTION" | "CONSTRAINT" {
+                let after = cp_object_name(t, 3, .Identifier, mut words)
+                if kind == "CONSTRAINT" && val_at(t, after) == "ON" {
+                    let _ = cp_object_name(t, after + 1, .Identifier, mut words)
+                }
+            }
+        },
+        _ => (),
+    }
+    false
+}

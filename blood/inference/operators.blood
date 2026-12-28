@@ -27,6 +27,30 @@ pub fn infer_step(tokens: Vec<Token>, at: u64, end: u64) -> u64 {
     end
 }
 
+// Skip a complete operand before testing for outer operators. A DuckDB
+// parameter name can itself be an operator, and Exasol IF ... ENDIF
+// groups nested conditions just like CASE.
+priv fn infer_expr_step(tokens: Vec<Token>, at: u64, end: u64, dialect: str) -> u64 {
+    if dialect == "duckdb" && at < end && end <= tokens.len() && val_duck_named_marker(tokens.view_of()[..end], at) {
+        return at + 2
+    }
+    if (dialect is "ansi" | "duckdb") && at < end && end <= tokens.len() && tokens[at].word("CASE") {
+        return fmt_case_end(tokens, at, end, dialect)
+    }
+    if dialect != "exasol" || at >= end || end > tokens.len() ||
+        !val_exasol_if(tokens.view_of()[..end], at) { return infer_step(tokens, at, end) }
+    let level: u64 = 1
+    for i in at + 1..end {
+        if tokens[i].depth != tokens[at].depth { continue }
+        if tokens[i].word("IF") && val_exasol_if(tokens.view_of()[..end], i) { level += 1 }
+        if tokens[i].word("ENDIF") {
+            level -= 1
+            if level == 0 { return i + 1 }
+        }
+    }
+    end
+}
+
 /// Find the outer operator, returning start for a prefix operator and end
 /// if there is no operator. In a tuple the first top-level comma separates
 /// expressions. The AND in a BETWEEN expression belongs to its bounds.
@@ -41,6 +65,19 @@ pub fn infer_root(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> u64
 pub fn infer_rhs_start(tokens: Vec<Token>, op: u64, end: u64, dialect: str) -> u64 {
     if op >= end || end > tokens.len() || op + 1 == end { return end }
     let next = op + 1
+    if dialect == "mysql" && tokens[op].word("MEMBER") && tokens[next].word("OF") { return next + 1 }
+    if val_spark_unsigned_shift(tokens.view_of()[..end], op, dialect) { return next + 1 }
+    if (tokens[op].text is "!" | "^" | "<" | ">") &&
+        !val_split_comparison(tokens[op].text, tokens[next].text, dialect).is_empty() { return next + 1 }
+    if dialect == "oracle" {
+        if tokens[op].word("MULTISET") {
+            if next + 1 < end && (tokens[next + 1].upper is "ALL" | "DISTINCT") { return next + 2 }
+            return next + 1
+        }
+        if (tokens[op].upper is "MEMBER" | "SUBMULTISET") && tokens[next].word("OF") { return next + 1 }
+    }
+    if (dialect_family(dialect) == "mysql" && tokens[op].word("SOUNDS") && tokens[next].word("LIKE")) ||
+        (dialect == "vertica" && tokens[op].text == "::" && tokens[next].text == "!") { return next + 1 }
     if tokens[op].word("OPERATOR") && tokens[next].text == "(" {
         return infer_step(tokens, next, end)
     }
@@ -60,18 +97,22 @@ priv fn infer_arithmetic_op(op: str) -> bool {
     op is "+" | "-" | "*" | "/" | "%"
 }
 
-priv fn infer_prefix_precedence(op: str, dialect: str) -> u64 {
-    match op {
+priv fn infer_prefix_precedence(token: Token, dialect: str) -> u64 {
+    match token.upper {
         "NOT" | "!" => 15,
+        "PRIOR" if dialect == "oracle" => 30,
         "+" | "-" => 40,
         "~" | "|/" | "||/" | "!!" => 30,
-        "@" | "#" | "@@" | "@-@" | "?-" | "?|" if dialect is "postgres" | "redshift" => 30,
+        "@" if dialect == "duckdb" => 30,
+        "@" | "#" | "@@" | "@-@" | "?-" | "?|" if dialect_family(dialect) is "postgres" | "redshift" => 30,
+        _ if dialect == "postgres" && lex_pg_custom_operator(token) => 23,
+        _ if dialect == "duckdb" && val_duck_prefix_symbol(token.upper) => 23,
         _ => 0,
     }
 }
 
 priv fn infer_binary_value(tokens: Vec<Token>, at: u64, end: u64, dialect: str) -> u64 {
-    if dialect != "mysql" || at + 1 >= end || !tokens[at].word("BINARY") ||
+    if !(dialect is "mysql" | "mariadb") || at + 1 >= end || !tokens[at].word("BINARY") ||
         fmt_name_part(tokens, at, end) { return at }
     fmt_binary_arg(tokens, at, end)
 }
@@ -79,9 +120,9 @@ priv fn infer_binary_value(tokens: Vec<Token>, at: u64, end: u64, dialect: str) 
 // These operators finish at a fixed suffix. A higher-precedence operator
 // that follows it applies to the completed expression. Quantified subqueries
 // are different because sqlparser parses the entire right-hand expression.
-priv fn infer_fixed_suffix(tokens: Vec<Token>, op: str, rhs: u64, end: u64) -> bool {
-    if op is "IS" | "NOT" | "NOTNULL" | ":" | "IN" | "MEMBER" | "COLLATE" { return true }
-    rhs + 2 < end && (tokens[rhs].upper is "ANY" | "ALL" | "SOME") && tokens[rhs + 1].text == "(" &&
+priv fn infer_fixed_suffix(tokens: Vec<Token>, op: str, rhs: u64, end: u64, dialect: str) -> bool {
+    if op is "IS" | "NOT" | "NOTNULL" | "ISNULL" | ":" | "IN" | "MEMBER" | "COLLATE" { return true }
+    rhs + 2 < end && val_quantified_rhs(tokens.view_of()[..end], rhs, dialect) &&
         !(tokens[rhs + 2].upper is "SELECT" | "WITH") &&
         fmt_comparison(op)
 }
@@ -96,15 +137,15 @@ priv fn infer_infix_precedence(tokens: Vec<Token>, at: u64, rhs: u64, end: u64, 
     if op == "NOT" {
         return if rhs < end && tokens[rhs].word("NULL") { 17 } else { 0 }
     }
-    if op == "AT" && (rhs + 1 >= end || !tokens[rhs].word("TIME") || !tokens[rhs + 1].word("ZONE")) {
-        return 0
-    }
+    if op == "AT" && !((dialect is "postgres" | "trino" | "clickhouse") && rhs < end && tokens[rhs].word("LOCAL")) &&
+        (rhs + 1 >= end || !tokens[rhs].word("TIME") || !tokens[rhs + 1].word("ZONE")) { return 0 }
     if dialect == "generic" && (op == "?" || (rhs > at + 1 && op != "OPERATOR")) { return 23 }
+    if rhs > at + 1 && (op is "!" | "^") { return 20 }
     let prec = fmt_precedence(op, dialect)
     if prec != 0 || tokens[at].kind != "operator" { return prec }
     // PostgreSQL supports custom operators. sqlparser also consumes one
     // extra character in the source span of its geometric &> operator.
-    if dialect == "postgres" { return 23 }
+    if dialect_family(dialect) == "postgres" { return 23 }
     if dialect == "redshift" && op.starts_with("&>") { return 21 }
     0
 }
@@ -160,13 +201,44 @@ priv fn infer_scan(tokens: Vec<Token>, start: u64, end: u64, dialect: str,
         let prec: u64 = 0
         let rhs = i + 1
         if expect_operand {
+            if op == "MATCH" {
+                let marker = mysql_match_against(tokens.view_of()[..end], i, dialect)
+                if marker > i {
+                    i = infer_step(tokens, marker + 1, end)
+                    expect_operand = false
+                    continue
+                }
+            }
+            if dialect == "db2" && op == "CURRENT" {
+                let after = val_db2_register_end(tokens.view_of()[..end], i)
+                if after > i {
+                    i = after
+                    expect_operand = false
+                    continue
+                }
+            }
             // Field names, cast types, and the list after IN are never
             // prefixes or lambda parameters, even before a JSON arrow.
             if !fmt_name_part(tokens, i, end) && (i == start || !tokens[i - 1].word("IN")) {
-                if lambdas && infer_lambda(tokens, i, end) { return root }
+                // DuckDB's -> extracts JSON unless an enclosing call
+                // expects a lambda. The argument visitor handles those.
+                if lambdas && (dialect != "duckdb" || op == "LAMBDA") &&
+                    infer_lambda(tokens, i, end, dialect) { return root }
                 if op == "BINARY" && infer_binary_value(tokens, i, end, dialect) > i { return root }
                 if op == "INTERVAL" {
-                    if dialect is "ansi" | "bigquery" | "clickhouse" | "databricks" | "hive" | "mysql" {
+                    if dialect == "sparksql" {
+                        let stop = i + 1
+                        loop {
+                            let n = val_spark_magnitude(tokens.view_of()[..end], stop)
+                            if n == end { break }
+                            stop = n + 2
+                        }
+                        if stop > i + 1 {
+                            i = stop
+                            expect_operand = false
+                            continue
+                        }
+                    } else if dialect is "ansi" | "bigquery" | "clickhouse" | "databricks" | "hive" | "mysql" {
                         let after = infer_interval_end(tokens, i, end)
                         if after > i {
                             i = after
@@ -177,8 +249,8 @@ priv fn infer_scan(tokens: Vec<Token>, start: u64, end: u64, dialect: str,
                         // Optional-unit dialects parse one prefix expression
                         // as the value. Its sign belongs to the interval.
                         let value = infer_interval_value(tokens, i, end, dialect)
-                        if fmt_starts_value(tokens, value, end, dialect) {
-                            if infer_prefix_precedence(tokens[value].upper, dialect) > 0 {
+                        if fmt_interval_operand(tokens, value, end, dialect) {
+                            if infer_prefix_precedence(tokens[value], dialect) > 0 {
                                 interval_outer = .Some(best)
                             }
                             i = value
@@ -187,7 +259,9 @@ priv fn infer_scan(tokens: Vec<Token>, start: u64, end: u64, dialect: str,
                         }
                     }
                 }
-                let prefix = infer_prefix_precedence(op, dialect)
+                let explicit = (dialect is "postgres" | "duckdb") && op == "OPERATOR" &&
+                    i + 1 < end && tokens[i + 1].text == "("
+                let prefix = if explicit { 23 } else { infer_prefix_precedence(tokens[i], dialect) }
                 if prefix > 0 && (op != "NOT" || fmt_not_prefix(tokens, i, end, dialect)) {
                     if !(op == "NOT" && i + 1 < end && tokens[i + 1].word("EXISTS")) {
                         // A prefix inside the right operand can bind more weakly
@@ -196,11 +270,18 @@ priv fn infer_scan(tokens: Vec<Token>, start: u64, end: u64, dialect: str,
                         best = std.num.min(best, prefix)
                         if i == start { root = i }
                     }
-                    i += 1
+                    i = if explicit { infer_rhs_start(tokens, i, end, dialect) } else { i + 1 }
                     operand_start = i
                     continue
                 }
             }
+        } else if op == "?" && dialect == "clickhouse" {
+            // The first question mark is the root of a right-associative
+            // ternary. Nested delimiters are matched by the visitor.
+            return i
+        } else if op == "?" && dialect == "databricks" && rhs < end && tokens[rhs].text == "::" {
+            i += 1
+            continue
         } else if (op is "?" | ":" | "@") &&
             infer_typed_parameter(tokens, operand_start, i, end, dialect) {
             // A typed parameter binds to its type even on the right of +.
@@ -224,7 +305,8 @@ priv fn infer_scan(tokens: Vec<Token>, start: u64, end: u64, dialect: str,
                     }
                 }
             }
-            let fixed = infer_fixed_suffix(tokens, op, rhs, end)
+            let local = op == "AT" && rhs < end && tokens[rhs].word("LOCAL")
+            let fixed = local || infer_fixed_suffix(tokens, op, rhs, end, dialect)
             postfix = fixed || op == "::"
             if prec <= best {
                 if collect != .Root && root > start && root < end {
@@ -246,6 +328,11 @@ priv fn infer_scan(tokens: Vec<Token>, start: u64, end: u64, dialect: str,
                 return root
             }
             if op == "IS" && i + 1 < end && tokens[i + 1].word("NOT") { rhs += 1 }
+            if local {
+                i = rhs + 1
+                expect_operand = false
+                continue
+            }
             if op == "AT" { rhs += 2 }
             if op == "DIV" && dialect == "mysql" { return root }
             if (op is "MATCH" | "REGEXP") && dialect == "sqlite" && !infer_negated(tokens, start, i) {
@@ -253,7 +340,7 @@ priv fn infer_scan(tokens: Vec<Token>, start: u64, end: u64, dialect: str,
             }
             if op == "BETWEEN" { between = true }
             operand_start = rhs
-            expect_operand = true
+            expect_operand = !(op is "ISNULL" | "NOTNULL")
             i = rhs
             continue
         }
@@ -264,13 +351,16 @@ priv fn infer_scan(tokens: Vec<Token>, start: u64, end: u64, dialect: str,
         }
         if op is "." | "[" { postfix = true }
         expect_operand = op == "."
-        i = infer_step(tokens, i, end)
+        i = infer_expr_step(tokens, i, end, dialect)
     }
     root
 }
 
 priv fn infer_typed_parameter(tokens: Vec<Token>, start: u64, at: u64, end: u64, dialect: str) -> bool {
-    if start >= at || !tokens[start].ident() { return false }
+    if dialect == "clickhouse" || start >= at || !tokens[start].ident() { return false }
+    // DuckDB treats @ as an operator even without whitespace before
+    // its right operand. DATE @v reads the columns DATE and v.
+    if dialect == "duckdb" && tokens[at].text == "@" { return false }
     // A field following a cast (x::variant:key) is not a parameter.
     if start > 0 && (tokens[start - 1].text is "::" | "." | ":") { return false }
     if tokens[start].word("INTERVAL") && infer_interval_value(tokens, start, end, dialect) != at {
@@ -310,7 +400,7 @@ priv fn infer_interval_end(tokens: Vec<Token>, at: u64, end: u64) -> u64 {
 }
 
 priv fn infer_supports_lambdas(dialect: str) -> bool {
-    dialect is "generic" | "duckdb" | "clickhouse" | "databricks"
+    dialect_family(dialect) is "generic" | "duckdb" | "clickhouse" | "databricks" | "vertica" | "trino"
 }
 
 // LAMBDA x, y: ... has parameter commas at the same depth as the arguments.
@@ -330,8 +420,10 @@ priv fn infer_lambda_body(tokens: Vec<Token>, at: u64, end: u64) -> u64 {
 
 // In dialects with lambda syntax a parameter list followed by -> consumes a
 // whole expression. Other uses of -> remain regular JSON operators.
-priv fn infer_lambda(tokens: Vec<Token>, at: u64, end: u64) -> bool {
+priv fn infer_lambda(tokens: Vec<Token>, at: u64, end: u64, dialect: str) -> bool {
     if at + 1 >= end { return false }
+    if dialect == "clickhouse" { return val_identifier_lambda_arrow(tokens.view_of()[..end], at, true) < end }
+    if dialect == "sparksql" { return val_spark_lambda_arrow(tokens.view_of()[..end], at) < end }
     if tokens[at].word("LAMBDA") && infer_lambda_body(tokens, at, end) > at { return true }
     if tokens[at].ident() && tokens[at + 1].text == "->" {
         return !(tokens[at].upper is "NULL" | "TRUE" | "FALSE" | "CURRENT_DATE" |
@@ -354,15 +446,16 @@ priv fn infer_literal_value(token: Token) -> bool {
             std.text.is_ascii_digit(token.text.byte(1)) || token.text.byte(1) >= 128))
 }
 
-// Skip type parameters for postfix casts and typed literals. Bare
-// ARRAY<type>[...] parses as comparisons in sqlparser.
+// Skip type parameters for postfix casts and typed literals. BigQuery
+// ARRAY<type>[...] also binds the type to the following array constructor.
 priv fn infer_type_arguments(tokens: Vec<Token>, start: u64, open: u64, end: u64, dialect: str) -> u64 {
-    if open == start || !(tokens[open - 1].upper is "ARRAY" | "STRUCT") { return open }
+    if open == start || !val_angle_type(tokens[open - 1].upper) { return open }
     let after = fmt_type_end(tokens, open - 1, end, dialect)
     if after == open { return open }
     if (open > start + 1 && tokens[open - 2].text == "::") || tokens[open - 1].word("STRUCT") {
         return after
     }
-    if fmt_typed_value(tokens, after, end, dialect) { return after }
+    if fmt_typed_value(tokens, after, end, dialect) ||
+        (dialect == "bigquery" && after < end && tokens[after].text == "[") { return after }
     open
 }

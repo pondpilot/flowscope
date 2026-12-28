@@ -1,0 +1,147 @@
+namespace flowscope
+
+// Integration names are shared with DESCRIBE and DROP, while the assignment
+// keys and the required CREATE options depend on the integration kind.
+priv fn val_snow_integration_key(kind: str, key: str) -> bool {
+    if key == "ENABLED" { return true }
+    match kind {
+        "API INTEGRATION" => key is "API_PROVIDER" | "API_ALLOWED_PREFIXES" | "API_BLOCKED_PREFIXES" |
+            "API_KEY" | "API_AWS_ROLE_ARN" | "AZURE_TENANT_ID" | "AZURE_AD_APPLICATION_ID" |
+            "GOOGLE_AUDIENCE" | "ALLOWED_AUTHENTICATION_SECRETS",
+        "CATALOG INTEGRATION" => key is "CATALOG_SOURCE" | "TABLE_FORMAT" | "CATALOG_NAMESPACE" |
+            "GLUE_AWS_ROLE_ARN" | "GLUE_CATALOG_ID" | "GLUE_REGION" | "REFRESH_INTERVAL_SECONDS" |
+            "REST_CONFIG" | "REST_AUTHENTICATION",
+        "NOTIFICATION INTEGRATION" => key is "TYPE" | "NOTIFICATION_PROVIDER" | "DIRECTION" |
+            "AWS_SNS_TOPIC_ARN" | "AWS_SNS_ROLE_ARN" | "AZURE_TENANT_ID" | "AZURE_STORAGE_QUEUE_PRIMARY_URI" |
+            "AZURE_EVENT_GRID_TOPIC_ENDPOINT" | "GCP_PUBSUB_SUBSCRIPTION_NAME" | "GCP_PUBSUB_TOPIC_NAME",
+        "EXTERNAL ACCESS INTEGRATION" => key is "ALLOWED_NETWORK_RULES" | "ALLOWED_API_AUTHENTICATION_INTEGRATIONS" |
+            "ALLOWED_AUTHENTICATION_SECRETS",
+        _ => false,
+    }
+}
+
+priv fn val_snow_integration_required(p: ValParser, kind: str, provider: str, seen: Set<str>) fails { ValError } {
+    if kind == "API INTEGRATION" {
+        if !seen.contains("API_PROVIDER") { fail val_expected(p, "API_PROVIDER") }
+        if provider == "GIT_HTTPS_API" {
+            if !seen.contains("ALLOWED_AUTHENTICATION_SECRETS") && !seen.contains("API_ALLOWED_PREFIXES") {
+                fail val_expected(p, "API_ALLOWED_PREFIXES or ALLOWED_AUTHENTICATION_SECRETS")
+            }
+            return
+        }
+        if !seen.contains("API_ALLOWED_PREFIXES") { fail val_expected(p, "API_ALLOWED_PREFIXES") }
+        if provider.starts_with("AWS_") && !seen.contains("API_AWS_ROLE_ARN") { fail val_expected(p, "API_AWS_ROLE_ARN") }
+        if provider == "AZURE_API_MANAGEMENT" && (!seen.contains("AZURE_TENANT_ID") || !seen.contains("AZURE_AD_APPLICATION_ID")) {
+            fail val_expected(p, "AZURE_TENANT_ID and AZURE_AD_APPLICATION_ID")
+        }
+        if provider == "GOOGLE_API_GATEWAY" && !seen.contains("GOOGLE_AUDIENCE") { fail val_expected(p, "GOOGLE_AUDIENCE") }
+    } else if kind == "CATALOG INTEGRATION" {
+        if !seen.contains("CATALOG_SOURCE") || !seen.contains("TABLE_FORMAT") {
+            fail val_expected(p, "CATALOG_SOURCE and TABLE_FORMAT")
+        }
+        if provider == "GLUE" && (!seen.contains("GLUE_AWS_ROLE_ARN") || !seen.contains("GLUE_CATALOG_ID")) {
+            fail val_expected(p, "GLUE_AWS_ROLE_ARN and GLUE_CATALOG_ID")
+        }
+        if (provider is "POLARIS" | "ICEBERG_REST") && (!seen.contains("REST_CONFIG") || !seen.contains("REST_AUTHENTICATION")) {
+            fail val_expected(p, "REST_CONFIG and REST_AUTHENTICATION")
+        }
+    } else if kind == "NOTIFICATION INTEGRATION" {
+        if !seen.contains("TYPE") || !seen.contains("NOTIFICATION_PROVIDER") {
+            fail val_expected(p, "TYPE and NOTIFICATION_PROVIDER")
+        }
+    } else if kind == "EXTERNAL ACCESS INTEGRATION" && !seen.contains("ALLOWED_NETWORK_RULES") {
+        fail val_expected(p, "ALLOWED_NETWORK_RULES")
+    }
+    if !seen.contains("ENABLED") { fail val_expected(p, "ENABLED") }
+}
+
+priv fn val_snow_integration_value(mut p: ValParser, key: str) fails { ValError } {
+    match key {
+        "ENABLED" => val_snow_boolean(mut p)?,
+        "TYPE" => val_need(mut p, "QUEUE")?,
+        "DIRECTION" => {
+            if !val_take(mut p, "INBOUND") { val_need(mut p, "OUTBOUND")? }
+        },
+        "API_PROVIDER" => {
+            if !(val_key(p) is "AWS_API_GATEWAY" | "AWS_PRIVATE_API_GATEWAY" | "AWS_GOV_API_GATEWAY" |
+                "AWS_GOV_PRIVATE_API_GATEWAY" | "AZURE_API_MANAGEMENT" | "GOOGLE_API_GATEWAY" | "GIT_HTTPS_API") {
+                fail val_expected(p, "API provider")
+            }
+            p.i += 1
+        },
+        "NOTIFICATION_PROVIDER" => {
+            if !(val_key(p) is "AWS_SNS" | "AZURE_EVENT_GRID" | "GCP_PUBSUB" | "AZURE_STORAGE_QUEUE") {
+                fail val_expected(p, "notification provider")
+            }
+            p.i += 1
+        },
+        "CATALOG_SOURCE" => {
+            if !(val_key(p) is "GLUE" | "POLARIS" | "ICEBERG_REST" | "OBJECT_STORE") {
+                fail val_expected(p, "catalog source")
+            }
+            p.i += 1
+        },
+        "TABLE_FORMAT" => {
+            if !val_take(mut p, "ICEBERG") { val_need(mut p, "DELTA")? }
+        },
+        "REFRESH_INTERVAL_SECONDS" => val_uint(mut p)?,
+        "API_ALLOWED_PREFIXES" | "API_BLOCKED_PREFIXES" => val_snow_strings(mut p)?,
+        "ALLOWED_NETWORK_RULES" | "ALLOWED_AUTHENTICATION_SECRETS" | "ALLOWED_API_AUTHENTICATION_INTEGRATIONS" => {
+            if key != "ALLOWED_NETWORK_RULES" && (val_take(mut p, "ALL") || val_take(mut p, "NONE")) { return }
+            val_need(mut p, "(")?
+            val_ddl_name_list(mut p)?
+            val_need(mut p, ")")?
+        },
+        "REST_CONFIG" => val_snow_rest_config(mut p)?,
+        "REST_AUTHENTICATION" => val_snow_rest_auth(mut p)?,
+        _ => val_comment_value(mut p)?,
+    }
+}
+
+priv fn val_snow_rest_config(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    let seen = Set.new<str>()
+    while val_key(p) is "CATALOG_URI" | "CATALOG_NAME" | "PREFIX" | "CATALOG_API_TYPE" {
+        let key = val_key(p).to_owned()
+        if !seen.insert(key.clone()) { fail val_expected(p, "distinct REST configuration option") }
+        p.i += 1
+        val_need(mut p, "=")?
+        if key == "CATALOG_API_TYPE" {
+            if !(val_key(p) is "PUBLIC" | "AWS_API_GATEWAY" | "AWS_PRIVATE_API_GATEWAY" | "AWS_GLUE") {
+                fail val_expected(p, "catalog API type")
+            }
+            p.i += 1
+        } else { val_comment_value(mut p)? }
+    }
+    if !seen.contains("CATALOG_URI") { fail val_expected(p, "CATALOG_URI") }
+    val_need(mut p, ")")?
+}
+
+priv fn val_snow_rest_auth(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    val_need(mut p, "TYPE")?
+    val_need(mut p, "=")?
+    let mode = val_key(p).to_owned()
+    if !(mode is "OAUTH" | "SIGV4" | "BEARER") { fail val_expected(p, "OAUTH, SIGV4 or BEARER") }
+    p.i += 1
+    let seen = Set.new<str>()
+    while !val_matches(p, ")") {
+        let key = val_key(p).to_owned()
+        if (mode == "OAUTH" && !(key is "OAUTH_TOKEN_URI" | "OAUTH_CLIENT_ID" | "OAUTH_CLIENT_SECRET" | "OAUTH_ALLOWED_SCOPES")) ||
+            (mode == "SIGV4" && !(key is "SIGV4_IAM_ROLE" | "SIGV4_SIGNING_REGION" | "SIGV4_EXTERNAL_ID")) ||
+            (mode == "BEARER" && key != "BEARER_TOKEN") {
+            fail val_expected(p, "REST authentication option")
+        }
+        if !seen.insert(key.clone()) { fail val_expected(p, "distinct REST authentication option") }
+        p.i += 1
+        val_need(mut p, "=")?
+        if key == "OAUTH_ALLOWED_SCOPES" { val_snow_strings(mut p)? }
+        else { val_comment_value(mut p)? }
+    }
+    if mode == "OAUTH" && (!seen.contains("OAUTH_CLIENT_ID") || !seen.contains("OAUTH_CLIENT_SECRET")) {
+        fail val_expected(p, "OAUTH_CLIENT_ID and OAUTH_CLIENT_SECRET")
+    }
+    if mode == "SIGV4" && !seen.contains("SIGV4_IAM_ROLE") { fail val_expected(p, "SIGV4_IAM_ROLE") }
+    if mode == "BEARER" && !seen.contains("BEARER_TOKEN") { fail val_expected(p, "BEARER_TOKEN") }
+    val_need(mut p, ")")?
+}

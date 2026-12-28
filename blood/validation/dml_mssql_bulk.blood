@@ -1,0 +1,119 @@
+namespace flowscope
+
+// BULK INSERT reads a file. INSERT BULK describes rows supplied by the
+// client and has no FROM clause or file-format options.
+priv fn val_mssql_bulk_insert(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    val_need(mut p, "INSERT")?
+    val_mssql_object_name(mut p)?
+    val_need(mut p, "FROM")?
+    if val_kind(p, "number") { val_mssql_integer(mut p)? }
+    else if val_kind(p, "string") { val_mssql_literal_string(mut p, "bulk data path")? }
+    else { val_mssql_source_ident(mut p)? }
+    val_mssql_bulk_options(mut p, true)?
+}
+
+priv fn val_mssql_insert_bulk(mut p: ValParser) fails { ValError } {
+    val_mssql_object_name(mut p)?
+    if val_matches(p, "(") { val_mssql_typed_columns(mut p, true)? }
+    val_mssql_bulk_options(mut p, false)?
+}
+
+priv fn val_mssql_bulk_options(mut p: ValParser, file: bool) fails { ValError } {
+    if !val_take(mut p, "WITH") { return }
+    val_need(mut p, "(")?
+    let seen = Set.new<str>()
+    loop {
+        if !val_kind(p, "word") { fail val_expected(p, "BULK INSERT option") }
+        if !seen.insert(val_key(p).to_owned()) { fail val_expected(p, "distinct bulk option") }
+        let option = p.i
+        match val_key(p) {
+            "CHECK_CONSTRAINTS" | "FIRE_TRIGGERS" | "KEEPNULLS" | "TABLOCK" |
+            "NO_TRIGGERS" | "INCLUDE_HIDDEN" => p.i += 1,
+            "KEEPIDENTITY" if file => p.i += 1,
+            "ORDER" => {
+                p.i += 1
+                val_need(mut p, "(")?
+                loop {
+                    val_mssql_source_ident(mut p)?
+                    if !val_take(mut p, "ASC") { let _ = val_take(mut p, "DESC") }
+                    if !val_take(mut p, ",") { break }
+                }
+                val_need(mut p, ")")?
+            },
+            "KILOBYTES_PER_BATCH" | "ROWS_PER_BATCH" => val_mssql_bulk_number(mut p)?,
+            "BATCHSIZE" | "FIRSTROW" | "LASTROW" | "MAXERRORS" if file => val_mssql_bulk_number(mut p)?,
+            "CODEPAGE" | "DATAFILETYPE" | "DATA_SOURCE" | "ERRORFILE" | "ERRORFILE_DATA_SOURCE" |
+            "FIELDQUOTE" | "FIELDTERMINATOR" | "FORMAT" | "FORMATFILE" | "FORMATFILE_DATA_SOURCE" |
+            "ROWTERMINATOR" | "ESCAPECHAR" | "HEADER_ROW" | "PARSER_VERSION" | "DATA_COMPRESSION" |
+            "ROWSET_OPTIONS" if file => {
+                if val_matches(p, "CODEPAGE") && p.i + 2 < p.t.len() && p.t[p.i + 2].kind == "number" {
+                    val_mssql_bulk_number(mut p)?
+                } else {
+                    p.i += 1
+                    val_need(mut p, "=")?
+                    val_mssql_bulk_value(mut p, option)?
+                }
+            },
+            _ => fail val_expected(p, "BULK INSERT option"),
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+// Both integer and decimal literals are allowed here. Scientific
+// notation, money, signed values and binary literals have other types.
+priv fn val_mssql_bulk_number(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    val_need(mut p, "=")?
+    val_mssql_numeric(mut p)?
+}
+
+priv fn val_mssql_bulk_value(mut p: ValParser, option: u64) fails { ValError } {
+    if !val_kind(p, "string") {
+        if p.t[option].word("HEADER_ROW") && val_ident_at(p) && !(unquote(p.t[p.i].upper) is "TRUE" | "FALSE") {
+            fail val_expected(p, "TRUE or FALSE")
+        }
+        val_mssql_source_ident(mut p)?
+        return
+    }
+    let index = p.i
+    val_mssql_literal_string(mut p, "bulk option string")?
+    if !val_mssql_bulk_text(p.t[option].upper, p.t[index].upper) {
+        p.i = index
+        fail val_expected(p, "a valid ${p.t[option].upper} value")
+    }
+}
+
+priv fn val_mssql_bulk_text(key: view str, raw: view str) -> bool {
+    if !(key is "CODEPAGE" | "DATAFILETYPE" | "FORMAT" | "PARSER_VERSION" | "DATA_COMPRESSION" |
+        "ROWSET_OPTIONS") { return true }
+    let first: u64 = if raw.starts_with("N'") { 2 } else { 1 }
+    if raw.len() <= first || !raw.ends_with("'") { return false }
+    let x: view str = raw[first..raw.len() - 1]
+    match key {
+        "CODEPAGE" => {
+            let n = std.num.parse_i64(x.trim()) ?? 2147483648
+            (x is "ACP" | "OEM" | "RAW") || (n >= -2147483648 && n <= 2147483647)
+        },
+        "DATAFILETYPE" => x is "CHAR" | "NATIVE" | "WIDECHAR" | "WIDENATIVE" | "WIDECHAR_ANSI" | "DTS_BUFFERS",
+        "FORMAT" => x is "CSV" | "PARQUET" | "DELTA" | "SSTREAM",
+        "PARSER_VERSION" => x is "1.0" | "2.0",
+        "DATA_COMPRESSION" => x == "GZIP",
+        _ => val_mssql_read_options(x),
+    }
+}
+
+// ScriptDom ignores whitespace throughout this fixed option, including
+// Unicode spaces. Match in place without copying the full literal.
+priv fn val_mssql_read_options(text: view str) -> bool {
+    let expected = r#"{"READ_OPTIONS":["ALLOW_INCONSISTENT_READS"]}"#
+    let i: u64 = 0
+    for j in 0..expected.len() {
+        i = lex_skip_whitespace(text, i)
+        if i == text.len() || text.byte(i) != expected.byte(j) { return false }
+        i += 1
+    }
+    lex_skip_whitespace(text, i) == text.len()
+}

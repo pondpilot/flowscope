@@ -1,0 +1,362 @@
+namespace flowscope
+
+priv fn rel_column_ref(relation: Relation, column: str) -> ColumnRef {
+    let name = relation.alias.clone() ?? relation.canonical.clone()
+    ColumnRef { table: .Some(name), column: column.clone() }
+}
+
+priv fn rel_expression_queries(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> Vec<ExprRange> {
+    expr_scan(tokens, start, end, dialect, .Subqueries).queries
+}
+
+// A scalar SELECT inside a relation expression has an independent
+// projection. Bind its output once so use of the value can reach the
+// original query without adding its internal tables to this FROM list.
+priv fn rel_scalar_inputs(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64,
+                          mut sources: Vec<ColumnRef>, target: Option<str> = .None) {
+    if ctx.scopes.is_empty() || end <= start + 2 { return }
+    let queries = rel_expression_queries(tokens, start, end, ctx.reg.dialect)
+    for query in queries {
+        let relation = rel_derived_query(mut ctx, tokens, query.start, query.end, .None)
+        if target is .Some(sink) { column_flow(mut ctx, relation.id, sink, .None, false) }
+        if relation.columns.is_empty() { continue }
+        sources.push(rel_column_ref(relation, relation.columns[0].name))
+        // Only the generated qualifier can reference this result. Register
+        // its projected fields without exposing an extra FROM instance
+        // to bare column names, USING keys or wildcard expansion.
+        ctx.ctes.insert(relation.canonical.clone(), move relation)
+    }
+}
+
+// Resolve an expanded value while its inputs are still in scope. Registering
+// the array owner as a new FROM factor would shadow its alias or create a
+// spurious self-join. An unbound qualifier cannot introduce a table here.
+priv fn rel_expansion_sources(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64,
+                              unnest: bool) -> Vec<ColumnRef> {
+    let refs = column_refs_with_warning(mut ctx, tokens, start, end)
+    let sources: Vec<ColumnRef> = []
+    for reference in column_expand_refs(ctx, move refs) {
+        let resolved = column_match(ctx, reference, false)
+        if resolved is .Bound(owner) {
+            let .Some(relation) = column_bound_relation(ctx, owner) else { continue }
+            let source = rel_column_ref(relation, reference.column)
+            if unnest && relation.kind != "cte" { record_consumed(mut ctx, owner.canonical) }
+            sources.push(move source)
+        } else {
+            column_report(mut ctx, reference, resolved)
+        }
+    }
+    rel_scalar_inputs(mut ctx, tokens, start, end, mut sources)
+    sources
+}
+
+priv fn rel_array_join(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64) {
+    let i = start
+    while i < end {
+        let next = projection_item_end(tokens, i, end, ctx.reg.dialect)
+        let item = projection_item(tokens, i, next, ctx.reg.dialect)
+        if item.alias is .Some(index) {
+            let sources = rel_expansion_sources(mut ctx, tokens, i, item.end, false)
+            let name = projection_alias_name(tokens[index], ctx.reg.dialect)
+            column_bind_alias(mut ctx, .None, name, move sources)
+            rel_subquery_alias(mut ctx, tokens, .Some(index))
+        }
+        i = next + 1
+    }
+}
+
+priv fn rel_alias_columns(tokens: Vec<Token>, open: u64, end: u64, dialect: str) -> Vec<str> {
+    let names: Vec<str> = []
+    if open >= end || tokens[open].text != "(" { return names }
+    let stop = std.num.min(end, matching_paren(tokens, open))
+    let i = open + 1
+    while i < stop {
+        if !rel_name_part(tokens[i]) { break }
+        names.push(expr_identifier_name(tokens, i, dialect))
+        i = projection_item_end(tokens, i, stop, dialect) + 1
+    }
+    names
+}
+
+// Value generators can expose column names without reading a table.
+// Prevent those columns from being attributed to a neighboring FROM item.
+priv fn rel_generated_alias(mut ctx: Context, tokens: Vec<Token>, alias: Option<u64>, end: u64) {
+    let .Some(index) = alias else { return }
+    rel_subquery_alias(mut ctx, tokens, alias)
+    let name = expr_identifier_name(tokens, index, ctx.reg.dialect)
+    let open = expr_identifier_end(tokens, index, end, ctx.reg.dialect, true)
+    let columns = rel_alias_columns(tokens, open, end, ctx.reg.dialect)
+    if columns.is_empty() { column_bind_alias(mut ctx, .None, name, []) }
+    for column in columns {
+        column_bind_alias(mut ctx, .Some(name.clone()), column, [])
+        column_bind_alias(mut ctx, .None, column, [])
+    }
+}
+
+// A generator can name its default output even when no table alias or
+// explicit column list was supplied. These values have no upstream table.
+priv fn rel_generator_column(mut ctx: Context, tokens: Vec<Token>, function: str,
+                             alias: Option<u64>, end: u64) {
+    let family = dialect_family(ctx.reg.dialect)
+    let column = match function {
+        "RANGE" if family == "databricks" => "id",
+        "NUMBERS" | "NUMBERS_MT" if family == "clickhouse" => "number",
+        "GENERATE_SERIES" if family == "postgres" => "generate_series",
+        _ => return,
+    }
+    if alias is .Some(index) {
+        let after = expr_identifier_end(tokens, index, end, ctx.reg.dialect, true)
+        if after < end && tokens[after].text == "(" { return }
+        let name = expr_identifier_name(tokens, index, ctx.reg.dialect)
+        column_bind_alias(mut ctx, .Some(name), column, [])
+    }
+    column_bind_alias(mut ctx, .None, column, [])
+}
+
+// A dotted BigQuery name denotes an implicit UNNEST only when the
+// first component is already bound in the current FROM list.
+priv fn rel_bigquery_path(t: Vec<Token>, start: u64, end: u64) -> bool {
+    start + 2 < end && t[start + 1].text == "." && rel_name_part(t[start + 2])
+}
+
+priv fn rel_range_instance(ctx: Context, scope: Scope, prefix: str) -> Option<u64> {
+    let key = normalize_identifier(ctx.reg, prefix)
+    let owner = scope.alias_instances.lookup(prefix)
+    if owner.is_none() { owner = scope.alias_instances.lookup(key) }
+    if owner.is_none() {
+        // Explicit aliases retain their spelling for display.
+        for instance in scope.alias_instances.keys_view() {
+            if normalize_identifier(ctx.reg, instance) == key {
+                owner = scope.alias_instances.lookup(instance)
+                break
+            }
+        }
+    }
+    owner
+}
+
+priv fn rel_path(mut ctx: Context, tokens: Vec<Token>, first: u64, end: u64) -> bool {
+    if ctx.reg.dialect == "redshift" { return rel_redshift_iteration(mut ctx, tokens, first, end) }
+    if ctx.reg.dialect != "bigquery" || ctx.scopes.is_empty() || !rel_bigquery_path(tokens, first, end) {
+        return false
+    }
+    let scope = ctx.scopes[ctx.scopes.len() - 1]
+    let prefix = projection_alias_name(tokens[first], "bigquery")
+    let key = normalize_identifier(ctx.reg, prefix)
+    let owner = rel_range_instance(ctx, scope, prefix)
+    if owner.is_none() && !scope.subquery_aliases.contains(prefix) && !scope.subquery_aliases.contains(key) {
+        return false
+    }
+    let stop = rel_name_end(tokens, first, end, "bigquery")
+    let after = rel_table_suffix(tokens, stop, end, "bigquery")
+    let alias = rel_alias_at(tokens, after, end)
+    let index = alias ?? stop - 1
+    let sources: Vec<ColumnRef> = if owner is .Some(i) {
+        [rel_column_ref(scope.relations[i], projection_alias_name(tokens[first + 2], "bigquery"))]
+    } else { rel_expansion_sources(mut ctx, tokens, first, first + 3, false) }
+    let name = projection_alias_name(tokens[index], "bigquery")
+    column_bind_alias(mut ctx, .None, name, move sources)
+    rel_generated_field(mut ctx, name)
+    rel_subquery_alias(mut ctx, tokens, .Some(index))
+    if alias.is_some() { after = index + 1 }
+    rel_generated_index(mut ctx, tokens, after, end)
+    true
+}
+
+priv fn rel_generated_index(mut ctx: Context, tokens: Vec<Token>, after: u64, end: u64) {
+    if after + 1 >= end { return }
+    if tokens[after].word("WITH") && tokens[after + 1].word("OFFSET") {
+        let offset = rel_alias_at(tokens, after + 2, end)
+        let name = if offset is .Some(index) { projection_alias_name(tokens[index], ctx.reg.dialect) }
+            else { "offset" }
+        column_bind_alias(mut ctx, .None, name, [])
+        if ctx.reg.dialect == "bigquery" { rel_generated_field(mut ctx, name, .Some("INT64")) }
+    } else if ctx.reg.dialect == "redshift" && tokens[after].word("AT") {
+        let name = projection_alias_name(tokens[after + 1], ctx.reg.dialect)
+        column_bind_alias(mut ctx, .None, name, [])
+        rel_generated_field(mut ctx, name)
+    }
+}
+
+// An alias list renames the exposed columns by position. Keep the original
+// node IDs so references still reach the expressions inside the subquery.
+// VALUES and an unexpanded star can also declare names before any column
+// has been materialized.
+priv fn rel_name_outputs(mut ctx: Context, owner: str, names: Vec<str>, mut columns: Vec<OutputColumn>) {
+    if !ctx.column_lineage { return }
+    for i in 0..names.len() {
+        let name = normalize_identifier(ctx.reg, names[i])
+        if i < columns.len() {
+            columns[i].name = move name
+        } else {
+            let id = add_node(mut ctx, Node {
+                id: column_id(.Some(owner.clone()), name)
+                node_type: "column", label: name.clone()
+            })
+            column_ownership(mut ctx, owner, id)
+            columns.push(OutputColumn { name, node_id: id })
+        }
+    }
+}
+
+// Redshift names the element in the record alias list. WITH OFFSET
+// precedes that alias, and supplies a second field even with one label.
+priv fn rel_unnest_labels(t: Vec<Token>, close: u64, alias: u64, end: u64, dialect: str) -> Vec<str> {
+    let labels = rel_alias_columns(t, alias + 1, end, dialect)
+    if dialect == "redshift" && close + 2 < alias && t[close + 1].word("WITH") &&
+        t[close + 2].word("OFFSET") && labels.len() == 1 { labels.push("offset_col") }
+    move labels
+}
+
+priv fn rel_unnest(mut ctx: Context, tokens: Vec<Token>, start: u64, close: u64, end: u64,
+                   alias: Option<u64>) {
+    let inputs: Vec<Vec<ColumnRef>> = []
+    let first = start
+    while first < close {
+        let stop = projection_item_end(tokens, first, close, ctx.reg.dialect)
+        if ctx.reg.dialect == "redshift" {
+            inputs.push(rel_redshift_inputs(mut ctx, tokens, first, stop, true))
+            first = stop + 1
+            continue
+        }
+        let fields = rel_unnest_columns(mut ctx, tokens, first, stop)
+        if fields.is_empty() { inputs.push(rel_expansion_sources(mut ctx, tokens, first, stop, true)) }
+        else { inputs.append_move(move fields) }
+        first = stop + 1
+    }
+    let after = close + 1
+    let redshift = ctx.reg.dialect == "redshift"
+    let ordered = after + 1 < end && tokens[after].word("WITH") &&
+        (tokens[after + 1].word("ORDINALITY") || redshift && tokens[after + 1].word("OFFSET"))
+    if ordered { after += 2 }
+    if alias is .Some(index) {
+        let name = projection_alias_name(tokens[index], ctx.reg.dialect)
+        let columns = rel_unnest_labels(tokens, close, index, end, ctx.reg.dialect)
+        after = index + 1
+        if columns.is_empty() {
+            let all: Vec<ColumnRef> = []
+            for refs in move inputs { all.append_move(move refs) }
+            column_bind_alias(mut ctx, .None, name, move all)
+        } else {
+            after = infer_step(tokens, after, end)
+            for i in 0..columns.len() {
+                // A map or a row-valued array can expand to multiple
+                // columns. The final ordinality column is generated.
+                let refs = if ordered && i + 1 == columns.len() && i >= inputs.len() { [] }
+                    else if inputs.len() == 1 { inputs[0].clone() }
+                    else if i < inputs.len() { inputs[i].clone() } else { [] }
+                column_bind_alias(mut ctx, .Some(name.clone()), columns[i], refs.clone())
+                column_bind_alias(mut ctx, .None, columns[i], move refs)
+                if redshift { rel_generated_field(mut ctx, columns[i], .None, .Some(name.clone()), i == 0) }
+            }
+        }
+    }
+    rel_generated_index(mut ctx, tokens, after, end)
+}
+
+// A bare DuckDB star retains the order of the left input, including
+// the position of each USING or NATURAL key. Qualified stars still see
+// the individual inputs. Only known fields can participate in a layout.
+priv fn rel_duck_join_keys(mut ctx: Context, t: Vec<Token>, item: RelFromItem, left: u64, right: u64) {
+    if ctx.scopes.is_empty() || left >= right || !ctx.column_lineage ||
+        !(ctx.projection is .Some(layout) && layout.labelled) { return }
+    let depth = ctx.scopes.len() - 1
+    if right + 1 != ctx.scopes[depth].relations.len() { return }
+    let names: Set<str> = []
+    if !item.natural {
+        for key in rel_alias_columns(t, item.clause + 1, item.clause_end, "duckdb") {
+            let _ = names.insert(normalize_identifier(ctx.reg, key))
+        }
+    }
+    let positions: Map<str, u64> = []
+    for i in left..right {
+        for field in projection_table_fields(ctx, ctx.scopes[depth].relations[i]) {
+            let key = normalize_identifier(ctx.reg, field.name)
+            if !item.natural && !names.contains(key) ||
+                ctx.scopes[depth].duck_join_keys.get_view((i, key.clone())) is .Some(refs) && refs.is_empty() { continue }
+            let pos = if positions.contains(key) { right } else { i }
+            positions.insert(key, pos)
+        }
+    }
+    let fields = projection_table_fields(ctx, ctx.scopes[depth].relations[right])
+    for field in fields {
+        let key = normalize_identifier(ctx.reg, field.name)
+        let .Some(i) = positions.lookup(key) else { continue }
+        if i == right { continue }
+        let sources: Vec<ColumnRef> = []
+        if item.kind != "RIGHT" {
+            let existing = ctx.scopes[depth].duck_join_keys.lookup((i, key.clone()))
+            sources = existing ?? [rel_column_ref(ctx.scopes[depth].relations[i], key)]
+        }
+        if !(item.kind is "LEFT" | "AS_OF") { sources.push(rel_column_ref(ctx.scopes[depth].relations[right], key)) }
+        ctx.scopes[depth].duck_join_keys.insert((i, key.clone()), sources.clone())
+        ctx.scopes[depth].duck_join_keys.insert((right, key.clone()), [])
+        column_bind_alias(mut ctx, .None, key, move sources)
+    }
+}
+
+// A USING key has a single unqualified name. LEFT and RIGHT joins preserve
+// their respective side's key, while an inner or full join can draw on both.
+priv fn rel_using(mut ctx: Context, tokens: Vec<Token>, item: RelFromItem, left: u64, right: u64,
+                  mut merged: Map<str, Vec<ColumnRef>>) {
+    if !tokens[item.clause].word("USING") || left >= right || ctx.scopes.is_empty() { return }
+    let depth = ctx.scopes.len() - 1
+    let count = ctx.scopes[depth].relations.len()
+    if count <= right { return }
+    let pipe = query_bigquery_pipe(ctx)
+    if pipe {
+        // The predicate reads both sides even when its merged key takes
+        // the value of only one. Retain the other input as a join dependency.
+        let id = ctx.scopes[depth].relations[left].id.clone()
+        rel_record_join(mut ctx, id)
+    }
+    let keys: Vec<str> = []
+    let i = item.clause + 1
+    let end = item.clause_end
+    if i < end && tokens[i].text == "(" {
+        end = std.num.min(end, matching_paren(tokens, i))
+        i += 1
+    }
+    while i < end && (tokens[i].ident() || ctx.reg.dialect == "duckdb" && rel_name_part(tokens[i])) {
+        let name = expr_identifier_name(tokens, i, ctx.reg.dialect)
+        let next = expr_identifier_end(tokens, i, end, ctx.reg.dialect, true)
+        i = if next < end && tokens[next].text == "," { next + 1 } else { end }
+        let key = normalize_identifier(ctx.reg, name)
+        let sources: Vec<ColumnRef> = []
+        if !(item.kind is "RIGHT" | "RIGHT_SEMI" | "RIGHT_ANTI") {
+            if pipe && left == 0 && ctx.scopes[depth].column_aliases.lookup((.None, key.clone())) is .Some(prior) {
+                sources = move prior
+            } else if right == left + 1 || pipe && ctx.scopes[depth].relations[left].id == ctx.scopes[depth].relations[right - 1].id {
+                sources.push(rel_column_ref(ctx.scopes[depth].relations[left], name))
+            } else if left == 0 && ctx.scopes[depth].column_aliases.lookup((.None, key.clone())) is .Some(previous) {
+                sources = move previous
+            } else {
+                // No evidence which prior table supplied this key.
+                continue
+            }
+        }
+        // GoogleSQL uses the left value for an inner USING key.
+        if !(item.kind is "LEFT" | "LEFT_SEMI" | "LEFT_ANTI" | "AS_OF") && !(pipe && item.kind == "INNER") {
+            if count == right + 1 {
+                sources.push(rel_column_ref(ctx.scopes[depth].relations[right], name))
+            } else if merged.lookup(key) is .Some(nested) {
+                sources.append_move(move nested)
+            } else {
+                continue
+            }
+        }
+        if left == 0 {
+            if ctx.reg.dialect == "sparksql" || pipe { keys.push(key.clone()) }
+            column_bind_alias(mut ctx, .None, name, move sources)
+        }
+        else { merged.insert(key.clone(), move sources) }
+    }
+    if !keys.is_empty() {
+        let current: Set<str> = []
+        for key in keys { let _ = current.insert(key.clone()) }
+        for key in ctx.scopes[depth].using_keys {
+            if !current.contains(key) { keys.push(key.clone()) }
+        }
+        ctx.scopes[depth].using_keys = move keys
+    }
+}

@@ -1,0 +1,188 @@
+namespace flowscope
+
+/// Metadata and projected column names have already been decoded. Retain
+/// the raw name in the label, escaping each identifier separately on insert.
+priv fn items_identifier(name: str, dialect: str, quoted: bool = false) -> str {
+    let family = dialect_family(dialect)
+    if schema_quoted(name) || family == "soql" ||
+        family == "clickhouse" && name.starts_with("“") && name.ends_with("”") { return name.clone() }
+    if !quoted && !name.is_empty() && lex_word_start(name, 0, family) && lex_word_end(name, 0, family) == name.len() &&
+        !export_reserved(lower(name)) && !(dialect == "postgres" && pg_reserved_word(upper(name))) &&
+        !(upper(name) is "INTO" | "USING" | "USER" | "SET" | "FOR" | "WINDOW") &&
+        !(upper(name) == "QUALIFY" && hints_qualify(dialect)) { return name.clone() }
+    if family == "mssql" {
+        let escaped = name.replace("]", "]]")
+        return "[$escaped]"
+    }
+    if family is "bigquery" | "mysql" | "hive" | "databricks" | "flink" | "drill" | "solr" {
+        let escaped = if family == "bigquery" {
+            name.replace("\\", "\\\\").replace("`", "\\`")
+        } else { name.replace("`", "``") }
+        return "`$escaped`"
+    }
+    let escaped = name.replace("\"", "\"\"")
+    "\"$escaped\""
+}
+
+/// PostgreSQL folds bare names to lower case. Metadata contains the stored
+/// spelling, whereas an unquoted projection alias has yet to be folded.
+priv fn items_catalog_quoted(name: str, dialect: str) -> bool {
+    dialect_family(dialect) == "postgres" && name != lower(name)
+}
+
+priv fn items_table_path(name: str, dialect: str) -> str {
+    if !name.contains(".") { return items_identifier(name, dialect) }
+    let parts = split_qualified_identifiers(name).map { part => items_identifier(part, dialect) }
+    std.text.join(parts, ".")
+}
+
+/// MySQL permits a row alias with a separate list of names between VALUES
+/// and ON DUPLICATE KEY UPDATE. The new names apply only to row reads.
+priv fn items_insert_aliases(
+    tokens: Vec<Token>, request: CompletionRequest, mut columns: Vec<CompletionColumn>,
+) {
+    for i in 2..tokens.len() {
+        if tokens[i].start >= request.cursor_offset { return }
+        if tokens[i].depth != 0 || tokens[i].text != "(" || !tokens[i - 2].word("AS") ||
+            !tokens[i - 1].ident() { continue }
+        let close = matching_paren(tokens, i)
+        if close + 4 >= tokens.len() || tokens[close + 4].end > request.cursor_offset ||
+            !tokens[close + 1].word("ON") || !tokens[close + 2].word("DUPLICATE") ||
+            !tokens[close + 3].word("KEY") || !tokens[close + 4].word("UPDATE") { continue }
+        let alias = projection_alias_name(tokens[i - 1], request.dialect)
+        let list = Span { start: i + 1, end: close }
+        for column in move completion_declared_columns(tokens, list, alias, request) { columns.push(column) }
+        return
+    }
+}
+
+/// Read alias lists from immediate FROM factors only. The same positional
+/// names are visible to the editor and to a star inside a derived query.
+priv fn completion_table_lists(
+    tokens: Vec<Token>, range: Span, request: CompletionRequest, reg: Registry,
+    tables: Vec<CompletionTable>, mut lists: Map<str, Vec<CompletionColumn>>, write: Option<CompletionWrite> = .None,
+    group: bool = false,
+) {
+    // ClickHouse renames query projections at their definition. Lists
+    // on a named table, CTE reference or function leave the names intact.
+    if tables.is_empty() || request.dialect == "clickhouse" { return }
+    let aliases: Set<str> = []
+    for table in tables {
+        if table.alias is .Some(label) { let _ = aliases.insert(normalize_identifier(reg, label)) }
+    }
+    if aliases.is_empty() { return }
+    let end = if write.is_some() { tokens.len() } else { range.end }
+    let source = if group { range.start } else if write is .Some(w) {
+        w.source ?? return
+    } else {
+        if range.start == range.end { return }
+        for i in range.start + 1..end {
+            if tokens[i].depth == tokens[range.start].depth && tokens[i].word("FROM") &&
+                !tokens[i - 1].word("DISTINCT") &&
+                !expr_navigation_from(tokens, i, end, reg.dialect) { break i + 1 }
+        } else { return }
+    }
+    if source >= end { return }
+    let depth = tokens[source].depth
+    let possible = for i in source + 1..end {
+        if tokens[i].depth != depth || tokens[i].text != "(" { continue }
+        if request.dialect == "sparksql" && tokens[i - 1].text == ")" { break true }
+        if tokens[i - 1].ident() && aliases.contains(normalize_identifier(reg, unquote(tokens[i - 1].text))) {
+            break true
+        }
+    } else { false }
+    if !possible { return }
+    let p = ValParser { t: tokens.view_of()[..end], i: source, sql: request.sql, dialect: request.dialect }
+    let factors: Vec<Span> = []
+    // A trailing, unfinished JOIN need not discard earlier complete factors.
+    let visited = try val_visit_tables(mut p) { factor => factors.push(factor) }
+    if visited.is_err() && factors.is_empty() { return }
+    for factor in factors {
+        // A complete alias list can follow a physical MySQL table while
+        // editing, even though only derived tables accept one in strict SQL.
+        let trailing = (request.dialect is "mysql" | "mariadb") && factor.end < end && tokens[factor.end].text == "("
+        if !trailing && (factor.end <= factor.start + 3 || tokens[factor.end - 1].text != ")") { continue }
+        p.i = factor.start
+        let .Ok(info) = try val_factor(mut p) else { continue }
+        let .Some(span) = info.alias else { continue }
+        // Derived lists have already been checked against the
+        // projection. Reapplying one here could restore rejected names.
+        if info.derived && (request.dialect is "mysql" | "mariadb" | "duckdb") { continue }
+        // A Spark group applies its list before ambiguous names are
+        // removed. Reapplying it after enrichment can revive an invalid list.
+        if request.dialect == "sparksql" && (info.derived || tokens[factor.start].text == "(") { continue }
+        if trailing && span.end == factor.end && !info.derived && (try val_alias_columns(mut p)).is_ok() {
+            span.end = p.i
+        }
+        // SQL Server's legacy table hints look like a column list. Only
+        // derived tables and rowset calls can declare a list of new names.
+        if dialect_family(request.dialect) == "mssql" && tokens[factor.start].ident() &&
+            qualified_end(tokens, factor.start) == span.start { continue }
+        let alias = rel_alias_start(tokens, span.start, span.end, request.dialect)
+        let open = if request.dialect == "sparksql" {
+            expr_identifier_end(tokens, alias, span.end, request.dialect, true)
+        } else { alias + 1 }
+        if open + 2 >= span.end || tokens[open].text != "(" { continue }
+        let .Some(name) = completion_alias_at(tokens, alias, request.dialect) else { continue }
+        let key = normalize_identifier(reg, name)
+        if !aliases.contains(key) { continue }
+        let list = Span { start: open + 1, end: span.end - 1 }
+        let labels = completion_declared_columns(tokens, list, name, request)
+        if !labels.is_empty() { lists.insert(key, labels) }
+    }
+}
+
+/// Physical and projected columns keep their order and types. An opaque
+/// function can also supply names before its output types are known.
+priv fn items_table_aliases(
+    tokens: Vec<Token>, range: Span, request: CompletionRequest, reg: Registry,
+    tables: Vec<CompletionTable>, mut columns: Vec<CompletionColumn>, write: Option<CompletionWrite> = .None,
+    known_only: bool = false,
+) {
+    let lists: Map<str, Vec<CompletionColumn>> = []
+    completion_table_lists(tokens, range, request, reg, tables, mut lists, write)
+    for key in lists.keys_view() {
+        let .Some(labels) = lists.get_view(key) else { continue }
+        if rel_positional_dialect(reg.dialect) {
+            let width: u64 = 0
+            for column in columns {
+                if items_matches(reg, column.table, key) { width += 1 }
+            }
+            if width == 0 && (known_only || (tables.any { table =>
+                table.matched_schema && completion_binding(table, reg) == key
+            })) { continue }
+            if width > 0 && !rel_alias_width(reg.dialect, labels.len(), width) {
+                columns.retain { c => !items_matches(reg, c.table, key) }
+                continue
+            }
+        }
+        let n: u64 = 0
+        for column in mut columns {
+            if n == labels.len() { break }
+            if !items_matches(reg, column.table, key) { continue }
+            column.name = labels[n].name.clone()
+            n += 1
+        }
+        for i in n..labels.len() { columns.push(labels[i].clone()) }
+        if reg.dialect == "duckdb" {
+            let used: Map<str, u64> = []
+            for column in mut columns {
+                if items_matches(reg, column.table, key) { column.name = rel_duck_unique(mut used, column.name) }
+            }
+        } else if reg.dialect == "postgres" {
+            // A prefix may disambiguate only some of the original fields.
+            // A repeated visible label is ambiguous even with a qualifier.
+            let seen: Set<str> = []
+            let repeated: Set<str> = []
+            for column in columns {
+                if items_matches(reg, column.table, key) && !seen.insert(column.name.clone()) {
+                    let _ = repeated.insert(column.name.clone())
+                }
+            }
+            if !repeated.is_empty() {
+                columns.retain { c => !items_matches(reg, c.table, key) || !repeated.contains(c.name) }
+            }
+        }
+    }
+    if reg.dialect == "sparksql" && !known_only { completion_spark_visible(mut columns, reg) }
+}

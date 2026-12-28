@@ -1,0 +1,25 @@
+namespace flowscope
+
+// The WITH expression has a binding list and a final value. Let the BigQuery
+// grammar consume both, including nested calls, arrays and expressions.
+priv fn bq_with_expressions(doc: LintInput, mut issues: Vec<Issue>) {
+    let t = doc.tokens
+    let ranges = lint_query_ranges(doc)
+    for index in 0..ranges.len() {
+        let (start, end) = ranges[index]
+        for i in start..end {
+            if !t[i].word("WITH") || i + 1 >= end || t[i + 1].text != "(" ||
+                (i > start && t[i - 1].text == ".") { continue }
+            let p = ValParser {
+                t: t.view_of()[..end], sql: doc.sql, dialect: doc.dialect, i: i + 1, lint_extensions: true,
+            }
+            if (try val_invocation(mut p, i)).is_err() { continue }
+            let span = st_span(t, i, p.i)
+            if lint_ignored_anchor(doc, span) { continue }
+            issues.push(Issue {
+                code: "LINT_BQ_001", severity: "info", statement_index: .Some(index),
+                span: .Some(span), message: "Forbid BigQuery 'WITH' expressions.",
+            })
+        }
+    }
+}

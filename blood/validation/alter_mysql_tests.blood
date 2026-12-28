@@ -1,0 +1,129 @@
+namespace flowscope
+
+test "MySQL ALTER TABLE separates ordered fields and the final partition clause from comma-separated changes" {
+    for dialect in ["mysql", "mariadb"] {
+        for sql in [
+            "ALTER TABLE t", "ALTER TABLE ONLY RENAME TO dst", "ALTER TABLE t RENAME = d.dst",
+            "ALTER TABLE t ALGORITHM=`copy`, LOCK=`none`, ADD COLUMN n INT AFTER x, ORDER BY d.t.x DESC, t.y ASC",
+            "ALTER TABLE t ENGINE=InnoDB COMMENT='ok', ADD n INT PARTITION BY KEY(n) PARTITIONS 4",
+            "ALTER TABLE t DROP FOREIGN KEY fk PARTITION BY KEY(pk)",
+            "ALTER TABLE t ALGORITHM=INPLACE REMOVE PARTITIONING",
+            "ALTER TABLE t CONVERT TO CHAR SET 'utf8mb4' COLLATE utf8mb4_bin",
+            "ALTER TABLE t ALTER x DROP DEFAULT, ADD COLUMN (a INT, b INT, KEY k(a))",
+        ] {
+            check_utility(sql, dialect)?
+        }
+        for action in [
+            "ADD column", "DROP CONSTRAINT c CASCADE", "DROP PRIMARY KEY RESTRICT", "DROP COLUMN select",
+            "ADD COLUMN a INT AFTER select", "ADD IF NOT EXISTS COLUMN x INT", "ADD a INT,",
+            "ORDER BY 1", "ORDER BY f(x)", "ORDER BY x + 1", "ORDER BY x,", "ORDER BY a, DROP x",
+            "ADD a INT, PARTITION BY HASH(a)", "ADD x INT, REMOVE PARTITIONING", "REMOVE PARTITIONING, FORCE",
+            "ENGINE=InnoDB ADD COLUMN v INT", "LOCK=NONE ALGORITHM=INPLACE", "RENAME := t", "RENAME x TO y",
+            "ALTER x SET NOT NULL", "ALTER COLUMN x SET DATA TYPE INT", "SWAP WITH u", "CLUSTER BY (a)",
+            "REPLICA IDENTITY DEFAULT", "VALIDATE CONSTRAINT c", "DISABLE TRIGGER tr", "SET LOCATION 'dest'",
+        ] {
+            assert (try parse_sql_input("ALTER TABLE t $action", dialect, true)).is_err()
+        }
+        for sql in [
+            "ALTER TABLE ONLY t ADD a INT", "ALTER TABLE d.t.bad ADD a INT", "ALTER TABLE t ON CLUSTER c ADD a INT",
+            "ALTER ICEBERG TABLE t ADD x INT", "ALTER INDEX idx RENAME TO ix",
+        ] {
+            assert (try parse_sql_input(sql, dialect, true)).is_err()
+        }
+        for sql in [
+            "ALTER TABLE t ALTER c SET VISIBLE DROP DEFAULT", "ALTER TABLE t ALTER c SET INVISIBLE SET DEFAULT 0",
+            "ALTER TABLE t CONVERT TO CHARSET = latin1 COLLATE = latin1_bin",
+        ] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+            let _ = parse_sql_input(sql, dialect, true)?
+        }
+    }
+    let conditional = "ALTER TABLE t ADD COLUMN IF NOT EXISTS c INT AFTER id"
+    assert (try parse_sql_with_dialect(conditional, "mysql")).is_err()
+    let _ = parse_sql_input(conditional, "mysql", true)?
+}
+
+test "MariaDB ALTER prefixes, wait options and field guards respect which names may be qualified" {
+    for sql in [
+        "ALTER ONLINE IGNORE TABLE IF EXISTS t WAIT 1 ADD COLUMN IF NOT EXISTS (k INT, v SERIAL)",
+        "ALTER IGNORE ONLINE TABLE .t NOWAIT MODIFY IF EXISTS .x INT, ALTER COLUMN IF EXISTS t.y SET DEFAULT 1",
+        "ALTER TABLE t CHANGE COLUMN IF EXISTS t.a t.b INT, ALTER IF EXISTS .x DROP DEFAULT",
+        "ALTER TABLE t ADD CONSTRAINT IF NOT EXISTS t.ck CHECK (x > 0), DROP CONSTRAINT IF EXISTS t.ck",
+        "ALTER TABLE t RENAME INDEX IF EXISTS t.x TO t.y, DROP KEY IF EXISTS .y",
+        "ALTER TABLE t DROP CONSTRAINT PRIMARY KEY", "ALTER TABLE t DROP PERIOD IF EXISTS FOR ``",
+        "ALTER TABLE t ADD SYSTEM VERSIONING, DROP PERIOD FOR SYSTEM_TIME",
+        "ALTER TABLE t CONVERT TO CHARSET DEFAULT COLLATE DEFAULT",
+        "ALTER TABLE t ORDER BY .t.a DESC",
+    ] {
+        check_utility(sql, "mariadb")?
+        assert val_statement_type(lex(sql, "mariadb"), "mariadb") == "ALTER_TABLE"
+        assert (try parse_sql_with_dialect(sql, "mysql")).is_err()
+    }
+    for sql in [
+        "ALTER OFFLINE TABLE t ADD a INT", "ALTER TABLE t WAIT -1 ADD c INT", "ALTER TABLE t WAIT",
+        "ALTER TABLE t WAIT 1 NOWAIT", "ALTER TABLE t IGNORE ADD x INT", "ALTER ONLINE VIEW v AS SELECT 1",
+        "ALTER TABLE t ADD PERIOD IF NOT EXISTS FOR SYSTEM_TIME(s,e)", "ALTER TABLE t DROP PERIOD IF EXISTS FOR SYSTEM_TIME",
+        "ALTER TABLE t ADD PERIOD FOR ``(x,y)", "ALTER TABLE t DROP CONSTRAINT IF EXISTS PRIMARY KEY",
+        "ALTER TABLE t RENAME COLUMN t.x TO t.y", "ALTER TABLE t ADD a INT AFTER t.x", "ALTER TABLE t ORDER BY .x",
+    ] {
+        assert (try parse_sql_input(sql, "mariadb", true)).is_err()
+    }
+    for sql in [
+        "ALTER TABLE t DROP CHECK ck", "ALTER TABLE t ALTER INDEX i VISIBLE", "ALTER TABLE t ALTER x SET VISIBLE",
+        "ALTER TABLE t ALTER CONSTRAINT c ENFORCED", "ALTER TABLE t DISCARD PARTITION p TABLESPACE",
+    ] {
+        check_utility(sql, "mysql")?
+        assert (try parse_sql_with_dialect(sql, "mariadb")).is_err()
+        let _ = parse_sql_input(sql, "mariadb", true)?
+    }
+}
+
+test "MySQL ALTER TABLE maintenance commands own their partition lists and table validation flags" {
+    for dialect in ["mysql", "mariadb"] {
+        for action in [
+            "DISCARD TABLESPACE", "IMPORT TABLESPACE", "ADD PARTITION", "ADD PARTITION LOCAL PARTITIONS 0x3",
+            "REORGANIZE PARTITION", "REORGANIZE PARTITION NO_WRITE_TO_BINLOG p,q INTO (PARTITION r)",
+            "CHECK PARTITION ALL QUICK FOR UPGRADE", "CHECK PARTITION p1,p2 EXTENDED CHANGED",
+            "REPAIR PARTITION LOCAL ALL QUICK EXTENDED USE_FRM", "ANALYZE PARTITION NO_WRITE_TO_BINLOG p",
+            "COALESCE PARTITION LOCAL 0x2", "EXCHANGE PARTITION p WITH TABLE d.t2 WITHOUT VALIDATION",
+        ] {
+            check_utility("ALTER TABLE t $action", dialect)?
+        }
+        for action in [
+            "DISCARD", "IMPORT TABLESPACE ts", "ADD x INT, DISCARD TABLESPACE", "IMPORT TABLESPACE, FORCE",
+            "DROP PARTITION ALL", "DROP PARTITION p, ADD x INT", "REORGANIZE PARTITION p",
+            "REORGANIZE PARTITION ALL INTO (PARTITION p)", "EXCHANGE PARTITION p WITH TABLE db.t.u",
+            "ADD PARTITION PARTITIONS -1", "COALESCE PARTITION +1", "CHECK PARTITION LOCAL ALL",
+            "CHECK PARTITION p FOR REPAIR", "REPAIR PARTITION ALL CHANGED", "TRUNCATE PARTITION select",
+        ] {
+            assert (try parse_sql_input("ALTER TABLE t $action", dialect, true)).is_err()
+        }
+    }
+    for action in [
+        "LOCK=SHARED, WITH VALIDATION, ALGORITHM=COPY, DROP PARTITION p",
+        "ALGORITHM=INPLACE, REORGANIZE PARTITION", "WITH VALIDATION, SECONDARY_LOAD",
+        "WITHOUT VALIDATION, ADD c INT", "SECONDARY_UNLOAD", "IMPORT PARTITION p,q TABLESPACE",
+    ] {
+        check_utility("ALTER TABLE t $action", "mysql")?
+        assert (try parse_sql_with_dialect("ALTER TABLE t $action", "mariadb")).is_err()
+    }
+}
+
+test "MariaDB conversions take one partition definition or a table target" {
+    for action in [
+        "CONVERT PARTITION p TO TABLE d.dst WITHOUT VALIDATION",
+        "CONVERT TABLE d.src TO PARTITION p VALUES LESS THAN (2000) ENGINE=InnoDB WITH VALIDATION",
+        "CONVERT TABLE t2 TO PARTITION PARTITION p DEFAULT", "CONVERT TABLE t2 TO PARTITION p HISTORY",
+        "OPTIMIZE PARTITION p LOCAL", "ADD PARTITION IF NOT EXISTS LOCAL (p VALUES IN (1,2))",
+    ] {
+        check_utility("ALTER TABLE t $action", "mariadb")?
+        assert (try parse_sql_with_dialect("ALTER TABLE t $action", "mysql")).is_err()
+    }
+    for action in [
+        "CONVERT PARTITION p TO d.dst", "CONVERT PARTITION p,q TO TABLE dst", "CONVERT TABLE t2 TO PARTITION",
+        "CONVERT TABLE t2 TO PARTITION (p)", "CONVERT TABLE t2 TO PARTITION p,q",
+        "CONVERT TABLE t2 TO PARTITION p VALUES IN (1,) WITH VALIDATION", "CONVERT TABLE t2 TO PARTITION p WITHOUT",
+    ] {
+        assert (try parse_sql_input("ALTER TABLE t $action", "mariadb", true)).is_err()
+    }
+}

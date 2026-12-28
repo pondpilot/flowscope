@@ -1,0 +1,41 @@
+namespace flowscope
+
+// HANDLER reads and the expressions supplying a dynamic statement
+// cannot contain a subquery. Limit the check to the parsed span. Quoted
+// SQL, variable names and qualified fields are not query heads.
+priv fn val_mysql_no_subquery(mut p: ValParser, start: u64) fails { ValError } {
+    for i in start..p.i {
+        if p.t[i].text == "(" && i + 1 < p.i &&
+            (p.t[i + 1].word("SELECT") || p.t[i + 1].word("WITH") ||
+                (p.t[i + 1].upper is "TABLE" | "VALUES") && val_scalar_relation(p.t, i + 1, p.dialect)) {
+            p.i = i + 1
+            fail val_expected(p, "an expression without a subquery")
+        }
+    }
+}
+
+priv fn val_mysql_prepared_source(mut p: ValParser) fails { ValError } {
+    if p.dialect == "mariadb" {
+        let start = p.i
+        val_expr(mut p)?
+        val_mysql_no_subquery(mut p, start)?
+    } else if val_plain_literal(p) { p.i += 1 }
+    else if p.lint_extensions && val_mysql_identifier_at(p) { p.i += 1 }
+    else { val_mysql_user_variable(mut p, true)? }
+}
+
+priv fn val_mysql_execute(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "EXECUTE") { fail val_expected(p, "EXECUTE") }
+    // IMMEDIATE can itself name a prepared statement in both dialects.
+    if p.dialect == "mariadb" && !(val_next(p) is "" | ";" | "USING") && val_take(mut p, "IMMEDIATE") {
+        val_mysql_prepared_source(mut p)?
+    } else { val_mysql_identifier(mut p)? }
+    if !val_take(mut p, "USING") { return }
+    let start = p.i
+    loop {
+        if p.dialect == "mariadb" { val_mysql_expr_or_default(mut p)? }
+        else { val_mysql_user_variable(mut p, true)? }
+        if !val_take(mut p, ",") { break }
+    }
+    if p.dialect == "mariadb" { val_mysql_no_subquery(mut p, start)? }
+}

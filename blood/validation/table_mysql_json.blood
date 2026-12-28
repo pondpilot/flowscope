@@ -1,0 +1,43 @@
+namespace flowscope
+
+// JSON paths are text literals. MySQL permits adjacent chunks here,
+// whereas MariaDB allows concatenation only in the DEFAULT literal.
+priv fn val_mysql_json_path(mut p: ValParser) fails { ValError } {
+    let charset = p.i < p.t.len() && mysql_charset_introducer(p.t[p.i], p.dialect)
+    if charset { p.i += 1 }
+    if !val_plain_literal(p) && (charset || !val_kind(p, "string") || !val_key(p).starts_with("N'")) {
+        fail val_expected(p, "a string literal")
+    }
+    p.i += 1
+    if p.dialect == "mysql" { val_concat_literals(mut p) }
+}
+
+priv fn val_mysql_json_default(mut p: ValParser) fails { ValError } {
+    if !val_mysql_signed_number(mut p)? && !val_mysql_literal(mut p, p.dialect == "mariadb")? {
+        fail val_expected(p, "a JSON_TABLE default literal")
+    }
+}
+
+// NESTED is also a valid column name. Both servers require PATH for
+// a nested clause. SQLFluff additionally accepts a plain quoted path.
+priv fn val_mysql_json_column(mut p: ValParser, field: Span -> ()) fails { ValError } {
+    if val_matches(p, "NESTED") && (val_next_is(p, "PATH") ||
+        p.lint_extensions && p.i + 1 < p.t.len() && p.t[p.i + 1].kind == "string") {
+        p.i += 1
+        let _ = val_take(mut p, "PATH")
+        val_mysql_json_path(mut p)?
+        val_json_columns(mut p, false, field)?
+        return
+    }
+    let start = p.i
+    val_mysql_label(mut p)?
+    if val_take(mut p, "FOR") { val_need(mut p, "ORDINALITY")? }
+    else {
+        val_mysql_scalar_type(mut p, .JsonTable)?
+        let exists = val_take(mut p, "EXISTS")
+        val_need(mut p, "PATH")?
+        val_mysql_json_path(mut p)?
+        if !exists || p.dialect == "mysql" { val_json_table_behavior(mut p, false, true)? }
+    }
+    field(Span { start, end: p.i })
+}

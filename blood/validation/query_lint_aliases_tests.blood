@@ -1,0 +1,533 @@
+namespace flowscope
+
+priv fn check_query_lint_only(sql: str, dialect: str) {
+    let config = fix_config(["LINT_LT_001"])
+    assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+    assert !fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+}
+
+test "SQLite lint aliases can label fields in physical, grouped and derived sources" {
+    for source in ["t", "(t)", "(SELECT k FROM t)", "json_each(t.v)"] {
+        for alias in ["v(k)", "AS v(k, v)", "AS v('k')", "v(\"id\")"] {
+            check_query_lint_only("SELECT v.k FROM $source $alias", "sqlite")
+        }
+    }
+    let source = "(a) AS y(k) JOIN (SELECT k FROM q) x ON y.k=x.k"
+    check_query_lint_only("SELECT u.k FROM u LEFT JOIN (($source)) ON u.k=y.k", "sqlite")
+    let config = fix_config(["LINT_LT_001"])
+    for labels in ["()", "(k,)", "(,k)", "(k INT)", "(k+1)", "(SELECT)", "(table)", "(1)", "(k) AS other"] {
+        assert fix_errors(lint_source("SELECT * FROM t AS v$labels", "sqlite", config, .None), "PARSE_ERROR")
+    }
+    for source in ["((t))", "(t JOIN u ON t.k=u.k)"] {
+        assert fix_errors(lint_source("SELECT * FROM $source v(k)", "sqlite", config, .None), "PARSE_ERROR")
+    }
+    check_val_error("SELECT * FROM t AS v(k)", "sqlite", "end of statement")
+}
+
+test "SQLFluff projection and relation labels use their own boundaries" {
+    for dialect in ["ansi", "athena", "databricks", "db2", "doris", "exasol", "flink", "greenplum",
+        "hive", "impala", "materialize", "soql", "starrocks", "teradata", "vertica"] {
+        check_query_lint_only("SELECT top, x FROM t", dialect)
+        check_query_lint_only("SELECT top.col FROM src", dialect)
+        check_query_lint_only("SELECT x top FROM t", dialect)
+    }
+    for dialect in ["bigquery", "clickhouse", "duckdb", "hive", "redshift", "teradata"] {
+        check_query_lint_only("SELECT x qualify FROM t", dialect)
+    }
+    for dialect in ["bigquery", "redshift"] {
+        check_query_lint_only("SELECT qualify(5), qualify, qualify.x FROM t AS qualify", dialect)
+    }
+    check_query_lint_only("SELECT * FROM qualify", "bigquery")
+    check_query_lint_only("SELECT returning(5), returning, returning.x FROM t AS returning", "snowflake")
+    check_query_lint_only("SELECT fetch(5), fetch, fetch.x FROM t AS fetch", "redshift")
+    check_query_lint_only("SELECT top(v) AS score FROM t", "redshift")
+    check_query_lint_only("SELECT offset(v) AS score FROM t", "postgres")
+    check_query_lint_only("SELECT fetch(v) AS score FROM t", "postgres")
+    check_query_lint_only("SELECT returning(v) AS score FROM t", "sqlite")
+    check_query_lint_only("SELECT * FROM src offset WHERE k=1", "sparksql")
+    check_query_lint_only("SELECT * FROM src returning WHERE k=1", "oracle")
+    check_query_lint_only("SELECT * FROM src fetch WHERE k=1", "databricks")
+    check_query_lint_only("SELECT x limit FROM t", "hive")
+}
+
+test "A single quoted alias must end the select item or source" {
+    let config = fix_config(["LINT_LT_001"])
+    for dialect in ["athena", "clickhouse", "databricks", "duckdb", "snowflake", "sparksql", "trino"] {
+        check_query_lint_only("SELECT 1 'two words' FROM t", dialect)
+        check_query_lint_only("SELECT * FROM t 'a''b'", dialect)
+        for sql in ["SELECT 1 'a' AS b FROM t", "SELECT * FROM t 'a' AS b", "SELECT 1 'a' FROM t WHERE"] {
+            assert fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+    check_query_lint_only("SELECT x 'alias' FROM t", "sparksql")
+    assert fix_errors(lint_source("SELECT X'ZZ' FROM t", "sparksql", config, .None), "PARSE_ERROR")
+    for dialect in ["hive", "postgres"] {
+        assert fix_errors(lint_source("SELECT 1 'alias' FROM t", dialect, config, .None), "PARSE_ERROR")
+    }
+}
+
+test "Clause words with incomplete operands stay errors on the lint retry" {
+    let config = fix_config(["LINT_LT_001"])
+    for dialect in ["ansi", "athena", "exasol", "hive", "teradata"] {
+        for sql in ["SELECT TOP 5 FROM t", "SELECT x top FROM t WHERE", "SELECT * FROM t returning JOIN",
+            "SELECT x top AS a FROM t", "SELECT top, x FROM t WHERE a="] {
+            assert fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+    for dialect in ["bigquery", "redshift", "duckdb"] {
+        for sql in ["SELECT x FROM t AS s QUALIFY", "SELECT x FROM t AS s QUALIFY k >",
+            "SELECT x QUALIFY k=1 FROM t", "SELECT x qualify FROM t WHERE"] {
+            assert fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+}
+
+test "PostgreSQL distinguishes SQLFluff clause calls from paging and named windows" {
+    let config = fix_config(["LINT_LT_001"])
+    for word in ["window", "offset", "fetch"] {
+        for expr in ["$word(t.c)", "1 + $word(t.c)", "DISTINCT $word(t.c)", "t.c, $word(t.c)",
+            "$word(v) AS f, t.c", "$word(v) OVER (ORDER BY k)", "$word + 2"] {
+            check_query_lint_only("SELECT $expr FROM t", "postgres")
+        }
+        for body in ["k,", "k +", "SELECT 1 FROM"] {
+            assert fix_errors(lint_source("SELECT $word($body) FROM t", "postgres", config, .None), "PARSE_ERROR")
+        }
+    }
+    check_val_accept("SELECT sum(k) OVER w FROM t WINDOW w AS (ORDER BY k)", "postgres")
+    check_val_accept("SELECT k FROM t OFFSET (1) ROWS FETCH FIRST (2) ROWS ONLY", "postgres")
+    for tail in ["WINDOW (v)", "WINDOW w AS (ORDER BY)", "OFFSET (1) ROWS FETCH (2) ROWS ONLY"] {
+        assert fix_errors(lint_source("SELECT k FROM t $tail", "postgres", config, .None), "PARSE_ERROR")
+    }
+}
+
+test "A lint fix can move a clause-named call to the end of a projection" {
+    let config = fix_config(["LINT_LT_001"])
+    for (dialect, word) in [("snowflake", "returning"), ("redshift", "fetch")] {
+        for items in ["$word(5), $word, $word.x", "$word, $word.x, $word(5)"] {
+            let sql = "SELECT $items FROM t AS $word"
+            assert !fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+    for (dialect, word) in [("snowflake", "qualify"), ("redshift", "qualify"), ("bigquery", "qualify"),
+        ("redshift", "offset"), ("redshift", "top")] {
+        let sql = "SELECT t.c, $word(t.c) FROM t LEFT JOIN u ON u.k=t.k"
+        assert !fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+        assert fix_errors(lint_source("SELECT t.c, $word(t.c +) FROM t", dialect, config, .None), "PARSE_ERROR")
+    }
+}
+
+test "Grouped TOP retains its count before a cast or unary target" {
+    for (dialect, sql) in [("teradata", "SEL TOP (2) (int) y, z FROM t"),
+        ("teradata", "SELECT TOP(3) +x, y FROM t"), ("snowflake", "SELECT TOP(3) -(x), y FROM t")] {
+        assert parse_sql_with_dialect(sql, dialect)?.len() == 1
+        let tokens = lex(sql, dialect)
+        assert val_statement_type(tokens.view_of(), dialect) == "SELECT"
+        assert query_projection_start(tokens, 1, tokens.len(), dialect) == 5
+        assert query_projection_start(tokens, 1, tokens.len(), dialect, true) == 5
+    }
+    for sql in ["SELECT top(v) - (x), y FROM t", "SELECT top(1) * 2 AS score FROM t"] {
+        check_val_accept(sql, "snowflake")
+        let tokens = lex(sql, "snowflake")
+        assert query_projection_start(tokens, 1, tokens.len(), "snowflake") == 1
+        assert query_projection_start(tokens, 1, tokens.len(), "snowflake", true) == 1
+    }
+}
+
+test "A lint Teradata cast can follow an expression inside TOP" {
+    for n in ["v", "-3", "n+1"] {
+        let sql = "SELECT TOP ($n) (int) y, z FROM t"
+        let t = lex(sql, "teradata")
+        let first = query_projection_start(t, 1, t.len(), "teradata", true)
+        assert first == matching_paren(t, 2) + 1
+        let config = fix_config(["LINT_LT_001"])
+        assert !fix_errors(lint_source(sql, "teradata", config, .None), "PARSE_ERROR")
+    }
+}
+
+test "SQLFluff distinguishes PREWHERE aliases and DB2 NATURAL labels from join syntax" {
+    let config = fix_config(["LINT_LT_001"])
+    for dialect in ["ansi", "athena", "bigquery", "databricks", "db2", "doris", "exasol",
+        "flink", "greenplum", "hive", "impala", "materialize", "mssql", "fabric", "oracle",
+        "redshift", "soql", "sparksql", "starrocks", "teradata", "vertica"] {
+        for sql in ["SELECT prewhere.k FROM b prewhere", "SELECT t.k FROM t JOIN b prewhere USING(k)",
+            "SELECT t.k FROM t JOIN b prewhere ON prewhere.k=t.k",
+            "SELECT * FROM (SELECT 1) prewhere JOIN (SELECT 2) ON 1=1"] {
+            assert !fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+        }
+        assert fix_errors(lint_source("SELECT * FROM t JOIN b prewhere ON", dialect, config, .None), "PARSE_ERROR")
+    }
+    for join in ["JOIN", "INNER JOIN", "LEFT JOIN", "RIGHT OUTER JOIN"] {
+        check_query_lint_only("SELECT t.id FROM t NATURAL $join u ON t.id=u.id", "db2")
+        check_query_lint_only("SELECT t.id FROM t NATURAL $join u USING(k)", "db2")
+    }
+    check_val_accept("SELECT * FROM t PREWHERE k=1", "clickhouse")
+    assert fix_errors(lint_source("SELECT * FROM t PREWHERE", "clickhouse", config, .None), "PARSE_ERROR")
+    assert fix_errors(lint_source("SELECT * FROM t NATURAL JOIN u ON", "db2", config, .None), "PARSE_ERROR")
+}
+
+test "SQLFluff projection labels before FROM leave the relation intact" {
+    for dialect in ["ansi", "clickhouse", "databricks", "db2", "materialize", "soql", "teradata"] {
+        check_query_lint_only("SELECT x having FROM (SELECT 1) JOIN t ON 1=1", dialect)
+    }
+    for dialect in ["ansi", "clickhouse", "databricks", "db2", "soql", "teradata", "vertica"] {
+        check_query_lint_only("SELECT x group FROM (SELECT 1) JOIN t ON 1=1", dialect)
+    }
+    check_query_lint_only("SELECT x order FROM (SELECT 1) JOIN t ON 1=1", "databricks")
+}
+
+test "SQLFluff MINUS distinguishes aliases from query operators" {
+    let config = fix_config(["LINT_LT_001"])
+    for dialect in ["mssql", "fabric"] {
+        for sql in ["SELECT * FROM (VALUES (1) UNION ALL SELECT 2) minus",
+            "SELECT * FROM (SELECT 1) minus UNION ALL SELECT * FROM (SELECT 2)",
+            "SELECT x minus FROM (SELECT 1) JOIN t ON 1=1",
+            "SELECT * FROM (SELECT 1) minus JOIN (SELECT 2) ON 1=1"] {
+            check_query_lint_only(sql, dialect)
+        }
+        assert fix_errors(lint_source("SELECT * FROM (SELECT 1) minus JOIN", dialect, config, .None), "PARSE_ERROR")
+    }
+    for dialect in ["postgres", "clickhouse"] {
+        check_val_accept("SELECT a minus FROM t", dialect)
+        check_val_accept("SELECT minus.k FROM t minus JOIN u ON u.k=minus.k", dialect)
+        for sql in ["SELECT 1 MINUS SELECT 2", "SELECT * FROM (SELECT 1) MINUS SELECT 3",
+            "SELECT * FROM t MINUS (SELECT 2)", "SELECT 1 MINUS VALUES (2)"] {
+            check_query_lint_only(sql, dialect)
+        }
+        for qualifier in ["ALL", "DISTINCT"] {
+            let sql = "SELECT 1 MINUS $qualifier SELECT 2"
+            assert fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+    for dialect in ["mysql", "mariadb"] {
+        check_query_lint_only("SELECT * FROM VALUES ROW(1), ROW()", dialect)
+    }
+}
+
+test "A clause does not supply a missing expression operand" {
+    let config = fix_config(["LINT_LT_001"])
+    for dialect in ["ansi", "teradata", "snowflake", "redshift", "oracle"] {
+        for tail in ["FROM t", "WHERE x=1", "ORDER BY k", "GROUP BY k", "HAVING y>1", "JOIN u ON u.id=t.id"] {
+            for prefix in ["SELECT x +", "SELECT f(v) +", "SELECT x FROM t WHERE y =",
+                "SELECT * FROM t JOIN u ON u.id="] {
+                let sql = "$prefix $tail"
+                assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+                assert fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+            }
+        }
+        for key in ["FROM", "WHERE", "ORDER", "GROUP", "HAVING", "JOIN"] {
+            check_val_accept("SELECT t.$key, t.\"$key\", \"$key\" FROM t", dialect)
+            if key == "JOIN" && (dialect is "snowflake" | "oracle") { continue }
+            assert (try parse_sql_with_dialect("SELECT x FROM t WHERE y = $key", dialect)).is_err()
+            assert (try parse_sql_with_dialect("SELECT x + $key FROM t", dialect)).is_err()
+        }
+        check_val_accept("SELECT EXTRACT(YEAR FROM t.d), TRIM(BOTH 'x' FROM s) FROM t", dialect)
+        check_val_accept("SELECT * FROM t WHERE a IS DISTINCT FROM b", dialect)
+    }
+    for dialect in ["ansi", "teradata"] {
+        check_query_lint_only("SELECT x + GROUP FROM t", dialect)
+        check_query_lint_only("SELECT f(WHERE) FROM t", dialect)
+    }
+}
+
+test "Redshift and Snowflake projection calls can follow other columns" {
+    let config = fix_config(["LINT_LT_001"])
+    for (dialect, call) in [("redshift", "fetch(v)"), ("snowflake", "returning(v)"),
+        ("redshift", "lateral(v)"), ("redshift", "lateral"), ("redshift", "lateral k")] {
+        check_val_accept("SELECT x, $call FROM t", dialect)
+        check_val_accept("SELECT $call, x FROM t", dialect)
+    }
+    for dialect in ["snowflake", "redshift"] {
+        for word in ["group", "having", "order"] {
+            check_query_lint_only("SELECT x, $word(t.k) AS value FROM t", dialect)
+            assert fix_errors(lint_source("SELECT x, $word(t.k +) FROM t", dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+    for dialect in ["ansi", "snowflake"] {
+        check_query_lint_only("SELECT top z, y FROM t", dialect)
+        assert fix_errors(lint_source("SELECT TOP 3 FROM t", dialect, config, .None), "PARSE_ERROR")
+    }
+}
+
+test "TOP expression lists are confined to lint SELECT modifiers" {
+    let config = fix_config(["LINT_LT_001"])
+    for dialect in ["mssql", "teradata"] {
+        for tail in ["*", "x", "PERCENT x", "WITH TIES x", "PERCENT WITH TIES v"] {
+            check_query_lint_only("SELECT TOP (1, 2) $tail FROM t", dialect)
+        }
+        for count in ["(,)", "(,2)", "(1,)", "(1,,2)", "(1, 2 +)"] {
+            let sql = "SELECT TOP $count * FROM t"
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+            assert fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+    for sql in ["UPDATE TOP (1,2) t SET x=1", "DELETE TOP (1,2) FROM t", "INSERT TOP (1,2) INTO t SELECT x FROM s"] {
+        assert (try parse_sql_with_dialect(sql, "mssql")).is_err()
+        assert fix_errors(lint_source(sql, "mssql", config, .None), "PARSE_ERROR")
+    }
+    for sql in ["SELECT TOP (x,y) (int) k FROM t", "SELECT TOP + 2 PERCENT u.k FROM t u",
+        "SELECT TOP - 2 WITH TIES x FROM t"] {
+        check_query_lint_only(sql, "teradata")
+    }
+}
+
+test "TOP calls, typed literals and signed arithmetic retain the first lint target" {
+    let config = fix_config(["LINT_LT_001"])
+    for (dialect, expr) in [("teradata", "TOP() * 2 AS x"), ("clickhouse", "TOP (v) (x+1)"),
+        ("ansi", "TOP 2 * 2"), ("clickhouse", "TOP 2"), ("ansi", "TOP - 2 n"),
+        ("snowflake", "TOP + 2 - (x)"), ("databricks", "TOP + 2 * 2")] {
+        let sql = "SELECT $expr, k FROM t"
+        assert !fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+        let t = lex(sql, dialect)
+        assert query_projection_start(t, 1, t.len(), dialect, true) == 1
+    }
+    for key in ["DISTINCT", "ALL"] {
+        for expr in ["TOP (x,y) (int) k", "TOP (n) * 2", "TOP + 2 AS n", "TOP 2"] {
+            let sql = "SELECT $key $expr, v FROM t"
+            assert !fix_errors(lint_source(sql, "teradata", config, .None), "PARSE_ERROR")
+            let t = lex(sql, "teradata")
+            assert query_projection_start(t, 1, t.len(), "teradata", true) == 2
+        }
+    }
+}
+
+test "Snowflake GROUP remains reserved in function arguments" {
+    let config = fix_config(["LINT_LT_001"])
+    let sql = "SELECT REGEXP_SUBSTR(subject, pattern, 1, 1, 'c', group) FROM t"
+    assert (try parse_sql_with_dialect(sql, "snowflake")).is_err()
+    assert fix_errors(lint_source(sql, "snowflake", config, .None), "PARSE_ERROR")
+    check_val_accept("SELECT REGEXP_SUBSTR(subject, pattern, 1, 1, 'c', t.group) FROM t", "snowflake")
+}
+
+test "SQLFluff comparison names stay inside a delimited predicate" {
+    for dialect in ["ansi", "teradata"] {
+        for name in ["where", "from"] {
+            for condition in ["$name = v.id", "u.id = $name", "u.id = $name AND v.id=u.id"] {
+                check_query_lint_only("SELECT * FROM u JOIN v ON $condition CROSS JOIN (SELECT 3)", dialect)
+            }
+        }
+    }
+    for op in ["EQ", "NE", "LT", "GT", "LE", "GE", "MOD", "OVERLAPS"] {
+        check_query_lint_only("SELECT k $op FROM tab", "teradata")
+        check_val_accept("SELECT a $op b FROM tab", "teradata")
+    }
+}
+
+test "TOP arithmetic needs an operand and a complete projection" {
+    let config = fix_config(["LINT_LT_001"])
+    for dialect in ["ansi", "clickhouse", "snowflake", "databricks", "teradata"] {
+        for body in ["+ AS x", "- AS x", "+ FROM", "- FROM"] {
+            assert fix_errors(lint_source("SELECT TOP $body FROM t", dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+    for sql in ["SELECT TOP n y FROM t", "SELECT TOP x * FROM t", "SELECT TOP 1.5 v FROM t"] {
+        check_query_lint_only(sql, "teradata")
+    }
+    for sql in ["SELECT TOP + 2 AS x FROM t", "SELECT TOP - 2 + y FROM t"] {
+        assert fix_errors(lint_source(sql, "teradata", config, .None), "PARSE_ERROR")
+    }
+}
+
+test "Clause names in predicates do not leak into projections or nested queries" {
+    let config = fix_config(["LINT_LT_001"])
+    for dialect in ["ansi", "teradata"] {
+        for name in ["from", "where"] {
+            for op in ["=", "<>", "!=", "<", ">=", "<=", "LIKE", "IS DISTINCT FROM"] {
+                for condition in ["u.id $op $name", "$name $op v.id"] {
+                    check_query_lint_only("SELECT * FROM u JOIN v ON $condition WHERE v.id=1", dialect)
+                }
+            }
+            for sql in ["SELECT t.id = $name AND t.id=k", "SELECT * FROM t WHERE k IN (SELECT t.id = $name AND t.id=k)",
+                "SELECT * FROM u JOIN v ON u.id=$name x=1", "SELECT * FROM u WHERE x=$name x=1"] {
+                assert fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+            }
+        }
+    }
+    check_query_lint_only("SELECT * FROM u JOIN v ON u.x EQ having CROSS JOIN (SELECT 3)", "teradata")
+}
+
+test "LIKE ESCAPE lint expressions stop before the next join" {
+    let config = fix_config(["LINT_LT_001"])
+    for dialect in ["ansi", "teradata", "postgres", "redshift", "oracle", "databricks", "snowflake"] {
+        for escape in ["t.e", "prewhere", "e()", "(e)"] {
+            let sql = "SELECT * FROM t JOIN u ON t.x LIKE u.y ESCAPE $escape CROSS JOIN s"
+            assert !fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+        }
+        for invalid in ["e.", "e +", "e ="] {
+            let sql = "SELECT * FROM t JOIN u ON t.x LIKE u.y ESCAPE $invalid CROSS JOIN s"
+            assert fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+        }
+        for tail in ["", "AND x=1", "ORDER BY x", "CROSS JOIN s", "e.", "(e +)"] {
+            let sql = "SELECT * FROM t WHERE x LIKE y ESCAPE $tail"
+            assert fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+}
+
+test "SQLFluff distinguishes an ON call with an alias from DISTINCT ON" {
+    let config = fix_config(["LINT_LT_001"])
+    for dialect in ["ansi", "athena", "bigquery", "databricks", "db2", "doris", "exasol", "flink",
+        "hive", "impala", "mariadb", "mysql", "oracle", "snowflake", "soql", "sparksql", "sqlite",
+        "starrocks", "teradata", "trino", "vertica"] {
+        for item in ["ON (x) x", "ON (a.k, b.k) AS v", "ON(x) * 2 AS v", "ON(x) + 1 AS v", "ON(a.k)"] {
+            let sql = "SELECT DISTINCT $item, y FROM a JOIN b ON(a.k=b.k)"
+            assert !fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+            let t = lex_primary(sql, dialect)
+            let p = ValParser { t: t.view_of(), i: 1, sql, dialect, lint_extensions: true }
+            let _ = val_select_head(mut p)?
+            assert val_key(p) == "FROM"
+            assert query_projection_start(t, 1, t.len(), dialect, true) == 2
+        }
+    }
+    for dialect in ["mysql", "mariadb", "trino", "sqlite"] {
+        check_query_lint_only("SELECT DISTINCT ON(x) x, y FROM t", dialect)
+        for bad in ["ON()", "ON(,)", "ON(,x)", "ON(x,)", "ON(k +)", "ON(x) *", "ON(x) +", "ON(k) t.k"] {
+            let sql = "SELECT DISTINCT $bad FROM t"
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+            assert fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+    for dialect in ["postgres", "duckdb", "mysql", "mariadb", "trino", "sqlite"] {
+        let sql = "SELECT ALL ON(x) x FROM t"
+        assert !fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+        // DuckDB parses () as an empty row expression, even in ON.
+        let empty = "SELECT x FROM a JOIN b ON()"
+        if dialect == "duckdb" { check_val_accept(empty, dialect) }
+        else { assert fix_errors(lint_source(empty, dialect, config, .None), "PARSE_ERROR") }
+        for bad in ["ON(k +)", "ON(a.k = )"] {
+            assert fix_errors(lint_source("SELECT x FROM a JOIN b $bad", dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+    for dialect in ["postgres", "duckdb", "greenplum", "materialize", "redshift", "clickhouse"] {
+        let sql = "SELECT DISTINCT ON (k) t.k FROM t"
+        let t = lex_primary(sql, dialect)
+        assert query_projection_start(t, 1, t.len(), dialect, true) == 6
+        assert !fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+    }
+}
+
+test "Pattern operator words can close a select item without consuming FROM" {
+    let config = fix_config(["LINT_LT_001"])
+    for dialect in ["ansi", "oracle", "teradata", "redshift"] {
+        for name in ["regexp", "rlike", "match", "member", "operator", "xor"] {
+            for expr in ["x", "t.x", "max(x)", "(x)", "case when x then a else b end"] {
+                let sql = "SELECT $expr $name FROM t"
+                assert !fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+                let tokens = lex_primary(sql, dialect)
+                let p = ValParser { t: tokens.view_of(), i: 1, sql, dialect, lint_extensions: true }
+                val_projection(mut p, true)?
+                assert val_key(p) == "FROM"
+            }
+        }
+        if dialect != "redshift" { check_query_lint_only("SELECT x ilike FROM t", dialect) }
+    }
+    for dialect in ["ansi", "redshift", "oracle", "teradata", "mssql", "postgres", "sqlite"] {
+        for op in ["regexp", "rlike"] {
+            for sql in ["SELECT x FROM t WHERE x $op", "SELECT x NOT $op FROM t",
+                "SELECT x FROM t JOIN u ON x $op", "SELECT x FROM t WHERE x $op ("] {
+                assert fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+            }
+        }
+    }
+    for op in ["ILIKE", "LIKE"] {
+        check_val_accept("SELECT x $op 'a%' FROM t WHERE x $op 'a%'", "redshift")
+        assert fix_errors(lint_source("SELECT x $op FROM t", "redshift", config, .None), "PARSE_ERROR")
+    }
+}
+
+test "INTO can label a complete projection before the lint query boundary" {
+    for dialect in ["ansi", "databricks", "db2", "soql", "teradata"] {
+        check_query_lint_only("SELECT x into FROM c", dialect)
+        check_query_lint_only("SELECT a, b into, c FROM t", dialect)
+        check_query_lint_only("SELECT x into ORDER BY 1", dialect)
+        check_query_lint_only("SELECT x into", dialect)
+        let config = fix_config(["LINT_AL_002"])
+        assert fix_errors(lint_source("SELECT x INTO FROM", dialect, config, .None), "PARSE_ERROR")
+        check_val_accept("SELECT x INTO dst FROM src", dialect)
+    }
+    check_val_accept("SELECT x INTO dst FROM src", "postgres")
+    check_val_accept("SELECT x INTO dst FROM src", "mssql")
+    for dialect in ["postgres", "mssql", "oracle", "sqlite", "trino"] {
+        assert (try parse_sql_with_dialect("SELECT x INTO FROM c", dialect)).is_err()
+    }
+}
+
+test "Predicate operators keep keyword operands when lint labels share the same spelling" {
+    for (dialect, op) in [("clickhouse", "REGEXP"), ("databricks", "RLIKE"),
+        ("databricks", "REGEXP"), ("db2", "RLIKE")] {
+        let sql = "u.x $op having CROSS JOIN (SELECT 3)"
+        let tokens = lex(sql, dialect)
+        let p = ValParser { t: tokens.view_of(), sql, dialect, lint_extensions: true }
+        val_search_condition(mut p)?
+        assert val_key(p) == "CROSS" && !p.lint_predicate
+        let config = fix_config(["LINT_AL_002"])
+        assert !fix_errors(lint_source("SELECT k $op FROM t", dialect, config, .None), "PARSE_ERROR")
+        assert fix_errors(lint_source("SELECT * FROM t WHERE k $op", dialect, config, .None), "PARSE_ERROR")
+    }
+}
+
+test "Impala lint rows retain the alias of each individual field" {
+    let sql = "(DEFAULT AS name, 21 AS age), ('Kim' person, 22 years)"
+    let tokens = lex(sql, "impala")
+    let p = ValParser { t: tokens.view_of(), sql, dialect: "impala", lint_extensions: true }
+    val_lint_values_rows(mut p, true)?
+    assert p.i == tokens.len()
+    check_val_accept("SELECT * FROM (VALUES (DEFAULT AS name, 21 AS age)) v", "impala")
+    for row in ["(1 AS)", "(1 AS a AS b)", "(1 AS x,)", "(1 AS x 2)"] {
+        let text = "SELECT * FROM (VALUES $row) v"
+        assert fix_errors(lint_source(text, "impala", fix_config(["LINT_AL_001"]), .None), "PARSE_ERROR")
+    }
+}
+
+test "The lint predicate grammar keeps RLIKE distinct from an implicit alias" {
+    let config = fix_config(["LINT_AL_002"])
+    for dialect in ["ansi", "teradata"] {
+        for sql in ["SELECT x RLIKE having FROM u", "SELECT * FROM u WHERE x RLIKE where",
+            "SELECT * FROM u JOIN v ON u.x RLIKE from CROSS JOIN (SELECT 3)"] {
+            assert !fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+    for dialect in ["bigquery", "duckdb"] {
+        assert fix_errors(lint_source("SELECT * FROM t WHERE x REGEXP having", dialect, config, .None), "PARSE_ERROR")
+    }
+}
+
+test "INTO labels a qualified row and skips a standalone wildcard in lint projection ranges" {
+    for dialect in ["ansi", "databricks", "db2", "soql", "teradata"] {
+        for prefix in ["x", "t.*", "*"] {
+            let sql = "SELECT $prefix into FROM t"
+            let tokens = lex(sql, dialect)
+            let p = ValParser { t: tokens.view_of(), sql, dialect, i: tokens.len() - 3, lint_extensions: true }
+            assert val_lint_query_alias(p, false, false) == (prefix != "*")
+        }
+    }
+}
+
+test "DuckDB keeps aliases on preceding tables during a lint retry" {
+    for name in ["sort", "open", "match_recognize", "settings", "match_condition", "format", "distribute"] {
+        check_query_lint_only("FROM c $name, f(SELECT 1) SELECT *", "duckdb")
+        check_query_lint_only("FROM c $name CROSS JOIN f(SELECT 1) SELECT x", "duckdb")
+        check_query_lint_only("FROM f(SELECT 1) $name WHERE x=1", "duckdb")
+    }
+}
+
+test "DuckDB disambiguates alias field lists and ordinary names from foreign clauses" {
+    let config = fix_config(["LINT_LT_001"])
+    for sql in ["SELECT 1 x(a,b) FROM t", "SELECT 1 AS sort(a,b) FROM t", "SELECT f(x) AS row_label(i,j) FROM t",
+        "SELECT 1+2 cluster(x) FROM t", "SELECT a.* row_label(x,y) FROM t a",
+        "SELECT f(SELECT x FROM t) sort FROM c", "SELECT 1 distribute, f(SELECT 2)"] {
+        check_query_lint_only(sql, "duckdb")
+    }
+    for expr in ["1 x()", "1 AS x(a,)", "1 x(1)", "1 AS x(a INT)", "1 AS (a,b)", "1 x(a) y",
+        "* x(a)", "1 'x'(a)", "a.* AS 'x'(a)", "1 x(SELECT 1)"] {
+        assert fix_errors(lint_source("SELECT $expr FROM t a", "duckdb", config, .None), "PARSE_ERROR")
+    }
+    for clause in ["SORT BY x", "CLUSTER BY x", "DISTRIBUTE BY x", "CONNECT BY x=1", "START WITH x=1"] {
+        for sql in ["SELECT * FROM t a $clause", "FROM t a $clause", "FROM f(SELECT x) a $clause"] {
+            assert (try parse_sql_with_dialect(sql, "duckdb")).is_err()
+            assert fix_errors(lint_source(sql, "duckdb", config, .None), "PARSE_ERROR")
+        }
+    }
+    check_val_accept("SELECT 1 sort FROM t distribute", "duckdb")
+    check_val_accept("SELECT t.k AS cluster FROM t start", "duckdb")
+    check_val_accept("SELECT k FROM t DISTRIBUTE BY k SORT BY k", "sparksql")
+}

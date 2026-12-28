@@ -1,0 +1,93 @@
+namespace flowscope
+
+// Where LATERAL is unreserved, LATERAL fn(a,b) can be a relation
+// followed by a table alias and column names. Qualified arguments or a
+// further alias instead require the table-function interpretation.
+priv fn cp_lateral_name(t: [Token], at: u64, dialect: str, in_from: bool, projection: bool,
+    mut words: Map<u64, CpWord>) -> bool {
+    if at == 0 || cp_reserved_word("LATERAL", dialect) { return false }
+    let prev = t[at - 1].upper
+    let next = val_at(t, at + 1)
+    if !in_from || !(prev is "FROM" | "JOIN" | ",") {
+        if (t[at - 1].kind == "operator" || (prev is "SELECT" | "ALL" | "DISTINCT" | ",")) && next != "(" ||
+            dialect == "mariadb" && (prev is "WITH" | "RECURSIVE") && next == "AS" {
+            words.insert(t[at].start, .Identifier)
+            return true
+        }
+        if (dialect is "mariadb" | "sqlite" | "trino") &&
+            (t[at - 1].ident() || t[at - 1].kind is "number" | "string" || prev == ")") &&
+            !cp_expression_boundary(prev) && (cp_alias_end(t, at, dialect) ||
+                (next is "(" | "ON" | "JOIN" | "LEFT" | "RIGHT" | "INNER" | "CROSS" | "USING")) {
+            let role: CpWord = if in_from { .TableAlias } else if projection { .ColumnAlias } else { .Identifier }
+            words.insert(t[at].start, role)
+            return true
+        }
+        return false
+    }
+    if !al_rf_lateral_call(dialect) || next == "VIEW" { return false }
+    let p = ValParser { t, i: at + 1, dialect, sql: "", lint_extensions: true }
+    if (try val_alias(mut p, true)).is_err() { return false }
+    if dialect == "sqlite" && p.i > at + 1 && (try val_alias_columns(mut p)).is_err() { return false }
+    if p.i < t.len() && (t[p.i].text is "." | "(" || t[p.i].word("AS") ||
+        t[p.i].ident() && !val_reserved(p, true)) { return false }
+    words.insert(t[at].start, .Identifier)
+    if p.i == at + 1 { return true }
+    let alias = if t[at + 1].word("AS") { at + 2 } else { at + 1 }
+    if alias >= p.i { return true }
+    words.insert(t[alias].start, .TableAlias)
+    cp_mark_words(t[alias + 1..p.i], .Identifier, mut words)
+    true
+}
+
+// Both ClickHouse and Snowflake allow aliases with the same spelling
+// as a clause, function or operator. Consume complete expressions first
+// so a CASE terminator or an actual LIMIT remains a keyword.
+priv fn cp_projection_names(t: [Token], start: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    let first = cp_projection_start(t, start, dialect)
+    let p = ValParser { t, i: first, dialect, sql: "", lint_extensions: true }
+    while p.i < t.len() {
+        if val_root_prefix(p) && words.lookup(t[p.i].start) == .Some(CpWord.Keyword) { p.i += 1 }
+        let item = p.i
+        let .Ok(star) = try val_wildcard_expr(mut p) else { return }
+        if p.i <= item { return }
+        if star {
+            if (try val_wildcard(mut p)).is_err() { return }
+            if dialect == "clickhouse" { cp_click_transformers(t, item, p.i, mut words) }
+        } else {
+            let at = p.i
+            if (try val_alias(mut p, false)).is_err() { return }
+            if p.i > at && t[p.i - 1].kind == "word" && words.lookup(t[p.i - 1].start) != .Some(CpWord.Type) &&
+                !(dialect == "clickhouse" && (t[at].upper is "TRUE" | "FALSE" | "NULL")) {
+                words.insert(t[p.i - 1].start, .ColumnAlias)
+            }
+        }
+        if !val_take(mut p, ",") { break }
+        // A subsequent SELECT can be another argument of an enclosing
+        // call. Its first column is not an alias of the word SELECT.
+        if val_key(p) == "SELECT" && t[p.i].depth > 0 { return }
+    }
+    if val_take(mut p, "FROM") {
+        if dialect == "clickhouse" { words.insert(t[p.i - 1].start, .Keyword) }
+        cp_source_names(t, p.i, dialect, mut words)
+    }
+}
+
+// An alias can follow a stage path, a table function or time travel.
+// Its column list belongs to the relation, even when the alias would
+// otherwise start a clause such as PIVOT or AT.
+priv fn cp_source_names(t: [Token], start: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    let p = ValParser { t, i: start, dialect, sql: "", lint_extensions: true }
+    while p.i < t.len() {
+        let source = p.i
+        if dialect == "snowflake" && val_key(p) == "LATERAL" && val_next(p) == "(" {
+            words.insert(t[source].start, .Keyword)
+        }
+        let .Ok(info) = try val_factor(mut p) else { return }
+        if p.i <= source { return }
+        if cp_factor_alias(t, info) is .Some(at) {
+            words.insert(t[at].start, .TableAlias)
+            if dialect == "snowflake" && val_at(t, at + 1) == "(" { cp_columns(t, at + 1, dialect, true, mut words) }
+        }
+        if !val_take(mut p, ",") || val_key(p) == "SELECT" && t[p.i].depth > 0 { return }
+    }
+}

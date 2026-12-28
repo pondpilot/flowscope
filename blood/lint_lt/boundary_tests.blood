@@ -1,0 +1,142 @@
+namespace flowscope
+
+test "LT01 normalizes empty statements, not whitespace across comments or line breaks" {
+    let code = "LINT_LT_001"
+    for (sql, fixed) in [
+        ("; ;SELECT 1;", ";; SELECT 1;"),
+        ("SELECT 1; ;   ;SELECT 2; ;", "SELECT 1;;; SELECT 2;;"),
+        ("SELECT 1;    ; /* rationale */ ;  SELECT 2;", "SELECT 1;; /* rationale */ ; SELECT 2;"),
+        ("SELECT 1;   \r\n ; ;SELECT 2;", "SELECT 1;\r\n ;; SELECT 2;"),
+        ("SELECT 'a;';SELECT 'b;';", "SELECT 'a;'; SELECT 'b;';"),
+    ] {
+        lt_check_reflow(sql, fixed, "ansi", .Null, code)
+    }
+    for sql in ["SELECT 1 /* rationale */  ;", "SELECT 1;  -- keep  \nSELECT 2;",
+        "SELECT 1; /* explanation */   SELECT 2;", "SELECT 1; -- trailing  "] {
+        assert lt_test_rule(sql, "ansi", .Null, code).is_empty()
+    }
+    let block = "SELECT 1 /* abc  \n  def\t\n  */ FROM t"
+    let notes = lt_test_rule(block, "ansi", .Null, code)
+    assert notes.len() == 2 && notes[0].autofix.is_none() && notes[1].autofix.is_none()
+    assert lt_fixed(block, notes) == block
+    for sql in ["SELECT /*+ hint  \n   */ 1", "SELECT 'literal  \n   '"] {
+        assert lt_test_rule(sql, "ansi", .Null, code).is_empty()
+    }
+}
+
+test "LT01 keeps MySQL client directives and word delimiters separate" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01"]}"#)?
+    for dialect in ["mysql", "mariadb"] {
+        for separator in ["$$", "//", ";;", "~"] {
+            let input = "DELIMITER $separator\nSELECT 1  ${separator}SELECT 2 $separator\nDELIMITER ;"
+            let fixed = "DELIMITER $separator\nSELECT 1$separator SELECT 2$separator\nDELIMITER ;"
+            lt_check_reflow(input, fixed, dialect, .Null, "LINT_LT_001")
+            assert fix_sql(input, dialect, config, FixOptions {}).sql == fixed
+        }
+        let word = "DELIMITER stop\nSELECT 1 stop\nDELIMITER ;"
+        assert lt_test_rule(word, dialect, .Null, "LINT_LT_001").is_empty()
+        let body = "DELIMITER //\nCREATE PROCEDURE p () BEGIN SELECT 1 ;SELECT 2 ; END //\nDELIMITER ;"
+        let fixed = "DELIMITER //\nCREATE PROCEDURE p () BEGIN SELECT 1; SELECT 2; END//\nDELIMITER ;"
+        lt_check_reflow(body, fixed, dialect, .Null, "LINT_LT_001")
+    }
+    assert lt_test_rule("SELECT 1;\nGO 2\nSELECT 2;\nGO", "mssql", .Null, "LINT_LT_001").is_empty()
+}
+
+test "LT01 and capitalization edits converge around comments and separators" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["CP01","CP02","CP03","CP04","CP05","LT01"]}"#)?
+    for (sql, expected) in [
+        ("SELECT a  AS b,/* c */ d  AS e from  T; -- tail  \n", "SELECT a AS b,/* c */ d AS e FROM t; -- tail  \n"),
+        ("select A  AS b FROM t;SELECT c FROM T;", "select A as B from T; select C from T;"),
+        ("select  a,b  from t WHERE X!= 1  AND y=2;\n", "select a, b from t where x != 1 and y = 2;\n"),
+    ] {
+        let fixed = fix_sql(sql, "ansi", config, FixOptions {})
+        assert fixed.changed && fixed.sql == expected
+        assert !fix_sql(fixed.sql, "ansi", config, FixOptions {}).changed
+    }
+}
+
+test "LT01 separates SQL division from complete paths in resource commands" {
+    for dialect in ["sparksql", "databricks"] {
+        for sql in ["ADD JAR ivy://com.example:lib:1.0?transitive=false", "LIST FILE /data/reports",
+            "ADD FILE /data/reports", "ADD JARS /dir/first.jar /dir/second.jar"] {
+            assert lt_test_rule(sql, dialect, .Null, "LINT_LT_001").is_empty()
+        }
+        lt_check_reflow("SELECT jar/size, model/weight FROM t", "SELECT jar / size, model / weight FROM t",
+            dialect, .Null, "LINT_LT_001")
+    }
+    let mixed = "SELECT model/size AS ratio; SYSTEM RELOAD MODEL ON CLUSTER cluster_name /model/path;"
+    lt_check_reflow(mixed, mixed.replace("model/size", "model / size"), "clickhouse", .Null, "LINT_LT_001")
+}
+
+test "LT01 distinguishes Snowflake accessors from binds and object keys" {
+    for sql in ["SELECT $1:field::int, value:other:from:x FROM t", "SELECT x:from:where:field FROM t",
+        "SELECT :param, :other FROM t WHERE x = :p", "SELECT { 'a': 1 }"] {
+        assert lt_test_rule(sql, "snowflake", .Null, "LINT_LT_001").is_empty()
+    }
+    lt_check_reflow("SELECT $1: x FROM t", "SELECT $1:x FROM t", "snowflake", .Null, "LINT_LT_001")
+}
+
+test "LT01 recognizes T-SQL raw comparisons, signed cursor offsets and JSON separators" {
+    for (sql, fixed) in [
+        ("SELECT 1 WHERE x!=2 AND y!<4 AND z!>3", "SELECT 1 WHERE x != 2 AND y !< 4 AND z !> 3"),
+        ("SELECT 1 WHERE x ! = 2 AND y ! < 4 AND z ! > 3", "SELECT 1 WHERE x != 2 AND y !< 4 AND z !> 3"),
+        ("SELECT JSON_OBJECT('k' : id, 'v': name) FROM t", "SELECT JSON_OBJECT('k':id, 'v':name) FROM t"),
+        ("FETCH RELATIVE - 2 FROM cur", "FETCH RELATIVE -2 FROM cur"),
+        ("SET DEADLOCK_PRIORITY - 5", "SET DEADLOCK_PRIORITY -5"),
+        ("SELECT relative-2 FROM t", "SELECT relative - 2 FROM t"),
+    ] {
+        lt_check_reflow(sql, fixed, "mssql", .Null, "LINT_LT_001")
+    }
+    assert lt_test_rule("label: SELECT id FROM t", "mssql", .Null, "LINT_LT_001").is_empty()
+}
+
+test "LT01 does not project a gap across an intervening control tag" {
+    let sql = "SELECT {{ 1 }}  {% if 1 %}AS x{% endif %}"
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01"]}"#)?
+    assert lint_source(sql, "ansi", config, template).is_empty()
+    assert !fix_sql(sql, "ansi", config, FixOptions {}, template).changed
+}
+
+test "LT12 checks the final delimiter and anchors without replacing a token" {
+    let sql = "SELECT 'π'; SELECT 2;"
+    let findings = lt_test_rule(sql, "ansi", .Null, "LINT_LT_012")
+    assert findings.len() == 1 && findings[0].statement_index == .Some(1)
+    assert findings[0].span == .Some(Span { start: sql.len() - 1, end: sql.len() })
+    assert findings[0].autofix is .Some(fix) &&
+        fix.edits == [lt_edit(sql.len(), sql.len(), "\n")]
+    assert lt_fixed(sql, findings) == "$sql\n"
+    assert lt_test_rule(sql, "generic", .Null, "LINT_LT_012").is_empty()
+    let partial = "SELECT 1; SELECT 'broken"
+    let recovered = lint_document(partial, "ansi", .Null, [Span { start: 0, end: 8 }], 0, .None)
+    assert !recovered.any { i => i.code == "LINT_LT_012" }
+    let unparsed = lint_document("SELECT 1; SELECT FROM", "ansi", .Null, [Span { start: 0, end: 8 }], 0, .None)
+    assert !unparsed.any { i => i.code == "LINT_LT_012" }
+}
+
+test "LT12 preserves comment padding, CRLF and independent trailing space policies" {
+    let code = "LINT_LT_012"
+    for (sql, fixed) in [
+        ("SELECT 1; -- tail  ", "SELECT 1; -- tail  \n"),
+        ("SELECT 1; -- tail  \n\n", "SELECT 1; -- tail  \n"),
+        ("SELECT 1;  \r\n\r\n\r\n", "SELECT 1;  \r\n"),
+        ("SELECT 1;  ", "SELECT 1;  \n"),
+        ("SELECT 1;\n  \n\n ", "SELECT 1;  \n "),
+    ] {
+        lt_check_reflow(sql, fixed, "ansi", .Null, code)
+    }
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01","LT12"]}"#)?
+    for (sql, expected) in [
+        ("SELECT 1; -- tail  \n \n", "SELECT 1; -- tail  \n"),
+        ("SELECT 1;  ", "SELECT 1;\n"),
+        ("SELECT 1;\n  \n\n ", "SELECT 1;\n"),
+    ] {
+        let fixed = fix_sql(sql, "ansi", config, FixOptions {})
+        assert fixed.sql == expected
+        assert !fix_sql(fixed.sql, "ansi", config, FixOptions {}).changed
+    }
+    let ignored = "SELECT 1; -- noqa: LT12"
+    assert lint_source(ignored, "ansi", config, .None).is_empty()
+    let disabled = std.json.Value.parse(r#"{"disabledRules":["LT12"]}"#)?
+    assert !fix_sql("SELECT 1;", "ansi", disabled, FixOptions {}).changed
+}

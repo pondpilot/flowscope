@@ -1,0 +1,462 @@
+namespace flowscope
+
+// In BigQuery, single-quoted chunks can label a column, including
+// raw, byte and triple-quoted strings. A double-quoted chunk is a
+// literal and a parameter is never a column alias.
+priv fn al_rf_column_label(token: Token, dialect: str) -> bool {
+    if dialect == "bigquery" {
+        if token.kind == "string" { return val_bigquery_chunk(token) && token.text.ends_with("'") }
+        if al_rf_parameter(token, dialect) { return false }
+    }
+    al_alias_token(token)
+}
+
+// A two-token literal can look like an expression followed by a quoted
+// alias. Check the introducer before considering alias style or quoting.
+priv fn al_rf_literal_prefix(prefix: Token, value: Token, dialect: str) -> bool {
+    if prefix.kind != "word" { return false }
+    if dialect_family(dialect) == "mysql" && mysql_charset_introducer(prefix, dialect) {
+        return value.kind == "string" || value.kind == "number" &&
+            (value.upper.starts_with("0X") || value.upper.starts_with("0B"))
+    }
+    if value.kind != "string" { return false }
+    if val_geometric(prefix, dialect) { return true }
+    if dialect == "bigquery" && (prefix.upper is "BR" | "RB") { return prefix.end == value.start }
+    dialect_family(dialect) == "databricks" && (prefix.upper is "TIMESTAMP_LTZ" | "TIMESTAMP_NTZ")
+}
+
+// A qualified star can be a named row expression. In T-SQL the
+// trailing dot may instead end a column before a multiplication.
+priv fn al_rf_star_alias(t: Vec<Token>, first: u64, label: u64, dialect: str) -> bool {
+    label >= first + 3 && t[label - 1].text == "*" && t[label - 2].text == "." &&
+        dialect != "generic" && dialect_family(dialect) != "mssql"
+}
+
+// On a multipart BigQuery column a separated star expands the
+// preceding struct expression. The column itself ends before the dot.
+priv fn al_rf_wildcard_path(t: Vec<Token>, start: u64, dot: u64, end: u64, dialect: str) -> bool {
+    dot + 1 < end && t[dot].text == "." && t[dot + 1].text == "*" &&
+        (dialect != "bigquery" || dot == start + 1 || t[dot].end == t[dot + 1].start)
+}
+
+// SQLFluff separates a spaced field accessor from its column reference
+// in these grammars. An adjacent reserved word is also a path element
+// in Spark and Snowflake. A quoted member can remain an identifier.
+priv fn al_rf_reference_end(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
+    if start + 2 >= end { return end }
+    let family = dialect_family(dialect)
+    let semi = family is "snowflake" | "databricks"
+    if !semi && !(family is "trino" | "postgres" | "bigquery" | "duckdb" | "redshift") { return end }
+    let reserved = if semi { rf_dialect_bit(dialect) << 32 } else { 0 }
+    let i = start + 2
+    while i < end {
+        if tokens[i - 2].end != tokens[i - 1].start || tokens[i - 1].end != tokens[i].start { return i - 1 }
+        if semi && tokens[i].kind == "word" && ((rf_keyword_mask(RF_KEYWORDS, tokens[i].upper) & reserved) != 0 ||
+            (tokens[i].upper is "AS" | "AND" | "OR") || family == "databricks" &&
+                !tokens[i].text.is_empty() && std.text.is_ascii_digit(tokens[i].text.byte(0)) &&
+                !rf_naked_name(tokens[i].text, dialect)) {
+            return i - 1
+        }
+        i += 2
+    }
+    end
+}
+
+// SQLFluff accepts string delimiters in some column paths. A lone
+// string is still a literal, and a space on either side of the dot can
+// turn a Spark path into a field access on that literal.
+priv fn al_rf_string_name(t: Token, dialect: str) -> bool {
+    if t.kind != "string" { return false }
+    if t.text.starts_with("\"") { return dialect is "hive" | "impala" | "sparksql" | "databricks" }
+    t.text.starts_with("'") && (dialect is "sparksql" | "databricks" | "sqlite" | "clickhouse")
+}
+
+priv fn al_rf_string_path(t: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
+    start + 2 < end && t[start + 1].text == "." && al_rf_string_name(t[start], dialect) &&
+        t[start].end == t[start + 1].start && t[start + 1].end == t[start + 2].start &&
+        (t[start + 2].ident() || t[start + 2].text == "*" || al_rf_string_name(t[start + 2], dialect))
+}
+
+// ClickHouse lexes a dot after a name as a tuple accessor. Across
+// whitespace the lint grammar instead recognizes a leading decimal
+// such as .3e+4, which can follow a type or a complete expression.
+priv fn al_rf_click_decimal(t: Vec<Token>, dot: u64, end: u64) -> bool {
+    if dot == 0 || dot + 1 >= end || t[dot].text != "." || t[dot - 1].end == t[dot].start ||
+        t[dot].end != t[dot + 1].start { return false }
+    let token = t[dot + 1]
+    if token.kind == "number" { return true }
+    if token.kind != "word" || token.text.is_empty() || !std.text.is_ascii_digit(token.text.byte(0)) { return false }
+    let raw = token.text
+    let decimal = ".$raw"
+    if token.upper.ends_with("E") && dot + 3 < end && (t[dot + 2].text is "+" | "-") &&
+        t[dot + 3].kind == "number" && token.end == t[dot + 2].start && t[dot + 2].end == t[dot + 3].start {
+        let sign = t[dot + 2].text
+        let digits = t[dot + 3].text
+        decimal = "$decimal$sign$digits"
+    }
+    let (stop, kind) = lex_click_number(decimal, 0, 0)
+    kind == "number" && stop == decimal.len()
+}
+
+priv fn al_rf_column_end(t: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
+    if start >= end { return start }
+    let i = st_qualified_end(t, start, end, dialect)
+    if dialect == "clickhouse" && i > start + 1 {
+        let dot = start + 1
+        while dot < i {
+            if al_rf_click_decimal(t, dot, end) { return dot }
+            dot += 2
+        }
+    }
+    if i == start {
+        if !al_rf_string_path(t, start, end, dialect) { return start }
+        i += 1
+    }
+    while i + 1 < end && t[i].text == "." {
+        if !t[i + 1].ident() && (!al_rf_string_name(t[i + 1], dialect) ||
+            t[i - 1].end != t[i].start || t[i].end != t[i + 1].start) { break }
+        i += 2
+    }
+    i
+}
+
+// A legacy outer-join marker is attached to a column, not a call.
+priv fn al_rf_outer_join(tokens: Vec<Token>, open: u64, end: u64, dialect: str) -> bool {
+    if open + 2 >= end || tokens[open + 1].text != "+" { return false }
+    let p = ValParser { t: tokens.view_of()[..end], i: open, dialect, sql: "" }
+    val_outer_join(mut p)
+}
+
+priv fn al_rf_postfix(token: Token, dialect: str) -> bool {
+    token.text == "!" && (dialect is "duckdb" | "postgres")
+}
+
+// SQL/JSON and Unicode normalization predicates have optional trailing
+// words. Consume only the predicate so a real alias can follow it.
+priv fn al_rf_predicate_end(tokens: Vec<Token>, i: u64, end: u64, dialect: str) -> u64 {
+    if !tokens[i].word("IS") { return i }
+    let at = if i + 1 < end && tokens[i + 1].word("NOT") { i + 2 } else { i + 1 }
+    if at >= end { return i }
+    if !(tokens[at].word("JSON") && val_sql_json_dialect(dialect)) &&
+        !(dialect_family(dialect) == "postgres" &&
+          (tokens[at].upper is "NFC" | "NFD" | "NFKC" | "NFKD" | "NORMALIZED" | "DOCUMENT")) { return i }
+    let p = ValParser { t: tokens.view_of()[..end], i, dialect, sql: "" }
+    if (try val_is(mut p)).is_ok() { p.i } else { i }
+}
+
+priv fn al_rf_sequence(tokens: Vec<Token>, i: u64, end: u64, dialect: str) -> bool {
+    i + 3 < end && (tokens[i].word("NEXT") || (dialect == "mariadb" && tokens[i].word("PREVIOUS"))) &&
+        am_pair(tokens, i + 1, end, "VALUE", "FOR") &&
+        ((dialect_family(dialect) is "mssql" | "db2" | "ansi" | "flink" | "exasol") || dialect == "mariadb")
+}
+
+// In SQLFluff's Hive, Impala and Athena grammars a delimited value
+// can be a quoted literal. Dotted paths and aliases use identifiers.
+priv fn al_rf_hive_literal(token: Token, dialect: str) -> bool {
+    token.kind == "quoted" && (dialect == "athena" ||
+        (dialect is "hive" | "impala") && token.text.starts_with("`"))
+}
+
+// Infix word operators can be valid identifiers in another position.
+// Ask the dialect grammar only between operands, after grouping paths.
+priv fn al_rf_infix(t: Vec<Token>, i: u64, end: u64, dialect: str) -> bool {
+    if i + 1 >= end || dialect == "generic" { return false }
+    if al_rf_teradata_comparison(t[i], dialect) { return true }
+    if !(t[i].upper is "GLOB" | "IREGEXP" | "REGEXP_LIKE" | "MATCH") { return false }
+    val_precedence(ValParser { t: t.view_of()[..end], i, sql: "", dialect }) > 0
+}
+
+// A contextual clause word can complete a pattern predicate. A
+// qualified identifier such as t.regexp and an implicit operator label
+// immediately before FROM must still end their current expression.
+priv fn al_rf_pattern_name(t: Vec<Token>, first: u64, at: u64, end: u64, dialect: str) -> bool {
+    if at < first + 2 || !(t[at - 1].upper is "LIKE" | "ILIKE" | "RLIKE" | "REGEXP") ||
+        (t[at - 2].text is "." | ":" | "," | "(") || !al_clause(t[at]) || dialect == "generic" { return false }
+    if dialect_family(dialect) == "mssql" && !t[at - 1].word("LIKE") { return false }
+    let p = ValParser { t: t.view_of()[..end], i: at, sql: "", dialect, lint_extensions: true }
+    val_lint_label_end(p, false) || val_lint_label_end(p, true) || val_next(p) == "." ||
+        (val_next(p) is "AS" | "AND" | "OR" | "ESCAPE")
+}
+
+// In Teradata a user-defined type can introduce a literal. A qualified
+// expression followed by a string still has a separate column alias.
+priv fn al_rf_teradata_literal(t: Vec<Token>, i: u64, dialect: str) -> bool {
+    dialect == "teradata" && t[i].kind == "word" && t[i + 1].kind == "string" &&
+        (i == 0 || t[i - 1].text != ".")
+}
+
+priv fn al_rf_teradata_comparison(token: Token, dialect: str) -> bool {
+    dialect == "teradata" && (token.upper is "EQ" | "GE" | "GT" | "LE" | "LT" | "NE")
+}
+
+// In Teradata these infix operators remain ordinary column names in
+// operand position and can take a following implicit alias.
+priv fn al_rf_teradata_name(token: Token, dialect: str) -> bool {
+    dialect == "teradata" && (token.upper is "BETWEEN" | "LIKE" | "IN" | "REGEXP" | "MOD")
+}
+
+priv fn al_rf_null_test(t: Vec<Token>, i: u64, end: u64, dialect: str) -> bool {
+    (t[i].upper is "ISNULL" | "NOTNULL") &&
+        (dialect == "redshift" || val_precedence(ValParser { t: t.view_of()[..end], i, sql: "", dialect }) > 0)
+}
+
+// These dialects allow INTERVAL to be an ordinary column. A
+// following label or binary operator belongs to that expression.
+// Magnitudes and signed magnitudes with a unit retain interval syntax.
+priv fn al_rf_interval_name(t: Vec<Token>, at: u64, end: u64, dialect: str) -> bool {
+    if !t[at].word("INTERVAL") || !(dialect_family(dialect) is "postgres" | "redshift" |
+        "duckdb" | "databricks" | "mssql" | "sqlite" | "snowflake") && dialect != "trino" { return false }
+    if at + 1 >= end { return true }
+    let next = t[at + 1]
+    if at + 2 == end && next.ident() { return true }
+    if next.text == "@" || next.text == "." { return true }
+    let p = ValParser { t: t.view_of()[..end], sql: "", i: at + 1, dialect }
+    val_interval_name(p)
+}
+
+// The lint grammar has a narrower set of interval fields than the
+// native parsers. For example MINUTES can be a Flink output alias.
+priv fn al_rf_interval_field(unit: Token, dialect: str) -> bool {
+    if dialect is "hive" | "impala" | "athena" | "flink" | "oracle" {
+        return unit.kind == "word" && (rf_keyword_mask(RF_DATE_PARTS, unit.upper) & rf_dialect_bit(dialect)) != 0
+    }
+    val_interval_field(unit.upper, dialect)
+}
+
+// An explicit AS disambiguates an alias from a native unit. A
+// grouped or signed amount may also leave the unit as an alias in
+// the lint grammar. Either way preserve the original spelling.
+priv fn al_interval_alias(t: Vec<Token>, start: u64, end: u64, unit: Token, dialect: str) -> bool {
+    if !(dialect is "hive" | "impala" | "athena" | "flink" | "oracle") ||
+        end < start + 2 || !val_interval_field(unit.upper, dialect) { return false }
+    for i in start..end - 1 {
+        if t[i].word("INTERVAL") && t[i].depth == unit.depth &&
+            rf_interval_parts(t, i, end, dialect).0.end == end { return true }
+    }
+    false
+}
+
+// Hive and Athena allow a duration without the INTERVAL prefix.
+// A call or a typed string may instead have an alias named DAY.
+priv fn al_rf_duration(t: Vec<Token>, start: u64, end: u64, unit: Token, dialect: str) -> bool {
+    if !(dialect is "hive" | "impala" | "athena") || start >= end || !al_rf_interval_field(unit, dialect) {
+        return false
+    }
+    let at = end - 1
+    if t[at].kind == "string" { return at == start || !val_literal_type(t[at - 1].upper) }
+    if t[at].kind == "number" {
+        return at == start || !(t[at - 1].text is "+" | "-") || at > start + 1 && !am_operand_position(t, at - 1)
+    }
+    if t[at].text != ")" || at == start { return false }
+    at -= 1
+    while at > start && t[at].depth > unit.depth { at -= 1 }
+    t[at].text == "(" && (at == start || t[at - 1].word("INTERVAL") || am_operand_position(t, at))
+}
+
+// In SQLFluff's ANSI expression grammar PRIOR is a unary operator.
+// A trailing PRIOR, a function call and a dotted identifier retain
+// their ordinary roles, even in dialects which allow this prefix.
+priv fn al_rf_prior(t: Vec<Token>, first: u64, at: u64, end: u64, dialect: str) -> bool {
+    if !t[at].word("PRIOR") || at + 1 >= end || dialect == "generic" ||
+        at > first && (t[at - 1].text == "." || !am_operand_position(t, at) && !t[at - 1].word("PRIOR")) { return false }
+    if t[at + 1].text is "+" | "-" {
+        return at + 2 < end && !(dialect is "databricks" | "sparksql" | "sqlite" | "trino")
+    }
+    val_lint_prior(t.view_of()[..end], at, dialect)
+}
+
+// A type can start an operand or follow a prefix, never the last
+// component of a longer path, a cast operator or an alias introducer.
+priv fn al_rf_type_position(t: Vec<Token>, first: u64, at: u64) -> bool {
+    if at == first || at == 0 { return true }
+    if t[at - 1].upper is "." | "::" | "AS" | "COLLATE" { return false }
+    am_operand_position(t, at) ||
+        (t[at - 1].upper is "ALL" | "DISTINCT" | "PRIOR" | "CONNECT_BY_ROOT" | "RETURNING" | "*")
+}
+
+priv fn al_rf_typed_end(t: Vec<Token>, first: u64, at: u64, end: u64, dialect: str) -> u64 {
+    if dialect == "generic" || at + 1 >= end || !t[at].ident() || !al_rf_type_position(t, first, at) { return at }
+    // A sign after a normal column denotes arithmetic. A reserved
+    // datatype cannot be the left operand of that expression.
+    if at + 2 < end && (t[at + 1].text is "+" | "-") && t[at + 2].kind == "number" &&
+        st_reserved(t[at], dialect) && val_lint_literal_name(t.view_of(), at, dialect) &&
+        (val_lint_literal_datatype(t[at].upper, dialect, false) ||
+            (t[at].upper is "ARRAY" | "STRUCT") && (dialect is "athena" | "hive" | "impala")) { return at + 3 }
+    al_rf_literal_type(t.view_of()[..end], at, dialect)
+}
+
+// SQLFluff's unrestricted datatype grammar can read a literal keyword
+// as the type of a second literal. Do not insert AS between the two.
+// T-SQL gives NULL and its built-in date functions precedence here.
+priv fn al_rf_literal_type(t: [Token], at: u64, dialect: str) -> u64 {
+    if at + 1 >= t.len() { return at }
+    let head = t[at]
+    // Unlike a local @variable, a T-SQL system function cannot
+    // introduce a typed literal. A trailing string labels the result.
+    if dialect_family(dialect) == "mssql" && head.text.starts_with("@@") { return at }
+    // A recognized literal prefix is already part of the string token.
+    // Keep a separate adjacent one-letter name in its native alias role.
+    if head.kind == "word" && head.text.len() == 1 && t[at + 1].kind == "string" &&
+        head.end == t[at + 1].start && !(dialect_family(dialect) is "postgres" | "duckdb" | "trino" | "clickhouse") {
+        return at
+    }
+    // PostgreSQL's column-name keywords are not bare type names.
+    // Built-in types and schema-qualified names have separate grammar.
+    if head.kind == "word" && t[at + 1].text != "." &&
+        (dialect_family(dialect) == "postgres" || dialect == "duckdb") &&
+        (rf_keyword_mask(RF_FUNCTION_SYNTAX, head.upper) & (rf_dialect_bit(dialect) << 32)) != 0 &&
+        !val_builtin_type(t, at, dialect) { return at }
+    if (head.upper is "TRUE" | "FALSE" | "NULL" | "CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_TIMESTAMP") &&
+        (dialect_family(dialect) != "mssql" || (t[at].upper is "TRUE" | "FALSE")) &&
+        ((t[at + 1].upper is "TRUE" | "FALSE" | "NULL") ||
+            t[at + 1].kind == "string" && t[at + 1].text.starts_with("'")) &&
+        val_lint_literal_datatype(t[at].upper, dialect, false) { return at + 2 }
+    val_lint_typed_end(t, at, dialect)
+}
+
+// Trino resolves type constructors through its catalog. Some other
+// dialects also accept native type names outside SQLFluff's vocabulary.
+// Leave the token boundary intact even when lint sees an alias here.
+priv fn al_rf_native_literal(t: Vec<Token>, first: u64, stop: u64, value: u64, dialect: str) -> bool {
+    if dialect == "generic" || stop != first + 1 || !t[first].ident() ||
+        !(t[value].upper is "TRUE" | "FALSE" | "NULL") && t[value].kind != "string" { return false }
+    let pair: Vec<Token> = [t[first].clone(), t[value].clone()]
+    let p = ValParser { t: pair.view_of(), sql: "", dialect, i: 1 }
+    val_typed_prefix(mut p, 0) && p.i == 2
+}
+
+// An implicit label can be the value of a typed literal. For an
+// explicit alias, test the spelling that would remain after deleting
+// AS. Only the final type name, schema and precision can participate.
+priv fn al_rf_typed_suffix(t: Vec<Token>, first: u64, stop: u64, value: u64, dialect: str) -> bool {
+    if dialect == "generic" || stop <= first || !(t[value].upper is "TRUE" | "FALSE" | "NULL") &&
+        !(t[value].kind == "string" && t[value].text.starts_with("'")) &&
+        !(dialect == "bigquery" && val_bigquery_chunk(t[value])) { return false }
+    let at = stop - 1
+    if dialect == "bigquery" && (t[at].text is ">" | ">>" | "<>") {
+        for i in first..at {
+            if (t[i].upper is "ARRAY" | "STRUCT" | "RANGE") && al_rf_type_position(t, first, i) &&
+                fmt_type_end(t, i, stop, dialect) == stop { at = i; break }
+        }
+    }
+    // ClickHouse's unrestricted datatype segment includes an unsigned
+    // numeric token. A unary sign instead makes a signed literal which
+    // can take its own alias. A tuple index such as x.1 also stays a name.
+    if dialect == "clickhouse" && t[at].kind == "number" {
+        if at > first && (t[at - 1].text is "+" | "-") &&
+            (at == first + 1 || am_operand_position(t, at - 1)) { return false }
+        return al_rf_type_position(t, first, at)
+    }
+    if t[at].text == ")" {
+        let open = cv_open_paren(t, first, at)
+        if open == at || open == first { return false }
+        at = open - 1
+    }
+    if at >= first + 2 && t[at - 1].text == "." { at -= 2 }
+    if !t[at].ident() || !al_rf_type_position(t, first, at) { return false }
+    // T-SQL's SELECT element can be a typed constant. An expression
+    // ending in a name instead takes a trailing implicit alias, including
+    // when removing AS would put the alias next to that name.
+    if dialect_family(dialect) == "mssql" && (at != first || t[at].text.starts_with("_")) { return false }
+    if stop == value {
+        if dialect == "clickhouse" && t[at + 1].text == "(" { return false }
+        return al_rf_literal_type(t.view_of()[..value + 1], at, dialect) == value + 1
+    }
+    let sample: Vec<Token> = []
+    for k in at..stop { sample.push(t[k].clone()) }
+    sample.push(t[value].clone())
+    al_rf_literal_type(sample.view_of(), 0, dialect) == sample.len()
+}
+
+// MySQL's expression grammar admits a direct SELECT in a projection.
+// SELECT(k) is parsed as an ordinary call instead.
+priv fn al_rf_mysql_select(t: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
+    start + 1 < end && t[start].word("SELECT") && dialect_family(dialect) == "mysql" &&
+        !(t[start + 1].text is "(" | ".") && !t[start + 1].word("AS")
+}
+
+priv fn al_rf_syntax_suffix(tokens: Vec<Token>, start: u64, last: u64, dialect: str) -> bool {
+    let value = tokens[last]
+    let prev = tokens[last - 1]
+    // Materialize allows nested list types (x::int list list). Only
+    // consume LIST when it belongs to the final cast's type, so that
+    // a later operand can still take an implicit alias named list.
+    if dialect == "materialize" && value.word("LIST") {
+        let i = last
+        while i > start {
+            i -= 1
+            if tokens[i].depth != value.depth || tokens[i].text != "::" { continue }
+            let p = ValParser { t: tokens.view_of()[..last + 1], i: i + 1, sql: "", dialect }
+            if (try val_type(mut p)).is_ok() && p.i == last + 1 { return true }
+            break
+        }
+    }
+    if dialect == "duckdb" && val_duck_named_marker(tokens.view_of(), last - 1) { return true }
+    if al_rf_typed_suffix(tokens, start, last, last, dialect) ||
+        al_rf_prior(tokens, start, last - 1, last + 1, dialect) { return true }
+    if last == start + 1 && (prev.word("CONNECT_BY_ROOT") && (dialect == "oracle" || dialect == "snowflake" && value.ident()) ||
+        al_rf_mysql_select(tokens, start, last + 1, dialect)) { return true }
+    if last >= start + 3 && al_rf_sequence(tokens, last - 3, last + 1, dialect) { return true }
+    if al_rf_literal_prefix(prev, value, dialect) || al_rf_teradata_literal(tokens, last - 1, dialect) { return true }
+    if value.kind == "string" {
+        if prev.word("UESCAPE") && val_unicode_prefix(tokens, last - 1, dialect) { return true }
+        if prev.kind == "string" && value.newline_before && value.text.starts_with("'") &&
+            (dialect_family(dialect) is "postgres" | "redshift") { return true }
+    }
+    if al_rf_null_test(tokens, last, last + 1, dialect) { return true }
+    if last > start + 1 && tokens[last - 2].text != "." && al_rf_infix(tokens, last - 1, last + 1, dialect) {
+        return true
+    }
+    // OPERATOR(schema.+) consumes a following operand, whereas a
+    // normal function call can be followed by an implicit alias.
+    if prev.text == ")" && dialect_family(dialect) == "postgres" {
+        for i in start..last - 1 {
+            if tokens[i].word("OPERATOR") && tokens[i + 1].text == "(" &&
+                (i == start || tokens[i - 1].text != ".") && matching_paren(tokens, i + 1) == last - 1 {
+                return true
+            }
+        }
+    }
+    if dialect_family(dialect) == "mysql" && rf_binary_operand(tokens, last) { return true }
+    if dialect == "db2" && val_db2_duration(value.upper) { return true }
+    if al_rf_duration(tokens, start, last, value, dialect) { return true }
+    if value.upper is "JSON" | "ARRAY" | "OBJECT" | "SCALAR" | "VALUE" | "UNIQUE" | "KEYS" |
+        "NORMALIZED" | "DOCUMENT" {
+        let first = if last > start + 6 { last - 6 } else { start }
+        for i in first..last {
+            if tokens[i].depth == value.depth && al_rf_predicate_end(tokens, i, last + 1, dialect) == last + 1 { return true }
+        }
+    }
+    false
+}
+
+
+// A quoted Snowflake stage path is still a stage, including when
+// FILE_FORMAT or PATTERN arguments follow it.
+priv fn al_rf_snow_stage(token: Token, dialect: str) -> bool {
+    dialect == "snowflake" && (token.text == "@" || token.kind == "string" && token.text.starts_with("'@"))
+}
+
+// A user/session variable occupies a value slot, including when it has
+// a dotted accessor. Delimited names beginning with @ remain identifiers.
+priv fn al_rf_parameter(token: Token, dialect: str) -> bool {
+    if token.kind != "word" { return false }
+    if (dialect is "databricks" | "hive") && token.text.starts_with(r"${") { return true }
+    token.text.starts_with("@") && (dialect_family(dialect) is "mssql" | "mysql" | "bigquery")
+}
+
+// Parameter tokens and omitted levels in a T-SQL column path remain
+// part of its spelling, but only identifiers can bind a table alias.
+// Avoid allocating a list for ordinary dotted names.
+priv fn al_rf_mssql_components(
+    t: Vec<Token>, start: u64, end: u64, dialect: str, trailing_dot: bool = false
+) -> Option<Vec<u64>> {
+    let i = start
+    while i < end && t[i].text != "." && !al_rf_parameter(t[i], dialect) { i += 2 }
+    if i >= end && !trailing_dot { return .None }
+    let names: Vec<u64> = []
+    for at in start..end {
+        if t[at].ident() && !al_rf_parameter(t[at], dialect) { names.push(at) }
+    }
+    .Some(move names)
+}

@@ -1,0 +1,137 @@
+namespace flowscope
+
+// A literal XML name is metadata. Return the expression start for an
+// evaluated name so lineage follows its inputs, including nested calls.
+priv fn val_xml_name(mut p: ValParser, pi: bool = false) -> Option<u64> fails { ValError } {
+    if p.dialect == "oracle" {
+        if !pi && (val_key(p) is "ENTITYESCAPING" | "NOENTITYESCAPING") { p.i += 1 }
+        if val_take(mut p, "EVALNAME") {
+            let start = p.i
+            val_expr(mut p)?
+            return .Some(start)
+        }
+        let _ = val_take(mut p, "NAME")
+    } else { val_need(mut p, "NAME")? }
+    if p.i >= p.t.len() || !p.t[p.i].ident() {
+        if pi { fail val_expected(p, "a processing instruction name") }
+        fail val_expected(p, "identifier")
+    }
+    val_ident(mut p)?
+    .None
+}
+
+priv fn val_xml_attributes_options(mut p: ValParser) {
+    if p.dialect != "oracle" { return }
+    if val_key(p) is "ENTITYESCAPING" | "NOENTITYESCAPING" { p.i += 1 }
+    if val_key(p) is "SCHEMACHECK" | "NOSCHEMACHECK" { p.i += 1 }
+}
+
+priv fn val_xml_alias(mut p: ValParser, content: bool) -> Option<u64> fails { ValError } {
+    if content && p.dialect != "oracle" { return .None }
+    if val_take(mut p, "AS") {
+        if !content && p.dialect == "oracle" && val_take(mut p, "EVALNAME") {
+            let start = p.i
+            val_expr(mut p)?
+            return .Some(start)
+        }
+        val_ident(mut p)?
+    } else if p.dialect == "oracle" && val_ident_at(p) { p.i += 1 }
+    .None
+}
+
+priv fn val_xml_fields(mut p: ValParser, name: u64) fails { ValError } {
+    val_need(mut p, "(")?
+    if p.t[name].word("XMLELEMENT") {
+        let _ = val_xml_name(mut p)?
+        if val_has_pair(p, ",", "XMLATTRIBUTES") && val_at(p.t, p.i + 2) == "(" {
+            p.i += 2
+            val_xml_fields(mut p, p.i - 1)?
+        }
+        while val_take(mut p, ",") {
+            val_expr(mut p)?
+            let _ = val_xml_alias(mut p, true)?
+        }
+    } else {
+        if p.t[name].word("XMLATTRIBUTES") { val_xml_attributes_options(mut p) }
+        loop {
+            val_expr(mut p)?
+            let _ = val_xml_alias(mut p, false)?
+            if !val_take(mut p, ",") { break }
+        }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_xml_passing_mode(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "BY") && !val_take(mut p, "REF") && !val_take(mut p, "VALUE") {
+        fail val_expected(p, "REF or VALUE")
+    }
+}
+
+priv fn val_xml_passing(mut p: ValParser) fails { ValError } {
+    if val_in_family(p, "postgres") {
+        val_need(mut p, "PASSING")?
+        val_xml_passing_mode(mut p)?
+        val_expr(mut p)?
+        val_xml_passing_mode(mut p)?
+    } else if val_take(mut p, "PASSING") {
+        let _ = val_pair(mut p, "BY", "VALUE")
+        loop {
+            val_expr(mut p)?
+            if val_take(mut p, "AS") { val_ident(mut p)? }
+            if !val_take(mut p, ",") { break }
+        }
+    }
+}
+
+priv fn val_xml_expression(mut p: ValParser, name: u64) fails { ValError } {
+    val_need(mut p, "(")?
+    match p.t[name].upper {
+        "XMLPARSE" | "XMLSERIALIZE" => {
+            if !val_take(mut p, "DOCUMENT") && !val_take(mut p, "CONTENT") {
+                fail val_expected(p, "DOCUMENT or CONTENT")
+            }
+            val_expr(mut p)?
+            if p.t[name].word("XMLPARSE") && p.dialect == "oracle" {
+                let _ = val_take(mut p, "WELLFORMED")
+            } else if p.t[name].word("XMLPARSE") {
+                if val_take(mut p, "STRIP") || val_take(mut p, "PRESERVE") { val_need(mut p, "WHITESPACE")? }
+            } else if p.dialect == "oracle" {
+                if val_take(mut p, "AS") { val_type(mut p)? }
+                if val_take(mut p, "ENCODING") { val_query_string(mut p)? }
+                if val_take(mut p, "VERSION") { val_query_string(mut p)? }
+                if val_take(mut p, "NO") { val_need(mut p, "INDENT")? }
+                else if val_take(mut p, "INDENT") && val_take(mut p, "SIZE") {
+                    val_need(mut p, "=")?
+                    val_uint(mut p)?
+                }
+                if val_take(mut p, "HIDE") || val_take(mut p, "SHOW") { val_need(mut p, "DEFAULTS")? }
+            } else {
+                val_need(mut p, "AS")?
+                val_type(mut p)?
+                if val_take(mut p, "NO") { val_need(mut p, "INDENT")? }
+                else { let _ = val_take(mut p, "INDENT") }
+            }
+        },
+        "XMLPI" => {
+            let _ = val_xml_name(mut p, true)?
+            if val_take(mut p, ",") { val_expr(mut p)? }
+        },
+        "XMLROOT" => {
+            val_expr(mut p)?
+            val_need(mut p, ",")?
+            val_need(mut p, "VERSION")?
+            if !val_pair(mut p, "NO", "VALUE") { val_expr(mut p)? }
+            if val_take(mut p, ",") {
+                val_need(mut p, "STANDALONE")?
+                if val_take(mut p, "NO") { let _ = val_take(mut p, "VALUE") }
+                else { val_need(mut p, "YES")? }
+            }
+        },
+        _ => {
+            val_expr(mut p)?
+            val_xml_passing(mut p)?
+        },
+    }
+    val_need(mut p, ")")?
+}

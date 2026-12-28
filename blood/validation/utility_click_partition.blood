@@ -1,0 +1,52 @@
+namespace flowscope
+
+// Commas at the outermost level distinguish a tuple of expressions
+// from extra parentheses around a single partition literal.
+priv fn val_click_partition_tuple(p: ValParser) -> bool {
+    for i in p.i + 1..p.t.len() {
+        if p.t[i].depth <= p.t[p.i].depth { break }
+        if p.t[i].depth == p.t[p.i].depth + 1 && p.t[i].text == "," { return true }
+    }
+    false
+}
+
+priv fn val_click_partition_value(mut p: ValParser) fails { ValError } {
+    val_enter(mut p)?
+    if val_matches(p, "{") { val_click_typed_parameter(mut p)? }
+    else if val_matches(p, "TUPLE") && p.t[p.i].text == "tuple" && val_next_is(p, "(") {
+        p.i += 2
+        if !val_take(mut p, ")") { val_expr_list(mut p)?; val_need(mut p, ")")? }
+    } else if val_matches(p, "(") {
+        let tuple = val_click_partition_tuple(p)
+        p.i += 1
+        if !val_take(mut p, ")") {
+            if tuple {
+                val_expr(mut p)?
+                while val_take(mut p, ",") && !val_matches(p, ")") { val_expr(mut p)? }
+            } else { val_click_partition_value(mut p)? }
+            val_need(mut p, ")")?
+        }
+    } else if (val_key(p) is "CAST" | "_CAST") && val_next_is(p, "(") {
+        p.i += 2
+        val_click_partition_value(mut p)?
+        if val_take(mut p, "AS") { val_type(mut p)? }
+        else { val_need(mut p, ",")?; val_query_string(mut p)? }
+        val_need(mut p, ")")?
+    } else if val_kind(p, "string") || val_kind(p, "number") ||
+        (val_key(p) is "[" | "+" | "-" | "NULL" | "TRUE" | "FALSE" | "INF" | "INFINITY" | "NAN") {
+        val_click_parameter_literal(mut p)?
+    } else if p.lint_extensions && (val_kind(p, "word") || val_kind(p, "quoted")) {
+        // SQLFluff uses named partitions in ALTER and OPTIMIZE examples.
+        p.i += 1
+    } else if val_key(p) is "" | ";" | ")" { fail val_expected(p, "an expression") }
+    else { fail val_expected(p, "a partition literal, tuple or parameter") }
+    while val_take(mut p, "::") { val_type(mut p)? }
+    p.level -= 1
+}
+
+priv fn val_clickhouse_partition(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "ID") {
+        if val_matches(p, "{") { val_click_typed_parameter(mut p)? }
+        else { val_comment_value(mut p)? }
+    } else if !val_take(mut p, "ALL") { val_click_partition_value(mut p)? }
+}

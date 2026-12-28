@@ -1,0 +1,139 @@
+namespace flowscope
+
+priv fn val_mssql_external_table_option(mut p: ValParser) fails { ValError } {
+    let key = p.i
+    if !val_kind(p, "word") { fail val_expected(p, "external table option") }
+    p.i += 1
+    val_need(mut p, "=")?
+    match p.t[key].upper {
+        "FILE_FORMAT" | "DATA_SOURCE" => val_mssql_source_ident(mut p)?,
+        "LOCATION" | "SCHEMA_NAME" | "OBJECT_NAME" | "REJECTED_ROW_LOCATION" | "TABLE_OPTIONS" => val_mssql_text(mut p)?,
+        "REJECT_TYPE" => { if !val_take(mut p, "VALUE") { val_need(mut p, "PERCENTAGE")? } },
+        "REJECT_VALUE" | "REJECT_SAMPLE_VALUE" => {
+            if !val_kind(p, "number") || val_key(p).contains("E") || val_key(p).starts_with("0X") {
+                fail val_expected(p, "an integer or decimal")
+            }
+            p.i += 1
+        },
+        "DISTRIBUTION" => {
+            if val_take(mut p, "SHARDED") {
+                val_need(mut p, "(")?
+                val_mssql_source_ident(mut p)?
+                val_need(mut p, ")")?
+            } else if !val_take(mut p, "REPLICATED") { val_need(mut p, "ROUND_ROBIN")? }
+        },
+        _ => {
+            p.i = key
+            fail val_expected(p, "external table option")
+        },
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ValMssqlExternal { Source, Stream, Model }
+
+priv fn val_mssql_external(mut p: ValParser, verb: view str) -> bool fails { ValError } {
+    if !val_matches(p, "EXTERNAL") || verb != "DROP" && val_next_is(p, "TABLE") { return false }
+    p.i += 1
+    let alter = verb == "ALTER"
+    if verb == "DROP" && val_take(mut p, "TABLE") {
+        loop {
+            val_mssql_object_name(mut p)?
+            if !val_take(mut p, ",") { break }
+        }
+        return true
+    }
+    if val_key(p) is "LIBRARY" | "LANGUAGE" {
+        val_mssql_language(mut p, verb)?
+        return true
+    }
+    if !alter && val_pair(mut p, "FILE", "FORMAT") {
+        val_mssql_source_ident(mut p)?
+        if verb == "CREATE" { val_mssql_file_format(mut p)? }
+        return true
+    }
+    let kind: ValMssqlExternal = if val_pair(mut p, "DATA", "SOURCE") { .Source }
+        else if verb == "CREATE" && val_take(mut p, "STREAM") { .Stream }
+        else if p.dialect != "fabric" && val_take(mut p, "MODEL") { .Model }
+        else { fail val_expected(p, "an external object type") }
+    val_mssql_source_ident(mut p)?
+    if verb == "DROP" { return true }
+    if !alter && kind == .Model && val_take(mut p, "AUTHORIZATION") { val_mssql_source_ident(mut p)? }
+    val_need(mut p, val_choice(alter, "SET", "WITH"))?
+    let grouped = !alter || kind == .Model
+    if grouped { val_need(mut p, "(")? }
+    if kind == .Source && p.dialect == "fabric" {
+        // FabricDW exposes only LOCATION in both the WITH and SET forms.
+        val_need(mut p, "LOCATION")?
+        val_need(mut p, "=")?
+        val_mssql_text(mut p)?
+        if grouped { val_need(mut p, ")")? }
+        return true
+    }
+    let seen = Set.new<str>()
+    loop {
+        let key = val_mssql_setting(mut p, mut seen)?
+        match p.t[key].upper {
+            "LOCATION" => val_mssql_text(mut p)?,
+            "CREDENTIAL" if kind != .Stream => val_mssql_source_ident(mut p)?,
+            "API_FORMAT" | "MODEL" | "PARAMETERS" | "LOCAL_RUNTIME_PATH" if kind == .Model => val_mssql_text(mut p)?,
+            "MODEL_TYPE" if kind == .Model => val_need(mut p, "EMBEDDINGS")?,
+            "PUSHDOWN" if kind == .Source => val_mssql_ddl_switch(mut p)?,
+            "TYPE" if kind == .Source && !alter && val_kind(p, "word") => val_mssql_source_ident(mut p)?,
+            "CONNECTION_OPTIONS" | "DATABASE_NAME" | "RESOURCE_MANAGER_LOCATION" |
+            "SHARD_MAP_NAME" if kind == .Source => val_mssql_text(mut p)?,
+            "INPUT_OPTIONS" | "OUTPUT_OPTIONS" if kind == .Stream => val_mssql_text(mut p)?,
+            "DATA_SOURCE" | "FILE_FORMAT" if kind == .Stream => {
+                if val_kind(p, "string") { val_mssql_text(mut p)? } else { val_mssql_source_ident(mut p)? }
+            },
+            _ => { p.i = key; fail val_expected(p, "external object option") },
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    if grouped { val_need(mut p, ")")? }
+    if alter || kind == .Stream { return true }
+    if !seen.contains("LOCATION") { fail val_expected(p, "LOCATION") }
+    if kind == .Model && (!seen.contains("MODEL") || !seen.contains("API_FORMAT") || !seen.contains("MODEL_TYPE")) {
+        fail val_expected(p, "MODEL, MODEL_TYPE and API_FORMAT")
+    }
+    true
+}
+
+priv fn val_mssql_file_format(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "WITH")?
+    val_need(mut p, "(")?
+    val_need(mut p, "FORMAT_TYPE")?
+    val_need(mut p, "=")?
+    if !(val_key(p) is "DELIMITEDTEXT" | "RCFILE" | "ORC" | "PARQUET" | "JSON" | "DELTA") {
+        fail val_expected(p, "file format type")
+    }
+    p.i += 1
+    while val_take(mut p, ",") {
+        if val_take(mut p, "FORMAT_OPTIONS") { val_mssql_external_format_options(mut p)? }
+        else {
+            if !val_take(mut p, "SERDE_METHOD") { val_need(mut p, "DATA_COMPRESSION")? }
+            val_need(mut p, "=")?
+            val_mssql_text(mut p)?
+        }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_mssql_external_format_options(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    let seen = Set.new<str>()
+    loop {
+        let key = val_mssql_setting(mut p, mut seen)?
+        match p.t[key].upper {
+            "FIELD_TERMINATOR" | "STRING_DELIMITER" | "DATE_FORMAT" | "ENCODING" |
+            "PARSER_VERSION" => val_mssql_text(mut p)?,
+            "FIRST_ROW" => val_mssql_integer(mut p)?,
+            "USE_TYPE_DEFAULT" => {
+                if !val_take(mut p, "TRUE") && !val_take(mut p, "FALSE") { fail val_expected(p, "TRUE or FALSE") }
+            },
+            _ => { p.i = key; fail val_expected(p, "external file format option") },
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}

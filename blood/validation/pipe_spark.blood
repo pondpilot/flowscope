@@ -1,0 +1,153 @@
+namespace flowscope
+
+// Spark 4.3 also uses a bare pipe before an operator keyword. Everywhere
+// else it remains bitwise OR, including "value | eval" without assignment.
+// Expression and query cursors use this same lookahead.
+priv fn val_pipe_start(t: [Token], i: u64, dialect: str) -> bool {
+    if val_at(t, i) == "|>" { return true }
+    if dialect != "sparksql" || val_at(t, i) != "|" { return false }
+    match val_at(t, i + 1) {
+        "SELECT" | "EXTEND" | "SET" | "DROP" | "AS" | "WHERE" | "PIVOT" | "UNPIVOT" | "BIN" |
+        "TABLESAMPLE" | "INNER" | "CROSS" | "LEFT" | "RIGHT" | "FULL" | "NATURAL" |
+        "SEMI" | "ANTI" | "ASOF" | "JOIN" | "UNION" | "EXCEPT" | "MINUS" | "INTERSECT" |
+        "ORDER" | "CLUSTER" | "DISTRIBUTE" | "SORT" | "LIMIT" | "OFFSET" | "AGGREGATE" => true,
+        "EVAL" if i + 2 < t.len() && t[i + 2].ident() && !t[i + 2].word("END") => {
+            let end = i + 3
+            if t[i + 2].word("IDENTIFIER") && val_at(t, end) == "(" {
+                end += 1
+                while end < t.len() && t[end].depth > t[i].depth { end += 1 }
+                if val_at(t, end) != ")" { return false }
+                end += 1
+            }
+            val_at(t, end) is "=" | "."
+        },
+        _ => false,
+    }
+}
+
+// Spark SELECT pipes can form groups and declare local windows. EXTEND
+// takes just the named expression list and retains the incoming columns.
+priv fn val_spark_pipe_projection(mut p: ValParser, select: bool) fails { ValError } {
+    if select {
+        if val_has_pair(p, "DISTINCT", "ON") { fail val_expected(p, "a Spark select list") }
+        val_distinct(mut p)?
+    }
+    else if val_matches(p, "DISTINCT") && !val_next_is(p, "AS") {
+        fail val_expected(p, "an expression after EXTEND")
+    }
+    let start = p.i
+    val_projection(mut p, true)?
+    if select {
+        if val_pair(mut p, "GROUP", "BY") { val_group_by(mut p)? }
+        if val_take(mut p, "WINDOW") {
+            let first = p.i
+            val_windows(mut p)?
+            val_spark_pipe_windows(p.t, start, first, p.i, p.dialect)?
+        }
+    }
+}
+
+// An explicit WINDOW clause belongs to this projection. Only check
+// window names at its own depth, leaving nested queries to their cursors.
+priv fn val_spark_pipe_windows(t: [Token], start: u64, first: u64, end: u64, dialect: str) fails { ValError } {
+    let names: Set<str> = []
+    for i in first..end {
+        if t[i].depth == t[first].depth && (i == first || t[i - 1].text == ",") {
+            let name = if dialect == "sparksql" { upper(val_spark_identifier_text(t, i)) } else { unquote(t[i].upper) }
+            if !names.insert(move name) && dialect != "sparksql" {
+                fail ValError { text: "Duplicate window name", offset: .Some(t[i].start) }
+            }
+        }
+    }
+    for i in start + 1..first - 1 {
+        if t[i].depth == t[first].depth && t[i].word("OVER") && t[i - 1].text == ")" &&
+            t[i + 1].ident() {
+            let name = if dialect == "sparksql" { upper(val_spark_identifier_text(t, i + 1)) } else { unquote(t[i + 1].upper) }
+            if names.contains(name) { continue }
+            fail ValError { text: "Expected a local window definition", offset: .Some(t[i + 1].start) }
+        }
+    }
+}
+
+priv fn val_spark_pipe_name(mut p: ValParser) fails { ValError } {
+    if !val_kind(p, "word") && !val_kind(p, "quoted") { fail val_expected(p, "a column name") }
+    val_spark_name_part(mut p)?
+}
+
+// Unlike UPDATE, SET and EVAL replace a single named output at a time.
+// A dot is permitted inside an identifier but not between target names.
+priv fn val_spark_pipe_assign(mut p: ValParser) fails { ValError } {
+    loop {
+        val_spark_pipe_name(mut p)?
+        val_need(mut p, "=")?
+        val_expr(mut p)?
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+// A second ORDER BY can apply to the completed pipeline. LIMIT and
+// OFFSET must instead be their own stages after a sorting operation.
+priv fn val_spark_pipe_order(mut p: ValParser) fails { ValError } {
+    let sort = val_matches(p, "SORT")
+    let distribute = val_matches(p, "DISTRIBUTE")
+    let order = sort || val_matches(p, "ORDER")
+    p.i += 1
+    val_need(mut p, "BY")?
+    if order { val_order_list(mut p)? } else { val_expr_list(mut p)? }
+    if sort && p.dialect != "sparksql" && val_pair(mut p, "DISTRIBUTE", "BY") { val_expr_list(mut p)? }
+    if distribute && val_pair(mut p, "SORT", "BY") { val_order_list(mut p)? }
+    if p.dialect == "sparksql" {
+        // A clause earlier in the grammar's order starts the outer
+        // query organization. A following LIMIT ALL is a no-op.
+        if (!order || sort) && val_matches(p, "CLUSTER") ||
+            (distribute || sort) && (val_key(p) is "DISTRIBUTE" | "SORT") { return }
+        let _ = val_pair(mut p, "LIMIT", "ALL")
+    }
+    if val_key(p) is "LIMIT" | "OFFSET" | "SORT" | "CLUSTER" | "DISTRIBUTE" | "WINDOW" {
+        fail val_expected(p, "a separate pipe for the next result clause")
+    }
+}
+
+priv fn val_spark_pipe_aggregate(mut p: ValParser) fails { ValError } {
+    let start = p.i
+    if !val_matches(p, "GROUP") || !val_next_is(p, "BY") { val_spark_pipe_items(mut p, false)? }
+    if !val_pair(mut p, "GROUP", "BY") { return }
+    val_spark_pipe_items(mut p, true)?
+    // GROUPING and window calculations require a separate SELECT stage.
+    for i in start..p.i {
+        if p.t[i].depth != p.t[start].depth { continue }
+        if (p.t[i].upper is "GROUPING" | "GROUPING_ID") && val_at(p.t, i + 1) == "(" ||
+            p.t[i].word("OVER") && i > start && p.t[i - 1].text == ")" {
+            fail ValError { text: "Expected a Spark pipe grouping expression", offset: .Some(p.t[i].start) }
+        }
+    }
+}
+
+priv fn val_spark_pipe_items(mut p: ValParser, grouping: bool) fails { ValError } {
+    loop {
+        let start = p.i
+        if grouping && (val_matches(p, "ALL") || (val_key(p) is "CUBE" | "ROLLUP") && val_next_is(p, "(")) {
+            fail val_expected(p, "a Spark pipe grouping expression")
+        }
+        val_expr(mut p)?
+        let end = p.i
+        val_alias(mut p, false)?
+        if grouping && end != p.i && val_spark_ordinal(p.t, start, end) {
+            fail ValError { text: "Expected a grouping ordinal without an alias", offset: .Some(p.t[start].start) }
+        }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+// The default Spark configuration treats an integer literal as an
+// ordinal. Decimal, long and compound expressions are ordinary keys.
+priv fn val_spark_ordinal(t: [Token], first: u64, stop: u64) -> bool {
+    let start = first
+    let end = stop
+    while start + 2 < end && t[start].text == "(" && t[end - 1].text == ")" {
+        start += 1
+        end -= 1
+    }
+    if val_at(t, start) is "-" | "+" { start += 1 }
+    start + 1 == end && val_number_suffix(t[start].text, "")
+}

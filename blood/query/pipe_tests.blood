@@ -1,0 +1,338 @@
+namespace flowscope
+
+test "BigQuery pipes can follow complete SELECTs and retain the source and stage input order" {
+    let cases: Vec<(str, Vec<str>, Vec<str>)> = [
+        ("SELECT x FROM src |> JOIN side s ON x=s.k |> SELECT s.z", ["src", "side"], ["src", "side"]),
+        ("SELECT x FROM src ORDER BY (SELECT max(k) FROM cfg) LIMIT 1 |> JOIN side s ON x=s.k |> SELECT s.z",
+            ["src", "side"], ["src", "cfg", "side"]),
+        ("SELECT x FROM src |> CALL fn(TABLE side) |> SELECT x", ["src", "side"], ["src", "side"]),
+        ("SELECT x FROM src |> UNION ALL (SELECT x FROM side WHERE x IN (SELECT k FROM cfg))",
+            ["src", "side"], ["src", "side", "cfg"]),
+        ("SELECT arr FROM src |> AS s |> CROSS JOIN s.arr AS it |> SELECT it", ["src"], ["src"]),
+        ("FROM src |> AS s |> CROSS JOIN s.arr AS it |> SELECT it", ["src"], ["src"]),
+        ("SELECT (SELECT x FROM aux) AS k |> CROSS JOIN side |> SELECT side.z", ["side"], ["aux", "side"]),
+    ]
+    for (sql, strict, reads) in cases {
+        assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == strict
+        for enabled in [true, false] {
+            let ctx = query_test_context("bigquery")
+            ctx.column_lineage = enabled
+            let _ = query_test_sql(mut ctx, sql)
+            assert ctx.tracker.consumed.map { r => r.canonical.clone() } == reads
+            assert ctx.edges.all { e => ctx.node_index.contains(e.source) && ctx.node_index.contains(e.target) }
+            assert ctx.scopes.is_empty()
+        }
+    }
+}
+
+test "a BigQuery WITH stage exposes the CTE name to the extractor and reads its source once" {
+    let sql = "SELECT x FROM src UNION ALL SELECT k FROM side |> WITH staged AS (SELECT k FROM stage_src) |> JOIN staged ON x=staged.k |> SELECT staged.k"
+    let parsed = parse_sql_with_dialect(sql, "bigquery")?
+    assert parsed[0].kind == "UNION" && extract_tables(parsed) == ["src", "side", "staged"]
+    for enabled in [true, false] {
+        let ctx = query_test_context("bigquery")
+        ctx.column_lineage = enabled
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["src", "side", "stage_src"]
+        assert !ctx.node_index.contains(node_id("table", "staged"))
+        assert ctx.edges.all { e => ctx.node_index.contains(e.source) && ctx.node_index.contains(e.target) }
+        assert ctx.scopes.is_empty()
+    }
+}
+
+test "a pipe transforms the complete set and retains first operand positions" {
+    for dialect in ["bigquery", "clickhouse"] {
+        let sql = "SELECT x AS y FROM src UNION ALL SELECT k FROM side |> AS w |> SELECT w.y AS result"
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["src", "side"]
+        let ctx = query_test_context(dialect)
+        let fields = query_test_sql(mut ctx, sql)
+        assert fields.map { c => c.name.clone() } == ["result"] && ctx.issues.is_empty()
+        let owner = scoped_id("derived", 3, "<subquery 0>")
+        let field = column_id(.Some(owner), "y")
+        assert ctx.edge_ids.contains(edge_id(column_id(.Some(node_id("table", "src")), "x"), field))
+        assert ctx.edge_ids.contains(edge_id(column_id(.Some(node_id("table", "side")), "k"), field))
+        assert ctx.edge_ids.contains(edge_id(field, fields[0].node_id))
+    }
+    let named = "SELECT a,b FROM src UNION ALL BY NAME SELECT b,a FROM other |> AS w |> SELECT w.a"
+    let ctx = query_test_context("bigquery")
+    let _ = parse_sql_with_dialect(named, "bigquery")?
+    let fields = query_test_sql(mut ctx, named)
+    let field = column_id(.Some(scoped_id("derived", 3, "<subquery 0>")), "a")
+    assert fields.len() == 1 && ctx.edge_ids.contains(edge_id(field, fields[0].node_id))
+    assert ctx.edge_ids.contains(edge_id(column_id(.Some(node_id("table", "other")), "a"), field))
+    assert !ctx.edge_ids.contains(edge_id(column_id(.Some(node_id("table", "other")), "b"), field))
+}
+
+test "pipe heads and stages read scalar queries once with or without column lineage" {
+    for (dialect, sql) in [
+        ("bigquery", "FROM t |> EXTEND (SELECT max(x) FROM a) AS n |> WHERE n IN (SELECT k FROM b) |> SELECT x"),
+        ("bigquery", "FROM t |> SELECT x, (SELECT max(k) FROM a) AS hidden |> SELECT (SELECT k FROM b) AS picked"),
+        ("sparksql", "TABLE t |> EVAL n=(SELECT max(x) FROM a) |> WHERE x IN (SELECT k FROM b) |> SELECT x"),
+        ("databricks", "TABLE t |> SELECT x AS k, (SELECT k FROM a) AS hidden |> ORDER BY (SELECT k FROM b) |> SELECT k"),
+        ("clickhouse", "SELECT x FROM t ORDER BY (SELECT max(x) FROM a) |> AGGREGATE sum((SELECT k FROM b)) AS y |> SELECT y"),
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["t"]
+        for enabled in [true, false] {
+            let ctx = query_test_context(dialect)
+            ctx.column_lineage = enabled
+            let cols = query_test_sql(mut ctx, sql)
+            assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["t", "a", "b"]
+            assert ctx.scopes.is_empty() && ctx.issues.is_empty()
+            assert ctx.edges.all { e => ctx.node_index.contains(e.source) && ctx.node_index.contains(e.target) }
+            if !enabled { assert cols.is_empty() && !ctx.nodes.any { n => n.node_type == "column" } }
+        }
+    }
+}
+
+test "pipe edits retain each input position through chained assignments, drops and name swaps" {
+    let cases: Vec<(str, str, Vec<str>)> = [
+        ("sparksql", "TABLE t |> SELECT x,y,z |> SET x=y", ["x", "y", "z"]),
+        ("sparksql", "TABLE t |> SELECT x,y,z |> SET x=z, z=x |> DROP y |> EVAL n=x", ["x", "z", "n"]),
+        ("clickhouse", "SELECT x,y,z FROM t |> SET y=x", ["x", "y", "z"]),
+        ("bigquery", "FROM t |> SELECT x,y,z |> RENAME x AS a |> SET a=y |> RENAME a AS b", ["b", "y", "z"]),
+        ("bigquery", "FROM t |> SELECT x,y,z |> RENAME x AS y, y AS x", ["y", "x", "z"]),
+        ("bigquery", "FROM t |> AGGREGATE SUM(x) AS total GROUP BY y |> RENAME y AS k", ["k", "total"]),
+    ]
+    for (dialect, sql, expected) in cases {
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["t"]
+        let ctx = query_test_context(dialect)
+        let fields = query_test_sql(mut ctx, sql)
+        assert fields.map { c => c.name.clone() } == expected && ctx.issues.is_empty()
+    }
+    let sql = "WITH c(a,b,c) AS (TABLE t |> SELECT x,y,z |> SET x=y) SELECT a,b,c FROM c"
+    let ctx = query_test_context("sparksql")
+    let fields = query_test_sql(mut ctx, sql)
+    let owner = scoped_id("cte", 3, "c")
+    assert ctx.edge_ids.contains(edge_id(column_id(.Some(owner.clone()), "x"), fields[0].node_id))
+    assert ctx.edge_ids.contains(edge_id(column_id(.Some(owner.clone()), "y"), fields[1].node_id))
+    assert ctx.edge_ids.contains(edge_id(column_id(.Some(owner), "z"), fields[2].node_id))
+}
+
+test "scalar queries in pipe ordering and windows do not change the published layout" {
+    for (dialect, sql) in [
+        ("bigquery", "FROM t |> SELECT x |> ORDER BY (SELECT count(*) FROM u)"),
+        ("bigquery", "FROM t |> SELECT x WINDOW w AS (PARTITION BY (SELECT max(k) FROM u))"),
+        ("bigquery", "FROM t |> SELECT x |> LIMIT (SELECT max(k) FROM u)"),
+        ("sparksql", "TABLE t |> ORDER BY (SELECT max(k) FROM u) |> SELECT x"),
+        ("clickhouse", "SELECT x FROM t |> ORDER BY (SELECT max(k) FROM u)"),
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["t"]
+        let ctx = query_test_context(dialect)
+        let cols = query_test_sql(mut ctx, sql)
+        assert cols.map { c => c.name.clone() } == ["x"]
+        assert ctx.tracker.consumed.map { c => c.canonical.clone() } == ["t", "u"]
+        assert query_source_flow(ctx, "t", "x", "x") && !query_source_flow(ctx, "u", "k", "x")
+    }
+}
+
+test "terminal Spark and BigQuery pipe edits retain the last assignment and remove prior names" {
+    for (dialect, sql, source, name) in [
+        ("sparksql", "TABLE t | EVAL n=x+1", "x", "n"),
+        ("databricks", "FROM t |> SET x=y |> SELECT *", "y", "x"),
+        ("bigquery", "FROM t |> EXTEND x+1 AS n |> RENAME n AS result |> DROP x", "x", "result"),
+        ("bigquery", "FROM t |> SELECT x AS n, y |> SET n=y |> DROP y", "y", "n"),
+        ("clickhouse", "SELECT x AS n, y FROM t |> SET n=y |> DROP y", "y", "n"),
+        ("bigquery", "FROM t |> AGGREGATE SUM(x) AS total |> RENAME total AS result", "x", "result"),
+    ] {
+        let ctx = query_test_context(dialect)
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["t"]
+        let columns = query_test_sql(mut ctx, sql)
+        assert columns.len() == 1 && columns[0].name == name && ctx.issues.is_empty()
+        assert query_source_flow(ctx, "t", source, name)
+        assert !query_source_flow(ctx, "t", if source == "x" { "y" } else { "x" }, name)
+    }
+    let removed = query_test_context("sparksql")
+    let _ = query_test_sql(mut removed, "TABLE t |> SELECT x AS id |> SET id=id+1 |> DROP id")
+    assert !removed.node_index.contains(column_id(removed.sink, "id"))
+}
+
+test "plain pipe stars keep earlier projections and simultaneous renames read the preceding fields" {
+    for (dialect, sql) in [
+        ("bigquery", "FROM t |> SELECT x AS n,y |> SELECT *"),
+        ("sparksql", "TABLE t |> SELECT x AS n,y |> SELECT *"),
+        ("clickhouse", "SELECT x AS n,y FROM t |> SELECT *"),
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["t"]
+        let ctx = query_test_context(dialect)
+        let columns = query_test_sql(mut ctx, sql)
+        assert columns.map { c => c.name.clone() } == ["n", "y"] && ctx.issues.is_empty()
+        assert query_source_flow(ctx, "t", "x", "n") && query_source_flow(ctx, "t", "y", "y")
+    }
+    let extended = query_test_context("bigquery")
+    let _ = query_test_sql(mut extended, "FROM t |> EXTEND x+1 AS n |> SELECT *")
+    assert query_source_flow(extended, "t", "x", "n")
+    let renamed = query_test_context("bigquery")
+    let _ = query_test_sql(mut renamed, "FROM t |> RENAME x AS y, y AS x")
+    assert query_source_flow(renamed, "t", "x", "y") && query_source_flow(renamed, "t", "y", "x")
+    let removed = query_test_context("bigquery")
+    let _ = query_test_sql(mut removed, "FROM t |> DROP x")
+    assert removed.edge_ids.contains(edge_id(node_id("table", "t"), output_id(3)))
+    assert !removed.node_index.contains(column_id(removed.sink, "x"))
+}
+
+test "a known input star omits fields overwritten or removed by later pipe stages" {
+    let sql = "TABLE t |> SET x=y |> DROP y |> EVAL n=x+1"
+    let schema = SchemaMetadata { tables: [SchemaTable { name: "t", columns: [
+        ColumnSchema { name: "x" }, ColumnSchema { name: "y" }, ColumnSchema { name: "kept" }
+    ] }] }
+    let ctx = query_test_context("sparksql")
+    ctx.reg = schema_new(.Some(schema.clone()), "sparksql", mut ctx.issues)
+    let fields = query_test_sql(mut ctx, sql)
+    assert fields.map { c => c.name.clone() } == ["x", "kept", "n"]
+    let extended = query_test_context("bigquery")
+    extended.reg = schema_new(.Some(schema.clone()), "bigquery", mut extended.issues)
+    let cols = query_test_sql(mut extended, "FROM t |> EXTEND x+y AS n |> RENAME n AS total, x AS first_x |> DROP y")
+    assert cols.map { c => c.name.clone() } == ["first_x", "kept", "total"]
+    assert query_source_flow(extended, "t", "x", "total") && query_source_flow(extended, "t", "y", "total")
+    let result = analyze_at(AnalyzeRequest { dialect: "sparksql", sql, schema: .Some(schema) }, 0)
+    assert !result.summary.has_errors && result.summary.table_count == 1
+    for name in ["x", "n"] {
+        let output = column_id(.Some(output_id(0)), name)
+        assert result.edges.any { e => e.source == node_id("column", "t.y") && e.target == output }
+        assert !(result.edges.any { e => e.source == node_id("column", "t.x") && e.target == output })
+    }
+    assert !(result.nodes.any { n => n.id == column_id(.Some(output_id(0)), "y") })
+    assert result.edges.any { e => e.source == node_id("column", "t.kept") &&
+        e.target == column_id(.Some(output_id(0)), "kept") }
+}
+
+test "Spark query primaries retain source and output fields across pipes and set operands" {
+    for dialect in ["sparksql", "databricks"] {
+        for sql in ["FROM t", "TABLE t", "FROM t |> SELECT id", "TABLE t |> SELECT id"] {
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["t"]
+            let schema = SchemaMetadata { tables: [SchemaTable { name: "t", columns: [ColumnSchema { name: "id" }] }] }
+            let result = analyze_at(AnalyzeRequest { dialect: dialect.clone(), sql: sql.clone(), schema: .Some(schema) }, 0)
+            assert !result.summary.has_errors && result.summary.table_count == 1
+            assert result.edges.any { e => e.source == node_id("column", "t.id") &&
+                e.target == column_id(.Some(output_id(0)), "id") }
+        }
+        for sql in [
+            "FROM a |> JOIN b USING(id) |> SELECT id",
+            "TABLE a |> NATURAL JOIN b |> SELECT a.id",
+            "SELECT id FROM a |> UNION SELECT id FROM b",
+            "TABLE a |> MINUS TABLE b",
+            "TABLE a |> SELECT id UNION ALL SELECT id FROM b",
+            "(SELECT id FROM a) |> JOIN b USING(id) |> SELECT b.id",
+        ] {
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["a", "b"]
+            let ctx = query_test_context(dialect)
+            let _ = query_test_sql(mut ctx, sql)
+            assert ctx.tracker.consumed.map { c => c.canonical.clone() } == ["a", "b"]
+        }
+        let chain = "TABLE t |> UNION ALL TABLE u |> INTERSECT (SELECT * FROM v) |> MINUS TABLE gone"
+        assert extract_tables(parse_sql_with_dialect(chain, dialect)?) == ["t", "u", "v", "gone"]
+        let result = analyze_at(AnalyzeRequest { dialect: dialect.clone(), sql: chain }, 0)
+        assert !result.summary.has_errors && result.summary.table_count == 4
+    }
+}
+
+test "Spark bare pipes preserve SELECT, EVAL and aggregate bindings alongside bitwise OR" {
+    for sql in ["TABLE t | SELECT id", "FROM t | SELECT id", "SELECT id FROM t | SELECT id"] {
+        assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == ["t"]
+        let ctx = query_test_context("sparksql")
+        let cols = query_test_sql(mut ctx, sql)
+        assert cols.len() == 1 && query_source_flow(ctx, "t", "id", "id")
+    }
+    let eval = "TABLE t | EVAL n=x+1 | JOIN u ON t.id=u.id | SELECT n, u.name"
+    assert extract_tables(parse_sql_with_dialect(eval, "sparksql")?) == ["t", "u"]
+    let ctx = query_test_context("sparksql")
+    let _ = query_test_sql(mut ctx, eval)
+    assert ctx.issues.is_empty() && query_source_flow(ctx, "t", "x", "n")
+    assert query_source_flow(ctx, "u", "name", "name")
+    let grouped = "TABLE t |> AGGREGATE SUM(v) AS total GROUP BY k+1 AS bucket"
+    let group = query_test_context("sparksql")
+    let _ = query_test_sql(mut group, grouped)
+    assert query_source_flow(group, "t", "k", "bucket") && query_source_flow(group, "t", "v", "total")
+    let flags = "SELECT x | eval AS flags FROM t"
+    assert extract_tables(parse_sql_with_dialect(flags, "sparksql")?) == ["t"]
+    let mask = query_test_context("sparksql")
+    let _ = query_test_sql(mut mask, flags)
+    assert query_source_flow(mask, "t", "x", "flags") && query_source_flow(mask, "t", "eval", "flags")
+}
+
+test "a projected scalar input reused by a pipe assignment is visited once" {
+    let sql = "FROM t |> SELECT (SELECT x FROM u) AS v, y |> SET y=v"
+    let _ = parse_sql_with_dialect(sql, "bigquery")?
+    let ctx = query_test_context("bigquery")
+    let fields = query_test_sql(mut ctx, sql)
+    assert fields.map { c => c.name.clone() } == ["v", "y"]
+    assert ctx.tracker.consumed.map { c => c.canonical.clone() } == ["t", "u"]
+    let source = column_id(.Some(scoped_id("derived", 3, "<subquery 18>")), "x")
+    assert ctx.edge_ids.contains(edge_id(source, fields[0].node_id))
+    assert ctx.edge_ids.contains(edge_id(source, fields[1].node_id))
+}
+
+test "intermediate pipe subqueries are inputs without shadowing the enclosing relation" {
+    for (dialect, sql) in [
+        ("bigquery", "FROM events |> SELECT (SELECT MAX(k) FROM keys), id |> SELECT id"),
+        ("bigquery", "FROM events |> SELECT (SELECT MAX(k) FROM keys) AS high, id |> SELECT id"),
+        ("clickhouse", "SELECT (SELECT MAX(k) FROM keys), id FROM events |> SELECT id"),
+    ] {
+        let ctx = query_test_context(dialect)
+        let _ = parse_sql_with_dialect(sql, dialect)?
+        let fields = query_test_sql(mut ctx, sql)
+        assert ctx.issues.is_empty() && fields.len() == 1 && fields[0].name == "id"
+        assert ctx.tracker.consumed.map { c => c.canonical.clone() } == ["events", "keys"]
+        assert query_source_flow(ctx, "events", "id", "id") && !query_source_flow(ctx, "keys", "id", "id")
+    }
+    let used = query_test_context("bigquery")
+    let sql = "FROM events |> EXTEND (SELECT k FROM keys) AS high |> SELECT id, high"
+    let _ = query_test_sql(mut used, sql)
+    assert used.issues.is_empty() && query_source_flow(used, "events", "id", "id")
+    let inner = column_id(.Some(scoped_id("derived", 3, "<subquery 23>")), "k")
+    assert used.edge_ids.contains(edge_id(column_id(.Some(node_id("table", "keys")), "k"), inner))
+    assert used.edge_ids.contains(edge_id(inner, column_id(used.sink, "high")))
+}
+
+test "ClickHouse pipe joins visit every physical source while array aliases retain their inputs" {
+    let sql = "FROM users |> AS u |> LEFT JOIN orders o ON u.id=o.uid |> ARRAY JOIN o.tags AS tag |> SELECT u.id, tag"
+    assert extract_tables(parse_sql_with_dialect(sql, "clickhouse")?) == ["users", "orders"]
+    let ctx = query_test_context("clickhouse")
+    let cols = query_test_sql(mut ctx, sql)
+    assert cols.map { c => c.name.clone() } == ["id", "tag"]
+    assert query_source_flow(ctx, "users", "id", "id")
+    assert query_source_flow(ctx, "orders", "tags", "tag")
+    assert ctx.tracker.consumed.len() == 2
+    let joins = "FROM a |> ANY LEFT JOIN b USING (k) INNER JOIN c ON b.z=c.z |> SELECT k,c.name"
+    assert extract_tables(parse_sql_with_dialect(joins, "clickhouse")?) == ["a", "b", "c"]
+    let chain = query_test_context("clickhouse")
+    let _ = query_test_sql(mut chain, joins)
+    assert chain.join_conditions.lookup(node_id("table", "b")) == .Some("USING (k)")
+    assert chain.join_conditions.lookup(node_id("table", "c")) == .Some("b.z = c.z")
+    assert query_source_flow(chain, "a", "k", "k") && !query_source_flow(chain, "b", "k", "k")
+    assert query_source_flow(chain, "c", "name", "name")
+    let comma = "FROM a |> AS x |> , b"
+    assert extract_tables(parse_sql_with_dialect(comma, "clickhouse")?) == ["a", "b"]
+}
+
+test "ClickHouse pipes resolve aggregate fields, SELECT-first aliases, settings and bare set operands" {
+    let sql = "FROM orders |> AGGREGATE sum(amount) AS total GROUP BY customer |> ORDER BY total DESC |> LIMIT 3"
+    let ctx = query_test_context("clickhouse")
+    let cols = query_test_sql(mut ctx, sql)
+    assert cols.map { c => c.name.clone() } == ["customer", "total"]
+    assert query_source_flow(ctx, "orders", "customer", "customer") && query_source_flow(ctx, "orders", "amount", "total")
+    let selected = "SELECT x AS k FROM a WHERE ready=1 |> JOIN b ON k=b.id |> SELECT k,b.name SETTINGS max_threads=1"
+    let first = query_test_context("clickhouse")
+    let outputs = query_test_sql(mut first, selected)
+    assert extract_tables(parse_sql_with_dialect(selected, "clickhouse")?) == ["a", "b"]
+    assert outputs.map { c => c.name.clone() } == ["k", "name"]
+    assert query_source_flow(first, "a", "x", "k") && query_source_flow(first, "b", "name", "name")
+    let operands = "FROM a |> INTERSECT ALL (FROM b), (FROM c) |> EXCEPT SELECT * FROM d"
+    assert extract_tables(parse_sql_with_dialect(operands, "clickhouse")?) == ["a", "b", "c", "d"]
+    let result = analyze_at(AnalyzeRequest { dialect: "clickhouse", sql: operands }, 0)
+    assert !result.summary.has_errors && result.summary.table_count == 4
+}
+
+test "ClickHouse trailing WITH commas separate the body from scalar or relational declarations" {
+    let sql = "WITH 1 AS x, SELECT id,x FROM src"
+    assert extract_tables(parse_sql_with_dialect(sql, "clickhouse")?) == ["src"]
+    let ctx = query_test_context("clickhouse")
+    let _ = query_test_sql(mut ctx, sql)
+    assert query_source_flow(ctx, "src", "id", "id") && !query_source_flow(ctx, "src", "x", "x")
+    for with_query in ["WITH x AS (SELECT id FROM src), SELECT id FROM x",
+        "WITH x AS (SELECT id FROM src) FROM x SELECT id"] {
+        assert extract_tables(parse_sql_with_dialect(with_query, "clickhouse")?) == ["x"]
+        let result = analyze_at(AnalyzeRequest { dialect: "clickhouse", sql: with_query.clone() }, 0)
+        assert !result.summary.has_errors && result.nodes.any { n => n.qualified_name == .Some("src.id") }
+    }
+}

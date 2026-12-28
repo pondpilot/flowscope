@@ -24,7 +24,7 @@ test "recovered names use original tokens for deletion and qualified references"
     assert issues.len() == 3
     for issue in issues {
         if issue.code == "LINT_AL_005" {
-            assert issue.message == "Table alias '_b' is defined but never referenced."
+            assert issue.message == "Alias '_b' is never used in SELECT statement."
             assert issue.autofix.is_none()
         }
         if issue.code == "LINT_AL_007" {
@@ -42,34 +42,30 @@ test "recovered names use original tokens for deletion and qualified references"
     assert al_test_fix(redundant, self_alias[0]) == "SELECT `\\`a` FROM tab1"
 }
 
-test "a TSQL GO word is an alias only when included in the parsed statement" {
+test "AL02 distinguishes a standalone T-SQL GO from an inline projection alias" {
     let sql = "SELECT 1\nGO\n"
-    let doc = LintInput { sql: sql.clone(), dialect: "mssql", tokens: lex(sql, "mssql"),
-                          spans: [Span { start: 0, end: 11 }] }
-    let issues: Vec<Issue> = []
-    lint_al(doc, mut issues)
-    assert issues.len() == 1 && issues[0].code == "LINT_AL_002"
-    assert issues[0].span == .Some(Span { start: 9, end: 11 })
-    assert issues[0].autofix.is_none()
-    doc.spans = [Span { start: 0, end: 8 }]
-    issues.clear()
-    lint_al(doc, mut issues)
-    assert issues.is_empty()
+    for end in [8u64, 11] {
+        let doc = LintInput { sql: sql.clone(), dialect: "mssql", tokens: lex(sql, "mssql"),
+                              spans: [Span { start: 0, end }] }
+        let issues: Vec<Issue> = []
+        lint_al(doc, mut issues)
+        assert issues.is_empty()
+    }
+    let inline = "SELECT 1 GO"
+    let aliases = al_test(inline, "mssql", "LINT_AL_002")
+    assert aliases.len() == 1 && al_test_fix(inline, aliases[0]) == "SELECT 1 AS GO"
 }
 
-test "a final T-SQL batch separator can contribute a semantic alias but is never edited" {
+test "standalone T-SQL GO never declares a table alias, including at EOF" {
     let sql = "SELECT b FROM tbl2\nGO"
-    let aliases = al_test_config(sql, "mssql", .Null)
-    assert aliases.len() == 1 && aliases[0].code == "LINT_AL_005"
-    assert aliases[0].message.contains("'GO'") && aliases[0].autofix.is_none()
+    assert al_test_config(sql, "mssql", .Null).is_empty()
     assert al_test_config("SELECT a FROM tbl1\nGO\n$sql", "mssql", .Null).is_empty()
     assert al_test_config("SELECT b FROM tbl2;\nGO", "mssql", .Null).is_empty()
     let doc = LintInput { sql: sql.clone(), dialect: "mssql", tokens: lex(sql, "mssql"),
                           spans: [Span { start: 0, end: sql.len() }] }
     let issues: Vec<Issue> = []
     lint_al(doc, mut issues)
-    assert issues.len() == 2
-    for issue in issues { assert issue.autofix.is_none() }
+    assert issues.is_empty()
     let inline = "SELECT b FROM tbl2 GO"
     let ordinary = al_test(inline, "mssql", "LINT_AL_001")
     assert ordinary.len() == 1 && al_test_fix(inline, ordinary[0]) == "SELECT b FROM tbl2 AS GO"
@@ -79,7 +75,9 @@ test "SQLite alias removals preserve single-quoted qualified references" {
     for table in ["items", "'items'", "'main'.'items'"] {
         let source = "FROM $table AS 'nih'"
         let used = al_test("SELECT 'nih'.'userID' $source", "sqlite", "LINT_AL_005")
-        assert used.len() == 1 && used[0].autofix.is_none()
+        assert used.is_empty()
+        assert al_test("SELECT 'nih'.userID $source", "sqlite", "LINT_AL_005").is_empty()
+        assert al_test("SELECT 'nih' $source", "sqlite", "LINT_AL_005").len() == 1
         let unused = "SELECT userID $source"
         let issues = al_test(unused, "sqlite", "LINT_AL_005")
         assert issues.len() == 1 && al_test_fix(unused, issues[0]) == "SELECT userID FROM $table"
@@ -117,7 +115,8 @@ test "Redshift QUALIFY counts alias prefixes only when no WHERE intervenes" {
     let filtered = "$base WHERE x = 1$tail"
     let issues = al_test(filtered, "redshift", "LINT_AL_005")
     assert issues.len() == 2
-    assert al_test_fix(filtered, issues[0]) == "SELECT * FROM #store JOIN #store_sales WHERE x = 1$tail"
+    assert al_test_fix(filtered, issues[0]) == "SELECT * FROM #store JOIN #store_sales AS ss WHERE x = 1$tail"
+    assert al_test_fix(filtered, issues[1]) == "SELECT * FROM #store AS s JOIN #store_sales WHERE x = 1$tail"
 }
 
 test "BigQuery whole-row arguments and implicit array relations count as uses" {
@@ -129,49 +128,79 @@ test "BigQuery whole-row arguments and implicit array relations count as uses" {
     assert al_test("SELECT x FROM schema.tbl t, t.arr AS x", "redshift", code).is_empty()
 }
 
-test "query arguments have a table style visitor distinct from scalar subqueries" {
+test "query arguments share alias rules and parent visibility with scalar subqueries" {
     let sql = "SELECT ARRAY(SELECT AS STRUCT * FROM t WHERE t.id = parent.id) AS items FROM t"
-    assert al_test_config(sql, "bigquery", .Null).is_empty()
+    let duplicate = al_test_config(sql, "bigquery", .Null)
+    assert duplicate.len() == 1 && duplicate[0].code == "LINT_AL_004"
     let config = std.json.Value.parse(r#"{"ruleConfigs":{"AL06":{"min_alias_length":3},"AL07":{"force_enable":true}}}"#)?
     let inner = "SELECT x.id id FROM tab x"
     let query = "SELECT ARRAY($inner) AS items"
     let issues = al_test_config(query, "bigquery", config)
-    assert issues.len() == 1 && issues[0].code == "LINT_AL_001"
+    assert issues.len() == 5
+    for code in ["LINT_AL_001", "LINT_AL_002", "LINT_AL_006", "LINT_AL_007", "LINT_AL_009"] {
+        assert issues.any { issue => issue.code == code }
+    }
+    issues.retain { issue => issue.code == "LINT_AL_001" }
     assert al_test_fix(query, issues[0]) == query.replace("tab x", "tab AS x")
     let outer = "SELECT ARRAY((SELECT x.id FROM tab AS x)) AS items FROM other AS x"
     let unused = al_test_config(outer, "postgres", .Null)
-    assert unused.len() == 1 && unused[0].code == "LINT_AL_005" && unused[0].autofix.is_none()
+    assert unused.len() == 2
+    assert unused.any { issue => issue.code == "LINT_AL_004" }
+    unused.retain { issue => issue.code == "LINT_AL_005" }
+    assert al_test_fix(outer, unused[0]) == outer.replace("other AS x", "other")
     let scalar = "SELECT ($inner) AS item FROM other AS x"
     assert al_test(scalar, "bigquery", "LINT_AL_004").len() == 1
     assert al_test("SELECT ARRAY(($inner)) AS items", "databricks", "LINT_AL_002").len() == 1
-    assert al_test("SELECT f($inner) AS items", "snowflake", "LINT_AL_002").is_empty()
+    assert al_test("SELECT f($inner) AS items", "snowflake", "LINT_AL_002").len() == 1
 }
 
-test "table macros and directory exports are not table or insert query sources" {
+test "AL and RF visit query bodies of table macros, exports and ordinary inserts" {
     let source = "SELECT a b FROM tab t"
-    assert al_test_config("CREATE OR REPLACE TEMP MACRO f() AS TABLE $source", "duckdb", .Null).is_empty()
-    assert al_test_config("INSERT OVERWRITE LOCAL DIRECTORY 'out' STORED AS ORC $source", "databricks", .Null).is_empty()
-    assert al_test("CREATE TABLE macro AS $source", "duckdb", "LINT_AL_001").len() == 1
-    assert al_test("INSERT INTO db.directory $source", "mysql", "LINT_AL_001").len() == 1
+    for (dialect, prefix) in [
+        ("duckdb", "CREATE OR REPLACE TEMP MACRO f() AS TABLE "),
+        ("databricks", "INSERT OVERWRITE LOCAL DIRECTORY 'out' STORED AS ORC "),
+        ("hive", "INSERT OVERWRITE DIRECTORY 'out' "),
+        ("duckdb", "CREATE TABLE macro AS "),
+        ("mysql", "INSERT INTO db.directory "),
+        ("duckdb", "INSERT INTO directory "),
+        ("sqlite", "INSERT INTO local "),
+    ] {
+        let sql = "$prefix$source"
+        let aliases = al_test_config(sql, dialect, .Null)
+        assert aliases.len() == 3
+        for code in ["LINT_AL_001", "LINT_AL_002", "LINT_AL_005"] {
+            assert aliases.any { issue => issue.code == code }
+        }
+        assert rf_test_fix(sql, aliases, "LINT_AL_002") == "${prefix}SELECT a AS b FROM tab t"
+        assert al_test_config("${prefix}SELECT t.a AS b FROM tab AS t", dialect, .Null).is_empty()
+    }
+    let export = "INSERT OVERWRITE DIRECTORY 'out' USING parquet SELECT `id` FROM `tab`, extra"
+    let refs = rf_test(export, "sparksql", "{}")?
+    assert rf_test_count(refs, "LINT_RF_002") == 1
+    assert rf_test_fix(export, refs, "LINT_RF_006") == export.replace("`", "")
 }
 
-test "lateral functions and Databricks VALUES column lists have removable aliases" {
+test "lateral function aliases are removable but VALUES column lists rename the output" {
     let snow = "SELECT r.v:foo FROM db.tbl AS r, LATERAL FLATTEN(input => r.v) AS x"
     let lateral = al_test(snow, "snowflake", "LINT_AL_005")
     assert lateral.len() == 1
     assert al_test_fix(snow, lateral[0]) == "SELECT r.v:foo FROM db.tbl AS r, LATERAL FLATTEN(input => r.v)"
     let values = "SELECT * FROM (VALUES (1,2), (3,4)) AS t(c1,c2)"
-    let issues = al_test(values, "databricks", "LINT_AL_005")
+    assert al_test(values, "databricks", "LINT_AL_005").is_empty()
+    let unnamed = values.replace("(c1,c2)", "")
+    let issues = al_test(unnamed, "databricks", "LINT_AL_005")
     assert issues.len() == 1
-    assert al_test_fix(values, issues[0]) == "SELECT * FROM (VALUES (1,2), (3,4))"
+    assert al_test_fix(unnamed, issues[0]) == "SELECT * FROM (VALUES (1,2), (3,4))"
     assert al_test(values, "postgres", "LINT_AL_005").is_empty()
 }
 
-test "TSQL assignment lists and adjacent BigQuery backticks share fallback edits" {
+test "TSQL assignments and adjacent BigQuery backticks retain individual source ranges" {
     let sql = "select\n    alias1 = a,\n    b = b,\n    C AS C,\n    d d\nfrom foo"
     let issues = al_test(sql, "mssql", "LINT_AL_009")
-    assert issues.len() == 1
-    assert al_test_fix(sql, issues[0]) == "select\n    alias1 = a,\n    b,\n    C,\n    d\nfrom foo"
+    assert issues.len() == 3
+    assert al_test_fix(sql, issues[0]) == sql.replace("b = b", "b")
+    assert al_test_fix(sql, issues[1]) == sql.replace("C AS C", "C")
+    assert al_test_fix(sql, issues[2]) == sql.replace("d d", "d")
     assert al_test("SELECT alias1 = col1", "mssql", "LINT_AL_002").is_empty()
     let bigquery = "SELECT `col``col` FROM clients"
     let adjacent = al_test(bigquery, "bigquery", "LINT_AL_009")
@@ -184,7 +213,12 @@ test "statementless fragments run only the two supported alias fallbacks" {
     let doc = LintInput { sql: sql.clone(), dialect: "ansi", tokens: lex(sql, "ansi"), spans: [] }
     let findings: Vec<Issue> = []
     lint_al(doc, mut findings)
-    assert findings.len() == 1 && findings[0].code == "LINT_AL_008"
+    assert findings.len() == 2
+    for issue in findings { assert issue.code == "LINT_AL_008" }
+    let second = sql.find("foo,\n  d")?
+    let third = sql.find("d foo")? + 2
+    assert findings[0].span == .Some(Span { start: second, end: second + 3 })
+    assert findings[1].span == .Some(Span { start: third, end: third + 3 })
     let batch = "DECLARE @d date = GETDATE()\nCREATE TABLE #t AS (\n Select c from schema.tab tc where c >= @d\n)"
     let config = std.json.Value.parse(r#"{"ruleConfigs":{"aliasing.forbid":{"force_enable":true}}}"#)?
     let tsql = LintInput { sql: batch.clone(), dialect: "mssql", tokens: lex(batch, "mssql"), spans: [], config }
@@ -211,71 +245,105 @@ test "table aliases follow version, sampling, partition and pivot modifiers" {
     let findings = al_test(bq, "bigquery", code)
     assert findings.len() == 1
     assert al_test_fix(bq, findings[0]) == "SELECT s.id FROM foo FOR SYSTEM_TIME AS OF now() AS s"
-    assert al_test("SELECT * FROM a TABLESAMPLE(100M) s", "hive", code).len() == 1
+    assert al_test("SELECT * FROM a TABLESAMPLE(100M) s", "hive", code).is_empty()
+    assert al_test("SELECT s.id FROM a s", "hive", code).len() == 1
     assert al_test("SELECT * FROM t PARTITION(p1) p", "mysql", code).len() == 1
     assert al_test("SELECT * FROM sales UNPIVOT INCLUDE NULLS (y FOR z IN (a,b))", "bigquery", code).is_empty()
     assert al_test("SELECT * FROM src VERSION AS OF 5238", "databricks", code).is_empty()
-    assert al_test("DELETE tab x WHERE x.id = 1", "bigquery", code).len() == 1
+    assert al_test("DELETE tab x WHERE x.id = 1", "bigquery", code).is_empty()
+    assert al_test("SELECT x.id FROM tab x WHERE x.id = 1", "bigquery", code).len() == 1
 }
 
 test "computed labels use parsed list syntax and respect typed struct fields" {
     let code = "LINT_AL_003"
-    let list = al_test("SELECT 17 IN (x, y, z,) FROM t", "duckdb", code)
-    assert list.len() == 1 && list[0].message == "Expression '17 IN (x, y, z)' has no explicit alias. Add AS <name>."
-    let struct_sql = "SELECT STRUCT<x int64, y string>(1, t.str_col) FROM t"
-    let bigquery = al_test(struct_sql, "bigquery", code)
-    assert bigquery.len() == 1 && bigquery[0].message.contains("STRUCT<x INT64, y STRING>")
-    assert al_test("SELECT a::date AT TIME ZONE tz, a::date FROM t", "postgres", code).len() == 1
-    assert al_test("SELECT ?2, @variable FROM t", "sqlite", code).is_empty()
+    for (expr, dialect) in [("17 IN (x, y, z,)", "duckdb"), ("STRUCT<x int64, y string>(1, t.str_col)", "bigquery")] {
+        assert al_test("SELECT $expr FROM t", dialect, code).is_empty()
+        let issues = al_test("SELECT $expr, t.id FROM t", dialect, code)
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: 7, end: 7 + expr.len() })
+        assert issues[0].message == "Column expression without alias. Use explicit `AS` clause."
+    }
+    let tokens = lex("17 IN (x, y, z,)", "duckdb")
+    assert al_expression_label(tokens, 0, tokens.len(), "duckdb") == "17 IN (x, y, z)"
+    assert al_test("SELECT a::date AT TIME ZONE tz, a::date FROM t", "postgres", code).is_empty()
+    assert al_test("SELECT ?2, @variable FROM t", "sqlite", code).len() == 2
     assert al_test("FROM t x SELECT x.id id", "duckdb", "LINT_AL_009").len() == 1
 }
 
 test "ANSI retry merges spaced national literals within an expression" {
-    let sql = "SELECT 1; SELECT a + N 'b' + N 'c' FROM tbl;"
+    let sql = "SELECT 1; SELECT a + N 'b' + N 'c', id FROM tbl;"
     let findings = al_test_config(sql, "ansi", .Null)
     assert findings.len() == 1 && findings[0].statement_index == .Some(1)
-    assert findings[0].message == "Expression 'a + N'b' + N'c'' has no explicit alias. Add AS <name>."
+    let .Some(span) = findings[0].span else { assert false }
+    assert sql[span.start..span.end] == "a + N 'b' + N 'c'"
+    let tokens = lex(sql[span.start..span.end], "ansi")
+    assert al_expression_label(tokens, 0, tokens.len(), "ansi") == "a + N'b' + N'c'"
     assert al_test_config("SELECT a + N 'b' FROM tbl", "ansi", .Null).is_empty()
 }
 
-test "BigQuery expression wildcards are projection items with no single output alias" {
+test "BigQuery distinguishes expression expansions from simple path wildcards" {
     let sql = "SELECT testFunction(a)[OFFSET(0)].* FROM table1"
     assert al_test_config(sql, "bigquery", .Null).is_empty()
     let except = "SELECT testFunction(a)[OFFSET(0)].* EXCEPT (b), a + 1 FROM table1"
     let issues = al_test(except, "bigquery", "LINT_AL_003")
-    assert issues.len() == 1 && issues[0].message.contains("'a + 1'")
-    assert al_test("SELECT COUNT(t.*) FROM t", "bigquery", "LINT_AL_003").len() == 1
+    assert issues.len() == 2
+    let .Some(expansion) = issues[0].span else { assert false }
+    let .Some(span) = issues[1].span else { assert false }
+    assert except[expansion.start..expansion.end] == "testFunction(a)[OFFSET(0)].* EXCEPT (b)"
+    assert except[span.start..span.end] == "a + 1"
+    assert al_test("SELECT t.*, t.obj.*, t.id FROM tab AS t", "bigquery", "LINT_AL_003").is_empty()
+    assert al_test("SELECT COUNT(t.*), t.id FROM t", "bigquery", "LINT_AL_003").len() == 1
 }
 
-test "wildcard usage considers only the leading qualifier" {
+test "AL05 visits qualified wildcard arguments and replacement expressions" {
     let code = "LINT_AL_005"
     assert al_test("SELECT t.field[OFFSET(0)].* FROM tab AS t", "bigquery", code).is_empty()
-    assert al_test("SELECT t.fn(x).* FROM tab AS t", "bigquery", code).is_empty()
-    assert al_test("SELECT testFunction(t.a)[OFFSET(0)].* FROM tab AS t", "bigquery", code).len() == 1
-    assert al_test("SELECT * REPLACE (t.x AS x) FROM tab AS t", "bigquery", code).len() == 1
-    assert al_test("SELECT COUNT(t.*) FROM tab AS t", "bigquery", code).len() == 1
+    let function = al_test("SELECT t.fn(x).* FROM tab AS t", "bigquery", code)
+    assert function.len() == 1 && function[0].autofix.is_none()
+    assert al_test("SELECT testFunction(t.a)[OFFSET(0)].* FROM tab AS t", "bigquery", code).is_empty()
+    assert al_test("SELECT * REPLACE (t.x AS x) FROM tab AS t", "bigquery", code).is_empty()
+    assert al_test("SELECT COUNT(t.*) FROM tab AS t", "bigquery", code).is_empty()
+    assert al_test("SELECT (jsonb_each(t.data)).* FROM tab AS t", "postgres", code).is_empty()
+    assert al_test("SELECT * REPLACE (x AS t) FROM tab AS t", "bigquery", code).len() == 1
+    assert al_test("SELECT COUNT(t.*) FROM tab AS t", "generic", code).len() == 1
 }
 
 test "OPENJSON column definitions precede the optional table alias" {
     let sql = "SELECT j.id FROM documents d CROSS APPLY OPENJSON(d.payload) WITH (id INT) AS j"
     let config = std.json.Value.parse(r#"{"ruleConfigs":{"AL01":{"aliasing":"implicit"},"AL06":{"min_alias_length":2}}}"#)?
     let issues = al_test_config(sql, "mssql", config)
-    assert issues.len() == 3
-    assert issues.filter { issue => issue.code == "LINT_AL_006" }.len() == 2
+    assert issues.len() == 2
+    // SQLFluff checks the length of d on the base table, while j on
+    // a table-valued function participates only in alias style.
+    let lengths = issues.filter { issue => issue.code == "LINT_AL_006" }
+    assert lengths.len() == 1 && lengths[0].span == .Some(Span { start: 27, end: 28 })
     let aliases = issues.filter { issue => issue.code == "LINT_AL_001" }
     assert aliases.len() == 1
     assert al_test_fix(sql, aliases[0]) == "SELECT j.id FROM documents d CROSS APPLY OPENJSON(d.payload) WITH (id INT) j"
 }
 
-test "XMLTABLE visits only the row expression for alias usage" {
+test "AL05 preserves the XMLTABLE row and PASSING dependencies of a PostgreSQL source" {
     let code = "LINT_AL_005"
+    // SQLFluff 4.6.1 reports no AL05 for d.data, and removes d at
+    // column 27 when the PASSING input is an unqualified payload.
     let sql = "SELECT x.id FROM xml_data d, XMLTABLE('/item' PASSING d.data COLUMNS id INT PATH '@id') AS x"
-    let issues = al_test(sql, "postgres", code)
-    assert issues.len() == 1 && issues[0].autofix.is_none()
+    let unused = sql.replace("d.data", "payload")
+    for dialect in ["postgres", "greenplum", "materialize"] {
+        assert lint_test_findings(sql, dialect, code)?.is_empty()
+        let issues = lint_test_findings(unused, dialect, code)?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: 26, end: 27 })
+        assert al_test_fix(unused, issues[0]) == unused.replace("xml_data d", "xml_data")
+    }
     let used = "SELECT x.id FROM xml_data d, XMLTABLE(d.path PASSING payload COLUMNS id INT) AS x"
     assert al_test(used, "postgres", code).is_empty()
+    let namespaces = "SELECT x.id FROM xml_data d, XMLTABLE(XMLNAMESPACES(d.uri AS n), '/a' PASSING payload COLUMNS id INT) AS x"
+    assert lint_test_findings(namespaces, "postgres", code)?.is_empty()
+    assert lint_test_findings(sql.replace("d.data", "BY REF d.data BY REF"), "postgres", code)?.is_empty()
+}
+
+test "AL05 withholds edits in an incomplete PostgreSQL XMLNAMESPACES declaration" {
     let meta = "SELECT x.id FROM xml_data d, XMLTABLE(XMLNAMESPACES(d.uri AS n), '/a' COLUMNS id INT DEFAULT d.id) AS x"
-    assert al_test(meta, "postgres", code).len() == 1
+    let issues = al_test(meta, "postgres", "LINT_AL_005")
+    assert issues.len() == 1 && issues[0].autofix.is_none()
 }
 
 test "table function subqueries contribute references without independent alias checks" {

@@ -1,0 +1,83 @@
+namespace flowscope
+
+// Types and aggregates name an assembly and optionally a class.
+// Procedures, functions and triggers require a method as well.
+priv fn val_mssql_clr_name(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "EXTERNAL")?
+    val_need(mut p, "NAME")?
+    val_mssql_local_name(mut p)?
+}
+
+priv fn val_mssql_nullable_type(mut p: ValParser) fails { ValError } {
+    val_type(mut p)?
+    if !val_pair(mut p, "NOT", "NULL") { let _ = val_take(mut p, "NULL") }
+}
+
+priv fn val_mssql_create_type(mut p: ValParser) fails { ValError } {
+    val_mssql_module_name(mut p)?
+    if val_take(mut p, "FROM") { val_mssql_nullable_type(mut p)? }
+    else if val_take(mut p, "AS") {
+        val_need(mut p, "TABLE")?
+        val_mssql_columns(mut p, .TableType)?
+        if val_take(mut p, "WITH") { val_mssql_table_options(mut p, .TableType)? }
+    } else { val_mssql_clr_name(mut p)? }
+}
+
+priv fn val_mssql_aggregate(mut p: ValParser) fails { ValError } {
+    val_mssql_module_name(mut p)?
+    val_need(mut p, "(")?
+    loop {
+        if !val_key(p).starts_with("@") { fail val_expected(p, "a parameter variable") }
+        p.i += 1
+        let _ = val_take(mut p, "AS")
+        val_mssql_nullable_type(mut p)?
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+    val_need(mut p, "RETURNS")?
+    val_type(mut p)?
+    val_mssql_clr_name(mut p)?
+}
+
+priv fn val_mssql_assembly_options(mut p: ValParser, alter: bool) fails { ValError } {
+    let seen = Set.new<str>()
+    loop {
+        if !seen.insert(val_key(p).to_owned()) { fail val_expected(p, "a distinct assembly option") }
+        if alter && val_take(mut p, "UNCHECKED") { val_need(mut p, "DATA")? }
+        else if alter && val_take(mut p, "VISIBILITY") {
+            val_need(mut p, "=")?
+            val_mssql_ddl_switch(mut p)?
+        } else {
+            val_need(mut p, "PERMISSION_SET")?
+            val_need(mut p, "=")?
+            if !val_take(mut p, "SAFE") && !val_take(mut p, "UNSAFE") { val_need(mut p, "EXTERNAL_ACCESS")? }
+        }
+        if !alter || !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_mssql_assembly(mut p: ValParser, alter: bool) fails { ValError } {
+    val_mssql_source_ident(mut p)?
+    if !alter && val_take(mut p, "AUTHORIZATION") { val_mssql_source_ident(mut p)? }
+    let first = p.i
+    if !alter || val_matches(p, "FROM") {
+        val_need(mut p, "FROM")?
+        val_mssql_scalar(mut p)?
+        while !alter && val_take(mut p, ",") { val_mssql_scalar(mut p)? }
+    }
+    if val_take(mut p, "WITH") { val_mssql_assembly_options(mut p, alter)? }
+    if !alter { return }
+    if val_pair(mut p, "DROP", "FILE") && !val_take(mut p, "ALL") {
+        val_mssql_text(mut p)?
+        while val_take(mut p, ",") { val_mssql_text(mut p)? }
+    }
+    if val_pair(mut p, "ADD", "FILE") {
+        val_need(mut p, "FROM")?
+        loop {
+            val_mssql_scalar(mut p)?
+            if val_take(mut p, "AS") { val_mssql_text(mut p)? }
+            if !val_take(mut p, ",") { break }
+        }
+    }
+    if p.i == first { fail val_expected(p, "an assembly action") }
+}

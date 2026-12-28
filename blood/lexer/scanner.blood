@@ -8,14 +8,14 @@ priv struct LexExtent {
 
 /// Scan a quoted token, returning the exclusive end even for incomplete input.
 /// The closing delimiter can be doubled to include it in the token.
-priv fn lex_quoted(sql: str, start: u64, escape: bool) -> LexExtent {
+priv fn lex_quoted(sql: str, start: u64, escape: bool, doubled: bool = true) -> LexExtent {
     let close = if sql.byte(start) == '[' { ']' } else { sql.byte(start) }
     let i = start + 1
     while i < sql.len() {
         let b = sql.byte(i)
         i += 1
         if b == close {
-            if i == sql.len() || sql.byte(i) != close { return LexExtent { end: i } }
+            if !doubled || i == sql.len() || sql.byte(i) != close { return LexExtent { end: i } }
             i += 1
         } else if escape && b == '\\' && i < sql.len() {
             i += 1
@@ -24,8 +24,50 @@ priv fn lex_quoted(sql: str, start: u64, escape: bool) -> LexExtent {
     LexExtent { end: i, closed: false }
 }
 
+// The SQLFluff ANSI dialect accepts backslash-escaped delimiters. Keep
+// standard SQL's lone backslash literal (e.g. ESCAPE '\') intact when
+// the close delimiter ends the token.
+priv fn lex_ansi_quote(sql: str, start: u64) -> LexExtent {
+    let ordinary = lex_quoted(sql, start, false)
+    let end = ordinary.end
+    if ordinary.closed && end < sql.len() && end > start + 2 && sql.byte(end - 2) == '\\' &&
+        !lex_ascii_space(sql.byte(end)) && !(sql.byte(end) is ';' | ',' | ')' | ']' | '.') {
+        let alternate = lex_quoted(sql, start, true)
+        if alternate.closed { return alternate }
+    }
+    ordinary
+}
+
 priv fn lex_line_end(sql: str, start: u64) -> u64 {
     std.bytes.find_byte2(sql, start, sql.len(), '\r', '\n')
+}
+
+// Client commands and line-scoped directives use physical lines.
+// A CRLF pair is one line ending, even in a file with mixed endings.
+priv fn lex_at_line_end(sql: str, at: u64) -> bool {
+    at >= sql.len() || (sql.byte(at) is '\r' | '\n')
+}
+
+priv fn lex_after_newline(sql: str, at: u64) -> u64 {
+    let end = at
+    if end < sql.len() && sql.byte(end) == '\r' { end += 1 }
+    if end < sql.len() && sql.byte(end) == '\n' { end += 1 }
+    end
+}
+
+// Obevo embeds migration directives in ANSI SQL. A directive consumes
+// only its own line, including punctuation inside its arguments.
+priv fn lex_slash_comment(sql: str, start: u64, dialect: str) -> bool {
+    if dialect is "snowflake" | "dremio" | "clickhouse" { return true }
+    if dialect != "ansi" || !sql[start..].starts_with("////") { return false }
+    let i = lex_batch_space(sql, start + 4)
+    sql[i..lex_word_tail(sql, i, "ansi")] is "CHANGE" | "BODY" | "METADATA"
+}
+
+// SQLite treats end of input as a comment terminator after the first
+// body byte. A bare /* is still parsed as two operators.
+priv fn lex_block_complete(block: LexExtent, start: u64, dialect: str) -> bool {
+    block.closed || (dialect == "sqlite" && block.end > start + 2)
 }
 
 priv fn lex_block(sql: str, start: u64, nested: bool) -> LexExtent {
@@ -47,7 +89,7 @@ priv fn lex_block(sql: str, start: u64, nested: bool) -> LexExtent {
 }
 
 /// Return start if this is a parameter rather than a dollar-quoted string.
-priv fn lex_dollar(sql: str, start: u64, unicode: bool) -> LexExtent {
+priv fn lex_dollar(sql: str, start: u64, unicode: bool, symbols: bool = false) -> LexExtent {
     let i = start + 1
     while i < sql.len() {
         let b = sql.byte(i)
@@ -61,7 +103,7 @@ priv fn lex_dollar(sql: str, start: u64, unicode: bool) -> LexExtent {
             i += 1
         } else if unicode && b >= 128 {
             let ch = std.text.decode_char(sql, i)
-            if !std.text.is_alphanumeric(ch.c) { break }
+            if !std.text.is_alphanumeric(ch.c) && (!symbols || std.text.is_whitespace(ch.c)) { break }
             i += ch.len
         } else {
             break
@@ -71,15 +113,15 @@ priv fn lex_dollar(sql: str, start: u64, unicode: bool) -> LexExtent {
 }
 
 priv fn lex_nested_comments(dialect: str) -> bool {
-    match dialect {
-        "generic" | "postgres" | "mssql" | "ansi" | "databricks" | "clickhouse" => true,
+    match dialect_family(dialect) {
+        "generic" | "postgres" | "mssql" | "ansi" | "databricks" | "clickhouse" | "duckdb" => true,
         _ => false,
     }
 }
 
 priv fn lex_backslash(dialect: str) -> bool {
-    match dialect {
-        "mysql" | "bigquery" | "snowflake" | "clickhouse" | "redshift" => true,
+    match dialect_family(dialect) {
+        "mysql" | "bigquery" | "snowflake" | "clickhouse" | "redshift" | "hive" | "databricks" => true,
         _ => false,
     }
 }
@@ -94,46 +136,61 @@ priv fn lex_string(sql: str, start: u64, dialect: str) -> LexExtent {
     let i = start
     if first != '\'' && first != '"' {
         let not_literal = LexExtent { end: start }
-        if next != '\'' && next != '"' && next != '&' && std.text.ascii_upper(next) != 'Q' {
+        let raw_bytes = dialect == "bigquery" && ((first == 'R' && std.text.ascii_upper(next) == 'B') ||
+            (first == 'B' && std.text.ascii_upper(next) == 'R'))
+        if !raw_bytes && next != '\'' && next != '"' && next != '&' && std.text.ascii_upper(next) != 'Q' {
             return not_literal
         }
         i += 1
         match first {
+            'R' | 'B' if raw_bytes => {
+                i += 1
+                if i >= sql.len() || !(sql.byte(i) is '\'' | '"') { return not_literal }
+            },
             'Q' | 'N' if (dialect == "oracle" || dialect == "generic") &&
                 (first == 'Q' || std.text.ascii_upper(next) == 'Q') => {
                 if first == 'N' { i += 1 }
                 if i >= sql.len() || sql.byte(i) != '\'' { return not_literal }
                 return lex_oracle_literal(sql, i)
             },
-            'U' if (dialect == "generic" || dialect == "postgres") && next == '&' &&
+            'U' if (dialect == "generic" || dialect == "postgres" || dialect == "trino") && next == '&' &&
                 i + 1 < sql.len() && sql.byte(i + 1) == '\'' => i += 1,
-            'N' if next == '\'' => triple = false,
-            'X' if next == '\'' => {
+            'N' if next == '\'' && dialect != "clickhouse" => triple = false,
+            'X' if next == '\'' || (next == '"' && dialect == "databricks") => {
+                if dialect == "sqlite" { return lex_quoted(sql, i, false, false) }
                 escape = true
                 triple = false
             },
-            'E' if next == '\'' && (dialect == "postgres" || dialect == "generic" || dialect == "redshift") => escape = true,
+            'E' if next == '\'' && (dialect is "postgres" | "generic" | "redshift" | "vertica" | "duckdb") => escape = true,
+            'B' if next == '\'' && (dialect is "duckdb" | "clickhouse") => escape = false,
             'B' if (next == '\'' || next == '"') &&
-                (dialect == "postgres" || dialect == "generic" || dialect == "mysql" || dialect == "bigquery") => escape = false,
-            'R' if (next == '\'' || next == '"') && (dialect == "bigquery" || dialect == "generic") => {
-                escape = false
-                triple = true
+                (dialect == "postgres" || dialect == "generic" || dialect == "mysql" || dialect == "bigquery") => escape = dialect == "bigquery",
+            'R' if (next == '\'' || next == '"') && (dialect == "bigquery" || dialect == "generic" || dialect == "databricks") => {
+                // A raw prefix retains the bytes of an escape, but an
+                // escaped delimiter still belongs to the literal.
+                escape = dialect == "bigquery" && next == '\''
+                triple = dialect != "databricks"
             },
             _ => return not_literal,
         }
     }
     let delim = sql.byte(i)
+    if dialect == "ansi" && delim == '\'' && i == start { return lex_ansi_quote(sql, i) }
     if triple && i + 2 < sql.len() && sql.byte(i + 1) == delim && sql.byte(i + 2) == delim {
         i += 3
         while i + 2 < sql.len() {
             if sql.byte(i) == delim && sql.byte(i + 1) == delim && sql.byte(i + 2) == delim {
                 return LexExtent { end: i + 3 }
             }
-            i += if escape && sql.byte(i) == '\\' { 2 } else { 1 }
+            // A raw triple still consumes an escaped quote, retaining the
+            // backslash in the value. Only three unescaped quotes close it.
+            i += if (escape || dialect == "bigquery") && sql.byte(i) == '\\' { 2 } else { 1 }
         }
         return LexExtent { end: sql.len(), closed: false }
     }
-    lex_quoted(sql, i, escape)
+    // GoogleSQL joins literal chunks only when whitespace or a comment
+    // separates them. Keep the source gap visible to the parser.
+    lex_quoted(sql, i, escape, dialect != "bigquery")
 }
 
 priv fn lex_oracle_literal(sql: str, quote: u64) -> LexExtent {
@@ -165,16 +222,28 @@ pub fn Token.unterminated(t: Token, dialect: str) -> bool {
 
 priv fn lex_unterminated(text: str, kind: str, dialect: str) -> bool {
     if text.is_empty() { return false }
+    if dialect == "clickhouse" && (text.starts_with("“") || text.starts_with("‘")) {
+        return lex_quote_width(text) == 0
+    }
     if kind == "comment" {
-        return text.starts_with("/*") && !lex_block(text, 0, lex_nested_comments(dialect)).closed
+        return text.starts_with("/*") && !lex_block_complete(lex_sql_block(text, 0, dialect), 0, dialect)
     }
     if kind == "quoted" {
+        if text.starts_with("U&\"") || text.starts_with("u&\"") {
+            return !lex_quoted(text, 2, false).closed
+        }
         return !lex_delimited_name(text, 0, dialect).closed
     }
     if kind != "string" { return false }
+    if dialect == "athena" && (text.byte(0) is '\'' | '"') {
+        return !lex_quoted(text, 0, true).closed && !lex_quoted(text, 0, false).closed
+    }
+    if dialect == "singlestore" && (text.starts_with("E'") || text.starts_with("e'")) {
+        return !lex_quoted(text, 1, true).closed
+    }
     match text.byte(0) {
-        '$' => dialect != "sqlite" && !lex_dollar(text, 0, true).closed,
-        _ => !lex_string(text, 0, dialect).closed,
+        '$' => dialect != "sqlite" && !lex_dollar(text, 0, true, dialect == "duckdb").closed,
+        _ => !lex_string(text, 0, dialect_family(dialect)).closed,
     }
 }
 
@@ -183,34 +252,50 @@ priv fn lex_unterminated(text: str, kind: str, dialect: str) -> bool {
 pub fn lex_failed(tokens: Vec<Token>, dialect: str) -> bool {
     if tokens.is_empty() { return false }
     let last = tokens[tokens.len() - 1]
-    if last.kind == "quoted" && (dialect == "bigquery" || dialect == "clickhouse") {
-        if !lex_quoted(last.text, 0, false).closed { return true }
+    if last.kind == "quoted" && (dialect == "bigquery" || dialect == "clickhouse" && !last.text.starts_with("“")) {
+        if !lex_quoted(last.text, 0, false).closed || last.unterminated(dialect) { return true }
     } else if last.unterminated(dialect) { return true }
     lex_invalid(tokens, dialect).is_some()
 }
 
-/// Keep line terminators outside the token. PostgreSQL treats a bare CR as
-/// a line break. Other dialects continue to the next LF.
+/// Keep line terminators outside the token. A SQL Server batch or
+/// SQL*Plus command can start after a bare CR, including after comments.
 priv fn lex_comment_end(sql: str, start: u64, dialect: str) -> u64 {
-    if dialect == "postgres" { return lex_line_end(sql, start) }
+    if dialect is "postgres" | "duckdb" | "oracle" | "mssql" { return lex_line_end(sql, start) }
     let end = std.bytes.find_byte(sql, start, sql.len(), '\n')
     if end < sql.len() && end > start && sql.byte(end - 1) == '\r' { return end - 1 }
     end
 }
 
-priv fn lex_parameter_end(sql: str, start: u64, dollar: bool) -> u64 {
+// SQLite accepts Tcl-style namespace separators and a single opaque suffix.
+// Punctuation in that suffix belongs to the parameter, even a comma or ';'.
+priv fn lex_parameter(sql: str, start: u64, sqlite: bool) -> (u64, str) {
     let i = start + 1
+    let named = false
     while i < sql.len() {
         let b = sql.byte(i)
-        if b == '_' || std.text.is_ascii_alnum(b) || (dollar && b == '$') {
+        if b == '_' || std.text.is_ascii_alnum(b) || (sqlite && b == '$') {
             i += 1
         } else if b >= 128 {
             let ch = std.text.decode_char(sql, i)
-            if !std.text.is_alphanumeric(ch.c) { break }
+            if !sqlite && !std.text.is_alphanumeric(ch.c) { break }
             i += ch.len
+        } else if sqlite && b == ':' && i + 1 < sql.len() && sql.byte(i + 1) == ':' {
+            i += 2
+            continue
         } else {
             break
         }
+        named = true
     }
-    i
+    if sqlite && !named { return (i, "symbol") }
+    if sqlite && i < sql.len() && sql.byte(i) == '(' {
+        i += 1
+        while i < sql.len() && !lex_ascii_space(sql.byte(i)) {
+            if sql.byte(i) == ')' { return (i + 1, "string") }
+            i += 1
+        }
+        return (i, "symbol")
+    }
+    (i, "string")
 }

@@ -1,0 +1,171 @@
+namespace flowscope
+
+// SQL/JSON built-ins bind expressions interleaved with separators, types,
+// path-variable declarations, wrappers and error handling. A qualified call
+// can have the same name with an ordinary argument list.
+priv fn rf_sql_json_call(tokens: Vec<Token>, name: str, open: u64, end: u64, dialect: str) -> bool {
+    if open == 0 || tokens[open - 1].kind != "word" || (open >= 2 && tokens[open - 2].text == ".") { return false }
+    if dialect == "trino" && val_trino_json_routine(tokens.view_of()[..end], open, name) { return false }
+    match name {
+        "JSON" | "JSON_SERIALIZE" => dialect is "postgres" | "trino",
+        "JSON_EXISTS" => val_sql_json_dialect(dialect),
+        "JSON_QUERY" | "JSON_VALUE" | "JSON_ARRAY" | "JSON_OBJECT" | "JSON_ARRAYAGG" | "JSON_OBJECTAGG" =>
+            val_sql_json_dialect(dialect) || dialect_family(dialect) == "mssql" ||
+                (name == "JSON_VALUE" && dialect_family(dialect) == "mysql"),
+        _ => false,
+    }
+}
+
+// The PostgreSQL lookup and table grammars expose the encoding as
+// an identifier. Trino parses the same spelling as a keyword.
+priv fn rf_json_format(
+    mut p: ValParser, candidates: bool, rules: RfOptions, mut out: RfFindings, aliased: bool = false
+) -> bool {
+    let first = p.i
+    if (try val_json_format(mut p)).is_err() { return false }
+    if candidates && rules.dialect == "postgres" && p.i == first + 4 {
+        rf_candidate(p.t[p.i - 1], .Other, rules, mut out, aliased)
+    }
+    true
+}
+
+priv fn rf_json_arguments(
+    doc: LintInput, name: str, first: u64, end: u64, parent: RfPiece, rules: RfOptions,
+    mut pending: Vec<RfPiece>, mut out: RfFindings
+) {
+    let t = doc.tokens
+    let p = ValParser { t: t.view_of()[..end], sql: doc.sql, dialect: rules.dialect, i: first }
+    let object = name is "JSON_OBJECT" | "JSON_OBJECTAGG"
+    let lookup = name is "JSON_VALUE" | "JSON_QUERY" | "JSON_EXISTS"
+    let mssql = dialect_family(rules.dialect) == "mssql"
+    while p.i < end {
+        if !lookup && val_json_constructor_end(p) { break }
+        // KEY can itself be the key expression. Stop before a colon
+        // separator even when it also serves as a path operator.
+        if object && !mssql && !(val_next(p) is ":" | "VALUE" | "IS" | "," | "") { let _ = val_take(mut p, "KEY") }
+        let start = p.i
+        let minimum: u64 = if object && !mssql && rules.dialect != "trino" { 21 } else { 0 }
+        if (try val_subexpr(mut p, minimum)).is_err() { return }
+        rf_piece(mut pending, start, p.i, parent.walk, parent.params, true)
+        if object && (val_take(mut p, ":") || val_take(mut p, "VALUE") || val_take(mut p, "IS")) {
+            let value = p.i
+            if (try val_expr(mut p)).is_err() { return }
+            rf_piece(mut pending, value, p.i, parent.walk, parent.params, true)
+        }
+        if !rf_json_format(mut p, lookup && parent.walk.identifiers, rules, mut out, parent.walk.aliased) { return }
+        if lookup && val_take(mut p, "AS") && p.i < end {
+            if parent.walk.identifiers { rf_candidate(t[p.i], .Other, rules, mut out, parent.walk.aliased) }
+            p.i += 1
+        }
+        if !val_take(mut p, ",") && !(lookup && val_take(mut p, "PASSING")) { break }
+    }
+    if name == "JSON_ARRAYAGG" && val_pair(mut p, "ORDER", "BY") {
+        let start = p.i
+        if (try val_order_list(mut p)).is_ok() { rf_piece(mut pending, start, p.i, parent.walk, parent.params) }
+    }
+    if !lookup { return }
+    // Each DEFAULT branch owns its own expression. Skipping nested
+    // groups keeps the return type's parameters outside the walk.
+    while p.i < end {
+        if val_take(mut p, "DEFAULT") {
+            let value = p.i
+            if (try val_expr(mut p)).is_err() { return }
+            rf_piece(mut pending, value, p.i, parent.walk, parent.params)
+        } else if val_key(p) == "FORMAT" {
+            if !rf_json_format(mut p, parent.walk.identifiers, rules, mut out, parent.walk.aliased) { return }
+        } else if dialect_family(rules.dialect) == "mysql" && val_key(p) == "RETURNING" {
+            let at = p.i
+            if (try val_json_returning(mut p)).is_err() { return }
+            if p.i >= at + 4 && t[p.i - 2].word("CHARSET") {
+                // The shorter MySQL syntax also fits SQLFluff's
+                // general argument grammar. Keep its diagnostics
+                // without qualifying a return type or character set.
+                let metadata = parent.walk
+                metadata.editable = false
+                for index in [at, p.i - 2, p.i - 1] {
+                    rf_piece(mut pending, index, index + 1, metadata, parent.params)
+                }
+            } else if parent.walk.identifiers && p.i >= at + 5 && t[p.i - 2].word("SET") &&
+                t[p.i - 3].word("CHARACTER") && t[p.i - 1].ident() && !t[p.i - 1].word("BINARY") {
+                rf_candidate(t[p.i - 1], .Other, rules, mut out, parent.walk.aliased)
+            }
+        } else { p.i = infer_step(t, p.i, end) }
+    }
+}
+
+// Vertica function parameter names are metadata. Keep the values as
+// individual expressions so an assignment is never qualified as a whole.
+priv fn rf_vertica_parameters(
+    doc: LintInput, first: u64, end: u64, parent: RfPiece, mut pending: Vec<RfPiece>
+) -> u64 {
+    let t = doc.tokens
+    let at = rf_next_keyword(t, first, end, t[first].depth, "USING")
+    if at + 1 >= end || !t[at + 1].word("PARAMETERS") { return end }
+    let p = ValParser { t: t.view_of()[..end], sql: doc.sql, dialect: doc.dialect, i: at + 2 }
+    while p.i + 2 < end && t[p.i].ident() && val_next(p) == "=" {
+        let start = p.i + 2
+        p.i = start
+        if (try val_expr(mut p)).is_err() { break }
+        rf_piece(mut pending, start, p.i, parent.walk, parent.params)
+        if !val_take(mut p, ",") { break }
+    }
+    at
+}
+
+
+// In a typed JSON_TABLE, the input, PASSING values and DEFAULT branches
+// are expressions. The row, variable and nested path names are labels.
+// A result alias never supplies a safe qualifier for these inputs.
+priv fn rf_json_table_inputs(
+    doc: LintInput, open: u64, close: u64, candidates: bool, rules: RfOptions, mut block: RfBlock, mut out: RfFindings
+) {
+    let t = doc.tokens
+    let p = ValParser { t: t.view_of()[..close], sql: doc.sql, i: open + 1, dialect: rules.dialect, lint_extensions: true }
+    if (try val_expr(mut p)).is_err() { return }
+    rf_add(mut block, open + 1, p.i, .TableInput)
+    let standard = val_sql_json_dialect(rules.dialect)
+    if standard && !rf_json_format(mut p, candidates, rules, mut out) { return }
+    if val_take(mut p, ",") {
+        if (try val_json_row_path(mut p, standard)).is_err() { return }
+        if candidates && t[p.i - 2].word("AS") { rf_candidate(t[p.i - 1], .Other, rules, mut out) }
+    }
+    if val_take(mut p, "PASSING") {
+        loop {
+            let value = p.i
+            if (try val_expr(mut p)).is_err() { return }
+            rf_add(mut block, value, p.i, .TableInput)
+            if !rf_json_format(mut p, candidates, rules, mut out) || !val_take(mut p, "AS") || p.i >= close { return }
+            if candidates { rf_candidate(t[p.i], .Other, rules, mut out) }
+            p.i += 1
+            if !val_take(mut p, ",") { break }
+        }
+    }
+    // Descend into COLUMNS lists only. A type or function argument list
+    // may itself contain commas, AS or a keyword used as a field name.
+    let column = false
+    while p.i < close {
+        if column {
+            column = false
+            if val_key(p) == "NESTED" && (val_next(p) == "PATH" || p.i + 1 < close && t[p.i + 1].kind == "string") {
+                p.i += 1
+                let _ = val_take(mut p, "PATH")
+                if (try val_json_row_path(mut p, standard)).is_err() { return }
+                if candidates && t[p.i - 2].word("AS") { rf_candidate(t[p.i - 1], .Other, rules, mut out) }
+            } else {
+                if candidates && t[p.i].ident() { rf_candidate(t[p.i], .Other, rules, mut out) }
+                p.i += 1
+            }
+        } else if val_take(mut p, "COLUMNS") {
+            let _ = val_take(mut p, "(")
+            column = true
+        } else if val_take(mut p, ",") {
+            column = true
+        } else if val_take(mut p, "DEFAULT") {
+            let value = p.i
+            if (try val_expr(mut p)).is_err() { return }
+            rf_add(mut block, value, p.i, .TableInput)
+        } else if standard && val_key(p) == "FORMAT" {
+            if !rf_json_format(mut p, candidates, rules, mut out) { return }
+        } else { p.i = infer_step(t, p.i, close) }
+    }
+}

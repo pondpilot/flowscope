@@ -1,0 +1,46 @@
+namespace flowscope
+
+test "Redshift absolute value reads expressions and keeps adjacent names as parameters" {
+    for (value, expected) in [
+        ("@arg", ""), (":arg", ""), ("@ arg", "arg"), ("@ /* c */ arg", "arg"),
+        ("@t.amount", "t.amount"), ("@abs(t.amount)", "t.amount"),
+        ("@\"Case\"", "Case"), ("@ -5.0", ""), ("@(t.amount - 1)", "t.amount"),
+    ] {
+        check_val_accept("SELECT $value FROM t", "redshift")
+        let refs = expr_test_refs(value, "redshift")
+        if expected.is_empty() { assert refs.is_empty() }
+        else { assert refs == [expected.clone()] }
+    }
+    for broken in ["@", "@ -", "@t.", "@()"] {
+        assert (try parse_sql_with_dialect("SELECT $broken", "redshift")).is_err()
+    }
+    assert fmt_test("@ arg", "redshift") == "@ arg"
+    assert fmt_test("@arg", "redshift") == "@arg"
+    for d in ["postgres", "greenplum", "materialize", "risingwave", "redshift", "duckdb"] {
+        assert fmt_test("@\"Case\"", d) == "@\"Case\""
+    }
+}
+
+test "reference and join rules follow @ operators across PostgreSQL profiles" {
+    let tail = "FROM p LEFT JOIN t ON p.id = t.id"
+    for dialect in ["redshift", "postgres", "greenplum", "materialize", "risingwave"] {
+        for arg in ["@ arg", "@\"arg\"", "p.x @arg", "@arg"] {
+            let sql = "SELECT $arg $tail"
+            let param = dialect == "redshift" && arg == "@arg"
+            assert lint_test_findings(sql, dialect, "LINT_RF_002")?.is_empty() == param
+            assert lint_test_findings(sql, dialect, "LINT_ST_011")?.is_empty() != param
+        }
+    }
+}
+
+test "layout preserves Redshift parameter binding and the operands of infix @" {
+    let config = fix_config(["LINT_LT_001"])
+    for expr in ["@arg", "@ arg", "p.x LIKE @arg", "p.x = @arg", "p.x = @ arg", "POINT @route"] {
+        let sql = "SELECT $expr FROM p"
+        assert fix_sql(sql, "redshift", config, FixOptions {}).sql == sql
+    }
+    assert !fix_same_tokens("SELECT @arg", "SELECT @ arg", "redshift")
+    assert !fix_same_tokens("SELECT POINT @route", "SELECT POINT @ route", "postgres")
+    assert fix_sql("SELECT t.x@arg FROM t", "redshift", config, FixOptions {}).sql ==
+        "SELECT t.x @ arg FROM t"
+}

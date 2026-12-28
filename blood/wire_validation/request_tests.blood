@@ -71,7 +71,7 @@ test "wire validation reports wrapper encoding before flattened errors" {
 
 test "wire validation distinguishes flattened and streaming byte locations" {
     let input = "{\n \"sql\": \"é😀\", \"dialect\":\"PG\"\n }  \n"
-    let message = "unknown variant `PG`, expected one of `generic`, `ansi`, `bigquery`, `clickhouse`, `databricks`, `duckdb`, `hive`, `mssql`, `mysql`, `oracle`, `postgres`, `redshift`, `snowflake`, `sqlite`"
+    let message = "unknown variant `PG`, expected one of `generic`, `ansi`, `athena`, `bigquery`, `clickhouse`, `databricks`, `db2`, `doris`, `dremio`, `drill`, `druid`, `duckdb`, `dune`, `exasol`, `fabric`, `flink`, `greenplum`, `hive`, `impala`, `mariadb`, `materialize`, `mssql`, `mysql`, `oracle`, `postgres`, `presto`, `redshift`, `risingwave`, `singlestore`, `snowflake`, `solr`, `soql`, `sparksql`, `sqlite`, `starrocks`, `teradata`, `trino`, `vertica`"
     assert wire_check_error(input, 0, "$message at line 3 column 2")
     assert wire_check_error(input, 1, "$message at line 2 column 32")
     assert wire_check_error(r#"{"sql":null}"#, 0, "invalid type: null, expected a string at line 1 column 12")
@@ -139,6 +139,8 @@ test "wire validation checks option, lint and template shapes" {
         "unknown variant `bad`, expected one of `script`, `table`, `column` at line 1 column 38")
     assert wire_check_error(r#"{"options":{"hideCtes":"true"}}"#, 0,
         "invalid type: string \"true\", expected a boolean at line 1 column 31")
+    assert wire_check_error(r#"{"options":{"lint":{"enabledRules":[1]}}}"#, 0,
+        "invalid type: integer `1`, expected a string at line 1 column 41")
     assert wire_check_error(r#"{"options":{"lint":{"disabledRules":[1]}}}"#, 0,
         "invalid type: integer `1`, expected a string at line 1 column 42")
     assert wire_check_error(r#"{"options":{"lint":{"ruleConfigs":true}}}"#, 0,

@@ -35,8 +35,7 @@ function reportCompletionError(error: unknown, onError?: (error: unknown) => voi
   );
 }
 
-/** Re-query only while the user is still typing within a single identifier. */
-const IDENTIFIER_CONTINUATION = /^[\w$]*$/;
+const IDENTIFIER_CONTINUATION = /^[\p{L}\p{N}_$]*$/u;
 const REPLACEABLE_TOKEN_KINDS = new Set(['identifier', 'keyword']);
 
 function resolveCompletionRange(
@@ -108,11 +107,19 @@ export function createSqlCompletionSource(
         context.state.doc.length
       );
 
+      const options = result.items.map(mapCompletionItem);
+      // The engine matches only the prefix before the caret. CodeMirror
+      // would filter on the entire replacement span, including a stale suffix.
+      if (cursorOffset < to) return { from, to, options, filter: false };
+
+      // Backspacing past the original prefix can expose candidates that the
+      // engine omitted from this result. Ask it again for the shorter prefix.
+      const prefix = sql.slice(from, cursorOffset);
       return {
         from,
         to,
-        options: result.items.map(mapCompletionItem),
-        validFor: IDENTIFIER_CONTINUATION,
+        options,
+        validFor: (text) => text.startsWith(prefix) && IDENTIFIER_CONTINUATION.test(text),
       };
     } catch (error) {
       if (requestId !== requestCounter) {

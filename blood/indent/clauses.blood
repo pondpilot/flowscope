@@ -1,0 +1,967 @@
+namespace flowscope
+
+@derive(Copy, Eq)
+priv enum IndentClause {
+    Other, Select, With, From, Join, On, Using, Predicate, Values, Body, Set, Merge,
+    Matched, Conflict, Output, Suffix, NoBreak, Pipe, Execute, Transform, Returning, Collect
+}
+
+@derive(Copy)
+priv struct IndentPart {
+    kind: IndentClause
+    first: u64
+    body: u64
+    join_condition: bool = false
+    continuation: IndentOnContinuation = .None
+    // In a T-SQL relation a JOIN may itself own one or more JOINs.
+    // The owner is a part index and the end of its target is a token.
+    owner: Option<u64> = .None
+    target_end: u64 = 0
+}
+
+// MINUS can also be a name or function. Check for the right query
+// operand before treating it as a set boundary.
+priv fn indent_set_operand(plan: IndentLayout, i: u64, end: u64) -> bool {
+    // SQLFluff accepts MINUS in DuckDB, including before a FROM-first query.
+    let p = ValParser { t: plan.t[..end], sql: plan.sql, dialect: plan.dialect, i,
+        lint_extensions: plan.dialect == "duckdb" }
+    if (val_set_operator(mut p) ?? .None).is_none() { return false }
+    while p.i < end && p.t[p.i].text == "(" { p.i += 1 }
+    p.i < end && val_query_start(p)
+}
+
+priv fn indent_clause(plan: IndentLayout, i: u64, end: u64, prior: IndentClause, first: bool) -> IndentPart {
+    let t = plan.t[i]
+    let next = if i + 1 < end { plan.t[i + 1].upper } else { "" }
+    let body = i + 1
+    let condition = false
+    let kind: IndentClause = match t.upper {
+        // Qualified names and semi-structured path components may use
+        // words that are otherwise clause boundaries (e.g. value:from).
+        _ if !first && (plan.t[i - 1].text == "." ||
+            (plan.dialect == "snowflake" && plan.t[i - 1].text == ":")) => .Other,
+        _ if prior == .Transform && !t.word("FROM") => .Other,
+        "SELECT" if next == "TRANSFORM" && (plan.dialect is "sparksql" | "databricks" | "hive") &&
+            i + 2 < end && plan.t[i + 2].text == "(" => {
+            let after = indent_after(plan, i + 2, end)
+            if after < end && (plan.t[after].upper is "ROW" | "USING") {
+                body = after
+                .Transform
+            } else { .Select }
+        },
+        "SELECT" => {
+            body = lt_first_target(plan.t, i, end)
+            if plan.dialect == "bigquery" && body + 1 < end && plan.t[body].word("AS") &&
+                (plan.t[body + 1].upper is "STRUCT" | "VALUE") { body += 2 }
+            if (plan.dialect is "redshift" | "snowflake") && body + 2 < end && plan.t[body].word("TOP") &&
+                plan.t[body + 1].kind == "number" { body += 2 }
+            if plan.dialect == "teradata" && body < end && plan.t[body].word("NORMALIZE") {
+                body += 1
+                if body + 1 < end && plan.t[body].word("ON") && (plan.t[body + 1].upper is "OVERLAPS" | "MEETS") {
+                    body += 2
+                    if body + 1 < end && plan.t[body].word("OR") && (plan.t[body + 1].upper is "MEETS" | "OVERLAPS") {
+                        body += 2
+                    }
+                }
+            }
+            if (plan.dialect is "mssql" | "teradata") && body + 2 < end && plan.t[body].word("TOP") &&
+                (plan.t[body + 1].kind == "number" || plan.t[body + 1].text == "(") {
+                body = indent_after(plan, body + 1, end)
+                if body < end && plan.t[body].word("PERCENT") { body += 1 }
+                if body + 1 < end && plan.t[body].word("WITH") && plan.t[body + 1].word("TIES") { body += 2 }
+            }
+            .Select
+        },
+        "WITH" if first || ((prior is .Body | .Values) && i + 2 < end && (plan.t[i + 2].upper is "AS" | "(" ||
+            next == "RECURSIVE")) => {
+            if next == "RECURSIVE" { body += 1 }
+            .With
+        },
+        "WITH" if next is "CHECK" | "CASCADED" | "LOCAL" | "READ" | "NO" | "DATA" => .NoBreak,
+        "WITH" if plan.dialect == "db2" && (next is "UR" | "CS" | "RR" | "RS" | "ROW") => .NoBreak,
+        "WITH" if plan.dialect == "mssql" && (prior == .Execute ||
+            (prior == .From && next == "(" && !first && plan.t[i - 1].kind == "string")) => .NoBreak,
+        "PREPARE" if first && plan.dialect == "athena" && i + 2 < end && plan.t[i + 2].word("FROM") => {
+            body = i + 3
+            .NoBreak
+        },
+        "FROM" if first || (!plan.t[i - 1].word("DISTINCT") &&
+            !(plan.dialect == "mssql" && plan.t[i - 1].word("SYSTEM_TIME"))) => .From,
+        // Each comma in FROM starts a new table expression. An inline
+        // first table must not suppress indentation of later tables.
+        "," if prior is .From | .Join | .On | .Using | .Suffix => .From,
+        "PIVOT" | "UNPIVOT" | "LATERAL" | "MATCH_RECOGNIZE" | "TIMESTAMP" | "VERSION"
+            if !first && (prior is .From | .Join | .On | .Using | .Suffix) &&
+            indent_table_suffix(plan, i, end) => .Suffix,
+        "LEFT" | "RIGHT" | "OUTER" | "FULL" | "INNER" | "CROSS" | "NATURAL" | "ASOF" |
+            "SEMI" | "ANTI" | "HASH" | "LOOP" | "JOIN" | "DIRECTED" | "ARRAY" => {
+            let key = i
+            while key < end && indent_join_modifier(plan.t[key].upper) { key += 1 }
+            if key < end && plan.dialect == "snowflake" && plan.t[key].word("DIRECTED") { key += 1 }
+            if key < end && plan.dialect == "clickhouse" && plan.t[key].word("ARRAY") { key += 1 }
+            if key < end && (plan.t[key].upper is "JOIN" | "APPLY") {
+                body = key + 1
+                condition = plan.t[key].word("JOIN") && !(t.upper is "CROSS" | "NATURAL")
+                .Join
+            } else { .Other }
+        },
+        "ON" if next == "CONFLICT" || next == "DUPLICATE" => {
+            let action = indent_next_word(plan, i + 1, end, ["UPDATE", "NOTHING"])
+            body = std.num.min(end, action + 1)
+            if next == "DUPLICATE" { .Body } else { .Conflict }
+        },
+        "ON" if plan.dialect == "vertica" && next == "PARTITION" && i + 2 < end &&
+            plan.t[i + 2].word("RANGE") => .NoBreak,
+        "ON" if prior is .Join | .Using | .From | .Suffix => .On,
+        "MATCH_CONDITION" if prior == .Join && next == "(" && plan.dialect == "snowflake" &&
+            indent_after(plan, body, end) < end && plan.t[indent_after(plan, body, end)].word("ON") => .Using,
+        "USING" if plan.dialect == "athena" && next == "EXTERNAL" && i + 2 < end &&
+            plan.t[i + 2].word("FUNCTION") => .NoBreak,
+        "USING" if prior == .Body && (plan.dialect is "sparksql" | "databricks") => .NoBreak,
+        // DuckDB's recursive key list belongs to the CTE declaration.
+        "USING" if prior == .With && plan.dialect == "duckdb" && next == "KEY" => .Other,
+        "USING" if plan.dialect == "duckdb" && next == "SAMPLE" => .NoBreak,
+        // A USING list after DELETE FROM supplies source tables. It
+        // lacks the separate join-condition margin of JOIN ... USING.
+        "USING" if prior == .From && (plan.dialect is "mysql" | "mariadb") => .From,
+        "USING" if prior == .From && (plan.dialect is "postgres" | "snowflake" | "redshift" | "greenplum") => .Body,
+        "USING" => .Using,
+        "ROW" | "STORED" if (plan.dialect is "sparksql" | "databricks") &&
+            (next is "FORMAT" | "AS") && prior == .Body => .NoBreak,
+        "WHERE" | "HAVING" | "QUALIFY" => .Predicate,
+        "OVERLAPS" if prior == .Select && next == "(" => .NoBreak,
+        // T-SQL includes OFFSET and FETCH in the ORDER BY list.
+        "FETCH" if plan.dialect != "mssql" && (next is "FIRST" | "NEXT") => .NoBreak,
+        "OFFSET" if plan.dialect != "mssql" && !first && prior != .Other && !plan.t[i - 1].word("WITH") && body < end &&
+            (plan.t[body].kind == "number" || next == "?") => {
+            if plan.dialect == "trino" { .Body } else { .NoBreak }
+        },
+        "PREWHERE" if plan.dialect == "clickhouse" => .Predicate,
+        "SETTINGS" if plan.dialect == "clickhouse" && next != "=" => .NoBreak,
+        "COMMENT" if plan.dialect == "clickhouse" && body < end && plan.t[body].kind == "string" => .NoBreak,
+        "TIMESERIES" if plan.dialect == "vertica" => .NoBreak,
+        "SEGMENTED" if plan.dialect == "vertica" && next == "BY" => .NoBreak,
+        "UNSEGMENTED" if plan.dialect == "vertica" && next == "ALL" => .NoBreak,
+        "KSAFE" if plan.dialect == "vertica" && prior == .Body &&
+            (body == end || plan.t[body].kind == "number") => .NoBreak,
+        "PREFERRING" if plan.dialect == "exasol" => .NoBreak,
+        "DISTRIBUTED" if plan.dialect == "greenplum" && (next is "RANDOMLY" | "BY" | "REPLICATED") => .NoBreak,
+        "RESTART" | "CONTINUE" if next == "IDENTITY" && plan.dialect == "postgres" => .NoBreak,
+        "START" if next == "WITH" => .NoBreak,
+        "CONNECT" if next == "BY" => .NoBreak,
+        "GROUP" if plan.dialect == "bigquery" && next == "AND" && i + 3 < end &&
+            plan.t[i + 2].word("ORDER") && plan.t[i + 3].word("BY") => {
+            body = i + 4
+            .Body
+        },
+        "GROUP" | "ORDER" | "CLUSTER" | "DISTRIBUTE" | "SORT" if next == "BY" => {
+            body += 1
+            .Body
+        },
+        "FOR" if (next == "READ" && plan.dialect == "db2") || (next == "BROWSE" && plan.dialect == "mssql") => .NoBreak,
+        "FOR" if plan.dialect == "postgres" && (next is "SHARE" | "UPDATE" | "NO" | "KEY") => {
+            if plan.t[body].word("NO") { body += 1 }
+            if body < end && plan.t[body].word("KEY") { body += 1 }
+            if body < end { body += 1 }
+            if body < end && plan.t[body].word("OF") { body += 1; .Body } else { .NoBreak }
+        },
+        "NOWAIT" if plan.dialect == "postgres" => .NoBreak,
+        "SKIP" if next == "LOCKED" && plan.dialect == "postgres" => .NoBreak,
+        "FOR" if next == "JSON" || next == "UPDATE" || (next == "XML" && plan.dialect == "mssql") => {
+            body += 1
+            if body < end && plan.t[body].word("OF") { body += 1 }
+            .Body
+        },
+        "TABLE" if prior == .Body && (plan.dialect is "mysql" | "mariadb") => .NoBreak,
+        "DEFAULT" if next == "VALUES" && prior == .Body => {
+            body += 1
+            .NoBreak
+        },
+        // VALUES can be a projected column or a MySQL row reference.
+        "VALUES" if !(prior is .Select | .Set | .Predicate | .On) &&
+            !(next == "(" && !first && (plan.t[i - 1].text is "=" | ",")) => .Values,
+        "SET" if first && plan.dialect == "bigquery" => .NoBreak,
+        "DO" if prior == .Matched && next == "NOTHING" => .NoBreak,
+        "SET" => .Set,
+        "MERGE" => {
+            if next == "INTO" { body += 1 }
+            .Merge
+        },
+        "WHEN" if next == "MATCHED" || (next == "NOT" && i + 2 < end && plan.t[i + 2].word("MATCHED")) => {
+            let then = indent_next_word(plan, i + 1, end, ["THEN"])
+            body = std.num.min(end, then + 1)
+            .Matched
+        },
+        "EXCEPT" if prior == .Select && (lt_wildcard_except(plan.t, i) ||
+            (plan.dialect == "bigquery" && next == "(" && i >= 3 && plan.t[i - 1].text == "*" &&
+                plan.t[i - 2].text == "." && plan.t[i - 3].text == "]")) => .Other,
+        "UNION" | "INTERSECT" | "EXCEPT" if plan.dialect == "oracle" && !first &&
+            plan.t[i - 1].word("MULTISET") => .Other,
+        "REPLACE" | "TRUNCATE" if prior == .Select && next == "(" => .Other,
+        // DuckDB also allows an unparenthesized wildcard replacement.
+        "REPLACE" if prior == .Select && plan.dialect == "duckdb" && lt_after_wildcard(plan.t, i) => .Other,
+        "LIMIT" if prior == .Select && next == "AS" => .Other,
+        "INSERT" if (next is "ALL" | "FIRST") && (plan.dialect is "oracle" | "snowflake") => .NoBreak,
+        "WHEN" | "ELSE" if (plan.dialect is "oracle" | "snowflake") &&
+            (prior is .NoBreak | .Body | .Values) => .NoBreak,
+        "LOG" if next == "ERRORS" && plan.dialect == "oracle" => {
+            body = end
+            .NoBreak
+        },
+        "BULK" if plan.dialect == "oracle" && next == "COLLECT" && i + 2 < end && plan.t[i + 2].word("INTO") => {
+            body += 2
+            .Collect
+        },
+        "INSERT" | "REPLACE" | "TRUNCATE" | "BULK" => {
+            if next == "OVERWRITE" && i + 3 < end && plan.t[i + 2].word("LOCAL") &&
+                plan.t[i + 3].word("DIRECTORY") { body += 2 }
+            while body < end && (plan.t[body].upper is "INTO" | "OVERWRITE" | "DIRECTORY" | "TABLE" |
+                "TABLES" | "DATABASE" | "INSERT" | "FROM") { body += 1 }
+            .Body
+        },
+        "OUTPUT" if plan.dialect == "mssql" && (prior is .Body | .From | .Set | .Values) &&
+            !first && !(plan.t[i - 1].upper is "." | "=" | "," | "AS" | "FROM" | "INTO" | "SET" | "UPDATE") &&
+            !(next is "=" | "." | "") => .Output,
+        "OPTION" if plan.dialect == "mssql" && next == "(" && !first && !plan.t[i - 1].word("FROM") => .NoBreak,
+        "EXEC" | "EXECUTE" if plan.dialect == "mssql" => {
+            if next is "(" | "AS" { .NoBreak }
+            else {
+                if body + 1 < end && plan.t[body].text.starts_with("@") && plan.t[body + 1].text == "=" { body += 2 }
+                body = indent_after_name(plan, body, end)
+                .Execute
+            }
+        },
+        "RETURN" if plan.dialect == "mssql" => .NoBreak,
+        "ACTION" if plan.dialect == "mssql" && prior == .Set && next == "(" => .NoBreak,
+        "OPEN" | "PRINT" if plan.dialect == "mssql" && (first || indent_broken(plan, i)) => .NoBreak,
+        "DROP" | "CREATE" | "ALTER" if plan.dialect == "mssql" && !first && indent_broken(plan, i) => .NoBreak,
+        "INTO" if plan.dialect == "duckdb" && next == "NAME" => .NoBreak,
+        // Oracle keeps ordinary RETURNING and INTO lists at the DML
+        // margin. Only BULK COLLECT INTO opens an implicit target list.
+        "RETURNING" | "RETURN" if plan.dialect == "oracle" && !first => .Returning,
+        "RETURNING" if plan.dialect == "postgres" && next == "WITH" && i + 3 < end &&
+            plan.t[i + 2].text == "(" && (plan.t[i + 3].upper is "OLD" | "NEW") => {
+            // The output list starts after the PostgreSQL 18 row aliases.
+            body = indent_after(plan, i + 2, end)
+            .Body
+        },
+        "INTO" if (prior is .Select | .Returning) && plan.dialect == "oracle" => .NoBreak,
+        "INTO" if prior != .Merge => .Body,
+        "DELETE" | "UPDATE" | "LIMIT" | "WINDOW" | "RETURNING" | "DECLARE" | "RETURN" => .Body,
+        "UNION" | "INTERSECT" | "EXCEPT" => .NoBreak,
+        "MINUS" if !first && indent_set_operand(plan, i, end) => .NoBreak,
+        // A pipe separates operators. Most operators use the ordinary
+        // SELECT, JOIN, or set-operation layout. Only the additional
+        // list operators need their own indent after the keyword.
+        "|>" if plan.dialect == "bigquery" && !(next is "EXTEND" | "AGGREGATE" | "WITH") => .NoBreak,
+        "|>" => {
+            if body < end { body += 1 }
+            .Pipe
+        },
+        _ if plan.dialect == "mssql" && next == ":" && t.ident() && !first && indent_broken(plan, i) => .NoBreak,
+        _ => .Other,
+    }
+    IndentPart { kind, first: i, body, join_condition: condition }
+}
+
+priv fn indent_parts(plan: IndentLayout, first: u64, end: u64) -> Vec<IndentPart> {
+    let parts: Vec<IndentPart> = []
+    let joins: Vec<u64> = []
+    let spark_insert = (plan.dialect is "sparksql" | "databricks") && plan.t[first].word("INSERT")
+    let kind: IndentClause = .Other
+    let i = first
+    while i < end {
+        let part = indent_clause(plan, i, end, kind, i == first)
+        if spark_insert {
+            // FROM ... SELECT in a multi-table insert has no projection
+            // indent. A REPLACE WHERE predicate ends before the source.
+            if part.kind == .Select && kind == .From { part.kind = .NoBreak }
+            if kind == .Predicate && plan.t[i].word("VALUES") && i + 1 < end && plan.t[i + 1].text == "(" {
+                part.kind = .Values
+            }
+        }
+        if !joins.is_empty() && kind == .On && plan.t[i].word("ON") && part.kind == .Other { part.kind = .On }
+        if part.kind != .Other || i == first {
+            if plan.dialect == "mssql" {
+                if part.kind == .Join {
+                    if !joins.is_empty() { part.owner = .Some(joins[joins.len() - 1]) }
+                    part.target_end = end
+                    if part.join_condition {
+                        if joins.len() >= 64 { return [] }
+                        joins.push(parts.len())
+                    }
+                } else if part.kind == .On && joins.try_pop() is .Some(join) {
+                    part.owner = .Some(join)
+                    parts[join].target_end = i
+                } else if part.kind != .Suffix && !joins.is_empty() {
+                    for join in joins { parts[join].target_end = i }
+                    joins.clear()
+                }
+            }
+            parts.push(part)
+            kind = part.kind
+            i = if kind == .Other { indent_after(plan, i, end) } else { part.body }
+        } else {
+            i = indent_after(plan, i, end)
+        }
+    }
+    move parts
+}
+
+priv fn indent_call_alias(plan: IndentLayout, body: u64, open: u64, after: u64, end: u64) -> bool {
+    open > body && plan.t[open].text == "(" && plan.t[open - 1].ident() && !plan.t[open - 1].word("OVER") &&
+        after < end && (after + 1 == end || (after + 2 == end && plan.t[after].word("AS"))) &&
+        plan.t[end - 1].ident()
+}
+
+// A vertical projection ends before the next clause. A newline entirely
+// within a function or scalar subquery belongs to the child group. It
+// only opens the projection as well when the following clause or alias
+// needs its own line.
+priv fn indent_projection_level(mut plan: IndentLayout, body: u64, end: u64, level: u64) -> u64 {
+    let follows = end < plan.t.len() && lt_target_boundary(plan.t[end]) && plan.t[end].upper != ";"
+    if !plan.targets.is_empty() {
+        let item = body
+        while item < end {
+            if (item == body || plan.t[item - 1].text == ",") && plan.targets.contains(item) {
+                plan.targets.insert(item, IndentTemplateTarget { body, end, level })
+            }
+            item = indent_after(plan, item, end)
+        }
+    }
+    let vertical = indent_multiline(plan, body, end)
+    if vertical && indent_interrupted(plan, body, end, true) { return level }
+    let wrapped = false
+    let alias = false
+    let window = false
+    let call = false
+    let targets = false
+    let hanging = end
+    let opened = end
+    let last_name = end
+    let first_line = !indent_broken(plan, body)
+    let i = body
+    while i < end {
+        let after = indent_after(plan, i, end)
+        if hanging < end && indent_split_name(plan, i, end) { last_name = i }
+        if i > body && first_line && indent_broken(plan, i) {
+            first_line = false
+            targets = !wrapped && plan.t[i - 1].text == ","
+            if i > body + 1 && plan.t[i - 1].word("AS") { hanging = i - 1 }
+            else if plan.t[i].word("OVER") && i + 1 < end && plan.t[i - 1].text == ")" {
+                let at = indent_after(plan, i + 1, end)
+                if indent_split_name(plan, at, end) && (!indent_broken(plan, at) ||
+                    plan.points[i].row == plan.points[at - 1].row) {
+                    hanging = at
+                    opened = i
+                }
+            } else if (opened < end || plan.points[i - 1].row == plan.points[body].row ||
+                (wrapped && plan.t[body].text == "(") ||
+                ((plan.t[i - 1].upper is ")" | "END") && indent_broken(plan, i - 1))) && indent_alias_break(plan, body, i) {
+                hanging = i
+            }
+        }
+        if after > i + 1 && plan.points[i].row != plan.points[after - 1].row {
+            let analytic = indent_window_call(plan, body, i)
+            // With only the closing bracket on a new line the
+            // arguments never opened. The first break belongs to
+            // the projection, except when OVER supplies that scope.
+            // A continued CASE selector is part of the projection.
+            // Its first WHEN opens the child indentation after it.
+            let selector: IndentQueryBreak = if plan.t[i].word("CASE") && (i == body || plan.t[i - 1].text == ",") {
+                indent_case_selector_break(plan, i, after - 1)
+            } else { .Hanging }
+            let controlled = plan.conditions.get_view(after - 1) is .Some(block) && block.trailing
+            let closing = !controlled && indent_broken(plan, after - 1) && plan.points[i].row == plan.points[after - 2].row
+            if first_line && !wrapped && !analytic && plan.points[i].frame == .None &&
+                (selector != .Hanging || closing) {
+                if follows { indent_line_break(mut plan, end, .Split) }
+                indent_line_break(mut plan, body, .Split)
+                if selector == .Deferred && (!follows || !indent_broken(plan, end)) &&
+                    plan.points[body].mode == .Split {
+                    indent_defer_case(mut plan, body, i, after - 1, if follows { end } else { plan.t.len() })
+                }
+                return if plan.points[body].mode == .Split { level + 1 } else { level }
+            }
+            wrapped = true
+            if first_line && plan.t[i].word("CASE") && indent_split_name(plan, after, end) {
+                let child = indent_next_word(plan, i + 1, after - 1, ["WHEN"])
+                if child < after - 1 && indent_broken(plan, child) && !indent_broken(plan, after - 1) { opened = child }
+            }
+            alias = after < end && !indent_broken(plan, after - 1) && plan.t[end - 1].ident() &&
+                (after + 1 == end || (after + 2 == end && plan.t[after].word("AS")))
+            if alias && first_line && !vertical && follows && !indent_broken(plan, end) &&
+                plan.t[i].word("CASE") && indent_case_carries_alias(plan, i, after - 1) { alias = false }
+            let contained = i > body && plan.t[i - 1].ident() && indent_alias_continues_argument(plan, i, after - 1)
+            if first_line && (contained || (analytic && !indent_window_tail(plan, i - 1, after)) ||
+                (plan.t[i].text == "(" && indent_broken(plan, i + 1) && !indent_broken(plan, after - 1))) {
+                opened = i + 1
+            }
+            // An explicit argument break or the extra scope of OVER
+            // lets the bracket close at the expression margin. An
+            // inline alias need not open the whole projection.
+            if alias && !vertical && plan.t[i].text == "(" &&
+                (indent_broken(plan, i + 1) || analytic || contained ||
+                (!indent_broken(plan, after - 1) && indent_case_argument(plan, i, after - 1) is .Some(.Hanging))) {
+                alias = false
+            }
+            // Only a query opening forced by this pass can carry its
+            // margin past an inline alias into the following clause.
+            if alias && plan.t[i].text == "(" && plan.t[i + 1].word("SELECT") {
+                alias = !indent_broken(plan, i + 1) && indent_multiline(plan, i + 1, after - 1) &&
+                    indent_query_break(plan, i + 1, after - 1) == .Open
+            }
+            // At a hanging argument the source line opens the call
+            // first. The projection opens after FROM has moved down.
+            if first_line && follows && !indent_broken(plan, end) && indent_call_alias(plan, body, i, after, end) {
+                call = alias || indent_broken(plan, after) || indent_split_name(plan, after, end)
+            }
+            if i == body && plan.t[i].text == "(" && after < end && indent_broken(plan, after) &&
+                indent_alias_break(plan, body, after) { alias = true }
+            if analytic && follows && !indent_broken(plan, body) && !indent_broken(plan, end) &&
+                !indent_comment_break(plan, after - 1) {
+                // A hanging window can share its closing line with
+                // the next operand or target. Otherwise the following
+                // clause closes the projection before its first break.
+                let tail = indent_window_tail(plan, i - 1, after)
+                let hanging_over = indent_broken(plan, i - 1) && plan.points[body].row == plan.points[i - 2].row
+                if !tail && hanging_over {
+                    if after < end && !indent_multiline(plan, after, end) &&
+                        (plan.t[after].word("AS") || indent_implicit_alias(plan, after)) { return level }
+                    if after == end { window = true }
+                }
+                if after < end && plan.t[after].word("AS") && indent_broken(plan, after) {
+                    let function = lt_group_start(plan.t, i - 2)
+                    window = first_line || hanging_over || (indent_broken(plan, i - 1) && function < i &&
+                        plan.points[function].row == plan.points[body].row)
+                } else if !tail && indent_split_name(plan, after, end) &&
+                    (first_line || hanging_over) { return level }
+                else if tail {
+                    if after < end && (indent_window_operation(plan.t[after]) || indent_broken(plan, i - 1) ||
+                        (after + 2 < end && plan.t[after].word("AS") && plan.t[after + 2].text == ",")) { return level }
+                    window = plan.points[body].row == plan.points[i].row ||
+                        indent_broken(plan, i - 2) || indent_broken(plan, i - 1)
+                }
+            }
+        }
+        i = after
+    }
+    let bracket = plan.t[body].text == "(" && !targets
+    let outer = follows && wrapped && (alias || window || indent_broken(plan, end))
+    if hanging < end {
+        // A break at an alias can supply the projection's first
+        // indentation. A following target may share its closing line.
+        let last = if last_name < end { last_name } else { hanging }
+        let after = last + (if plan.t[last].word("AS") { 2 } else { 1 })
+        // An explicit expression indent can pass directly through
+        // the alias to an inline following clause on the name's line.
+        if follows && opened < end && !indent_broken(plan, hanging) &&
+            (last == hanging || plan.points[hanging + 1].row == plan.points[last].row) &&
+            plan.points[after - 1].row == plan.points[end].row {
+            return level
+        }
+        if end == plan.t.len() || (plan.t[end].upper == ";" && !indent_broken(plan, end)) ||
+            (follows && after < end && plan.t[after].text == "," && !indent_broken(plan, end)) {
+            return level
+        }
+    }
+    if follows && (vertical || outer) { indent_line_break(mut plan, end, .Split) }
+    if (window || call) && plan.points[end].mode == .Split {
+        plan.source.insert(body, IndentSource { level, trigger: end, visible: false })
+    }
+    if hanging < end {
+        if bracket { return level }
+        if end < plan.t.len() && plan.points[end].mode == .Split {
+            plan.source.insert(body, IndentSource { level, trigger: end, visible: false })
+            plan.source.insert(hanging, IndentSource { level: level + 1, trigger: end })
+            if opened < end && indent_broken(plan, hanging) {
+                plan.source.insert(opened, IndentSource { level: level + 1, trigger: end })
+            }
+        }
+    }
+    if !indent_broken(plan, body) && wrapped && ((!follows && !targets) || (bracket && alias)) { return level }
+    let nested = indent_operand(mut plan, body, end, level, false, false, outer && !bracket)
+    if plan.points[body].mode == .Split { level + 1 } else { nested }
+}
+
+// When a projection and an inline function both hang across the same
+// break, the source line has only one active indent. Materializing the
+// projection first exposes the argument list on the next reflow pass.
+priv fn indent_hanging_calls(mut plan: IndentLayout, body: u64, end: u64, queries: bool = false) {
+    let i = body
+    while i < end {
+        let after = indent_after(plan, i, end)
+        if !queries && after > i + 2 && indent_call_alias(plan, body, i, after, end) &&
+            plan.points[i].row != plan.points[after - 1].row &&
+            plan.source.lookup(body) is .Some(source) && !source.visible && source.trigger == end {
+            let child = if plan.source.contains(i + 1) && indent_broken(plan, i + 1) { i + 2 } else { body + 1 }
+            if plan.t[i + 1].word("CASE") && plan.source.lookup(i + 1) is .Some(arg) && !arg.visible &&
+                arg.trigger > i + 1 && arg.trigger < after {
+                plan.source.insert(body, arg)
+                plan.source.insert(end, arg)
+            }
+            indent_source_margin(mut plan, child, after, end, false, true)
+            if indent_broken(plan, after) && (indent_broken(plan, i + 1) || indent_broken(plan, after - 1)) {
+                let margin = IndentSource { level: plan.points[body].level, trigger: end }
+                plan.source.insert(after, margin)
+                if indent_split_name(plan, after, end) { plan.source.insert(after + 1, margin) }
+            }
+            return
+        }
+        let scalar = after > i + 2 && plan.t[i + 1].word("SELECT") && end < plan.t.len() &&
+            indent_broken(plan, end) && !plan.source.contains(i + 1)
+        if i > body && after > i + 2 && plan.points[i].row == plan.points[body].row &&
+            plan.t[i].text == "(" && (scalar || plan.t[i - 1].ident()) &&
+            plan.points[i + 1].mode == .Split && plan.points[after - 1].mode == .Split &&
+            (scalar || queries || !(plan.t[i + 1].upper is "SELECT" | "WITH" | "FROM" | "VALUES")) {
+            let trigger = if indent_window_call(plan, body, i) && plan.points[i - 1].mode == .Split {
+                i - 1
+            } else { body }
+            let inside = IndentSource { level: 0, trigger, visible: false }
+            plan.source.insert(i + 1, inside)
+            plan.source.insert(after - 1, inside)
+            indent_source_margin(mut plan, i + 2, after - 1, body, false, scalar)
+        } else if after > i + 2 && plan.t[i].text == "(" && !indent_broken(plan, i + 1) &&
+            !(plan.t[i + 1].upper is "SELECT" | "WITH" | "FROM" | "VALUES") {
+            // An inline outer call can contain the hanging argument list.
+            i += 1
+            continue
+        }
+        i = after
+    }
+}
+
+priv fn indent_condition_implicit(plan: IndentLayout, first: u64) -> (bool, bool) {
+    let implicit = !plan.t[first].word("QUALIFY") || !(plan.dialect is "clickhouse" | "mssql")
+    let skip = match plan.t[first].upper {
+        "WHERE" | "PREWHERE" => plan.opts.skip_where,
+        "HAVING" => plan.opts.skip_having,
+        "QUALIFY" => plan.opts.skip_qualify,
+        _ => plan.opts.skip_on || plan.opts.skip_from,
+    }
+    (implicit, skip)
+}
+
+priv fn indent_part_body(mut plan: IndentLayout, part: IndentPart, end: u64, level: u64, depth: u64,
+                         force: bool, query_split: bool = false, attached: bool = false) {
+    let first = part.first
+    let body = part.body
+    let opts = plan.opts
+    if part.kind == .Other {
+        indent_expr(mut plan, first, end, level, depth)
+        return
+    }
+    indent_expr(mut plan, first, body, level, depth)
+    if body >= end { return }
+    if part.kind == .Body && plan.t[first].word("RETURNING") && body > first + 3 {
+        let margin = indent_projection_level(mut plan, body, end, level)
+        indent_expr(mut plan, body, end, margin, depth)
+        indent_projection_aliases(mut plan, body, end, margin)
+        indent_header_list(mut plan, first + 2, body, body, end, end)
+        return
+    }
+    if part.kind == .Body && plan.t[first].word("INSERT") && plan.t[body].text != "(" {
+        indent_insert(mut plan, body, end, level, depth)
+        return
+    }
+    if part.kind == .Values && plan.dialect == "exasol" {
+        let alias = indent_relation_alias(plan, body, end)
+        if alias < end && indent_broken(plan, alias) {
+            let rows = indent_operand(mut plan, body, alias, level, false, false)
+            indent_expr(mut plan, body, alias, rows, depth)
+            indent_expr(mut plan, alias, end, level + 1, depth)
+            if plan.points[body].mode == .Split { indent_source_margin(mut plan, alias, end, body, true) }
+            return
+        }
+    }
+    let grouped = (part.kind is .From | .Join) && indent_join_group(plan, body, end)
+    let nested = match part.kind {
+        .With => if opts.indented_ctes { level + 1 } else { level },
+        .On if !opts.indented_on_contents => level,
+        .On | .Predicate => {
+            let (implicit, skip) = indent_condition_implicit(plan, first)
+            // An already open query can close directly after a multiline
+            // child of its final condition. A newly split query still
+            // carries that opening through the condition on the first pass.
+            let implicit_child = part.kind == .Predicate && implicit && !(opts.implicit is .Forbid)
+            let closes = end < plan.t.len() && (plan.t[end].text != ")" || query_split) &&
+                (indent_broken(plan, end) || (part.kind == .On && opts.indented_using_on_newline &&
+                    plan.points[end].mode == .Split))
+            let wrapped = !attached && plan.t[body].text != "(" && (implicit_child || closes || force) &&
+                plan.points[body].row != plan.points[end - 1].row
+            indent_operand(mut plan, body, end, level, implicit, skip, wrapped)
+        },
+        .From | .Join | .Using | .Merge => {
+            let bare = part.kind == .From && indent_bare_relation(plan, body, end)
+            if force { indent_line_break(mut plan, body, .Split) }
+            if part.kind == .From && opts.implicit is .Require && !opts.skip_from {
+                indent_line_break(mut plan, body, .Join)
+            }
+            if force || plan.points[body].mode == .Split ||
+                ((!grouped || part.kind == .Join) && !bare && indent_broken(plan, body) &&
+                    plan.points[body].mode != .Join) {
+                level + 1
+            } else { level }
+        },
+        .NoBreak | .Matched | .Conflict | .Returning => level,
+        .Collect => indent_operand(mut plan, body, end, level, true, false),
+        .Pipe if plan.dialect == "bigquery" && plan.t[body - 1].word("WITH") =>
+            indent_operand(mut plan, body, end, level, false, false, end < plan.t.len() &&
+                indent_broken(plan, end) && plan.points[body].row != plan.points[end - 1].row),
+        .Select | .Output => indent_projection_level(mut plan, body, end, level),
+        .Set | .Body => {
+            let closes = (part.kind == .Set || plan.t[first].word("WINDOW")) &&
+                end < plan.t.len() && indent_broken(plan, end) && lt_target_boundary(plan.t[end]) &&
+                plan.t[end].upper != ";" && plan.t[body].text != "(" && plan.points[body].row != plan.points[end - 1].row
+            indent_operand(mut plan, body, end, level, false, false, closes)
+        },
+        _ => indent_operand(mut plan, body, end, level, false, false),
+    }
+    indent_expr(mut plan, body, end, nested, depth, if grouped { .From } else { .None }, part.kind == .With)
+    indent_child_breaks(mut plan, body, end)
+    if part.kind == .Select && plan.points[body].mode == .Split && end < plan.t.len() &&
+        lt_target_boundary(plan.t[end]) && plan.t[end].upper != ";" {
+        indent_hanging_calls(mut plan, body, end)
+    } else if (part.kind is .Predicate | .On | .From | .Join | .Pipe) && plan.points[body].mode == .Split {
+        indent_hanging_calls(mut plan, body, end, true)
+    }
+    if part.kind is .Select | .Output {
+        indent_projection_aliases(mut plan, body, end, nested)
+    } else if part.kind is .From | .Join | .Merge | .Using {
+        let margin = if part.kind == .From && !(opts.implicit is .Forbid) &&
+            nested == level && plan.t[body].text != "(" { nested + 1 } else { nested }
+        indent_relation_margin(mut plan, body, end, margin)
+    }
+}
+
+priv fn indent_query(mut plan: IndentLayout, start: u64, end: u64, base: u64, depth: u64,
+                     group: IndentJoinGroup = .None) {
+    if start >= end { return }
+    if depth > 64 {
+        plan.valid = false
+        return
+    }
+    let first = start
+    if (plan.dialect is "mysql" | "mariadb" | "teradata") && plan.t[first].word("UPDATE") {
+        let set = indent_next_word(plan, first + 1, end, ["SET"])
+        // A single unaliased MySQL target shares the ordinary UPDATE
+        // opening, including its handling of a hanging assignment.
+        if set < end && (plan.dialect == "teradata" || indent_after_name(plan, first + 1, set) != set) {
+            if plan.dialect == "teradata" {
+                plan.points[first].level = base
+                let nested = indent_operand(mut plan, first + 1, set, base, false, false)
+                indent_expr(mut plan, first + 1, set, nested, depth)
+            } else { indent_update_tables(mut plan, first, set, base, depth) }
+            first = set
+        }
+    }
+    let parts = indent_parts(plan, first, end)
+    if parts.is_empty() { plan.valid = false; return }
+    for k in 0..parts.len() - 1 {
+        if parts[k].kind == .On {
+            let transfer = indent_on_continuation(plan, parts, k, end)
+            parts[k].continuation = transfer
+        }
+    }
+    let merge = false
+    let branch = base
+    let conflict = false
+    let join = base
+    let force = false
+    let hanging: Option<u64> = .None
+    let continuation: Option<(u64, u64)> = .None
+    let alias_margin = end
+    let relation = end
+    let resume: u64 = 0
+    for j in 0..parts.len() {
+        if j < resume { continue }
+        let part = parts[j]
+        let limit = if j + 1 < parts.len() { parts[j + 1].first } else { end }
+        if j == 0 && part.kind == .Other && group != .None {
+            indent_expr(mut plan, first, limit, base, depth, group)
+            continue
+        }
+        if part.kind == .Merge { merge = true }
+        if merge && (part.kind == .Output || plan.t[part.first].word("OPTION") ||
+            (part.kind != .Returning && plan.t[part.first].word("RETURNING"))) { branch = base }
+        let level = branch
+        let attached = false
+        if part.kind == .Body && plan.t[part.first].word("USING") && part.body < limit {
+            if indent_delete_list(mut plan, part, limit, level, depth) { continue }
+            part.kind = .From
+        }
+        if merge && part.kind == .Matched {
+            level = base
+            branch = indent_merge_action(mut plan, part.body, end, base)
+        } else if part.kind == .Set && (conflict || (merge && !(plan.dialect is "snowflake" | "exasol") &&
+            (indent_broken(plan, part.first) || plan.points[part.first].mode == .Split))) { level += 1 }
+        if part.kind == .Conflict {
+            if (plan.dialect is "postgres" | "sqlite") && j + 1 < parts.len() && parts[j + 1].kind == .Set {
+                resume = indent_conflict(mut plan, parts, j, end, level, depth)
+                continue
+            }
+            conflict = plan.dialect != "sqlite"
+        }
+        if part.kind == .Set && part.body < limit && limit < end && plan.t[limit].word("WHERE") &&
+            indent_broken(plan, part.body) { indent_line_break(mut plan, limit, .Split) }
+        if part.kind == .Set && !merge && !conflict {
+            let target = if j > 0 && parts[j - 1].kind == .Body && plan.t[parts[j - 1].first].word("UPDATE") {
+                parts[j - 1].body
+            } else if j == 0 && first > start { start + 1 } else { part.first }
+            if target < part.first { indent_update_end(mut plan, target, part.first, limit, level, j == 0) }
+        }
+        if part.kind is .From | .Join { relation = part.body }
+        if part.kind == .Suffix {
+            indent_suffix_body(mut plan, part, limit, base, depth, relation)
+            indent_child_breaks(mut plan, part.first, limit)
+            continue
+        }
+        if part.kind == .On && !merge && !force && hanging.is_none() && !plan.conditions.is_empty() &&
+            plan.opts.indented_using_on && plan.opts.indented_on_contents && !plan.opts.indented_joins &&
+            !plan.opts.indented_using_on_newline && indent_template_condition(mut plan, parts, j, limit, join, depth) {
+            continue
+        }
+        if part.kind == .On && hanging is .Some(anchor) {
+            let query = anchor > relation && plan.t[anchor - 1].text == "("
+            if query {
+                plan.points[anchor].level = plan.points[anchor - 1].level + 1
+                plan.points[plan.points[anchor - 1].close].mode = .Keep
+            }
+            let nested = if indent_broken(plan, part.body) && plan.opts.indented_on_contents {
+                join + 1
+            } else { join }
+            if plan.opts.indented_joins && j > 0 && !indent_broken(plan, parts[j - 1].first) &&
+                plan.points[parts[j - 1].first].mode != .Split && relation < part.first &&
+                indent_relation_alias(plan, relation, part.first) < part.first { nested += 1 }
+            indent_expr(mut plan, part.first, limit, nested, depth)
+            if plan.points[anchor].mode == .Split && !plan.source.contains(anchor) {
+                indent_source_margin(mut plan, part.body, limit, anchor, true)
+            }
+            hanging = .None
+            continue
+        }
+        if part.kind == .Join {
+            let (margin, separate) = indent_join_breaks(mut plan, parts, j, end, base)
+            join = margin
+            force = separate
+            if plan.dialect == "mssql" {
+                join = indent_tsql_join(mut plan, parts, j, end, join)
+            }
+            level = join
+        } else if part.kind == .On || (part.kind == .Using && (!merge ||
+            (plan.dialect == "duckdb" && j > 0 && parts[j - 1].kind == .Using))) {
+            if part.owner is .Some(parent) && parent + 1 < j {
+                join = plan.points[parts[parent].first].level
+                force = false
+            }
+            if plan.opts.indented_using_on_newline && j > 0 && parts[j - 1].kind == .Join &&
+                plan.points[parts[j - 1].body].mode == .Split { force = true }
+            level = join
+            if part.kind == .On && !merge && !plan.opts.indented_using_on {
+                indent_flat_on(mut plan, parts, j, relation, limit)
+            }
+            // An existing JOIN or table indent can close directly
+            // after a child argument. No second opening is needed.
+            attached = part.kind == .On && !merge && j > 0 && parts[j - 1].kind == .Join &&
+                !indent_broken(plan, part.first) && plan.points[part.first].mode != .Split &&
+                ((plan.opts.indented_joins && indent_broken(plan, parts[j - 1].first) &&
+                    !indent_broken(plan, parts[j - 1].body)) ||
+                (plan.opts.indented_using_on_newline && indent_broken(plan, parts[j - 1].body)))
+            if plan.opts.indented_joins && part.kind == .On && limit == end && level == base &&
+                relation < part.first && !indent_broken(plan, part.first) && plan.points[part.first].mode != .Split &&
+                part.body < limit &&
+                !indent_multiline(plan, part.body, limit) && plan.points[part.body].row != plan.points[limit - 1].row &&
+                indent_relation_alias(plan, relation, part.first) < part.first { level += 1 }
+            let multiline = part.kind == .On && !merge && !force && !attached && plan.opts.indented_using_on &&
+                part.body < limit && limit < end && (indent_multiline(plan, part.body, limit) ||
+                    (indent_broken(plan, limit) && plan.t[part.body].text != "(" &&
+                        plan.points[part.body].row != plan.points[limit - 1].row))
+            let set = multiline && parts[j + 1].kind == .NoBreak && lint_set_operator(plan.t[limit])
+            let shared = (set && indent_set_child(plan, parts, j + 1, end)) ||
+                (!merge && (part.continuation is .Shared | .Predicate) && plan.points[limit].mode != .Split)
+            if force { level += 1 }
+            if plan.opts.indented_using_on {
+                if !force && part.kind == .On {
+                    let nested = part.owner is .Some(parent) && parts[parent].owner.is_some() &&
+                        indent_broken(plan, parts[parent].first)
+                    let wrapped = merge && j > 0 && parts[j - 1].body < part.first &&
+                        plan.t[parts[j - 1].body].text == "(" &&
+                        plan.points[plan.points[parts[j - 1].body].close].mode == .Split
+                    let grouped = part.body < limit && plan.t[part.body].text == "(" && limit < end &&
+                        indent_broken(plan, limit) && plan.points[part.body].row != plan.points[limit - 1].row
+                    if wrapped || (!merge && !nested && (!shared || part.continuation == .Predicate) &&
+                        limit < end && plan.t[limit].text != "," &&
+                        (grouped || multiline)) {
+                        indent_line_break(mut plan, part.first, .Split)
+                    }
+                }
+                if indent_broken(plan, part.first) || plan.points[part.first].mode == .Split { level += 1 }
+            }
+            if part.kind == .On && !merge && !force && part.body < limit && limit < end && !shared {
+                let single = plan.opts.indented_using_on != plan.opts.indented_on_contents
+                let closing = (parts[j + 1].kind is .Predicate | .Body) && (multiline ||
+                    indent_broken(plan, part.body) || ((single || attached) && indent_multiline(plan, part.body, limit)))
+                if (plan.opts.indented_using_on && plan.opts.indented_on_contents && (set || closing)) ||
+                    (single && closing) { indent_line_break(mut plan, limit, .Split) }
+            }
+        } else if part.kind == .From && part.body < limit && limit < end && indent_broken(plan, part.body) &&
+            parts[j + 1].kind == .Join && !plan.opts.indented_joins {
+            let last = if j + 2 < parts.len() && (parts[j + 2].kind is .On | .Using) { j + 2 } else { j + 1 }
+            let stop = if last + 1 < parts.len() { parts[last + 1].first } else { end }
+            if stop > limit && plan.points[stop - 1].row == plan.points[limit].row {
+                indent_line_break(mut plan, limit, .Split)
+            }
+        } else if part.kind == .Values && j > 0 && parts[j - 1].kind == .From {
+            level += 1
+        }
+        if (part.kind == .From || (part.kind == .Join && !merge && !force && !plan.opts.indented_joins)) &&
+            part.body < limit && limit < end && indent_broken(plan, part.body) &&
+            (parts[j + 1].kind is .Predicate | .Body) {
+            let stop = if j + 2 < parts.len() { parts[j + 2].first } else { end }
+            // An inline predicate can inherit an open relation margin.
+            // A relation already spanning lines has a child to close.
+            if parts[j + 1].kind != .Predicate || plan.points[part.body].row != plan.points[limit].row ||
+                plan.points[stop - 1].row == plan.points[limit].row {
+                indent_line_break(mut plan, limit, .Split)
+            }
+        }
+        if part.body < limit && limit < end && parts[j + 1].kind == .NoBreak &&
+            lint_set_operator(plan.t[limit]) {
+            let anchor = indent_set_anchor(plan, part, limit)
+            if anchor < limit && indent_broken(plan, anchor) { indent_line_break(mut plan, limit, .Split) }
+        }
+        let projection = end
+        if merge && part.body < limit && limit < end &&
+            (part.kind == .Merge || (part.kind == .Using && j > 0 && parts[j - 1].kind == .Merge)) {
+            let _ = indent_relation_breaks(mut plan, part, level, limit, end, end)
+        }
+        if (part.kind is .From | .Join) && part.body < limit && !merge {
+            if limit < end && hanging.is_none() {
+                // A final predicate can hang from either relation if
+                // both appear on the same line as the ON keyword.
+                let on = if part.kind == .From && parts[j + 1].kind == .Join { j + 2 } else { j + 1 }
+                let predicate = if on < parts.len() && parts[on].kind == .On &&
+                    (on + 1 == parts.len() || (parts[on].continuation == .Shared &&
+                        plan.points[parts[on + 1].first].mode != .Split &&
+                        (plan.t[part.body].text != "(" || indent_on_alias(plan, parts, on)))) {
+                    parts[on].first
+                } else { end }
+                let stop = if predicate < end && on + 1 < parts.len() { parts[on + 1].first } else { end }
+                let select: Option<IndentPart> = if part.kind == .From && j > 0 && parts[j - 1].kind == .Select {
+                    .Some(parts[j - 1])
+                } else { .None }
+                hanging = indent_relation_breaks(mut plan, part, level, limit, predicate, stop, select)
+            }
+            if !force && hanging is .None {
+                let target = if j > 0 && parts[j - 1].kind == .Select { parts[j - 1].body } else { end }
+                projection = indent_table_break(mut plan, part, limit, level, target)
+            }
+        }
+        if !merge && !conflict && !plan.conditions.is_empty() && part.kind == .Predicate &&
+            indent_template_condition(mut plan, parts, j, limit, level, depth) { continue }
+        if !merge && !conflict && indent_continuation(mut plan, parts, j, limit, end, level, depth,
+            mut continuation) { continue }
+        let alias_close = part.kind == .Predicate && limit == end && j > 0 && parts[j - 1].continuation != .None &&
+            plan.opts.implicit is .Forbid && indent_query_alias(plan, parts, j - 1)
+        indent_part_body(mut plan, part, limit, level, depth, (force && part.kind == .Join) || alias_close,
+            plan.points[first].mode == .Split, attached)
+        if (part.kind is .From | .Join) && part.body < limit && limit < end && !merge && hanging.is_none() {
+            indent_derived_closures(mut plan, parts, j, limit, end)
+        }
+        if !merge && j > 0 && parts[j - 1].continuation != .None {
+            let prior = parts[j - 1]
+            indent_condition_tail(mut plan, parts, j, limit, end)
+            if prior.continuation == .Predicate && plan.points[prior.first].mode == .Split {
+                if limit == end && plan.points[first].mode == .Split {
+                    plan.source.insert(prior.first, IndentSource { level: 0, trigger: first, visible: false })
+                    indent_source_margin(mut plan, prior.body, part.first, first, false)
+                } else { indent_source_margin(mut plan, part.body, limit, prior.first, true) }
+            }
+        } else if j > 0 && (parts[j - 1].kind is .On | .Predicate) && part.body < limit &&
+            plan.points[part.first].mode == .Split &&
+            plan.points[part.body].mode == .Split && (part.kind is .Predicate | .Body) &&
+            (indent_broken(plan, parts[j - 1].body) || (parts[j - 1].kind == .On &&
+                plan.points[parts[j - 1].body].mode == .Split)) {
+            // An explicit closing line exposes the new operand first.
+            // Otherwise the keyword must move before its operand opens.
+            if parts[j - 1].kind == .Predicate && limit < end && indent_broken(plan, limit) {
+                plan.source.insert(part.first, IndentSource { level, trigger: part.body, visible: false })
+            } else {
+                plan.source.insert(part.body, IndentSource { level, trigger: part.first, visible: false })
+                indent_source_margin(mut plan, part.body + 1, limit, part.first, false)
+            }
+        }
+        if part.kind == .Predicate && part.body < limit && limit < end && plan.dialect == "clickhouse" &&
+            plan.t[limit].word("SETTINGS") && (indent_broken(plan, part.body) || plan.points[part.body].mode == .Split) {
+            indent_line_break(mut plan, limit, .Split)
+        }
+        if part.kind == .Set && !merge && !conflict && part.body < limit &&
+            plan.points[part.first].mode == .Split && plan.points[part.body].mode == .Split {
+            indent_assignment_source(mut plan, part, limit, end)
+        }
+        if part.kind == .Set && part.body < limit && limit < end && parts[j + 1].kind == .Returning &&
+            indent_multiline(plan, part.body, limit) {
+            indent_line_break(mut plan, limit, .Split)
+            if plan.points[part.first].mode == .Split && plan.points[limit].mode == .Split {
+                plan.source.insert(part.first, IndentSource { level: 0, trigger: limit, visible: false })
+                indent_source_margin(mut plan, part.body, limit, limit, false, true)
+            }
+        }
+        if projection < part.first {
+            let begin = part.body
+            if begin < limit && plan.t[begin].text == "(" && plan.points[begin].close < limit &&
+                plan.conditions.get_view(plan.points[begin].close) is .Some(block) && block.layout.is_some() {
+                begin = plan.points[begin].close
+            }
+            indent_source_margin(mut plan, begin, limit, projection, true)
+        }
+        if merge && part.kind == .Matched && plan.dialect == "mssql" { plan.points[part.body - 1].level = branch }
+        if part.kind == .On && part.owner is .Some(parent) && parent + 1 < j {
+            indent_tsql_on_source(mut plan, parts, parent, part.first, limit, join)
+        } else if part.kind == .On && j > 0 && parts[j - 1].kind == .Join && !force {
+            let relation = parts[j - 1].body
+            indent_on_source(mut plan, relation, part.first, limit, join, limit == end)
+            if !merge && limit < end { indent_closing_alias(mut plan, parts, j, limit) }
+            // A hanging query can still have a table alias open when its
+            // ON clause closes. The next clauses inherit it on pass one.
+            if plan.points[first].mode == .Split && alias_margin == end && limit < end &&
+                indent_broken(plan, parts[j - 1].first) && indent_broken(plan, limit) &&
+                indent_relation_alias(plan, relation, part.first) < part.first {
+                alias_margin = limit
+                if part.body < limit && plan.points[part.body].mode == .Split {
+                    indent_source_margin(mut plan, part.body + 1, limit, first, true)
+                }
+            }
+        }
+        if part.kind == .On && !merge && j > 0 && parts[j - 1].kind == .Join &&
+            (!(plan.opts.implicit is .Forbid) || plan.opts.indented_joins || plan.opts.indented_using_on_newline ||
+                plan.opts.indented_using_on != plan.opts.indented_on_contents) {
+            indent_join_source(mut plan, parts, j, limit, end)
+        }
+    }
+    indent_clause_breaks(mut plan, parts, end)
+    // A subsequent clause can still expose a break on the same
+    // physical line. Resolve the CASE diagnostics after that pass.
+    for j in 1..parts.len() {
+        let body = parts[j - 1].body
+        let at = parts[j].first
+        if parts[j - 1].kind == .Select && body < at &&
+            plan.points[body].mode == .Split && plan.points[at].mode == .Split && !plan.source.contains(body) {
+            indent_projection_case(mut plan, body, at)
+        }
+    }
+    if alias_margin < end { indent_source_margin(mut plan, alias_margin, end, first, true) }
+    if end < plan.t.len() && plan.t[end].text == ")" && plan.points[end].mode == .Split && !parts.is_empty() {
+        let tail = parts[parts.len() - 1]
+        if plan.points[first].mode == .Split && indent_query_join_close(mut plan, parts, end) { return }
+        if tail.body < end && !indent_broken(plan, tail.body) && plan.points[tail.body].mode != .Split {
+            let hidden: u64 = if alias_margin < end { 0 } else { 1 }
+            if tail.kind == .From && indent_relation_alias(plan, tail.body, end) < end { hidden += 1 }
+            if tail.kind == .On && !indent_broken(plan, tail.first) && parts.len() > 1 {
+                let relation = parts[parts.len() - 2].body
+                if indent_relation_alias(plan, relation, tail.first) == tail.first { hidden += 1 }
+            }
+            indent_closing_source(mut plan, end, hidden)
+        }
+    }
+}

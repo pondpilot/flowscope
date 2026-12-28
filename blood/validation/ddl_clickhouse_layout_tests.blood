@@ -1,0 +1,110 @@
+namespace flowscope
+
+test "ClickHouse column defaults infer a type and modifiers can be reordered once" {
+    check_val_accept("CREATE TEMPORARY TABLE t (n Int32 COMMENT ‘description’) ENGINE Memory", "clickhouse")
+    check_val_error("CREATE TEMP TABLE t (n Int32)", "clickhouse", "a ClickHouse object type or TEMPORARY")
+    check_val_error("CREATE TEMP VIEW v AS SELECT 1", "clickhouse", "a ClickHouse object type or TEMPORARY")
+    check_val_accept("CREATE TABLE t (n NULL DEFAULT 3, m NOT NULL DEFAULT 4, v DEFAULT 5 NULL, k UInt64 PRIMARY KEY, id UInt32 PRIMARY KEY)", "clickhouse")
+    check_val_accept("CREATE TABLE t (c String COLLATE utf8_bin NOT NULL, d DateTime, k UInt64 CODEC(ZSTD) STATISTICS(tdigest, uniq) TTL d + INTERVAL 1 DAY COMMENT 'doc' SETTINGS (max_compress_block_size=1024), PRIMARY KEY k)", "clickhouse")
+    check_val_accept("CREATE TABLE t (c Int32 EPHEMERAL, x ALIAS c * 3, y MATERIALIZED x + 2, d DateTime DEFAULT now() NOT NULL)", "clickhouse")
+    check_val_error("CREATE TABLE t (x NULL)", "clickhouse", "a column type or default expression")
+    check_val_error("CREATE TABLE t (x NOT NULL)", "clickhouse", "a column type or default expression")
+    check_val_error("CREATE TABLE t (x CODEC(NONE))", "clickhouse", "a column type or default expression")
+    check_val_error("CREATE TABLE t (x UInt8 COMMENT 'x' COMMENT 'y')", "clickhouse", "), found: COMMENT")
+    check_val_error("CREATE TABLE t (x UInt8 SETTINGS (flag))", "clickhouse", "=, found: )")
+    check_val_error("CREATE TABLE t (x String COLLATE NULL)", "clickhouse", "a collation name")
+    check_val_error("CREATE TABLE t (x String COLLATE NOT NULL)", "clickhouse", "a collation name")
+    check_val_error("CREATE TABLE t (x String COLLATE UTF8_BIN)", "clickhouse", "a collation name")
+    check_val_error("CREATE TABLE t (x String COLLATE unknown)", "clickhouse", "a collation name")
+    check_val_error("CREATE TABLE t (x UInt8 PRIMARY KEY, PRIMARY KEY (x))", "clickhouse", "a single primary key")
+    check_val_error("CREATE TABLE t (x UInt8 PRIMARY KEY) PRIMARY KEY x", "clickhouse", "end of statement, found: PRIMARY")
+    check_val_error("CREATE TABLE t (x UInt8 DEFAULT *)", "clickhouse", "a scalar column expression")
+    check_val_error("ALTER TABLE t MODIFY COLUMN x ALIAS t.*", "clickhouse", "a scalar column expression")
+}
+
+test "ClickHouse storage separates codecs, keys, TTL groups and output clauses" {
+    check_val_accept("CREATE TABLE t (codec Nullable(String), id UInt64, p Tuple(b Tuple(c UInt32)), CODEC id (ZSTD(3)), CODEC p.b.c (Delta, LZ4), CODEC `p.b` (LZ4)) ENGINE Memory", "clickhouse")
+    check_val_accept("CREATE TABLE t (x UInt64, PROJECTION pr INDEX *, _part_offset TYPE commit_order WITH SETTINGS (index_granularity=1)) ENGINE MergeTree ORDER BY x", "clickhouse")
+    check_val_accept("CREATE TABLE t (k UInt32, d DateTime, v Int64) ENGINE MergeTree PARTITION BY (k + v) % 4 ORDER BY (k + v) * 2 TTL d + INTERVAL 1 DAY GROUP BY k SET v = sum(v), d + INTERVAL 5 DAY TO DISK IF EXISTS 'archive' SETTINGS min_rows_for_wide_part=10 SETTINGS log_queries=1 FORMAT Null", "clickhouse")
+    check_val_accept("CREATE TABLE t (x UInt64, y UInt32) ENGINE MergeTree PRIMARY KEY (x AS a) ORDER BY (x ASC, y DESC)", "clickhouse")
+    check_val_accept("CREATE TABLE t AS generateRandom('x UInt8', 1, SETTINGS null_ratio = 1)", "clickhouse")
+    check_val_accept("CREATE TABLE t AS view(SELECT id FROM src)", "clickhouse")
+    check_val_accept("CREATE TABLE t EMPTY AS src", "clickhouse")
+    check_val_accept("CREATE TABLE t (c UInt8) ENGINE Memory SQL SECURITY INVOKER COMMENT 'doc' AS SELECT 1", "clickhouse")
+    check_val_accept("CREATE VIEW v COMMENT 'doc' AS SELECT 1", "clickhouse")
+    check_val_accept("CREATE MATERIALIZED VIEW mv ENGINE Memory COMMENT 'doc' POPULATE AS SELECT id FROM src", "clickhouse")
+    check_val_error("CREATE TABLE t (x UInt32, CODEC p.b.c ())", "clickhouse", "function name, found: )")
+    check_val_error("CREATE TABLE t ENGINE Memory ORDER BY ((x AS a))", "clickhouse", "an unaliased sort key")
+    check_val_error("CREATE TABLE t (x Int) ENGINE Memory ORDER BY x AS src", "clickhouse", "a query after AS")
+    check_val_error("CREATE TABLE t (x Int) EMPTY AS SELECT 1", "clickhouse", "a table function after AS")
+    check_val_error("CREATE TABLE t ENGINE Memory COMMENT 'a' AS SELECT 1 COMMENT 'b'", "clickhouse", "end of statement, found: COMMENT")
+    check_val_error("CREATE VIEW v COMMENT 'a' AS SELECT 1 COMMENT 'b'", "clickhouse", "end of statement, found: COMMENT")
+    check_val_error("CREATE OR REPLACE TEMPORARY VIEW v AS SELECT 1", "clickhouse", "TABLE after REPLACE TEMPORARY")
+    check_val_error("CREATE OR REPLACE MATERIALIZED VIEW IF NOT EXISTS v AS SELECT 1", "clickhouse", "without IF NOT EXISTS")
+    check_val_error("CREATE TABLE t ENGINE Memory FORMAT", "clickhouse", "identifier, found: EOF")
+}
+
+test "ClickHouse ALTER columns and statistics distinguish type and property changes" {
+    check_utility("ALTER TEMPORARY TABLE t ADD COLUMN IF NOT EXISTS n.c Array(String) AFTER n.b", "clickhouse")?
+    check_val_accept("ALTER TABLE t MODIFY COLUMN a Float32, ALTER COLUMN b TYPE Float64, MODIFY COLUMN c STATISTICS(tdigest) COMMENT 'new'", "clickhouse")
+    check_val_accept("ALTER TABLE t MODIFY COLUMN s ADD ENUM VALUES ('ready'=1,'done'=2)", "clickhouse")
+    check_val_accept("ALTER TABLE t (MODIFY SETTING a=1,b=2), (MODIFY COLUMN k MODIFY SETTING min_compress_block_size=2048)", "clickhouse")
+    check_val_accept("ALTER TABLE t RESET SETTING a,b ON LOCAL GROUP", "clickhouse")
+    check_val_accept("ALTER TABLE t ADD STATISTICS IF NOT EXISTS a,b TYPE tdigest,uniq", "clickhouse")
+    check_val_accept("ALTER TABLE t CLEAR STATISTICS IF EXISTS a,b IN PARTITION 1", "clickhouse")
+    check_val_accept("ALTER TABLE t ADD CONSTRAINT IF NOT EXISTS c CHECK x>0, MODIFY CONSTRAINT IF EXISTS d ASSUME y>0, DROP INDEX IF EXISTS i", "clickhouse")
+    check_val_accept("ALTER TABLE t MODIFY ORDER BY (a AS k, b), MODIFY SAMPLE BY (x AS h), REMOVE SAMPLE BY", "clickhouse")
+    check_utility("ALTER DATABASE d ON CLUSTER prod MODIFY SETTING a = 1", "clickhouse")?
+    check_val_error("ALTER TABLE t ALTER COLUMN a UInt64", "clickhouse", "TYPE, found: UInt64")
+    check_val_error("ALTER TABLE t MODIFY COLUMN a NULL DEFAULT 3", "clickhouse", "an explicit type before NULL")
+    check_val_error("ALTER TABLE t MODIFY COLUMN a UInt64 SETTINGS (flag)", "clickhouse", "=, found: )")
+    check_val_error("ALTER TABLE t ADD STATISTICS col TYPE", "clickhouse", "identifier, found: EOF")
+    check_val_error("ALTER TABLE t (DROP COLUMN k), DROP COLUMN x", "clickhouse", "(, found: DROP")
+    check_val_error("ALTER TABLE t ADD CONSTRAINT c UNIQUE (k)", "clickhouse", "ASSUME, found: UNIQUE")
+    check_val_error("ALTER DATABASE d DROP COLUMN x", "clickhouse", "MODIFY, found: DROP")
+}
+
+test "ClickHouse part operations validate their sources and mutation predicates" {
+    check_val_accept("ALTER TABLE t MOVE PART {part:String} TO SHARD '/path'", "clickhouse")
+    check_val_accept("ALTER TABLE t MOVE PARTITION ID {key:String} TO TABLE db.dst", "clickhouse")
+    check_val_accept("ALTER TABLE t DROP DETACHED PART 'old', FETCH PARTITION ALL FROM '/node', ATTACH PART 'new' FROM '/node'", "clickhouse")
+    check_val_accept("ALTER TABLE t FREEZE WITH NAME 'snap', UNFREEZE PARTITION 12 WITH NAME 'old'", "clickhouse")
+    check_val_accept("ALTER TABLE t APPLY PATCHES IN PARTITION 1, REWRITE PARTS, APPLY DELETED MASK, MATERIALIZE TTL", "clickhouse")
+    check_val_accept("ALTER TABLE t UPDATE x=x+(n NOT IN m), y=2 IN PARTITION (1,'a'), (2,'b') WHERE x > 0 SETTINGS mutations_sync=1", "clickhouse")
+    check_val_accept("ALTER TABLE t DELETE IN PARTITION 1,2 WHERE x=1, UPDATE y=2 IN PARTITION ID 'other' WHERE x=3", "clickhouse")
+    check_val_accept("ALTER TABLE t EXECUTE expire_snapshots(retain_last=1)", "clickhouse")
+    check_val_accept("DROP DATABASE IF EMPTY {db:Identifier} SYNC", "clickhouse")
+    check_val_accept("DROP TABLE IF EXISTS IF EMPTY db.t, db.u ON CLUSTER prod NO DELAY FORMAT Null", "clickhouse")
+    check_val_error("ALTER TABLE t MOVE PARTITION 1 TO SHARD 'other'", "clickhouse", "DISK, VOLUME or TABLE")
+    check_val_error("ALTER TABLE t MOVE PART 'old' TO TABLE db.dst", "clickhouse", "DISK, VOLUME or SHARD")
+    check_val_error("ALTER TABLE t FETCH PARTITION 1 FROM src", "clickhouse", "string literal, found: src")
+    check_val_error("ALTER TABLE t UNFREEZE PARTITION 1", "clickhouse", "WITH, found: EOF")
+    check_val_error("ALTER TABLE t UPDATE x= IN PARTITION 1 WHERE 1", "clickhouse", "an expression")
+    check_val_error("ALTER TABLE t UPDATE x=3 IN PARTITION 1", "clickhouse", "WHERE, found: EOF")
+    check_val_error("ALTER TABLE t UPDATE x=3 IN PARTITION toMonday({p:Date}) WHERE 1", "clickhouse", "a partition literal")
+    check_val_error("DROP DATABASE d.t", "clickhouse", "end of statement, found: .")
+}
+
+test "ClickHouse SQLFluff DDL extensions are lint-only and require complete clauses" {
+    let ranges: Vec<Span> = []
+    for sql in [
+        "ALTER TABLE t MODIFY COLUMN c TYPE String AFTER k",
+        "ALTER TABLE t ADD ALIAS IF NOT EXISTS x FOR k",
+        "ALTER TABLE t COMMENT 'doc'",
+        "CREATE OR REPLACE VIEW IF NOT EXISTS v AS SELECT 1",
+        "CREATE MATERIALIZED VIEW v TO t ENGINE Memory AS SELECT 1",
+        "DROP setting_name PROFILE IF EXISTS profile_name ON CLUSTER cluster_name",
+        "DROP setting_name1,setting_name2 PROFILE profile_name",
+    ] {
+        assert (try val_parse_ranges_with_dialect(sql, lex(sql, "clickhouse"), "clickhouse", mut ranges)).is_err()
+        let _ = val_parse_ranges_with_dialect(sql, lex(sql, "clickhouse"), "clickhouse", mut ranges, true)?
+        assert ranges.len() == 1
+    }
+    for sql in [
+        "ALTER TABLE t MODIFY COLUMN c TYPE String AFTER", "ALTER TABLE t ADD ALIAS x FOR", "ALTER TABLE t COMMENT 42",
+        "CREATE OR REPLACE VIEW IF NOT EXISTS v AS", "CREATE MATERIALIZED VIEW v TO t ENGINE =",
+        "DROP x PROFILE", "DROP x, PROFILE p", "DROP x PROFILE p ON CLUSTER",
+    ] {
+        assert (try val_parse_ranges_with_dialect(sql, lex(sql, "clickhouse"), "clickhouse", mut ranges, true)).is_err()
+    }
+}

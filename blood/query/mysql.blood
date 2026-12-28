@@ -1,0 +1,43 @@
+namespace flowscope
+
+// SET STATEMENT changes settings for its child. MariaDB ANALYZE runs
+// the measured query or mutation. ANALYZE TABLE only maintains metadata.
+priv fn query_mariadb_parts(t: Vec<Token>) -> Vec<ParsedStatement> {
+    if t.len() < 2 || !(t[0].upper is "SET" | "ANALYZE") { return [] }
+    let p = ValParser { t: t.view_of(), dialect: "mariadb", sql: "" }
+    let parts: Vec<ParsedStatement> = []
+    while val_key(p) == "SET" && val_next(p) == "STATEMENT" {
+        let first = p.i + 2
+        if (try val_mariadb_statement_prefix(mut p)).is_err() { p.i = first - 2; break }
+        let scan = ExprScan { pass: .Subqueries }
+        expr_grouped_queries(mut scan, t, first, p.i - 1, "mariadb")
+        for query in scan.queries {
+            parts.push(query_statement_part(t, query.start, query.end, "mariadb", true))
+        }
+    }
+    if val_key(p) == "ANALYZE" {
+        let _ = val_mariadb_analyze_prefix(mut p) ?? return []
+    }
+    if p.i == 0 || p.i >= t.len() { return [] }
+    parts.push(query_statement_part(t, p.i, t.len(), "mariadb"))
+    move parts
+}
+
+// A plan may describe an entire query, including a TABLE operand.
+// A connection ID and an explained mutation do not name data sources.
+priv fn query_mysql_plan(t: Vec<Token>, start: u64, end: u64, dialect: str) -> Option<RelInput> {
+    let p = ValParser { t: t.view_of()[..end], i: start, dialect, sql: "" }
+    let .Ok(plan) = try val_mysql_explain_prefix(mut p) else { return .None }
+    if plan {
+        let (body, _) = query_with_ranges(t, p.i, end, dialect)
+        if body >= end || !val_query_statement(t[body].upper, dialect) { return .None }
+        return .Some(RelInput { start: p.i, end, query: true })
+    }
+    p.i = start + 1
+    if val_key(p) == "FORMAT" && val_next(p) == "=" || val_key(p) == "FOR" && val_next(p) == "CONNECTION" {
+        return .None
+    }
+    let first = p.i
+    if (try val_mysql_table_name(mut p)).is_err() { return .None }
+    .Some(RelInput { start: first, end: p.i })
+}

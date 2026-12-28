@@ -1,0 +1,235 @@
+namespace flowscope
+
+test "Named window keys and CTEs inside views stay in their query scopes" {
+    let frame = "select sum(x) over w from t window w as (partition by data order by year desc nulls last rows between 1 preceding and current row)"
+    let view = "create view v as with key as (select x from src) select x from key"
+    for dialect in ["redshift", "sqlite"] {
+        assert cp_test_upper(frame, dialect)? ==
+            "select sum(X) over W from T window W as (partition by DATA order by YEAR desc nulls last rows between 1 preceding and current row)"
+        assert cp_test_upper(view, dialect)? == "create view V as with KEY as (select X from SRC) select X from KEY"
+    }
+}
+
+test "WINDOW introduces a named definition but calls and labels keep their projection scope" {
+    let sql = "select window(x) as a, f(window(y)) b, sum(z) over w as c from t window w as (order by x)"
+    for dialect in ["ansi", "postgres", "bigquery"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+            "SELECT window(x) AS a, f(window(y)) b, sum(z) OVER w AS c FROM t WINDOW w AS (ORDER BY x)"
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") ==
+            "select WINDOW(x) as a, F(WINDOW(y)) b, SUM(z) over w as c from t window w as (order by x)"
+        assert cp_test_alias_scope(sql, dialect, "column_aliases")? ==
+            "select window(x) as A, f(window(y)) B, sum(z) over w as C from t window w as (order by x)"
+    }
+    let names = "select x window, window y from t"
+    assert cp_test_upper(names, "ansi")? == "select X WINDOW, WINDOW Y from T"
+    assert cp_test_alias_scope(names, "ansi", "column_aliases")? == "select x WINDOW, window Y from t"
+}
+
+test "PRIOR as a unary operator owns its operand while complete calls and names retain separate policies" {
+    let sql = "select prior x, prior(y) as z, t.prior, prior from tbl t where prior(a) > 0"
+    for dialect in ["ansi", "postgres", "mysql", "mssql", "snowflake"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+            "SELECT PRIOR x, prior(y) AS z, t.prior, prior FROM tbl t WHERE PRIOR(a) > 0"
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("prior(y)", "PRIOR(y)")
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+            "select prior X, prior(Y) as Z, T.PRIOR, PRIOR from TBL T where prior(A) > 0"
+        assert cp_test_alias_scope(sql, dialect, "column_aliases")? == sql.replace("as z", "as Z")
+    }
+    for dialect in ["sparksql", "databricks", "trino", "sqlite"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("prior(", "PRIOR(")
+        assert cp_test_alias_scope(sql, dialect, "column_aliases")? ==
+            sql.replace("prior x", "prior X").replace("as z", "as Z")
+    }
+    let expression = "select prior(x) as y, prior(z) + 1, f(prior(y)) from t"
+    for dialect in ["ansi", "oracle", "exasol"] {
+        assert cp_test_fixed(expression, cp_object_issues(expression, dialect)?, "LINT_CP_001") ==
+            "SELECT prior(x) AS y, PRIOR(z) + 1, f(PRIOR(y)) FROM t"
+    }
+}
+
+test "CONNECT_BY_ROOT takes a column only in hierarchy projections" {
+    let sql = "select connect_by_root x, f(connect_by_root y), y + connect_by_root z from t"
+    assert cp_test_upper(sql, "snowflake")? ==
+        "select connect_by_root X, f(CONNECT_BY_ROOT Y), Y + CONNECT_BY_ROOT Z from T"
+    assert cp_test_alias_scope(sql, "snowflake", "column_aliases")? == sql.replace("root z", "root Z")
+    assert cp_test_alias_scope(sql, "ansi", "column_aliases")? == sql.replace("root x", "root X").replace("root z", "root Z")
+    let typed = "select connect_by_root x, connect_by_root 1, connect_by_root true from t"
+    for dialect in ["ansi", "oracle", "postgres"] {
+        let issues = cp_object_issues(typed, dialect)?
+        assert cp_test_fixed(typed, issues, "LINT_CP_005") ==
+            "select connect_by_root x, CONNECT_BY_ROOT 1, CONNECT_BY_ROOT true from t"
+        assert cp_test_fixed(typed, issues, "LINT_CP_004") == typed.replace("true", "TRUE")
+    }
+}
+
+test "Hierarchy operands, aliases and nested prefixes have separate scopes" {
+    let hierarchy = "select x from t start with pid is null connect by prior id = pid"
+    for dialect in ["exasol", "oracle", "snowflake"] {
+        assert cp_test_upper(hierarchy, dialect)? == "select X from T start with PID is null connect by prior ID = PID"
+        assert cp_test_fixed(hierarchy, cp_object_issues(hierarchy, dialect)?, "LINT_CP_001") ==
+            "SELECT x FROM t START WITH pid IS null CONNECT BY PRIOR id = pid"
+    }
+    let aliases = "select prior prior, prior prior x, f(x) desc from t asc order by x desc"
+    for dialect in ["ansi", "db2", "athena"] {
+        assert cp_test_alias_scope(aliases, dialect, "column_aliases")? ==
+            "select prior PRIOR, prior prior x, f(x) DESC from t asc order by x desc"
+        assert cp_test_alias_scope(aliases, dialect, "table_aliases")? == aliases.replace("t asc", "t ASC")
+        assert cp_test_fixed(aliases, cp_object_issues(aliases, dialect)?, "LINT_CP_001") ==
+            "SELECT prior prior, PRIOR PRIOR x, f(x) desc FROM t asc ORDER BY x DESC"
+    }
+    let interval = "select connect_by_root interval '1' day from t"
+    assert cp_test_fixed(interval, cp_object_issues(interval, "oracle")?, "LINT_CP_005") ==
+        "select CONNECT_BY_ROOT interval '1' day from t"
+    let temporal = "select prior date, prior time from t"
+    assert cp_test_fixed(temporal, cp_object_issues(temporal, "vertica")?, "LINT_CP_001") ==
+        "SELECT PRIOR DATE, PRIOR TIME FROM t"
+    let sort = "select x from t order by prior x"
+    assert cp_test_fixed(sort, cp_object_issues(sort, "clickhouse")?, "LINT_CP_001") ==
+        "SELECT x FROM t ORDER BY PRIOR x"
+}
+
+test "TOP can begin a row limit, function, typed literal or column" {
+    let sql = "select top(5) x from t"
+    for dialect in ["mssql", "teradata"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") == "SELECT TOP(5) x FROM t"
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql
+        assert cp_test_upper_aliases(sql, dialect)?.is_empty()
+    }
+    for dialect in ["ansi", "postgres", "oracle", "snowflake"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") == "SELECT top(5) x FROM t"
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") == "select TOP(5) x from t"
+        assert cp_test_alias_scope(sql, dialect, "column_aliases")? == "select top(5) X from t"
+    }
+    let typed = "select top 5 col from t"
+    assert cp_test_fixed(typed, cp_object_issues(typed, "ansi")?, "LINT_CP_005") == "select TOP 5 col from t"
+    let limit = "select top 10 percent x from tbl"
+    assert cp_test_upper(limit, "snowflake")? == "select top 10 PERCENT X from TBL"
+    assert cp_test_alias_scope(limit, "snowflake", "column_aliases")? == limit.replace(" x ", " X ")
+    assert cp_test_alias_scope("select x top from t", "postgres", "column_aliases")? == "select x TOP from t"
+}
+
+test "DISTINCT ON controls whether the next name belongs to the projection" {
+    let sql = "select distinct on (id) id, x from t"
+    for dialect in ["postgres", "duckdb", "redshift"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") == "SELECT DISTINCT ON (id) id, x FROM t"
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql
+        assert cp_test_upper_aliases(sql, dialect)?.is_empty()
+    }
+    for dialect in ["ansi", "oracle", "snowflake"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") == "select distinct ON (id) id, x from t"
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") == "select distinct on (ID) ID, X from T"
+        assert cp_test_alias_scope(sql, dialect, "column_aliases")? == "select distinct on (id) ID, x from t"
+    }
+    let columns = "select distinct on (x) foo(y) from tbl"
+    assert cp_test_alias_scope(columns, "ansi", "column_aliases")? == columns.replace("foo", "FOO")
+    assert cp_test_fixed(columns, cp_object_issues(columns, "postgres")?, "LINT_CP_003") == columns.replace("foo", "FOO")
+}
+
+test "MINUS distinguishes a set operation from a projection or table alias" {
+    let set = "select id from a minus (select id from b)"
+    for dialect in ["oracle", "teradata", "ansi", "duckdb"] {
+        let issues = cp_object_issues(set, dialect)?
+        assert cp_test_fixed(set, issues, "LINT_CP_001") == "SELECT id FROM a MINUS (SELECT id FROM b)"
+        assert cp_test_fixed(set, issues, "LINT_CP_003") == set
+        assert cp_test_upper_aliases(set, dialect)?.is_empty()
+    }
+    for dialect in ["trino", "bigquery", "sqlite"] {
+        assert cp_test_alias_scope("select x minus from t", dialect, "column_aliases")? == "select x MINUS from t"
+        assert cp_test_alias_scope("select x from t minus", dialect, "table_aliases")? == "select x from t MINUS"
+    }
+    let from_first = "select x minus from t"
+    let issues = cp_object_issues(from_first, "duckdb")?
+    assert cp_test_fixed(from_first, issues, "LINT_CP_001") == "SELECT x MINUS FROM t"
+    assert cp_test_upper_aliases(from_first, "duckdb")?.is_empty()
+    assert cp_test_alias_scope("select id from a as minus", "duckdb", "table_aliases")? == "select id from a as MINUS"
+}
+
+test "SELECT INTO covers PostgreSQL temporary tables and leaves bindings intact" {
+    let sql = "select id into temporary table tmp from t"
+    for dialect in ["postgres", "greenplum", "materialize", "redshift"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") == "SELECT id INTO TEMPORARY TABLE tmp FROM t"
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") == "select ID into temporary table TMP from T"
+        assert cp_test_upper_aliases(sql, dialect)?.is_empty()
+    }
+    assert cp_test_upper("select id into out_tbl from t", "mssql")? == "select ID into OUT_TBL from T"
+    assert cp_test_upper("select id into #Keep from t", "mssql")? == "select ID into #Keep from T"
+    assert cp_test_upper("select x, y into rec.name, :new.price from tbl", "oracle")? ==
+        "select X, Y into REC.NAME, :new.price from TBL"
+    for dialect in ["mysql", "mariadb", "doris", "starrocks"] {
+        assert cp_test_upper("select x,y into var_a,var_b from t", dialect)? == "select X,Y into var_a,var_b from T"
+    }
+}
+
+test "A pattern operator can take a parenthesized operand or name a function" {
+    let sql = "select x rlike (pat) from t where col not rlike 'a'"
+    for dialect in ["ansi", "mysql", "snowflake", "oracle", "sparksql"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") == "SELECT x RLIKE (pat) FROM t WHERE col NOT RLIKE 'a'"
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql
+        assert cp_test_upper_aliases(sql, dialect)?.is_empty()
+    }
+    let aliases = "select x rlike (pat) from tbl"
+    assert cp_test_alias_scope(aliases, "postgres", "column_aliases")? == aliases.replace("rlike", "RLIKE")
+    let calls = "select regexp(x,y), rlike(x,y), ilike(x,y) from t"
+    assert cp_test_fixed(calls, cp_object_issues(calls, "mssql")?, "LINT_CP_003") ==
+        "select REGEXP(x,y), RLIKE(x,y), ILIKE(x,y) from t"
+}
+
+test "Wildcard filters, table sampling and table options retain their syntax" {
+    let star = "select t.* ilike 'col_%' from tbl t"
+    for dialect in ["duckdb", "snowflake"] {
+        assert cp_test_fixed(star, cp_object_issues(star, dialect)?, "LINT_CP_001") ==
+            "SELECT t.* ILIKE 'col_%' FROM tbl t"
+    }
+    let sample = "select tablesample from t tablesample system (10)"
+    assert cp_test_fixed(sample, cp_object_issues(sample, "oracle")?, "LINT_CP_001") ==
+        "SELECT tablesample FROM t TABLESAMPLE SYSTEM (10)"
+    assert cp_test_upper("select 1 as tablesample from dual", "oracle")? == "select 1 as TABLESAMPLE from DUAL"
+    let ddl = "alter table tbl set (system_versioning=on(history_table=db.tbl))"
+    assert cp_test_fixed(ddl, cp_object_issues(ddl, "mssql")?, "LINT_CP_003") == ddl
+}
+
+test "Sample modifiers, table aliases and calls have distinct capitalization policies" {
+    let alias = "select * from t tablesample(x)"
+    for dialect in ["ansi", "oracle", "mysql", "trino"] {
+        assert cp_test_alias_scope(alias, dialect, "table_aliases")? == alias.replace("tablesample", "TABLESAMPLE")
+        assert cp_test_upper(alias, dialect)? == "select * from T TABLESAMPLE(X)"
+        assert cp_test_fixed(alias, cp_object_issues(alias, dialect)?, "LINT_CP_003") == alias
+    }
+    let clause = "select * from t tablesample system (10) repeatable (42)"
+    assert cp_test_fixed(clause, cp_object_issues(clause, "postgres")?, "LINT_CP_001") ==
+        "SELECT * FROM t TABLESAMPLE SYSTEM (10) REPEATABLE (42)"
+    let call = "select sample(tablesample(x)) from t"
+    assert cp_test_fixed(call, cp_object_issues(call, "ansi")?, "LINT_CP_003") == "select SAMPLE(TABLESAMPLE(x)) from t"
+    assert cp_test_upper("select * from t sample(100m)", "hive")? == "select * from T SAMPLE(100M)"
+    assert cp_test_upper_aliases("select * from t tablesample(100m)", "hive")?.is_empty()
+    let pipe = "from t |> tablesample system (1 percent)"
+    assert cp_test_fixed(pipe, cp_object_issues(pipe, "bigquery")?, "LINT_CP_001") ==
+        "FROM t |> TABLESAMPLE SYSTEM (1 PERCENT)"
+    let history = "select * from sales timestamp as of '2026-10-10 12:00:00' tablesample (10 percent) as s"
+    assert cp_test_fixed(history, cp_object_issues(history, "sparksql")?, "LINT_CP_003") == history
+    assert cp_test_fixed(history, cp_object_issues(history, "sparksql")?, "LINT_CP_001") ==
+        "SELECT * FROM sales TIMESTAMP AS OF '2026-10-10 12:00:00' TABLESAMPLE (10 PERCENT) AS s"
+}
+
+test "String function argument syntax distinguishes types, names and calls" {
+    let sql = "select substring(x from 1 for 3) from t"
+    assert cp_test_fixed(sql, cp_object_issues(sql, "ansi")?, "LINT_CP_005") == sql.replace("for", "FOR")
+    assert cp_test_fixed(sql, cp_object_issues(sql, "postgres")?, "LINT_CP_001") ==
+        "SELECT substring(x FROM 1 FOR 3) FROM t"
+    let group = "select substring(x from 1 for (n)) from t"
+    assert cp_test_fixed(group, cp_object_issues(group, "mysql")?, "LINT_CP_003") ==
+        "select SUBSTRING(x from 1 FOR (n)) from t"
+    let overlay = "select overlay(name placing 'x' from 2 for 3) from t"
+    assert cp_test_fixed(overlay, cp_object_issues(overlay, "postgres")?, "LINT_CP_005") ==
+        overlay.replace("placing", "PLACING")
+    assert cp_test_upper("select f(distinct,x) from t", "sparksql")? == "select F(DISTINCT,X) from T"
+}

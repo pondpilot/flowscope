@@ -1,0 +1,182 @@
+namespace flowscope
+
+priv fn val_mssql_db_name(mut p: ValParser) fails { ValError } {
+    val_mssql_source_ident(mut p, "database name")?
+}
+
+priv fn val_mssql_db_containment(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "=")?
+    if !val_take(mut p, "NONE") && !val_take(mut p, "PARTIAL") { fail val_expected(p, "NONE or PARTIAL") }
+}
+
+priv fn val_mssql_create_database(mut p: ValParser) fails { ValError } {
+    val_mssql_db_name(mut p)?
+    if val_pair(mut p, "AS", "COPY") {
+        val_need(mut p, "OF")?
+        val_mssql_object_name(mut p, 2)?
+    }
+    // Azure service options can precede the disk layout or follow COLLATE.
+    if val_matches(p, "(") { val_mssql_db_service(mut p, .Create)? }
+    if val_take(mut p, "CONTAINMENT") { val_mssql_db_containment(mut p)? }
+    let sparse = false
+    if val_take(mut p, "ON") {
+        let primary = val_take(mut p, "PRIMARY")
+        sparse = val_mssql_db_files(mut p, val_choice(primary, "PRIMARY", "CREATE"))?
+        while val_take(mut p, ",") {
+            let next = val_take(mut p, "PRIMARY")
+            if !next {
+                val_need(mut p, "FILEGROUP")?
+                val_mssql_db_filegroup(mut p, true)?
+                sparse = false
+            }
+            let files = val_mssql_db_files(mut p, val_choice(next, "PRIMARY", "CREATE"))?
+            sparse = sparse && files
+        }
+    }
+    if val_take(mut p, "LOG") {
+        val_need(mut p, "ON")?
+        let _ = val_mssql_db_files(mut p, "LOG")?
+        sparse = false
+    }
+    if val_take(mut p, "COLLATE") { val_mssql_collation(mut p)? }
+    if val_matches(p, "(") { val_mssql_db_service(mut p, .Create)? }
+    if sparse && val_take(mut p, "AS") {
+        val_need(mut p, "SNAPSHOT")?
+        val_need(mut p, "OF")?
+        val_mssql_db_name(mut p)?
+    } else if val_take(mut p, "FOR") {
+        if !val_take(mut p, "ATTACH_REBUILD_LOG") && !val_take(mut p, "ATTACH_FORCE_REBUILD_LOG") {
+            val_need(mut p, "ATTACH")?
+        }
+    }
+    if val_take(mut p, "WITH") { val_mssql_db_options(mut p, true)? }
+}
+
+priv fn val_mssql_db_termination(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "WITH") || val_take(mut p, "NO_WAIT") { return }
+    val_need(mut p, "ROLLBACK")?
+    if val_take(mut p, "IMMEDIATE") { return }
+    val_need(mut p, "AFTER")?
+    val_mssql_integer(mut p)?
+    let _ = val_take(mut p, "SECONDS")
+}
+
+// Only ALTER DATABASE admits a SQLCMD variable instead of a database
+// name. Keep the placeholder local to this slot and never expand it.
+priv fn val_mssql_alter_db_name(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "CURRENT") { return }
+    if !val_matches(p, "$") || !val_next_is(p, "(") || p.t[p.i].end != p.t[p.i + 1].start {
+        val_mssql_db_name(mut p)?
+        return
+    }
+    p.i += 2
+    loop {
+        if !val_kind(p, "word") && !val_kind(p, "number") { fail val_expected(p, "a SQLCMD variable name") }
+        p.i += 1
+        if !val_take(mut p, ".") && !val_take(mut p, "-") && !val_kind(p, "word") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_mssql_alter_database(mut p: ValParser) fails { ValError } {
+    if val_pair(mut p, "SCOPED", "CONFIGURATION") { val_mssql_db_scoped(mut p)?; return }
+    val_mssql_alter_db_name(mut p)?
+    if val_take(mut p, "COLLATE") { val_mssql_collation(mut p)?; return }
+    if val_pair(mut p, "REBUILD", "LOG") {
+        if val_take(mut p, "ON") {
+            let _ = val_take(mut p, "PRIMARY")
+            let _ = val_mssql_db_file(mut p, "LOG")?
+        }
+        return
+    }
+    if val_take(mut p, "SET") {
+        let grouped = val_take(mut p, "(")
+        val_mssql_db_options(mut p, false, grouped)?
+        if grouped { val_need(mut p, ")")? }
+        val_mssql_db_termination(mut p)?
+        return
+    }
+    // Hyperscale cutover and geo-replication actions belong to Azure SQL Database.
+    let azure = p.dialect == "mssql" || p.lint_extensions
+    if azure && (val_key(p) is "PERFORM_CUTOVER" | "FAILOVER" | "FORCE_FAILOVER_ALLOW_DATA_LOSS") {
+        p.i += 1
+        return
+    }
+    if !(val_key(p) is "ADD" | "MODIFY" | "REMOVE") { fail val_expected(p, "ALTER DATABASE action") }
+    let action = p.i
+    p.i += 1
+    if p.t[action].word("MODIFY") {
+        if val_take(mut p, "NAME") {
+            val_need(mut p, "=")?
+            val_mssql_db_name(mut p)?
+            return
+        }
+        if azure && val_take(mut p, "BACKUP_STORAGE_REDUNDANCY") {
+            val_need(mut p, "=")?
+            val_mssql_text(mut p)?
+            return
+        }
+        if val_matches(p, "(") {
+            val_mssql_db_service(mut p, .Modify)?
+            if azure && val_take(mut p, "WITH") { val_need(mut p, "MANUAL_CUTOVER")? }
+            return
+        }
+    } else if azure && val_take(mut p, "SECONDARY") {
+        val_need(mut p, "ON")?
+        val_need(mut p, "SERVER")?
+        val_mssql_source_ident(mut p)?
+        if val_take(mut p, "WITH") { val_mssql_db_service(mut p, .Secondary)? }
+        return
+    }
+    val_mssql_db_change_file(mut p, action)?
+}
+
+@derive(Copy, Eq)
+priv enum ValMssqlDbService { Create, Modify, Secondary }
+
+// CREATE, MODIFY and ADD SECONDARY share service objectives but expose
+// different sets of companion options.
+priv fn val_mssql_db_service(mut p: ValParser, context: ValMssqlDbService) fails { ValError } {
+    val_need(mut p, "(")?
+    let seen = Set.new<str>()
+    loop {
+        let option = val_mssql_setting(mut p, mut seen)?
+        match p.t[option].upper {
+            "EDITION" if context != .Secondary => val_mssql_text(mut p)?,
+            "MAXSIZE" if context != .Secondary => {
+                if p.lint_extensions && context == .Modify { val_mssql_db_size(mut p, option)? }
+                else {
+                    val_mssql_integer(mut p)?
+                    if !val_take(mut p, "GB") { val_need(mut p, "MB")? }
+                }
+            },
+            "ALLOW_CONNECTIONS" if context == .Secondary => {
+                if !(val_key(p) is "ALL" | "NO" | "READ_ONLY" | "READ_WRITE") {
+                    fail val_expected(p, "ALL, NO, READ_ONLY or READ_WRITE")
+                }
+                p.i += 1
+            },
+            "SERVICE_OBJECTIVE" => {
+                if val_take(mut p, "ELASTIC_POOL") {
+                    val_need(mut p, "(")?
+                    val_need(mut p, "NAME")?
+                    val_need(mut p, "=")?
+                    val_mssql_source_ident(mut p)?
+                    val_need(mut p, ")")?
+                } else { val_mssql_text(mut p)? }
+            },
+            _ => { p.i = option; fail val_expected(p, "database service option") },
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_mssql_drop_database(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "IF") { val_need(mut p, "EXISTS")? }
+    val_mssql_db_name(mut p)?
+    // Retain the standard single-object drop behavior. SQL Server also
+    // accepts a comma-separated list of databases in one statement.
+    if val_take(mut p, "CASCADE") || val_take(mut p, "RESTRICT") { return }
+    while val_take(mut p, ",") { val_mssql_db_name(mut p)? }
+}

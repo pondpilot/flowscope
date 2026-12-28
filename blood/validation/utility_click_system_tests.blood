@@ -1,0 +1,103 @@
+namespace flowscope
+
+test "ClickHouse SYSTEM replica commands match their own cluster and mode positions" {
+    for sql in [
+        "SYSTEM SYNC REPLICA ON CLUSTER c {db:Identifier}.t IF EXISTS LIGHTWEIGHT FROM 'r1','r2'",
+        "SYSTEM SYNC REPLICA db.t IF EXISTS PULL", "SYSTEM SYNC DATABASE REPLICA db STRICT",
+        "SYSTEM RESTORE DATABASE REPLICA ON CLUSTER 'c' db", "SYSTEM RESTORE REPLICA db.t ON CLUSTER c",
+        "SYSTEM RESTART REPLICAS", "SYSTEM DROP REPLICA ON CLUSTER c 'r' FROM SHARD 's' FROM TABLE db.t",
+        "SYSTEM DROP DATABASE REPLICA 'r' FROM DATABASE db WITH TABLES", "SYSTEM DROP CATALOG REPLICA 'r'",
+        "SYSTEM DROP REPLICA 'r' FROM ZKPATH 'aux:/tables/t/'", "SYSTEM DROP REPLICA 'r' FROM ZKPATH 'relative'",
+        "SYSTEM RELOAD DICTIONARY 'db.t' ON CLUSTER c", "SYSTEM RELOAD FUNCTION ON CLUSTER c 'fn'",
+        "SYSTEM UNLOAD DICTIONARIES", "SYSTEM RELOAD ASYNCHRONOUS METRICS", "SYSTEM RELOAD DELTA KERNEL TRACING DEBUG",
+    ] { check_utility(sql, "clickhouse")? }
+    for path in ["", "/", "//", "aux:/", "aux://", "://root"] {
+        check_val_error("SYSTEM DROP REPLICA 'r' FROM ZKPATH '$path'", "clickhouse", "a non-root ZooKeeper path")
+    }
+    for sql in [
+        "SYNC REPLICA t PULL FROM 'r'", "SYNC REPLICA t LIGHTWEIGHT FROM r", "SYNC REPLICA t ON CLUSTER c",
+        "SYNC DATABASE REPLICA db.t", "DROP DATABASE REPLICA 'r' FROM TABLE db.t",
+        "SYNC REPLICA ON", "RESTORE DATABASE REPLICA ON", "RESTART REPLICA ON",
+        "DROP DATABASE REPLICA 'r' WITH TABLES", "DROP REPLICA 'r' FROM SHARD s",
+        "RELOAD FUNCTION db.f", "RESTORE REPLICA ON CLUSTER c db.t ON CLUSTER d",
+    ] { assert (try check_utility("SYSTEM $sql", "clickhouse")).is_err() }
+}
+
+test "ClickHouse SYSTEM CLEAR and DROP cache options stay scoped to the cache family" {
+    for verb in ["DROP", "CLEAR"] {
+        for target in [
+            "TEXT INDEX TOKENS CACHE", "TEXT INDEX CACHES", "TIME SERIES CACHES ON CLUSTER c db.t",
+            "VECTOR SIMILARITY INDEX CACHE ON CLUSTER c FOR TABLE db.t", "AI CALL RESULT CACHE",
+            "DISK METADATA CACHE 'ssd' ON CLUSTER c", "DISTRIBUTED CACHE CONNECTIONS", "COMPILED EXPRESSION CACHE",
+            "QUERY CACHE TAG 'slow' ON CLUSTER c", "QUERY CONDITION CACHE", "SCHEMA CACHE FOR S3",
+            "FORMAT SCHEMA CACHE FOR FILES", "FILESYSTEM CACHE 'main' KEY item OFFSET 10",
+            "S3 CLIENT CACHE", "POINT IN POLYGON CACHE", "ICEBERG METADATA CACHE",
+        ] { check_utility("SYSTEM $verb $target", "clickhouse")? }
+        for invalid in [
+            "SCHEMA CACHE FOR UNKNOWN", "FORMAT SCHEMA CACHE FOR S3", "QUERY CACHE TAG 7",
+            "QUERY CACHE ON CLUSTER c TAG 'a'", "VECTOR SIMILARITY INDEX CACHE FOR DATABASE d",
+            "TEXT INDEX CACHE", "DISK METADATA CACHE", "FILESYSTEM CACHE '' KEY x", "FILESYSTEM CACHE 'x' OFFSET 1",
+        ] { assert (try check_utility("SYSTEM $verb $invalid", "clickhouse")).is_err() }
+    }
+    check_utility("EXPLAIN SYNTAX SYSTEM DROP INDEX MARK CACHE", "clickhouse")?
+    check_utility("SYSTEM PREWARM PRIMARY INDEX CACHE ON CLUSTER c db.t", "clickhouse")?
+    check_val_error("SYSTEM PREWARM MARK CACHE", "clickhouse", "identifier, found: EOF")
+}
+
+test "ClickHouse SYSTEM distinguishes table lists, background actions and view operations" {
+    for sql in [
+        "FLUSH LOGS ON CLUSTER 'c' query_log, system.text_log", "FLUSH ASYNC INSERT QUEUE db.t, t2",
+        "FLUSH DISTRIBUTED t ON CLUSTER c SETTINGS wait=1", "FLUSH OBJECT STORAGE QUEUE db.t PATH '/data'",
+        "SCHEDULE MERGE db.t PARTS 'one','two'", "SYNC MERGES ON CLUSTER c db.t",
+        "START MERGES ON CLUSTER c ON VOLUME policy.volume", "STOP PULLING REPLICATION LOG db.t",
+        "START REPLICATED DDL QUERIES ON CLUSTER c", "START DISTRIBUTED SENDS t ON CLUSTER c",
+        "PAUSE VIEWS", "STOP REPLICATED VIEW v", "CANCEL ALL BACKGROUND", "REFRESH db.job",
+        "WAIT VIEW db.v", "TEST VIEW v SET FAKE TIME '2026-12-01 01:02:03'", "TEST VIEW v UNSET FAKE TIME",
+        "RESET FILELOG db.t FILE 'a.log' TO END", "RESET FILELOG db.t FILE 'a.log' OFFSET 1",
+        "WAIT LOADING PARTS db.t", "WAIT QUERY RUNNER t", "LOAD PRIMARY KEY", "UNLOAD PRIMARY KEY t ON CLUSTER c",
+        "UNFREEZE WITH NAME 'snapshot'", "UNLOCK SNAPSHOT 's' FROM Disk('backup','data')",
+        "UNLOCK SNAPSHOT 's' FROM archive.store('data')", "STOP MERGES ON CLUSTER c ON",
+    ] { check_utility("SYSTEM $sql", "clickhouse")? }
+    for sql in [
+        "FLUSH LOGS t,", "FLUSH LOGS t.x.y", "FLUSH DISTRIBUTED", "FLUSH OBJECT STORAGE QUEUE t",
+        "FLUSH LOGS ON", "START FETCHES ON", "STOP MERGES ON", "UNLOCK SNAPSHOT 's' FROM archive.store",
+        "SCHEDULE MERGE db.t PARTS", "START TTL MERGES ON VOLUME policy.volume",
+        "STOP MERGES ON VOLUME v ON CLUSTER c", "RESET FILELOG t OFFSET 1", "TEST VIEW v SET FAKE TIME 10",
+        "WAIT VIEW", "START REPLICATED DDL QUERIES t", "UNLOCK SNAPSHOT",
+    ] { assert (try check_utility("SYSTEM $sql", "clickhouse")).is_err() }
+}
+
+test "ClickHouse SYSTEM control statements preserve node-local and listener restrictions" {
+    for sql in [
+        "ENABLE FAILPOINT queue_wait", "WAIT FAILPOINT queue_wait PAUSE", "WAIT FAILPOINT queue_wait RESUME",
+        "NOTIFY FAILPOINT queue_wait", "DISABLE ALL FAILPOINTS", "SUSPEND ON CLUSTER c FOR 1 SECOND",
+        "STOP LISTEN ON CLUSTER c QUERIES ALL EXCEPT TCP WITH PROXY, HTTPS, CUSTOM 'one'",
+        "START LISTEN INTERSERVER HTTP", "INSTRUMENT ADD 'work' LOG ENTRY 'arg' 2 0.5",
+        "INSTRUMENT ADD 'work' SLEEP ENTRY +2 -inf NaN +Infinity",
+        "INSTRUMENT ADD 'work' PROFILE", "INSTRUMENT REMOVE (SELECT 1)", "INSTRUMENT REMOVE ALL",
+        "REPLICA READY", "JEMALLOC FLUSH PROFILE ON CLUSTER c", "CREATE AMBER VOLUME 1 IN CLUSTER 2 SHARDS 3 SEGMENTS 4",
+    ] { check_utility("SYSTEM $sql", "clickhouse")? }
+    for sql in [
+        "DISABLE ALL FAILPOINTS ON CLUSTER c", "NOTIFY FAILPOINT 'f'", "ENABLE FAILPOINT", "WAIT FAILPOINT x CONTINUE",
+        "SUSPEND FOR 1 SECONDS", "STOP LISTEN TCP EXCEPT HTTP", "START LISTEN QUERIES ALL EXCEPT",
+        "INSTRUMENT ADD 'work' LOG EXIT", "INSTRUMENT ADD 'work' LOG EXIT 9223372036854775808",
+        "INSTRUMENT REMOVE -1", "UNKNOWN OPERATION", "ALLOCATE MEMORY 1.5",
+    ] { assert (try check_utility("SYSTEM $sql", "clickhouse")).is_err() }
+    check_val_error("SYSTEM SYNC REPLICA t", "postgres", "an SQL statement")
+    check_val_error("SET x=1 OVERRIDABLE", "clickhouse", "end of statement, found: OVERRIDABLE")
+    check_val_error("SELECT 1 SETTINGS x=1 NOT OVERRIDABLE", "clickhouse", "end of statement, found: NOT")
+}
+
+test "ClickHouse lint keeps SQLFluff legacy SYSTEM forms out of native parsing" {
+    for target in [
+        "RELOAD MODEL /model/path", "RELOAD MODELS ON CLUSTER c", "UNFREEZE WITH NAME backup",
+        "STOP MERGES ON VOLUME v", "START MERGES ON VOLUME v",
+    ] {
+        let sql = "SYSTEM $target"
+        let ranges: Vec<Span> = []
+        let t = lex(sql, "clickhouse")
+        assert (try val_parse_ranges_with_dialect(sql, t, "clickhouse", mut ranges)).is_err()
+        let _ = val_parse_ranges_with_dialect(sql, t, "clickhouse", mut ranges, true)?
+        assert ranges.len() == 1
+    }
+}

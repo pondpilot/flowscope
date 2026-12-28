@@ -1,0 +1,285 @@
+namespace flowscope
+
+// UPDATE extensions SET ... still targets an ordinary table.
+priv fn val_duck_update_extensions(t: [Token], i: u64, dialect: str) -> bool {
+    dialect == "duckdb" && val_at(t, i + 1) == "EXTENSIONS" && (val_at(t, i + 2) is "" | ";" | "(")
+}
+
+// Extension paths and versions can be strings. Catalogs, aliases and
+// individual UPDATE EXTENSIONS entries must be identifiers.
+priv fn val_duck_command_name(mut p: ValParser, literal: bool = false) fails { ValError } {
+    if literal && val_kind(p, "string") { val_duck_string(mut p)?; return }
+    if val_duck_colid_reserved(p) || val_kind(p, "string") { fail val_expected(p, "identifier") }
+    val_ident(mut p)?
+}
+
+priv fn val_duck_extension_list(mut p: ValParser) fails { ValError } {
+    p.i += 2
+    if !val_take(mut p, "(") { return }
+    loop {
+        val_duck_command_name(mut p)?
+        if !val_take(mut p, ",") || val_matches(p, ")") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+// A string literal can name a whole object. A qualified name must
+// instead consist of separate identifiers, each optionally quoted.
+priv fn val_duck_name(mut p: ValParser, column: bool = false) fails { ValError } {
+    if !column && val_kind(p, "string") { val_text_literal(mut p)?; return }
+    val_duck_ident(mut p)?
+    if column { val_need(mut p, ".")?; val_duck_ident(mut p, true)? }
+    while val_take(mut p, ".") { val_duck_ident(mut p, true)? }
+}
+
+// SET and RESET share a target. VARIABLE can itself be a setting
+// name, but the variable form has no scope or TIME ZONE shorthand.
+priv fn val_duck_setting(mut p: ValParser, reset: bool) fails { ValError } {
+    let variable = val_matches(p, "VARIABLE") && !(val_next(p) is "" | ";" | "=" | "TO")
+    if variable { p.i += 1 }
+    else {
+        if val_key(p) is "GLOBAL" | "SESSION" | "LOCAL" { p.i += 1 }
+        if val_pair(mut p, "TIME", "ZONE") {
+            if reset { return }
+            if val_take(mut p, "INTERVAL") {
+                if val_take(mut p, "(") {
+                    val_uint(mut p)?
+                    val_need(mut p, ")")?
+                    val_text_literal(mut p)?
+                } else {
+                    if !val_kind(p, "string") { fail val_expected(p, "string literal") }
+                    val_interval_value(mut p)?
+                }
+            } else if val_kind(p, "string") { val_text_literal(mut p)? }
+            else if val_kind(p, "number") || val_matches(p, "DEFAULT") { p.i += 1 }
+            else { val_duck_ident(mut p)? }
+            return
+        }
+        if !reset && val_matches(p, "SCHEMA") && !(val_next(p) is "=" | "TO") {
+            p.i += 1
+            val_text_literal(mut p)?
+            return
+        }
+    }
+    val_duck_ident(mut p)?
+    if reset { return }
+    if !val_take(mut p, "=") { val_need(mut p, "TO")? }
+    if variable { val_expr(mut p)? } else { val_setting_value(mut p)? }
+    if val_matches(p, ",") && (val_next(p) is ";" | "") { p.i += 1 }
+}
+
+priv fn val_duck_vacuum(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "(") {
+        loop {
+            if !(val_key(p) is "FULL" | "FREEZE" | "VERBOSE" | "ANALYZE" | "ANALYSE") {
+                fail val_expected(p, "VACUUM option")
+            }
+            p.i += 1
+            if !val_take(mut p, ",") || val_matches(p, ")") { break }
+        }
+        val_need(mut p, ")")?
+    } else {
+        let _ = val_take(mut p, "FULL")
+        let _ = val_take(mut p, "FREEZE")
+        let _ = val_take(mut p, "VERBOSE")
+        if !val_take(mut p, "ANALYZE") { let _ = val_take(mut p, "ANALYSE") }
+    }
+    if val_ident_at(p) {
+        val_table_name(mut p)?
+        if val_matches(p, "(") { val_names(mut p)? }
+    }
+}
+
+// A parenthesized query can be the first operand of a set operation.
+// Only the other parenthesized form introduces EXPLAIN options.
+priv fn val_duck_explain(mut p: ValParser) fails { ValError } {
+    let analyze = val_take(mut p, "ANALYZE") || val_take(mut p, "ANALYSE")
+    let format = false
+    let sql = false
+    if val_matches(p, "(") && !val_query_statement(val_next(p), p.dialect) &&
+        !(val_next(p) is "DESCRIBE" | "DESC" | "SHOW" | "SUMMARIZE") {
+        p.i += 1
+        loop {
+            if !sql && (val_take(mut p, "ANALYZE") || val_take(mut p, "ANALYSE")) {
+                analyze = true
+                if !(val_key(p) is "," | ")") { val_expr(mut p)? }
+            } else if !sql && !format && val_take(mut p, "FORMAT") {
+                format = true
+                if val_key(p) is "NULL" | "TRUE" | "FALSE" { fail val_expected(p, "plan format") }
+                if !val_take(mut p, "DEFAULT") { val_duck_name(mut p)? }
+            } else if !sql && !format && !analyze && val_take(mut p, "SQL") { sql = true }
+            else { fail val_expected(p, "compatible EXPLAIN option") }
+            if !val_take(mut p, ",") || val_matches(p, ")") { break }
+        }
+        val_need(mut p, ")")?
+    }
+    if !val_query_statement(val_key(p), p.dialect) && !(val_key(p) is "DESC" | "DESCRIBE" | "SHOW" |
+        "SUMMARIZE" | "ALTER" | "ANALYZE" | "ANALYSE" | "CALL" | "CHECKPOINT" | "COPY" |
+        "CREATE" | "DEALLOCATE" | "DELETE" | "DROP" | "EXECUTE" | "INSERT" | "INSTALL" | "LOAD" |
+        "FORCE" | "MERGE" | "PRAGMA" | "PREPARE" | "BEGIN" | "START" | "COMMIT" | "ROLLBACK" |
+        "END" | "ABORT" | "TRUNCATE" | "UPDATE" | "VACUUM" | "SET" | "RESET") {
+        fail val_expected(p, "statement after EXPLAIN")
+    }
+    val_statement(mut p)?
+}
+
+// SHOW EXTERNAL RESOURCE TYPES lists providers. Only SHOW EXTERNAL
+// RESOURCES accepts ALL or a WITH TYPE filter.
+priv fn val_duck_show_resources(mut p: ValParser) fails { ValError } {
+    let all = p.i > 0 && p.t[p.i - 1].word("ALL")
+    val_need(mut p, "EXTERNAL")?
+    if !all && val_take(mut p, "RESOURCE") { val_need(mut p, "TYPES")?; return }
+    val_need(mut p, "RESOURCES")?
+    if val_take(mut p, "WITH") {
+        val_need(mut p, "TYPE")?
+        val_duck_provider(mut p)?
+    }
+}
+
+// A dotted provider or repository name joins adjacent tokens. Digits
+// can start any label and a numeric token may itself contain a dot.
+priv fn val_duck_provider(mut p: ValParser) fails { ValError } {
+    if val_kind(p, "string") { val_duck_string(mut p)?; return }
+    if val_kind(p, "quoted") { val_ident(mut p)?; return }
+    if !val_kind(p, "word") && !val_kind(p, "number") { fail val_expected(p, "identifier") }
+    let end = p.i + 1
+    while end < p.t.len() && p.t[end - 1].end == p.t[end].start &&
+        ((p.t[end].kind is "word" | "number") || (p.t[end].text is "." | "-")) { end += 1 }
+    if end == p.i + 1 && val_kind(p, "word") { val_duck_command_name(mut p)?; return }
+    let dotted = false
+    let label = false
+    while p.i < end {
+        let part = p.t[p.i].text
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if b == '.' || b == '-' {
+                if !label { fail val_expected(p, "provider name") }
+                if b == '.' { dotted = true }
+                label = false
+            } else if b >= 128 || b == '_' || std.text.is_ascii_alnum(b) { label = true }
+            else { fail val_expected(p, "provider name") }
+        }
+        p.i += 1
+    }
+    if !label { fail val_expected(p, "provider name") }
+    if !dotted { fail val_expected(p, "dotted provider name") }
+}
+
+// Connection and resource options belong to the provider. A parameter
+// is either a flag or one SQL expression, optionally introduced by =>.
+priv fn val_duck_resource_options(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "(") { return }
+    let seen = Set.new<str>()
+    loop {
+        let key = p.i
+        val_duck_ident(mut p, true)?
+        if !seen.insert(upper(unquote(p.t[key].text))) {
+            p.i = key
+            fail val_expected(p, "distinct provider option")
+        }
+        if !(val_key(p) is "," | ")") {
+            let first = p.i
+            let _ = val_take(mut p, "=>")
+            val_expr(mut p)?
+            // An untyped NULL by itself is invalid. Casts, expressions
+            // and multi-value option lists can still contain NULL.
+            let start = first
+            let end = p.i
+            while start + 1 < end && p.t[start].text == "(" && p.t[end - 1].text == ")" {
+                start += 1
+                end -= 1
+                if start < end && p.t[end - 1].text == "," { end -= 1 }
+            }
+            if start + 1 == end && p.t[start].word("NULL") {
+                p.i = start
+                fail val_expected(p, "provider option value")
+            }
+        }
+        if !val_take(mut p, ",") || val_matches(p, ")") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_duck_resource(mut p: ValParser, register: bool) fails { ValError } {
+    val_need(mut p, "EXTERNAL")?
+    val_need(mut p, "RESOURCE")?
+    val_duck_provider(mut p)?
+    if val_take(mut p, "AS") { val_duck_command_name(mut p)? }
+    if register { val_need(mut p, "FROM")?; val_expr(mut p)? }
+    else { val_duck_resource_options(mut p)? }
+}
+
+// ATTACH requires an alias between provisioning options and attachment
+// options. CONNECT has no alias, so it can take only one option group.
+priv fn val_duck_resource_source(mut p: ValParser, attach: bool) fails { ValError } {
+    let create = val_take(mut p, "NEW")
+    if create { val_need(mut p, "TEMPORARY")? }
+    val_need(mut p, "EXTERNAL")?
+    val_need(mut p, "RESOURCE")?
+    if create {
+        val_duck_provider(mut p)?
+        val_duck_resource_options(mut p)?
+    } else { val_duck_command_name(mut p)? }
+    if attach { val_need(mut p, "AS")?; val_duck_command_name(mut p)? }
+    if attach || !create { val_duck_resource_options(mut p)? }
+}
+
+priv fn val_duck_attach(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "TO") { val_duck_resource_source(mut p, true)?; return }
+    // SQLFluff also accepts OR REPLACE followed by IF NOT EXISTS and
+    // existing clients put DATABASE on either side of IF NOT EXISTS.
+    let _ = val_pair(mut p, "OR", "REPLACE")
+    let database = val_take(mut p, "DATABASE")
+    if val_take(mut p, "IF") { val_need(mut p, "NOT")?; val_need(mut p, "EXISTS")? }
+    if !database { let _ = val_take(mut p, "DATABASE") }
+    if val_key(p) is "AS" | "NULL" { fail val_expected(p, "database path") }
+    val_expr(mut p)?
+    if val_take(mut p, "AS") { val_duck_command_name(mut p)? }
+    val_duck_attach_options(mut p)?
+}
+
+priv fn val_duck_attach_options(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "(") { return }
+    let seen = Set.new<str>()
+    loop {
+        let key = p.i
+        if !val_kind(p, "word") { fail val_expected(p, "ATTACH option") }
+        if !seen.insert(val_key(p).to_owned()) { fail val_expected(p, "distinct ATTACH option") }
+        p.i += 1
+        if val_matches(p, "NULL") { fail val_expected(p, "ATTACH option value") }
+        match p.t[key].upper {
+            "READ_ONLY" | "READ_WRITE" | "READONLY" | "READWRITE" | "HIDDEN" | "COMPRESS" => {
+                if val_matches(p, "=") { fail val_expected(p, "expected one of: ')', ','") }
+                val_duck_copy_flag(mut p)?
+            },
+            "TYPE" | "SCHEMA" | "STORAGE_VERSION" | "DEFAULT_TABLE" | "DEBUG_ENCRYPTION_VERSION" => {
+                if !val_duck_computed_option(mut p)? { val_ident(mut p)? }
+            },
+            "BLOCK_SIZE" | "ROW_GROUP_SIZE" | "VACUUM_REBUILD_INDEXES" => val_duck_copy_uint(mut p)?,
+            "MMAP_RESERVE_SIZE" => {
+                if val_plain_literal(p) { val_text_literal(mut p)? }
+                else { val_duck_copy_uint(mut p)? }
+            },
+            "ENCRYPTION_KEY" | "TOKEN" => val_duck_copy_string(mut p)?,
+            "ENCRYPTION_CIPHER" => {
+                if !(unquote(val_key(p).to_owned()) is "GCM" | "CTR" | "CBC") { fail val_expected(p, "encryption cipher") }
+                p.i += 1
+            },
+            "IO_MODE" => {
+                if !(unquote(val_key(p).to_owned()) is "DIRECT_IO" | "BUFFERED_IO" | "MMAP") {
+                    fail val_expected(p, "I/O mode")
+                }
+                p.i += 1
+            },
+            "RECOVERY_MODE" => {
+                if !(unquote(val_key(p).to_owned()) is "NO_WAL_WRITES" | "NORMAL" | "NO_WAL_REPLAY") {
+                    fail val_expected(p, "recovery mode")
+                }
+                p.i += 1
+            },
+            _ => { p.i = key; fail val_expected(p, "ATTACH option") },
+        }
+        if val_take(mut p, ")") { return }
+        if !val_take(mut p, ",") { fail val_expected(p, "expected one of: ')', ','") }
+    }
+}

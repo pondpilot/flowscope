@@ -1,0 +1,41 @@
+namespace flowscope
+
+test "RF04 and RF06 visit DuckDB macro declarations, scalar expressions and table queries" {
+    for sql in [
+        r#"CREATE MACRO IF NOT EXISTS "myschema"."myfn"("arg") AS "arg"+1"#,
+        r#"CREATE TEMP FUNCTION "f"("k") AS TABLE SELECT "ID" AS name, 1 FROM "tbl" t"#,
+        r#"DROP MACRO "myschema"."myfn""#,
+    ] {
+        let refs = lint_test_findings(sql, "duckdb", "LINT_RF_006")?
+        assert rf_test_fix(sql, refs, "LINT_RF_006") == sql.replace("\"", "")
+    }
+    let sql = "CREATE TEMP MACRO f(x) AS TABLE SELECT x AS value, 1 FROM items t"
+    assert lint_test_findings(sql, "duckdb", "LINT_RF_004")?.len() == 1
+    assert al_test(sql, "duckdb", "LINT_AL_001").len() == 1
+    assert al_test(sql, "duckdb", "LINT_AL_003").len() == 1
+}
+
+test "RF05 and RF06 distinguish DuckDB object names from paths, separators and secret value strings" {
+    for sql in [
+        r#"FORCE CHECKPOINT "db_name""#,
+        r#"DROP SECRET IF EXISTS "login" FROM "memory""#,
+        r#"CREATE PERSISTENT SECRET "login" IN "storage" (TYPE http, PROVIDER config, SCOPE 'https://example.org/')"#,
+        r#"COPY FROM DATABASE "db1" TO "db2""#,
+        r#"COPY "t" ("a", "b") TO 'file.csv' (FORMAT csv, FORCE_QUOTE ("a", "b"), DELIMITER '|')"#,
+        r#"COPY (SELECT "id" FROM "tbl") TO 'file.csv' (FORCE_QUOTE ("id"))"#,
+        r#"SUMMARIZE "db"."foo""#,
+        r#"DESCRIBE SELECT "x" FROM "tbl""#,
+        r#"UNPIVOT "t" ON "JAN", "FEB" INTO NAME "month" VALUE "sales""#,
+    ] {
+        let issues = rf_test(sql, "duckdb", "{}")?
+        assert rf_test_count(issues, "LINT_RF_005") == 0
+        assert rf_test_fix(sql, issues, "LINT_RF_006") == sql.replace("\"", "")
+    }
+    for sql in [
+        r#"COPY t TO 'file' (FORMAT parquet, FILENAME_PATTERN "file_{uuid}")"#,
+        r#"EXPORT DATABASE "my db" TO 'target_directory' (FORMAT parquet)"#,
+        "SUMMARIZE TABLE 'data.csv'",
+    ] {
+        assert lint_test_findings(sql, "duckdb", "LINT_RF_005")?.len() == 1
+    }
+}

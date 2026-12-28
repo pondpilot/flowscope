@@ -1,0 +1,273 @@
+namespace flowscope
+
+// Only a single legacy lock hint can replace the arguments of a
+// table-valued function. SQL Server parses t(NOLOCK, id) as a call.
+priv fn val_mssql_legacy_hint(key: str) -> bool {
+    key is "HOLDLOCK" | "NOEXPAND" | "NOLOCK" | "NOWAIT" | "PAGLOCK" | "READCOMMITTED" |
+        "READPAST" | "READUNCOMMITTED" | "REPEATABLEREAD" | "ROWLOCK" | "SERIALIZABLE" |
+        "TABLOCK" | "TABLOCKX" | "UPDLOCK" | "XLOCK"
+}
+
+// SQL Server treats larger literals as decimals even without a dot.
+priv fn val_mssql_integer(mut p: ValParser, what: str = "literal int") fails { ValError } {
+    if !val_kind(p, "number") { fail val_expected(p, what) }
+    let raw = p.t[p.i].text
+    if !p.lint_extensions && (raw.len() > 11 || !val_number_suffix(raw, "") ||
+        (std.num.parse_u64(raw) ?? 2147483648) > 2147483647) {
+        fail val_expected(p, what)
+    }
+    p.i += 1
+}
+
+priv fn val_mssql_source_ident(mut p: ValParser, what: str = "an identifier") fails { ValError } {
+    if !val_ident_at(p) || val_kind(p, "string") || val_key(p).starts_with("@") ||
+        val_kind(p, "quoted") && p.t[p.i].text.len() == 2 || val_mssql_source_reserved(val_key(p)) {
+        fail val_expected(p, what)
+    }
+    p.i += 1
+}
+
+priv fn val_mssql_source_reserved(key: str) -> bool {
+    key is "ADD" | "ALL" | "ALTER" | "AND" | "ANY" | "AS" | "ASC" | "AUTHORIZATION" | "BACKUP" | "BEGIN" |
+        "BETWEEN" | "BREAK" | "BROWSE" | "BULK" | "BY" | "CASCADE" | "CASE" | "CHECK" | "CHECKPOINT" |
+        "CLOSE" | "CLUSTERED" | "COALESCE" | "COLLATE" | "COLUMN" | "COMMIT" | "COMPUTE" | "CONSTRAINT" |
+        "CONTAINS" | "CONTAINSTABLE" | "CONTINUE" | "CONVERT" | "CREATE" | "CROSS" | "CURRENT" |
+        "CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_TIMESTAMP" | "CURRENT_USER" | "CURSOR" | "DATABASE" |
+        "DBCC" | "DEALLOCATE" | "DECLARE" | "DEFAULT" | "DELETE" | "DENY" | "DESC" | "DISTINCT" |
+        "DISTRIBUTED" | "DOUBLE" | "DROP" | "ELSE" | "END" | "ERRLVL" | "ESCAPE" | "EXCEPT" | "EXEC" |
+        "EXECUTE" | "EXISTS" | "EXIT" | "EXTERNAL" | "FETCH" | "FILE" | "FILLFACTOR" | "FOR" | "FOREIGN" |
+        "FREETEXT" | "FREETEXTTABLE" | "FROM" | "FULL" | "FUNCTION" | "GOTO" | "GRANT" | "GROUP" |
+        "HAVING" | "HOLDLOCK" | "IDENTITY" | "IDENTITYCOL" | "IDENTITY_INSERT" | "IF" | "IN" | "INDEX" | "INNER" |
+        "INSERT" | "INTERSECT" | "INTO" | "IS" | "JOIN" | "KEY" | "KILL" | "LEFT" | "LIKE" | "LINENO" |
+        "MERGE" | "NATIONAL" | "NOCHECK" | "NONCLUSTERED" | "NOT" | "NULL" | "NULLIF" | "OF" | "OFF" |
+        "OFFSETS" | "ON" | "OPEN" | "OPENDATASOURCE" | "OPENQUERY" | "OPENROWSET" | "OPENXML" | "OPTION" |
+        "OR" | "ORDER" | "OUTER" | "OVER" | "PERCENT" | "PIVOT" | "PLAN" | "PRIMARY" | "PRINT" | "PROC" |
+        "PROCEDURE" | "PUBLIC" | "RAISERROR" | "READ" | "READTEXT" | "RECONFIGURE" | "REFERENCES" |
+        "REPLICATION" | "RESTORE" | "RESTRICT" | "RETURN" | "REVERT" | "REVOKE" | "RIGHT" | "ROLLBACK" |
+        "ROWCOUNT" | "ROWGUIDCOL" | "RULE" | "SAVE" | "SCHEMA" | "SELECT" | "SEMANTICKEYPHRASETABLE" |
+        "SEMANTICSIMILARITYDETAILSTABLE" | "SEMANTICSIMILARITYTABLE" | "SESSION_USER" | "SET" | "SETUSER" |
+        "SHUTDOWN" | "SOME" | "STATISTICS" | "STOPLIST" | "SYSTEM_USER" | "TABLE" | "TABLESAMPLE" |
+        "TEXTSIZE" | "THEN" | "TO" | "TOP" | "TRAN" | "TRANSACTION" | "TRIGGER" | "TRUNCATE" |
+        "TRY_CONVERT" | "TSEQUAL" | "UNION" | "UNIQUE" | "UNPIVOT" | "UPDATE" | "UPDATETEXT" | "USE" |
+        "USER" | "VALUES" | "VARYING" | "VIEW" | "WAITFOR" | "WHEN" | "WHERE" | "WHILE" | "WITH" |
+        "WRITETEXT"
+}
+
+priv fn val_mssql_hint_index(mut p: ValParser) fails { ValError } {
+    if val_kind(p, "number") { val_mssql_integer(mut p, "an integer table hint")?; return }
+    if p.lint_extensions && val_key(p).starts_with("@") { val_ident(mut p)?; return }
+    val_mssql_source_ident(mut p)?
+    while p.lint_extensions && val_take(mut p, ".") { val_mssql_source_ident(mut p)? }
+}
+
+priv fn val_mssql_table_hint(mut p: ValParser) fails { ValError } {
+    if val_mssql_legacy_hint(val_key(p)) || (val_key(p) is "FORCESCAN" | "IGNORE_CONSTRAINTS" |
+        "IGNORE_TRIGGERS" | "KEEPDEFAULTS" | "KEEPIDENTITY" | "READCOMMITTEDLOCK" | "SNAPSHOT") {
+        p.i += 1
+    } else if val_take(mut p, "INDEX") {
+        if val_take(mut p, "=") {
+            let grouped = p.lint_extensions && val_take(mut p, "(")
+            val_mssql_hint_index(mut p)?
+            if grouped { val_need(mut p, ")")? }
+        } else {
+            val_need(mut p, "(")?
+            val_mssql_hint_index(mut p)?
+            while val_take(mut p, ",") { val_mssql_hint_index(mut p)? }
+            val_need(mut p, ")")?
+        }
+    } else if val_take(mut p, "FORCESEEK") {
+        if val_take(mut p, "(") {
+            val_mssql_hint_index(mut p)?
+            val_need(mut p, "(")?
+            val_mssql_source_ident(mut p)?
+            while val_take(mut p, ",") { val_mssql_source_ident(mut p)? }
+            val_need(mut p, ")")?
+            val_need(mut p, ")")?
+        }
+    } else if val_take(mut p, "SPATIAL_WINDOW_MAX_CELLS") {
+        val_need(mut p, "=")?
+        val_mssql_integer(mut p, "an integer table hint")?
+    } else { fail val_expected(p, "a SQL Server table hint") }
+}
+
+priv fn val_mssql_hint_list(mut p: ValParser, multiple: bool) fails { ValError } {
+    val_need(mut p, "(")?
+    if val_kind(p, "number") { val_mssql_integer(mut p, "an integer table hint")? }
+    else {
+        val_mssql_table_hint(mut p)?
+        while multiple && !val_matches(p, ")") {
+            // SQL Server still accepts whitespace-separated hints.
+            let _ = val_take(mut p, ",")
+            val_mssql_table_hint(mut p)?
+        }
+    }
+    val_need(mut p, ")")?
+}
+
+// Start at WITH, HOLDLOCK or the opening parenthesis. A failed probe
+// before an alias leaves the arguments intact for the function parser.
+priv fn val_mssql_table_hints(mut p: ValParser, after_alias: bool = false) -> bool fails { ValError } {
+    if !val_in_family(p, "mssql") { return false }
+    if val_take(mut p, "HOLDLOCK") {
+        if !val_mssql_grouped_select(p) && val_take(mut p, "(") {
+            val_mssql_integer(mut p, "an integer table hint")?
+            val_need(mut p, ")")?
+        }
+        return true
+    }
+    if val_has_pair(p, "WITH", "(") {
+        p.i += 1
+        val_mssql_hint_list(mut p, true)?
+        return true
+    }
+    if !val_matches(p, "(") { return false }
+    if after_alias {
+        if val_mssql_grouped_select(p) { return false }
+        val_mssql_hint_list(mut p, p.lint_extensions)?
+        return true
+    }
+    if val_mssql_legacy_hint(val_next(p)) && val_at(p.t, p.i + 2) == ")" {
+        p.i += 3
+        return true
+    }
+    if p.lint_extensions && p.i + 1 < p.t.len() && p.t[p.i + 1].kind == "word" {
+        let start = p.i
+        if (try val_mssql_hint_list(mut p, true)).is_ok() { return true }
+        p.i = start
+    }
+    false
+}
+
+priv fn val_mssql_sample(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "TABLESAMPLE") { return }
+    let _ = val_take(mut p, "SYSTEM")
+    val_need(mut p, "(")?
+    val_expr(mut p)?
+    if !val_take(mut p, "PERCENT") { let _ = val_take(mut p, "ROWS") }
+    val_need(mut p, ")")?
+    if val_take(mut p, "REPEATABLE") {
+        val_need(mut p, "(")?
+        val_expr(mut p)?
+        val_need(mut p, ")")?
+    }
+}
+
+// USING can be an alias in a FROM list or on a MERGE source.
+// A physical table can follow it with a hint. Only SQLFluff also
+// permits a column list there. After CROSS JOIN or APPLY, leave any
+// non-hint USING (...) for a possible outer join predicate.
+priv fn val_mssql_using_alias(p: ValParser, source: u64, physical: bool = false) -> bool {
+    if !val_matches(p, "USING") || !val_in_family(p, "mssql") { return false }
+    let first = source == 0 || (val_at(p.t, source - 1) is "FROM" | "USING" | ",")
+    if first && (!physical || p.lint_extensions) { return true }
+    if !first && (source < 2 || !p.t[source - 1].word("APPLY") &&
+        !(p.t[source - 1].word("JOIN") && p.t[source - 2].word("CROSS"))) { return false }
+    if !val_next_is(p, "(") { return true }
+    let next = ValParser { t: p.t, i: p.i + 1, sql: p.sql, dialect: p.dialect }
+    val_mssql_grouped_select(next) || physical && (try val_mssql_hint_list(mut next, false)).is_ok()
+}
+
+// Unlike a physical table, a function or bulk rowset can declare
+// result names. A following ON disambiguates a pending USING list.
+priv fn val_mssql_using_result(p: ValParser, pending: bool) -> bool {
+    if !val_matches(p, "USING") { return false }
+    if !pending { return true }
+    let next = ValParser { t: p.t, i: p.i + 1, sql: p.sql, dialect: p.dialect }
+    if val_key(next) == "(" && (try val_mssql_name_list(mut next)).is_err() { return false }
+    val_key(next) == "ON" || val_key(next) == "CROSS" && (val_next(next) is "JOIN" | "APPLY") ||
+        val_key(next) == "OUTER" && val_next(next) == "APPLY"
+}
+
+// Once a table source is complete, a parenthesized SELECT starts a
+// separate statement. A bare function name still owns its arguments.
+priv fn val_mssql_alias_columns(mut p: ValParser) fails { ValError } {
+    if val_matches(p, "(") && !val_mssql_grouped_select(p) { val_mssql_name_list(mut p)? }
+}
+
+// A derived table or table-valued function can rename its result
+// columns without turning them into hints.
+priv fn val_mssql_using_columns(mut p: ValParser, mut info: ValFactorInfo) fails { ValError } {
+    let first = p.i
+    p.i += 1
+    val_mssql_alias_columns(mut p)?
+    info.alias = .Some(Span { start: first, end: p.i })
+}
+
+// FOR PATH belongs to the table, after any temporal clause and before
+// the alias. Leave query-level FOR XML and FOR JSON to the query tail.
+priv fn val_mssql_for_path(mut p: ValParser) fails { ValError } {
+    if val_pair(mut p, "FOR", "PATH") && val_matches(p, "FOR") && (val_next(p) is "PATH" | "SYSTEM_TIME") {
+        fail val_expected(p, "a single FOR PATH after any FOR SYSTEM_TIME clause")
+    }
+}
+
+// A physical table admits an optional alias, sample and hint list.
+// A function instead owns its argument list and any alias columns.
+priv fn val_mssql_named_factor(mut p: ValParser, mut info: ValFactorInfo, pending: bool) fails { ValError } {
+    let source = p.i
+    let remote = val_matches(p, "OPENDATASOURCE")
+    let pass_through = val_matches(p, "OPENQUERY")
+    let variable = val_key(p).starts_with("@")
+    let method = variable && val_next_is(p, ".")
+    if pass_through { val_mssql_openquery(mut p)? }
+    else if remote { let _ = val_mssql_data_source(mut p)? }
+    else if val_matches(p, "OPENROWSET") { fail val_expected(p, "an OPENROWSET call") }
+    else { val_table_name(mut p, true)? }
+    // Variable methods, including XML.nodes(), declare both their
+    // rowset alias and its column names. They cannot take table hints.
+    if method {
+        val_table_arguments(mut p, false)?
+        let alias = p.i
+        let _ = val_take(mut p, "AS")
+        val_mssql_source_ident(mut p)?
+        val_need(mut p, "(")?
+        val_mssql_source_ident(mut p)?
+        while val_take(mut p, ",") { val_mssql_source_ident(mut p)? }
+        val_need(mut p, ")")?
+        info.alias = .Some(Span { start: alias, end: p.i })
+        return
+    }
+    let physical = !remote && !pass_through && !variable
+    let before = p.i
+    if physical {
+        val_table_version(mut p)?
+        val_mssql_for_path(mut p)?
+    }
+    let table_only = before != p.i
+    let early = false
+    if physical && val_matches(p, "(") {
+        if table_only && val_mssql_grouped_select(p) { return }
+        if table_only && p.i + 1 < p.t.len() && p.t[p.i + 1].kind == "number" {
+            fail val_expected(p, "a SQL Server table hint")
+        }
+        early = val_mssql_table_hints(mut p, table_only)?
+        if !early {
+            val_table_arguments(mut p, true)?
+            if val_matches(p, "(") {
+                if p.lint_extensions { val_names(mut p)? }
+                else { val_mssql_alias_columns(mut p)? }
+            } else if val_mssql_using_result(p, pending) { val_mssql_using_columns(mut p, mut info)? }
+            else { val_factor_alias(mut p, mut info)? }
+            return
+        }
+    }
+    let alias = p.i
+    let explicit = val_take(mut p, "AS") || val_mssql_using_alias(p, source, physical)
+    if (remote || pass_through) && !p.lint_extensions &&
+        (val_kind(p, "string") || val_key(p).starts_with("@")) { fail val_expected(p, "a table alias") }
+    val_alias_label(mut p, explicit, true)?
+    let named = alias != p.i
+    if named && p.lint_extensions && val_matches(p, "(") {
+        // SQLFluff also allows a column list on a physical table alias.
+        let start = p.i
+        if val_next_is(p, "INDEX") || (try val_names(mut p)).is_err() { p.i = start }
+    }
+    if named { info.alias = .Some(Span { start: alias, end: p.i }) }
+    if !physical || early { return }
+    val_mssql_sample(mut p)?
+    if !named && val_matches(p, "(") { return }
+    let with_clause = val_matches(p, "WITH")
+    if val_mssql_table_hints(mut p, named)? && p.lint_extensions && !named && with_clause {
+        val_factor_alias(mut p, mut info)?
+    }
+}

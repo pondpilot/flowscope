@@ -1,0 +1,98 @@
+namespace flowscope
+
+// Catalyst resolves primitive type names while building the syntax tree.
+// The same rules apply to nested types, column declarations and casts.
+priv fn val_spark_type_int(mut p: ValParser, limit: u64) -> u64 fails { ValError } {
+    if !val_kind(p, "number") { fail val_expected(p, "literal int") }
+    let value = std.num.parse_u64(p.t[p.i].text) ?? std.u64.MAX
+    if value > limit { fail val_expected(p, "integer in the range 0 to $limit") }
+    p.i += 1
+    value
+}
+
+priv fn val_spark_primitive(mut p: ValParser) fails { ValError } {
+    let start = p.i
+    p.i += 1
+    match p.t[start].upper {
+        "BOOLEAN" | "TINYINT" | "BYTE" | "SMALLINT" | "SHORT" | "INT" | "INTEGER" | "BIGINT" | "LONG" |
+        "FLOAT" | "REAL" | "DOUBLE" | "DATE" | "BINARY" | "VOID" | "VARIANT" => (),
+        "CHAR" | "CHARACTER" | "VARCHAR" | "STRING" => {
+            if !p.t[start].word("STRING") {
+                val_need(mut p, "(")?
+                // Retain the grouped length accepted by the Hive and SQLGlot readers.
+                let grouped = val_take(mut p, "(")
+                let _ = val_spark_type_int(mut p, 2147483647)?
+                if grouped { val_need(mut p, ")")? }
+                val_need(mut p, ")")?
+            }
+            if val_take(mut p, "COLLATE") { val_spark_static_name(mut p)? }
+        },
+        "DECIMAL" | "DEC" | "NUMERIC" => {
+            if val_take(mut p, "(") {
+                let precision = val_spark_type_int(mut p, 38)?
+                if val_take(mut p, ",") { let _ = val_spark_type_int(mut p, precision)? }
+                val_need(mut p, ")")?
+            }
+        },
+        "GEOGRAPHY" | "GEOMETRY" => {
+            val_need(mut p, "(")?
+            // The spatial reference catalog is resolved by the engine.
+            if !val_take(mut p, "ANY") {
+                let srid = val_spark_type_int(mut p, 2147483647)?
+                if p.t[start].word("GEOGRAPHY") && srid == 0 {
+                    p.i -= 1
+                    fail val_expected(p, "a geographic SRID")
+                }
+            }
+            val_need(mut p, ")")?
+        },
+        "TIME" | "TIMESTAMP" | "TIMESTAMP_NTZ" | "TIMESTAMP_LTZ" => {
+            if val_take(mut p, "(") {
+                // Spark also supports 7..9 with nanosecond timestamps enabled.
+                if !val_kind(p, "number") { fail val_expected(p, "literal int") }
+                let value = std.num.parse_u64(p.t[p.i].text) ?? 10
+                if value > 9 || (!p.t[start].word("TIME") && value < 6) {
+                    fail val_expected(p, if p.t[start].word("TIME") { "TIME precision from 0 to 9" }
+                        else { "timestamp precision from 6 to 9" })
+                }
+                p.i += 1
+                val_need(mut p, ")")?
+            }
+            if ((p.t[start].upper is "TIME" | "TIMESTAMP") && val_take(mut p, "WITHOUT")) ||
+                (p.t[start].word("TIMESTAMP") && val_pair(mut p, "WITH", "LOCAL")) {
+                val_need(mut p, "TIME")?
+                val_need(mut p, "ZONE")?
+            }
+        },
+        "INTERVAL" => {
+            if infer_interval_field(val_key(p)) {
+                p.i += 1
+                if val_take(mut p, "TO") {
+                    if !fmt_interval_range(p.t[start + 1].upper, val_key(p)) { fail val_expected(p, "a trailing interval field") }
+                    p.i += 1
+                }
+            }
+        },
+        _ => { p.i = start; fail val_expected(p, "a Spark SQL data type") },
+    }
+}
+
+// Empty STRUCT<> can arrive as one <> operator, even in ARRAY<STRUCT<>>.
+// A non-empty Spark field always has a name, with an optional colon.
+priv fn val_spark_struct(mut p: ValParser) -> bool fails { ValError } {
+    if val_take(mut p, "<>") { return false }
+    val_need(mut p, "<")?
+    if val_key(p) is ">" | ">>" { return val_close_angle(mut p, false)? }
+    loop {
+        val_spark_static_identifier(mut p)?
+        let _ = val_take(mut p, ":")
+        let (extra, _) = val_type_inner(mut p)?
+        if extra { return false }
+        let _ = val_pair(mut p, "NOT", "NULL")
+        if val_take(mut p, "COMMENT") {
+            if p.i >= p.t.len() || !val_spark_string(p.t[p.i]) { fail val_expected(p, "a field comment") }
+            while p.i < p.t.len() && val_spark_string(p.t[p.i]) { p.i += 1 }
+        }
+        if !val_take(mut p, ",") { return val_close_angle(mut p, false)? }
+    }
+}

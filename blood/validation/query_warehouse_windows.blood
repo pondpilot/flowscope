@@ -1,0 +1,213 @@
+namespace flowscope
+
+// Window functions on both warehouses use an inline OVER specification.
+// Classification applies only to unqualified built-ins. A qualified or
+// quoted routine can have a different contract despite sharing its name.
+priv fn val_warehouse_name(t: [Token], first: u64) -> view str {
+    if first < 2 || t[first - 2].kind != "word" || first >= 3 && t[first - 3].text == "." { return "" }
+    t[first - 2].upper
+}
+
+// A percentile has one argument and sorts on one expression. LISTAGG
+// and Snowflake ARRAY_AGG have optional, multi-key WITHIN GROUP lists.
+priv fn val_warehouse_ordered(p: ValParser, first: u64, count: u64, after: u64, within: bool) -> bool fails { ValError } {
+    let name = val_warehouse_name(p.t, first)
+    if name is "PERCENTILE_CONT" | "PERCENTILE_DISC" {
+        if !within { fail val_expected(p, "WITHIN GROUP for a percentile") }
+        if count != 1 || (val_at(p.t, first) is "ALL" | "DISTINCT" | "*") {
+            fail val_error(p, "A percentile requires one probability")
+        }
+        let signed = first + 3 == after && (p.t[first].text is "+" | "-")
+        let index = if signed { first + 1 } else { first }
+        if index + 2 == after && p.t[index].kind == "number" {
+            let n = ValWarehouseBound {}
+            let value = ValParser { t: p.t, sql: p.sql, dialect: p.dialect, i: index }
+            val_warehouse_number(value, true, mut n)?
+            if !n.digits.is_empty() && (p.t[first].text == "-" || n.power > 1 || n.power == 1 && n.digits != "1") {
+                fail val_error(p, "A percentile must be between zero and one")
+            }
+        }
+        return true
+    }
+    if within && !(name is "" | "LISTAGG") && !(p.dialect == "snowflake" && (name is "ARRAY_AGG" | "ARRAYAGG")) {
+        fail val_error(p, "WITHIN GROUP is not supported for this function")
+    }
+    false
+}
+
+priv fn val_warehouse_partition_only(name: view str, snow: bool) -> bool {
+    if name is "MEDIAN" | "PERCENTILE_CONT" | "PERCENTILE_DISC" | "LISTAGG" { return true }
+    if !snow { return name == "RATIO_TO_REPORT" }
+    name is "ANY_VALUE" | "MODE" | "OBJECT_AGG" | "ARRAY_UNION_AGG" | "ARRAY_UNIQUE_AGG" |
+        "BITAND_AGG" | "BITOR_AGG" | "BITXOR_AGG" | "BOOLAND_AGG" | "BOOLOR_AGG" | "BOOLXOR_AGG" |
+        "APPROX_COUNT_DISTINCT" | "APPROX_PERCENTILE" | "APPROX_TOP_K" | "HLL" | "HASH_AGG" |
+        "SKEW" | "KURTOSIS" | "CORR" | "COVAR_POP" | "COVAR_SAMP" | "REGR_AVGX" | "REGR_AVGY" |
+        "REGR_COUNT" | "REGR_INTERCEPT" | "REGR_R2" | "REGR_SLOPE" | "REGR_SXX" | "REGR_SXY" | "REGR_SYY"
+}
+
+priv fn val_warehouse_numeric_aggregate(name: view str) -> bool {
+    name is "SUM" | "AVG" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" | "VARIANCE" |
+        "VARIANCE_POP" | "VARIANCE_SAMP" | "VAR_POP" | "VAR_SAMP"
+}
+
+// Count sort keys as they are parsed. Nested function arguments and
+// subqueries can have commas of their own.
+priv fn val_warehouse_keys(mut p: ValParser, order: bool) -> u64 fails { ValError } {
+    let keys: u64 = 0
+    loop {
+        let first = p.i
+        val_expr(mut p)?
+        if p.dialect == "redshift" && p.i == first + 1 && p.t[first].kind == "string" &&
+            p.t[first].text.starts_with("'") { fail val_error(p, "A Redshift window key cannot be a string literal") }
+        keys += 1
+        if order { val_order_options(mut p) }
+        if !val_take(mut p, ",") { break }
+    }
+    keys
+}
+
+priv fn val_warehouse_window(mut p: ValParser, first: u64, count: u64, within: bool, after: u64) fails { ValError } {
+    let snow = p.dialect == "snowflake"
+    let name = val_warehouse_name(p.t, first)
+    let array = snow && (name is "ARRAY_AGG" | "ARRAYAGG")
+    let distinct = first >= 2 && val_at(p.t, first) == "DISTINCT"
+    let numeric = val_warehouse_numeric_aggregate(name)
+    let aggregate = numeric || (name is "MIN" | "MAX" | "COUNT")
+    let value = name is "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE"
+    let navigation = name is "LAG" | "LEAD"
+    let rank = name is "RANK" | "DENSE_RANK" | "PERCENT_RANK"
+    let interpolate = snow && (name is "INTERPOLATE_BFILL" | "INTERPOLATE_FFILL" | "INTERPOLATE_LINEAR")
+    let event = snow && (name is "CONDITIONAL_CHANGE_EVENT" | "CONDITIONAL_TRUE_EVENT")
+    let no_frame = navigation || (name is "CUME_DIST" | "NTILE" | "ROW_NUMBER" | "RATIO_TO_REPORT") ||
+        interpolate || event || !snow && rank
+    let partition_only = val_warehouse_partition_only(name, snow) || array && (within || distinct)
+    let row_number = name == "ROW_NUMBER"
+    let interpolate_linear = name == "INTERPOLATE_LINEAR"
+    let needs_order = rank || (name is "CUME_DIST" | "NTILE")
+    let percent = name == "PERCENT_RANK"
+    let count_fn = name == "COUNT"
+    let offset_fn = aggregate || array || (name is "COUNT_IF" | "FIRST_VALUE" | "LAST_VALUE")
+    val_need(mut p, "(")?
+    let partition = val_pair(mut p, "PARTITION", "BY")
+    if partition { let _ = val_warehouse_keys(mut p, false)? }
+    let order = val_pair(mut p, "ORDER", "BY")
+    let ordered_distinct = snow && order && distinct && (numeric || count_fn && count > 1)
+    if ordered_distinct || !snow && aggregate && distinct {
+        fail val_error(p, "DISTINCT is not supported in this window")
+    }
+    if partition_only {
+        if order { fail val_error(p, "Only PARTITION BY is allowed in this window") }
+        val_need(mut p, ")")?
+        return
+    }
+    // Preserve SQLGlot's partition-only navigation and ROW_NUMBER calls.
+    // Snowflake's interpolation and event functions always require order.
+    if !order && (navigation && (!snow || !partition) || interpolate || event ||
+        snow && (needs_order || (value || row_number) && !partition)) {
+        fail val_expected(p, "ORDER BY in the window")
+    }
+    let keys = if order { val_warehouse_keys(mut p, true)? } else { 0 }
+    if interpolate_linear && keys > 1 { fail val_error(p, "INTERPOLATE_LINEAR uses one ordering key") }
+    if val_matches(p, ")") {
+        if !snow && order && (aggregate || value) { fail val_expected(p, "an explicit ROWS frame") }
+        p.i += 1
+        return
+    }
+    if no_frame || !snow && !order { fail val_expected(p, ")") }
+    let range = snow && val_take(mut p, "RANGE")
+    if !range { val_need(mut p, "ROWS")? }
+    let wildcard = after >= 3 && p.t[after - 2].text == "*" && p.t[after - 3].text == "."
+    let offsets = !distinct && keys == 1 && offset_fn &&
+        (!count_fn || count == 1 && !wildcard)
+    val_warehouse_frame(mut p, range, offsets, percent)?
+    val_need(mut p, ")")?
+}
+
+priv struct ValWarehouseBound {
+    priv kind: ValWindowBound = .Current
+    priv offset: bool = false
+    priv interval: bool = false
+    priv parameter: bool = false
+    priv duration: ValSnowDuration = ValSnowDuration {}
+    priv digits: str = ""
+    priv power: i64 = 0
+}
+
+priv fn val_warehouse_number(p: ValParser, range: bool, mut bound: ValWarehouseBound) fails { ValError } {
+    let value = val_decimal_magnitude(p, "a literal frame offset")?
+    if !range {
+        let text = val_number_digits(p, "an integer row offset")?
+        if lex_digits(text, 0, 10, false) != text.len() { fail val_expected(p, "an integer row offset") }
+        if value.digits.is_empty() && p.dialect == "redshift" { fail val_expected(p, "a positive frame offset") }
+    }
+    bound.power = value.power
+    bound.digits = move value.digits
+}
+
+priv fn val_warehouse_bound(mut p: ValParser, range: bool) -> ValWarehouseBound fails { ValError } {
+    if val_pair(mut p, "CURRENT", "ROW") { return ValWarehouseBound {} }
+    if val_take(mut p, "UNBOUNDED") {
+        if val_take(mut p, "PRECEDING") { return ValWarehouseBound { kind: .UnboundedPreceding } }
+        val_need(mut p, "FOLLOWING")?
+        return ValWarehouseBound { kind: .UnboundedFollowing }
+    }
+    let bound = ValWarehouseBound { offset: true }
+    if range && val_take(mut p, "INTERVAL") {
+        let .Some(duration) = val_snow_duration(val_key(p), false) else {
+            fail val_expected(p, "a positive interval constant")
+        }
+        bound.interval = true
+        bound.duration = duration
+        p.i += 1
+    } else if !range && p.dialect == "snowflake" && val_snow_bind(mut p) {
+        bound.parameter = true
+    } else {
+        val_warehouse_number(p, range, mut bound)?
+        p.i += 1
+    }
+    if val_take(mut p, "PRECEDING") { bound.kind = .Preceding }
+    else { val_need(mut p, "FOLLOWING")?; bound.kind = .Following }
+    bound
+}
+
+// Compare offsets in the same direction only when their order is
+// independent of the bound value or the date being compared.
+priv fn val_warehouse_reversed(start: ValWarehouseBound, end: ValWarehouseBound) -> bool {
+    let left: ValWindowBound = if start.offset && !start.parameter && !start.interval && start.digits.is_empty() { .Current }
+        else { start.kind }
+    let right: ValWindowBound = if end.offset && !end.parameter && !end.interval && end.digits.is_empty() { .Current }
+        else { end.kind }
+    if left == .UnboundedFollowing || right == .UnboundedPreceding ||
+        right == .Preceding && (left is .Current | .Following) || right == .Current && left == .Following { return true }
+    if left != right || start.parameter || end.parameter { return false }
+    if !start.interval {
+        let order = start.power.cmp(end.power).then(std.text.cmp(start.digits, end.digits))
+        return left == .Preceding && order == .Less || left == .Following && order == .Greater
+    }
+    let larger = if left == .Preceding { start.duration } else { end.duration }
+    let smaller = if left == .Preceding { end.duration } else { start.duration }
+    larger.months < smaller.months && larger.seconds <= smaller.seconds ||
+        larger.months == smaller.months && larger.seconds < smaller.seconds
+}
+
+priv fn val_warehouse_frame(mut p: ValParser, range: bool, offsets: bool, percent: bool) fails { ValError } {
+    let between = val_take(mut p, "BETWEEN")
+    let start = val_warehouse_bound(mut p, range)?
+    if between { val_need(mut p, "AND")? }
+    let end = if between { val_warehouse_bound(mut p, range)? } else { ValWarehouseBound {} }
+    if percent && (!range || !(start.kind == .UnboundedPreceding && end.kind == .Current ||
+        start.kind == .Current && end.kind == .UnboundedFollowing)) {
+        fail val_error(p, "PERCENT_RANK requires a fixed RANGE frame")
+    }
+    if range && (start.offset || end.offset) && !offsets {
+        fail val_error(p, "RANGE offsets require a supported function and one ordering key")
+    }
+    if start.offset && end.offset && start.interval != end.interval {
+        fail val_error(p, "RANGE offsets must both be numeric or both intervals")
+    }
+    // In Redshift, ROWS UNBOUNDED FOLLOWING starts at the current row.
+    if !between && p.dialect == "redshift" && start.kind == .UnboundedFollowing { return }
+    if !between && start.kind == .Following || val_warehouse_reversed(start, end) {
+        fail val_error(p, "Invalid window frame boundaries")
+    }
+}

@@ -1,0 +1,24 @@
+namespace flowscope
+
+// Match the entire target, including any label. A qualified star can
+// also be a whole-row operand, as in t.* AS x or t.*::record. The dot
+// may be separated from the qualifier, but must touch the star.
+priv fn lint_wildcard_target(t: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
+    if start >= end { return false }
+    let star = start
+    if t[start].text != "*" {
+        let dot = st_qualified_end(t, start, end, dialect)
+        if dot == start || dot + 1 >= end || t[dot].text != "." || t[dot + 1].text != "*" ||
+            dialect != "generic" && t[dot].end != t[dot + 1].start { return false }
+        star = dot + 1
+    }
+    let after = star + 1
+    if after == end || dialect == "generic" { return true }
+    let key = t[after].upper
+    // Redshift places EXCLUDE on the SELECT itself.
+    if dialect == "redshift" { return key == "EXCLUDE" && after + 1 < end }
+    if dialect == "clickhouse" && !(key is "EXCEPT" | "APPLY") { return false }
+    if dialect == "duckdb" && key == "EXCEPT" { return false }
+    let p = ValParser { t: t.view_of()[..end], sql: "", i: after, dialect, lint_extensions: true }
+    (try val_wildcard(mut p)).is_ok() && p.i == end
+}

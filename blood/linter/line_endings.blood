@@ -1,0 +1,41 @@
+namespace flowscope
+
+// A single newline is one segment, including both bytes of CRLF. Leave
+// subsequent blank lines and horizontal whitespace to the layout rules.
+priv fn lint_after_newline(sql: str, at: u64) -> u64 {
+    let i = at
+    if i < sql.len() && sql.byte(i) == '\r' { i += 1 }
+    if i < sql.len() && sql.byte(i) == '\n' { i += 1 }
+    i
+}
+
+// Leading control tags do not supply SQL. A skipped body or an empty
+// expression can supply it under different template inputs.
+priv fn lint_empty_batch_prefix(doc: LintInput, end: u64) -> bool {
+    let .Some(source) = doc.source_sql else { return false }
+    let at: u64 = 0
+    for tag in doc.source_map.tags {
+        if tag.source.start >= end { break }
+        if tag.source.end > end || !source.matches_at(tag.source.start, "{%") ||
+            !source[at..tag.source.start].trim_view().is_empty() { return false }
+        at = tag.source.end
+    }
+    source[at..end].trim_view().is_empty()
+}
+
+// A rendered batch can be empty because a template skipped its contents.
+// Only delete separators when the intervening source is literal as well.
+priv fn lint_empty_batch_fix(doc: LintInput, previous: u64, token: Token) -> Option<IssueAutofix> {
+    let end = lint_after_newline(doc.sql, token.end)
+    if doc.source_map.track {
+        let first = !doc.tokens.is_empty() && doc.tokens[0].start == token.start
+        let start = if first { token.start } else { previous }
+        let .Some(literal) = lint_literal_at(doc.source_map, Span { start, end }) else { return .None }
+        if first && literal.source_start != 0 && !lint_empty_batch_prefix(doc, literal.source_start) {
+            return .None
+        }
+    }
+    let edits: Vec<IssuePatchEdit> = [st_edit(token.span(), "")]
+    if end > token.end { edits.push(st_edit(Span { start: token.end, end }, "")) }
+    .Some(IssueAutofix { applicability: "safe", edits })
+}

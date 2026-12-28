@@ -1,0 +1,306 @@
+namespace flowscope
+
+priv fn val_snow_procedure(p: ValParser) -> bool {
+    p.dialect == "snowflake" && val_ident_at(p) && val_next_is(p, "AS") &&
+        val_at(p.t, p.i + 2) == "PROCEDURE"
+}
+
+// Consume a single WITH item, leaving the comma or query for the caller.
+// On entry p.i names a regular CTE. Return the half-open body token range,
+// excluding parentheses. Scalar bindings, SQL Server declarations and
+// inline routines return None because they introduce no named relation.
+// Consumers of a validated stream can skip the body without parsing it again.
+priv fn val_cte_item(mut p: ValParser, recursive: bool, validated: bool = false) -> Option<Span> fails { ValError } {
+    if val_snow_procedure(p) {
+        if recursive || p.i > 0 && p.t[p.i - 1].text == "," {
+            fail val_expected(p, "a single anonymous procedure")
+        }
+        p.i += 3
+        val_snow_routine_definition(mut p, true)?
+        return .None
+    }
+    if p.dialect == "clickhouse" && val_matches(p, "SELECT") {
+        fail val_expected(p, "a WITH item before SELECT")
+    }
+    if p.dialect == "clickhouse" && !val_click_cte(p, recursive) {
+        let matcher = val_argument_expr(mut p)?
+        // A scalar WITH item does not require a name. An implicit alias
+        // would consume the next query head, so require AS for a label.
+        if val_key(p) is "," | "SELECT" | "FROM" | "INSERT" | "|>" { return .None }
+        if matcher { fail val_expected(p, "an unaliased column matcher") }
+        val_need(mut p, "AS")?
+        // Explicit aliases can be keywords, including END and FROM.
+        // Retain the missing-alias diagnostic before a lone query head.
+        if (val_key(p) is "FROM" | "SELECT") && !(val_next(p) is "," | "SELECT" | "FROM") {
+            fail val_expected(p, "a scalar alias")
+        }
+        if val_matches(p, "{") { val_relation_parameter(mut p)? } else { val_ident(mut p)? }
+        return .None
+    }
+    if val_in_family(p, "mssql") && val_next_is(p, "(") &&
+        (val_key(p) is "XMLNAMESPACES" | "CHANGE_TRACKING_CONTEXT") {
+        if recursive || p.i > 0 && p.t[p.i - 1].text == "," {
+            fail val_expected(p, "${val_key(p)} at the start of WITH")
+        }
+        let xml = val_matches(p, "XMLNAMESPACES")
+        p.i += 2
+        if xml { val_namespaces(mut p, true)? }
+        else {
+            if !val_key(p).starts_with("@") && !(val_kind(p, "number") && val_key(p).starts_with("0X")) {
+                fail val_expected(p, "a binary change context or variable")
+            }
+            p.i += 1
+            val_need(mut p, ")")?
+        }
+        return .None
+    }
+    if val_trino_session(p) {
+        p.i += 1
+        loop {
+            val_trino_name(mut p)?
+            val_need(mut p, "=")?
+            val_expr(mut p)?
+            if !val_take(mut p, ",") { break }
+        }
+        return .None
+    }
+    if val_inline_function(p) {
+        val_trino_function(mut p)?
+        return .None
+    }
+    if p.dialect == "duckdb" && val_duck_colid_reserved(p) { fail val_expected(p, "a CTE name") }
+    match p.dialect {
+        "mssql" | "fabric" if !p.lint_extensions => val_mssql_source_ident(mut p)?,
+        "postgres" => val_pg_colid(mut p)?,
+        "sqlite" => val_sqlite_ident(mut p)?,
+        "trino" => val_trino_ident(mut p)?,
+        "sparksql" => val_spark_static_identifier(mut p)?,
+        "mysql" if val_plain_literal(p) && p.t[p.i].text.starts_with("\"") && p.t[p.i].text.len() > 2 => p.i += 1,
+        "mysql" | "mariadb" => val_mysql_label(mut p)?,
+        "bigquery" => {
+            val_bigquery_identifier(mut p)?
+            if val_pair(mut p, "(", ")") {
+                val_need(mut p, "AS")?
+                val_need(mut p, "GROUP")?
+                val_need(mut p, "ROWS")?
+                return .None
+            }
+        },
+        _ => val_ident(mut p)?,
+    }
+    // Without AS the parenthesized query can follow the CTE name
+    // directly. A list followed by AS is always the column declaration.
+    let optional_as = dialect_family(p.dialect) is "ansi" | "databricks" | "snowflake" | "teradata"
+    if val_in_family(p, "mssql") && !p.lint_extensions && val_matches(p, "(") { val_mssql_name_list(mut p)? }
+    else if p.dialect == "sqlite" && val_matches(p, "(") { val_sqlite_names(mut p)? }
+    else if (p.dialect is "mysql" | "mariadb") && val_take(mut p, "(") {
+        val_mysql_label(mut p)?
+        while val_take(mut p, ",") { val_mysql_label(mut p)? }
+        val_need(mut p, ")")?
+    } else if !optional_as || !val_matches(p, "(") ||
+        !(val_next(p) is "WITH" | "SELECT" | "SEL" | "VALUES" | "FROM" | "TABLE" | "(") &&
+        !(p.dialect == "sparksql" && val_spark_script_start(p.t, p.i + 1)) ||
+        val_after_group(p) == "AS" || p.dialect == "sparksql" && (val_at(p.t, p.i + 2) is ")" | ",") &&
+        (val_after_group(p) is "(" | "MAX") { val_alias_columns(mut p)? }
+    if recursive && p.dialect == "sparksql" && val_take(mut p, "MAX") {
+        val_need(mut p, "RECURSION")?
+        val_need(mut p, "LEVEL")?
+        if !val_kind(p, "number") || (std.num.parse_u64(p.t[p.i].text) ?? std.u64.MAX) > 2147483647 {
+            fail val_expected(p, "a recursion level from 0 through 2147483647")
+        }
+        p.i += 1
+    }
+    if recursive && p.dialect == "clickhouse" && val_pair(mut p, "USING", "KEY") {
+        val_names(mut p)?
+    } else if recursive && p.dialect == "duckdb" && val_pair(mut p, "USING", "KEY") {
+        val_need(mut p, "(")?
+        // DuckDB accepts aggregate states with their own output names.
+        val_projection(mut p)?
+        val_need(mut p, ")")?
+    }
+    if !optional_as || !val_matches(p, "(") { val_need(mut p, "AS")? }
+    if dialect_family(p.dialect) is "postgres" | "duckdb" | "sqlite" {
+        if !val_take(mut p, "MATERIALIZED") { let _ = val_pair(mut p, "NOT", "MATERIALIZED") }
+    } else if p.dialect == "clickhouse" { let _ = val_take(mut p, "MATERIALIZED") }
+    let start = p.i + 1
+    if validated {
+        val_group(mut p)?
+    } else {
+        val_need(mut p, "(")?
+        if p.dialect == "duckdb" && val_matches(p, "COPY") {
+            if recursive { fail val_expected(p, "a SELECT in a recursive CTE") }
+            val_duck_copy(mut p, true)?
+        } else {
+            let context = if recursive { ValQueryContext.RecursiveCte } else { ValQueryContext.Cte }
+            val_query(mut p, context)?
+        }
+        val_need(mut p, ")")?
+    }
+    let body = Span { start, end: p.i - 1 }
+    if recursive && p.dialect == "mariadb" && val_take(mut p, "CYCLE") {
+        val_mysql_name_list(mut p)?
+        val_need(mut p, "RESTRICT")?
+    }
+    // The legacy CTE source extension may precede another declaration.
+    // Leave a FROM-first query (including its pipes) for val_set_operand.
+    if p.dialect == "generic" && val_matches(p, "FROM") && val_at(p.t, p.i + 2) == "," &&
+        val_at(p.t, p.i + 4) == "AS" && val_at(p.t, p.i + 5) == "(" {
+        p.i += 1
+        val_ident(mut p)?
+    }
+    if (recursive && val_in_family(p, "postgres")) || p.dialect == "oracle" {
+        val_cte_search(mut p)?
+    }
+    .Some(body)
+}
+
+// A lookahead used only to disambiguate parentheses. Parsing the
+// selected production still validates every token inside the group.
+priv fn val_group_end(t: [Token], open: u64) -> u64 {
+    if val_at(t, open) != "(" { return t.len() }
+    let i = open + 1
+    while i < t.len() && t[i].depth > t[open].depth { i += 1 }
+    if val_at(t, i) == ")" { i + 1 } else { t.len() }
+}
+
+priv fn val_after_group(p: ValParser) -> view str {
+    val_at(p.t, val_group_end(p.t, p.i))
+}
+
+// A function call followed by AS name is a ClickHouse scalar declaration.
+// Check for AS [MATERIALIZED] ( after any column list, without speculatively
+// parsing the nested query or committing to a column definition.
+priv fn val_click_cte(p: ValParser, recursive: bool) -> bool {
+    if !val_ident_at(p) { return false }
+    let i = p.i + 1
+    if val_at(p.t, i) == "(" {
+        i = val_group_end(p.t, i)
+    }
+    recursive && val_at(p.t, i) == "USING" && val_at(p.t, i + 1) == "KEY" ||
+        val_at(p.t, i) == "AS" && (val_at(p.t, i + 1) is "(" | "MATERIALIZED")
+}
+
+priv fn val_cte_search(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "SEARCH") {
+        if !val_take(mut p, "BREADTH") { val_need(mut p, "DEPTH")? }
+        val_need(mut p, "FIRST")?
+        val_need(mut p, "BY")?
+        loop {
+            val_ident(mut p)?
+            if p.dialect == "oracle" { val_order_options(mut p) }
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, "SET")?
+        val_ident(mut p)?
+    }
+    if val_take(mut p, "CYCLE") {
+        val_ident(mut p)?
+        while val_take(mut p, ",") { val_ident(mut p)? }
+        val_need(mut p, "SET")?
+        val_ident(mut p)?
+        if p.dialect == "oracle" || val_matches(p, "TO") {
+            val_need(mut p, "TO")?
+            val_cycle_value(mut p)?
+            val_need(mut p, "DEFAULT")?
+            val_cycle_value(mut p)?
+        }
+        if p.dialect != "oracle" {
+            val_need(mut p, "USING")?
+            val_ident(mut p)?
+        }
+    }
+}
+
+// PostgreSQL CYCLE marks accept typed constants, including user-defined
+// types. An arbitrary column reference or computation is not a constant.
+priv fn val_cycle_value(mut p: ValParser) fails { ValError } {
+    if p.dialect == "oracle" { val_value(mut p)?; return }
+    if val_take_value(mut p) { return }
+    val_type(mut p)?
+    val_query_string(mut p)?
+}
+
+// Trino places session properties before any inline functions and CTEs.
+// Each section begins with WITH. A CTE named session uses AS or a list
+// of column names directly after its name.
+priv fn val_trino_session(p: ValParser) -> bool {
+    p.dialect == "trino" && val_matches(p, "SESSION") && !(val_next(p) is "AS" | "(")
+}
+
+// FUNCTION can itself be the name of a CTE, with or without columns.
+priv fn val_inline_function(p: ValParser) -> bool {
+    p.dialect == "trino" && val_matches(p, "FUNCTION") && !(val_next(p) is "AS" | "(")
+}
+
+// In PostgreSQL RECURSIVE can itself name the first CTE. A real
+// modifier is followed by the declaration name, never AS or its columns.
+// The validated query walker uses the same decision before val_cte_item.
+priv fn val_with_recursive(mut p: ValParser) -> bool {
+    // SQL Server uses RECURSIVE as a regular name. Even in the lint
+    // grammar, a column list or AS immediately after it belongs to it.
+    let mssql = val_in_family(p, "mssql")
+    if mssql && !p.lint_extensions ||
+        (mssql || p.dialect == "postgres") && (val_next(p) is "AS" | "(") ||
+        p.dialect == "sparksql" && val_next_is(p, "(") { return false }
+    val_take(mut p, "RECURSIVE")
+}
+
+priv fn val_with_items(mut p: ValParser, pipe: bool = false) fails { ValError } {
+    let streaming = p.spark_streaming
+    defer { p.spark_streaming = streaming }
+    if val_trino_session(p) {
+        // Session settings apply to a statement. EXPLAIN and PREPARE
+        // can wrap that statement, unlike a CTAS or an INSERT source.
+        let i = p.i - 1
+        while i > 0 && p.t[i - 1].text != ";" {
+            i -= 1
+            if p.t[i].depth == 0 && (p.t[i].upper is "INSERT" | "CREATE") {
+                fail val_expected(p, "WITH SESSION at the outer query")
+            }
+        }
+        if p.t[p.i].depth > 0 { fail val_expected(p, "WITH SESSION at the outer query") }
+        let _ = val_cte_item(mut p, false)?
+        if !val_take(mut p, "WITH") { return }
+    }
+    let tracking = val_in_family(p, "mssql") && val_has_pair(p, "CHANGE_TRACKING_CONTEXT", "(")
+    let functions = val_inline_function(p)
+    let recursive = !functions && val_with_recursive(mut p)
+    let names: Set<str> = []
+    loop {
+        if (p.dialect is "duckdb" | "sparksql") && val_ident_at(p) {
+            let key = if p.dialect == "sparksql" { upper(val_spark_identifier_text(p.t, p.i)) } else { upper(unquote(p.t[p.i].text)) }
+            if !names.insert(move key) { fail val_error(p, "Duplicate CTE name ${p.t[p.i].text}") }
+        }
+        if val_trino_session(p) || functions != val_inline_function(p) {
+            fail val_expected(p, "a matching WITH item")
+        }
+        let _ = val_cte_item(mut p, recursive)?
+        if functions && val_take(mut p, "WITH") {
+            functions = false
+            recursive = val_with_recursive(mut p)
+            continue
+        }
+        if !val_take(mut p, ",") { break }
+        if pipe && val_matches(p, "|>") { break }
+        // DuckDB accepts a trailing comma before SELECT or FROM.
+        // A contextual name followed by AS still opens another CTE.
+        if p.dialect == "duckdb" && val_list_end(p) && !(p.lint_extensions && val_ident_at(p) &&
+            !val_duck_colid_reserved(p) && (val_next_is(p, "AS") || val_next_is(p, "(") &&
+                val_at(p.t, val_group_end(p.t, p.i + 1)) == "AS")) { break }
+        if p.dialect == "clickhouse" && val_matches(p, "SELECT") { break }
+    }
+    if tracking && !(val_key(p) is "INSERT" | "UPDATE" | "DELETE" | "MERGE") {
+        fail val_expected(p, "a data modification after CHANGE_TRACKING_CONTEXT")
+    }
+}
+
+// SQLite permits DML after WITH only at a statement boundary. Even at
+// depth zero, a WITH inside an INSERT source or view must lead to SELECT.
+priv fn val_sqlite_with_statement(p: ValParser, start: u64) -> bool {
+    if p.t[start].depth != 0 { return false }
+    let i = start
+    if i >= 3 && p.t[i - 3].word("EXPLAIN") && p.t[i - 2].word("QUERY") && p.t[i - 1].word("PLAN") {
+        i -= 3
+    } else if i > 0 && p.t[i - 1].word("EXPLAIN") { i -= 1 }
+    i == 0 || p.t[i - 1].text == ";"
+}

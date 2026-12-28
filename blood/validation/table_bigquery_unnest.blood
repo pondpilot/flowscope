@@ -1,0 +1,43 @@
+namespace flowscope
+
+priv fn val_bigquery_unnest(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "UNNEST")?
+    val_need(mut p, "(")?
+    val_bigquery_unnest_args(mut p, { _, _ => () }, { _ => () })?
+}
+
+// The cursor starts after ( and stops after ). An outer range variable
+// and WITH OFFSET belong to the caller. Each array expression has its
+// own optional AS identifier. Only the final argument can be named.
+priv fn val_bigquery_unnest_args(mut p: ValParser, visit: (Span, Option<u64>) -> (),
+                                 mode: Span -> ()) fails { ValError } {
+    loop {
+        let start = p.i
+        val_expr(mut p)?
+        let input = Span { start, end: p.i }
+        let alias: Option<u64> = .None
+        if val_take(mut p, "AS") {
+            val_bigquery_identifier(mut p)?
+            alias = .Some(p.i - 1)
+        }
+        visit(input, alias)
+        if !val_take(mut p, ",") { break }
+        if val_next_is(p, "=>") {
+            if !val_take(mut p, "PROTO") { val_bigquery_identifier(mut p)? }
+            p.i += 1
+            let value = p.i
+            if !val_matches(p, "TABLE") && val_bigquery_object_arg(mut p, true) {
+                val_bigquery_path(mut p)?
+            } else if val_pair(mut p, "COLUMNS", "(") {
+                val_expr(mut p)?
+                val_need(mut p, ")")?
+            } else if !val_pair(mut p, "INPUT", "TABLE") {
+                val_bigquery_lambda_prefix(mut p)?
+                val_expr(mut p)?
+                mode(Span { start: value, end: p.i })
+            }
+            break
+        }
+    }
+    val_need(mut p, ")")?
+}

@@ -1,0 +1,122 @@
+namespace flowscope
+
+// A list, including a branch or a loop body, has its own ordering.
+// Only BEGIN opens a scope for variables and named conditions.
+@derive(Copy, Eq)
+priv enum ValSparkPhase { Definitions, Cursors, Handlers, Statements }
+
+priv fn val_spark_script_phase(p: ValParser, phase: ValSparkPhase) -> ValSparkPhase fails { ValError } {
+    if !val_matches(p, "DECLARE") || val_next_is(p, ":") { return .Statements }
+    match val_spark_declaration_kind(p, p.i + 1) {
+        .Variable | .Condition => {
+            if phase != .Definitions { fail val_expected(p, "a declaration at the start of a BEGIN block") }
+            .Definitions
+        },
+        .Cursor => {
+            if phase is .Handlers | .Statements { fail val_expected(p, "a cursor before handlers and statements") }
+            .Cursors
+        },
+        .Handler => {
+            if phase == .Statements { fail val_expected(p, "a handler before executable statements") }
+            .Handlers
+        },
+    }
+}
+
+// Each active scope occupies one frame, bounded by the parser's nesting
+// limit. Store conditions in a set per block so checking a declaration
+// never has to revisit earlier statements in that block.
+@derive(Copy, Eq)
+priv enum ValSparkScopeKind { Block, Label, Loop, Row }
+
+priv struct ValSparkScope {
+    priv kind: ValSparkScopeKind
+    priv name: str = ""
+    priv conditions: Set<str> = []
+}
+
+priv fn val_spark_block(mut p: ValParser) fails { ValError } {
+    let scopes = p.spark_scopes.len()
+    p.spark_scopes.push(ValSparkScope { kind: .Block })
+    defer { p.spark_scopes.truncate(scopes) }
+    if val_matches(p, "NOT") && !val_next_is(p, ":") {
+        p.i += 1
+        val_need(mut p, "ATOMIC")?
+    }
+    val_script_list(mut p, "", .SparkBlock)?
+    val_need(mut p, "END")?
+}
+
+priv fn val_spark_script_name(mut p: ValParser) -> str fails { ValError } {
+    if val_spark_strict_keyword(val_key(p)) { fail val_expected(p, "identifier") }
+    let start = p.i
+    val_spark_static_identifier(mut p)?
+    upper(val_spark_identifier_text(p.t, start))
+}
+
+priv fn val_spark_bind_label(mut p: ValParser, kind: ValSparkScopeKind) fails { ValError } {
+    let start = p.i
+    let name = val_spark_script_name(mut p)?
+    if name.starts_with("SYS") || (name is "SESSION" | "BUILTIN") {
+        fail ValError { text: "Reserved label or FOR variable name", offset: .Some(p.t[start].start) }
+    }
+    for active in p.spark_scopes {
+        if active.kind != .Block && active.name == name {
+            fail ValError { text: "Duplicate label or FOR variable name", offset: .Some(p.t[start].start) }
+        }
+    }
+    p.spark_scopes.push(ValSparkScope { kind, name })
+}
+
+priv fn val_spark_for_query(mut p: ValParser) fails { ValError } {
+    if val_at(p.t, val_spark_after_name(p, p.i)) == "AS" {
+        val_spark_bind_label(mut p, .Row)?
+        p.i += 1
+    }
+    if !val_query_statement(val_key(p), p.dialect) { fail val_expected(p, "query") }
+    val_query(mut p, .ReadOnly)?
+}
+
+priv fn val_spark_script_label(p: ValParser) -> bool {
+    if !val_next_is(p, ":") && !val_matches(p, "IDENTIFIER") { return false }
+    let at = val_spark_after_name(p, p.i)
+    if val_at(p.t, at) != ":" || !(val_at(p.t, at + 1) is "BEGIN" | "WHILE" | "LOOP" | "REPEAT" | "FOR") {
+        return false
+    }
+    // SELECT :begin and VALUES :loop are queries with named parameters.
+    // Only an incomplete query at this ambiguous prefix can be a label.
+    if val_query_statement(val_key(p), p.dialect) {
+        if p.level <= 1 { return false }
+        let query = ValParser { t: p.t, sql: p.sql, i: p.i, dialect: p.dialect, level: p.level, lint_extensions: p.lint_extensions }
+        if (try val_query(mut query)).is_ok() && (val_key(query) is "" | ";") { return false }
+    }
+    true
+}
+
+priv fn val_spark_labeled_statement(mut p: ValParser) fails { ValError } {
+    let scopes = p.spark_scopes.len()
+    defer { p.spark_scopes.truncate(scopes) }
+    let block = val_at(p.t, val_spark_after_name(p, p.i) + 1) == "BEGIN"
+    val_spark_bind_label(mut p, if block { .Label } else { .Loop })?
+    val_need(mut p, ":")?
+    val_statement(mut p)?
+    if val_ident_at(p) {
+        let end = p.i
+        let name = val_spark_script_name(mut p)?
+        if p.spark_scopes[scopes].name != name {
+            fail ValError { text: "Expected: matching label", offset: .Some(p.t[end].start) }
+        }
+    }
+}
+
+priv fn val_spark_jump(mut p: ValParser) fails { ValError } {
+    let iterate = val_matches(p, "ITERATE")
+    p.i += 1
+    let start = p.i
+    let name = val_spark_script_name(mut p)?
+    for active in p.spark_scopes {
+        if active.name == name && (active.kind == .Loop || !iterate && active.kind == .Label) { return }
+    }
+    let target = if iterate { "loop label" } else { "block or loop label" }
+    fail ValError { text: "Expected: an enclosing $target", offset: .Some(p.t[start].start) }
+}

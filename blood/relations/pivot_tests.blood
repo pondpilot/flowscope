@@ -1,0 +1,376 @@
+namespace flowscope
+
+test "Spark multi-key PIVOT uses literal struct names and keeps both key dependencies" {
+    let sql = "SELECT * FROM src PIVOT (count(*) FOR (IDENTIFIER('a'),b) IN ((1,'x') AS IDENTIFIER('first'),(-2,'y'),(3,''))) p"
+    assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == ["src"]
+    let ctx = rel_alias_context("sparksql")
+    let fields = query_test_sql(mut ctx, sql)
+    assert fields.map { c => c.name.clone() } == ["first","{-2, y}","{3, }"]
+    assert ctx.issues.is_empty()
+    for field in fields {
+        let output = column_id(.Some(scoped_id("derived", 3, "p")), field.name)
+        for key in ["a","b"] {
+            assert ctx.edge_ids.contains(edge_id(column_id(.Some(node_id("table", "src")), key), output))
+        }
+    }
+}
+
+test "Spark PIVOT decodes literal aliases and keeps grouped measures attached to the key" {
+    let pivot = "PIVOT (sum(a) AS IDENTIFIER('tot'),max(a) AS IDENTIFIER('hi') FOR IDENTIFIER('b') IN ('x' AS IDENTIFIER('leftkey'))) AS IDENTIFIER('p')"
+    for sql in ["SELECT * FROM src $pivot", "TABLE src |> $pivot"] {
+        assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == ["src"]
+        let ctx = rel_alias_context("sparksql")
+        let fields = query_test_sql(mut ctx, sql)
+        assert fields.map { c => c.name.clone() } == ["leftkey_tot","leftkey_hi"]
+        assert ctx.issues.is_empty()
+        let owner = scoped_id("derived", 3, "p")
+        for name in ["leftkey_tot","leftkey_hi"] {
+            let output = column_id(.Some(owner.clone()), name)
+            for source in ["a","b"] {
+                assert ctx.edge_ids.contains(edge_id(column_id(.Some(node_id("table","src")), source), output))
+            }
+        }
+    }
+}
+
+test "Spark UNPIVOT resolves qualified identifier clauses in name slots by position" {
+    for name in ["IDENTIFIER('t.a')", "t.IDENTIFIER('a')"] {
+        let sql = "SELECT u.* FROM src t UNPIVOT (IDENTIFIER('v') FOR IDENTIFIER('k') IN ($name AS label)) AS IDENTIFIER('u')"
+        assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == ["src"]
+        let ctx = rel_alias_context("sparksql")
+        let fields = query_test_sql(mut ctx, sql)
+        assert fields.map { c => c.name.clone() } == ["b","k","v"] && ctx.issues.is_empty()
+        let input = column_id(.Some(node_id("table","src")), "a")
+        let owner = scoped_id("derived", 3, "u")
+        assert ctx.edge_ids.contains(edge_id(input, column_id(.Some(owner.clone()), "v")))
+        assert !ctx.edge_ids.contains(edge_id(input, column_id(.Some(owner), "k")))
+    }
+    let sql = "SELECT * FROM src t UNPIVOT ((IDENTIFIER('n'),IDENTIFIER('val')) FOR IDENTIFIER('k') IN ((t.a,t.b) AS label)) u"
+    let ctx = rel_alias_context("sparksql")
+    let fields = query_test_sql(mut ctx, sql)
+    assert fields.map { c => c.name.clone() } == ["k","n","val"] && ctx.issues.is_empty()
+    let owner = scoped_id("derived", 3, "u")
+    for (source, name, other) in [("a","n","val"),("b","val","n")] {
+        let input = column_id(.Some(node_id("table","src")), source)
+        assert ctx.edge_ids.contains(edge_id(input, column_id(.Some(owner.clone()), name)))
+        assert !ctx.edge_ids.contains(edge_id(input, column_id(.Some(owner.clone()), other)))
+    }
+}
+
+test "Redshift PIVOT measures bind scalar subqueries without consuming same-named grouping fields" {
+    let sql = "SELECT p.* FROM src PIVOT (SUM((SELECT MAX(x) AS b FROM other)) total FOR a IN (1 AS one,2 AS two)) p"
+    assert extract_tables(parse_sql_with_dialect(sql, "redshift")?) == ["src"]
+    for columns in [false,true] {
+        let ctx = rel_alias_context("redshift")
+        ctx.column_lineage = columns
+        let fields = query_test_sql(mut ctx, sql)
+        assert ctx.tracker.consumed.map { t => t.canonical.clone() } == ["src","other"]
+        let owner = scoped_id("derived", 3, "p")
+        let source = node_id("table", "other")
+        assert ctx.edges.any { e => e.source == source &&
+            ctx.edge_ids.contains(edge_id(e.target, owner)) }
+        if !columns { continue }
+        assert fields.map { c => c.name.clone() } == ["b","one_total","two_total"]
+        let input = column_id(.Some(source), "x")
+        for name in ["one_total","two_total"] {
+            let output = column_id(.Some(owner.clone()), name)
+            assert ctx.edges.any { e => e.source == input && ctx.edge_ids.contains(edge_id(e.target, output)) }
+            assert ctx.edge_ids.contains(edge_id(column_id(.Some(node_id("table","src")), "a"), output))
+        }
+        assert ctx.edge_ids.contains(edge_id(column_id(.Some(node_id("table","src")), "b"), column_id(.Some(owner), "b")))
+    }
+}
+
+test "Redshift and Snowflake implicit UNPIVOT labels do not become input references" {
+    for dialect in ["redshift","snowflake"] {
+        let sql = "SELECT u.* FROM src UNPIVOT (v FOR k IN (a aa,b bb)) u"
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["src"]
+        let ctx = rel_alias_context(dialect)
+        let fields = query_test_sql(mut ctx, sql)
+        let names: Vec<str> = if dialect == "snowflake" { ["K","V"] } else { ["k","v"] }
+        assert fields.map { c => c.name.clone() } == names && ctx.issues.is_empty()
+        let output = column_id(.Some(scoped_id("derived", 3, "u")), names[1])
+        let source = node_id("table", normalize_table(ctx.reg, "src"))
+        for input in ["a","b"] {
+            assert ctx.edge_ids.contains(edge_id(column_id(.Some(source.clone()), normalize_identifier(ctx.reg, input)), output))
+        }
+    }
+}
+
+test "DuckDB PIVOT and UNPIVOT transform the completed join before the next one" {
+    let schema = SchemaMetadata { tables: [
+        SchemaTable { name: "src", columns: [
+            ColumnSchema { name: "id" }, ColumnSchema { name: "a" }, ColumnSchema { name: "b" },
+        ] },
+        SchemaTable { name: "side", columns: [ColumnSchema { name: "x" }, ColumnSchema { name: "info" }] },
+        SchemaTable { name: "lookup", columns: [ColumnSchema { name: "k" }, ColumnSchema { name: "txt" }] },
+    ] }
+    for base in ["src s JOIN side r ON s.id=r.x", "(src s JOIN side r ON s.id=r.x)"] {
+        for (transform, key, value) in [
+            ("PIVOT (SUM(b) FOR a IN (1,2)) p", "1", "2"),
+            ("UNPIVOT (v FOR keycol IN (a,b)) p", "keycol", "v"),
+        ] {
+            let sql = "SELECT p.*,l.txt FROM $base $transform LEFT JOIN lookup l ON l.k=p.id"
+            assert extract_tables(parse_sql_with_dialect(sql, "duckdb")?) == ["src","side","lookup"]
+            let ctx = query_test_context("duckdb")
+            ctx.reg = schema_new(.Some(schema.clone()), "duckdb", mut ctx.issues)
+            let fields = query_test_sql(mut ctx, sql)
+            assert ctx.issues.is_empty()
+            assert fields.map { c => c.name.clone() } == ["id","x","info",key.clone(),value.clone(),"txt"]
+            let pivot = scoped_id("derived", 3, "p")
+            for (table, field, output) in [
+                ("src", "b", value.clone()), ("src", "a", value.clone()), ("side", "info", "info"),
+            ] {
+                let input = column_id(.Some(node_id("table", table)), field)
+                assert ctx.edge_ids.contains(edge_id(input, column_id(.Some(pivot.clone()), output)))
+            }
+            assert query_source_flow(ctx, "lookup", "txt", "txt")
+            assert !ctx.edge_ids.contains(edge_id(node_id("table", "lookup"), pivot))
+        }
+    }
+}
+
+test "Oracle joined PIVOT XML keeps its IN query in the physical read order" {
+    let pivot = "src s JOIN side r ON s.id=r.x PIVOT XML (SUM(b) FOR a IN (SELECT code FROM labels)) p"
+    for tail in ["", ", lookup l"] {
+        let sql = "SELECT * FROM $pivot$tail"
+        let expected: Vec<str> = ["src", "side", "labels"]
+        if !tail.is_empty() { expected.push("lookup") }
+        assert extract_tables(parse_sql_with_dialect(sql, "oracle")?) == expected
+        let ctx = query_test_context("oracle")
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.node_index.contains(node_id("table", "LABELS"))
+        assert !ctx.node_index.contains(node_id("table", "P"))
+    }
+}
+
+test "DuckDB UNPIVOT resolves stars, label lists and patterns against the input schema" {
+    for selector in [
+        "* EXCLUDE (mar,id)", "sales.* EXCEPT (mar,id)", "COLUMNS(* EXCLUDE (id,mar))",
+        "COLUMNS(['jan','feb'])", "COLUMNS('^(jan|feb)$')",
+    ] {
+        for sql in [
+            "UNPIVOT sales ON $selector INTO NAME month VALUES (amount)",
+            "SELECT * FROM sales UNPIVOT (amount FOR month IN ($selector)) u",
+        ] {
+            assert extract_tables(parse_sql_with_dialect(sql, "duckdb")?) == ["sales"]
+            let ctx = query_test_context("duckdb")
+            let schema = SchemaMetadata { tables: [SchemaTable { name: "sales", columns: [
+                ColumnSchema { name: "id" }, ColumnSchema { name: "jan" },
+                ColumnSchema { name: "feb" }, ColumnSchema { name: "mar" },
+            ] }] }
+            ctx.reg = schema_new(.Some(schema), "duckdb", mut ctx.issues)
+            let fields = query_test_sql(mut ctx, sql)
+            assert ctx.issues.is_empty()
+            assert fields.map { c => c.name.clone() } == ["id", "mar", "month", "amount"]
+            let owner = if sql.starts_with("SELECT") { scoped_id("derived", 3, "u") } else { output_id(3) }
+            let value = column_id(.Some(owner.clone()), "amount")
+            let source = node_id("table", "sales")
+            for key in ["jan", "feb"] {
+                assert ctx.edge_ids.contains(edge_id(column_id(.Some(source.clone()), key), value))
+            }
+            for key in ["id", "mar"] {
+                let input = column_id(.Some(source.clone()), key)
+                assert !ctx.edge_ids.contains(edge_id(input, value))
+                assert ctx.edge_ids.contains(edge_id(input, column_id(.Some(owner.clone()), key)))
+            }
+        }
+    }
+}
+
+test "DuckDB UNPIVOT retains explicit exclusions even when a star cannot be expanded" {
+    for selector in ["* EXCLUDE id", "COLUMNS(* EXCLUDE (id))"] {
+        let sql = "UNPIVOT sales ON $selector INTO NAME month VALUE amount"
+        let ctx = query_test_context("duckdb")
+        let fields = query_test_sql(mut ctx, sql)
+        assert fields.map { c => c.name.clone() } == ["id", "month", "amount"]
+        assert query_source_flow(ctx, "sales", "id", "id") && !query_source_flow(ctx, "sales", "id", "amount")
+        assert ctx.issues.any { issue => issue.message.contains("UNPIVOT") }
+        for name in ["columns", "month", "amount", "exclude"] {
+            assert !ctx.node_index.contains(column_id(.Some(node_id("table", "sales")), name))
+        }
+    }
+    let ctx = query_test_context("duckdb")
+    let fields = query_test_sql(mut ctx, "UNPIVOT (SELECT x AS a, y AS b FROM t) ON COLUMNS(*)::VARCHAR")
+    assert fields.map { c => c.name.clone() } == ["name", "value"] && ctx.issues.is_empty()
+    let value = column_id(ctx.sink, "value")
+    assert ctx.edges.filter { e => e.target == value && e.edge_type == "derivation" }.len() == 2
+}
+
+test "DuckDB simplified pivot operands separate joined inputs from grouping and generated labels" {
+    let sql = "PIVOT cities ON yr IN (2010, 2011) USING total:sum(pop) GROUP BY (country, region)"
+    assert extract_tables(parse_sql_with_dialect(sql, "duckdb")?) == ["cities"]
+    let ctx = query_test_context("duckdb")
+    let columns = query_test_sql(mut ctx, sql)
+    assert columns.map { c => c.name.clone() } == ["country", "region", "2010_total", "2011_total"]
+    assert query_source_flow(ctx, "cities", "pop", "2010_total")
+    assert query_source_flow(ctx, "cities", "region", "region")
+    for query in [
+        "PIVOT a JOIN b USING(id) ON yr USING sum(v)",
+        "UNPIVOT a JOIN b USING(id) ON x, y INTO NAME n VALUES (v)",
+    ] {
+        assert extract_tables(parse_sql_with_dialect(query, "duckdb")?) == ["a", "b"]
+        let joined = query_test_context("duckdb")
+        let _ = query_test_sql(mut joined, query)
+        assert joined.tracker.consumed.map { c => c.canonical.clone() } == ["a", "b"]
+        assert joined.join_conditions.lookup(node_id("table", "b")) == .Some("USING (id)")
+    }
+    let flat = "UNPIVOT sales ON jan, feb, mar april INTO NAME month VALUES (v)"
+    let sales = query_test_context("duckdb")
+    let _ = parse_sql_with_dialect(flat, "duckdb")?
+    let fields = query_test_sql(mut sales, flat)
+    assert fields.map { c => c.name.clone() } == ["month", "v"]
+    for input in ["jan", "feb", "mar"] { assert query_source_flow(sales, "sales", input, "v") }
+    assert !query_source_flow(sales, "sales", "april", "v")
+}
+
+test "BigQuery PIVOT takes generated labels from the IN list, never from a physical column" {
+    let sql = "SELECT p.cars, p.apples FROM some_table PIVOT (SUM(total_counts) FOR products IN ('general.cars' AS cars, 'food.apples' AS apples)) p"
+    assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == ["some_table"]
+    let ctx = query_test_context("bigquery")
+    let columns = query_test_sql(mut ctx, sql)
+    assert ctx.issues.is_empty() && columns.map { c => c.name.clone() } == ["cars", "apples"]
+    let src = node_id("table", "some_table")
+    let pivot = scoped_id("derived", 3, "p")
+    for output in columns {
+        let field = column_id(.Some(pivot.clone()), output.name)
+        assert ctx.edges.any { e => e.source == field && e.target == output.node_id }
+        for name in ["total_counts", "products"] {
+            let input = column_id(.Some(src.clone()), name)
+            assert ctx.edges.any { e => e.source == input && e.target == field }
+        }
+        assert !ctx.node_index.contains(column_id(.Some(src.clone()), output.name))
+    }
+    let dated = "SELECT * FROM sales PIVOT(SUM(v) AS amount FOR dt IN (DATE '2020-01-31', CAST('2020-1-3' AS DATE))) p"
+    let dates = query_test_context("bigquery")
+    let fields = query_test_sql(mut dates, dated)
+    assert fields.map { c => c.name.clone() } == ["amount_2020_01_31", "amount_2020_01_03"]
+}
+
+test "DuckDB PIVOT uses the ordered distinct nonnull labels from a literal VALUES input" {
+    let cases: Vec<(str, Vec<str>)> = [
+        ("(2011), (2010), (2011), (NULL)", ["id", "2011", "2010"]),
+        ("(001), (+1), (-01), (0), (-0)", ["id", "1", "-1", "0"]),
+        ("(true), (NULL), (false)", ["id", "true", "false"]),
+        ("('North'), ('O''Neil'), (''), ('North')", ["id", "north", "o'neil", "''"]),
+        ("('id'), ('A_1'), ('A'), ('a')", ["id", "id_1", "a_1", "a", "a_2"]),
+        ("(NULL), (NULL)", ["id"]),
+    ]
+    for (values, expected) in cases {
+        let sql = "PIVOT sales ON yr IN (VALUES $values) USING sum(amount) GROUP BY id"
+        assert extract_tables(parse_sql_with_dialect(sql, "duckdb")?) == ["sales"]
+        let ctx = query_test_context("duckdb")
+        let fields = query_test_sql(mut ctx, sql)
+        assert fields.map { c => c.name.clone() } == expected
+        assert query_source_flow(ctx, "sales", "id", "id")
+        assert !ctx.nodes.any { n => n.node_type == "cte" }
+        assert !ctx.issues.any { i => i.code == "UNSUPPORTED_SYNTAX" }
+        for i in 1..fields.len() {
+            let name = fields[i].name
+            assert query_source_flow(ctx, "sales", "yr", name)
+            assert query_source_flow(ctx, "sales", "amount", name)
+            assert !query_source_flow(ctx, "sales", name, name)
+        }
+    }
+    let ctx = query_test_context("duckdb")
+    let fields = query_test_sql(mut ctx, "PIVOT sales ON yr IN ('a', 'A') USING sum(amount) AS total GROUP BY id")
+    assert fields.map { c => c.name.clone() } == ["id", "a_total", "a_total_1"]
+}
+
+test "DuckDB PIVOT keeps computed or coerced VALUES labels dynamic" {
+    for values in ["(1+2), (4)", "(1), (true)", "(1.0), (2.00)", "(1), (2) LIMIT 1", "(1,2), (2,3)"] {
+        let sql = "PIVOT sales ON yr IN (VALUES $values) USING sum(amount) GROUP BY id"
+        assert extract_tables(parse_sql_with_dialect(sql, "duckdb")?) == ["sales"]
+        let ctx = query_test_context("duckdb")
+        let fields = query_test_sql(mut ctx, sql)
+        assert fields.map { c => c.name.clone() } == ["id"]
+        assert ctx.issues.any { i => i.message.contains("PIVOT") }
+    }
+}
+
+test "PIVOT isolates dynamic value subqueries and does not consume column names as tables" {
+    for operand in ["FROM labels", "FROM labels SELECT month", "TABLE labels"] {
+        let sql = "PIVOT sales ON month IN ($operand) USING sum(amount) GROUP BY region"
+        assert extract_tables(parse_sql_with_dialect(sql, "duckdb")?) == ["sales", "labels"]
+        let ctx = query_test_context("duckdb")
+        let fields = query_test_sql(mut ctx, sql)
+        assert ctx.tracker.consumed.map { t => t.canonical.clone() } == ["sales", "labels"]
+        assert fields.map { c => c.name.clone() } == ["region"]
+        assert query_source_flow(ctx, "sales", "region", "region")
+    }
+    for dialect in ["snowflake", "oracle"] {
+        let sql = "SELECT * FROM sales PIVOT (SUM(amount) FOR quarter IN (SELECT DISTINCT quarter FROM campaigns)) p"
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["sales", "campaigns"]
+        let ctx = query_test_context(dialect)
+        let schema = SchemaMetadata { tables: [
+            SchemaTable { name: "sales", columns: [
+                ColumnSchema { name: "id" }, ColumnSchema { name: "amount" }, ColumnSchema { name: "quarter" }
+            ] },
+            SchemaTable { name: "campaigns", columns: [ColumnSchema { name: "quarter" }] },
+            SchemaTable { name: "quarter" }, SchemaTable { name: "amount" },
+        ] }
+        ctx.reg = schema_new(.Some(schema), dialect, mut ctx.issues)
+        let fields = query_test_sql(mut ctx, sql)
+        assert ctx.tracker.consumed.map { t => t.canonical.clone() } == ["SALES", "CAMPAIGNS"]
+        assert fields.map { c => c.name.clone() } == ["ID"]
+        assert !ctx.node_index.contains(column_id(ctx.sink, "QUARTER"))
+        assert ctx.scopes.is_empty()
+    }
+    let xml = "SELECT * FROM sales PIVOT XML (SUM(a) FOR k IN (SELECT k FROM keys))"
+    assert extract_tables(parse_sql_with_dialect(xml, "oracle")?) == ["sales", "keys"]
+}
+
+test "DuckDB standard and simplified PIVOT keep each aggregate separate and expose grouping columns" {
+    let standard = "SELECT * FROM cities PIVOT(sum(pop) AS total, avg(rent) AS average FOR yr IN (2010 AS early, 2020) GROUP BY country) p"
+    let simple = "PIVOT cities ON yr IN (2010 AS early, 2020) USING sum(pop) AS total, avg(rent) AS average GROUP BY country"
+    for sql in [standard.clone(), simple] {
+        assert extract_tables(parse_sql_with_dialect(sql, "duckdb")?) == ["cities"]
+        let ctx = query_test_context("duckdb")
+        let columns = query_test_sql(mut ctx, sql)
+        assert columns.map { c => c.name.clone() } == ["country", "early_total", "early_average", "2020_total", "2020_average"]
+        let owner = if sql == standard { scoped_id("derived", 3, "p") } else { output_id(3) }
+        let input = node_id("table", "cities")
+        let pop = column_id(.Some(input.clone()), "pop")
+        let rent = column_id(.Some(input), "rent")
+        let total = column_id(.Some(owner.clone()), "early_total")
+        let avg = column_id(.Some(owner), "early_average")
+        assert ctx.edges.any { e => e.source == pop && e.target == total }
+        assert ctx.edges.any { e => e.source == rent && e.target == avg }
+        assert !(ctx.edges.any { e => e.source == rent && e.target == total || e.source == pop && e.target == avg })
+    }
+}
+
+test "UNPIVOT aligns grouped values and stacked modifiers preserve generated labels" {
+    let sql = "SELECT * FROM sales UNPIVOT((first_half,second_half) FOR semester IN ((Q1,Q2) AS 'first',(Q3,Q4) AS 'last')) u"
+    assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == ["sales"]
+    let ctx = query_test_context("bigquery")
+    let columns = query_test_sql(mut ctx, sql)
+    assert columns.map { c => c.name.clone() } == ["semester", "first_half", "second_half"]
+    let src = node_id("table", "sales")
+    let first = column_id(.Some(scoped_id("derived", 3, "u")), "first_half")
+    let second = column_id(.Some(scoped_id("derived", 3, "u")), "second_half")
+    for name in ["q1", "q3"] {
+        let input = column_id(.Some(src.clone()), name)
+        assert ctx.edges.any { e => e.source == input && e.target == first }
+        assert !(ctx.edges.any { e => e.source == input && e.target == second })
+    }
+    let stack = "SELECT * FROM t PIVOT(SUM(v) FOR c IN ('a' AS a)) UNPIVOT(x FOR y IN (a))"
+    let result = analyze_at(AnalyzeRequest { sql: stack, dialect: "snowflake" }, 0)
+    assert !result.summary.has_errors
+    assert result.nodes.any { n => n.qualified_name == .Some("T.v") }
+    assert !(result.nodes.any { n => n.qualified_name == .Some("T.a") })
+}
+
+test "BigQuery pipe pivots replace the input schema with the transformed outputs" {
+    let cases: Vec<(str, Vec<str>)> = [
+        ("FROM sales |> PIVOT (SUM(amount) FOR quarter IN ('Q1', 'Q2'))", ["q1", "q2"]),
+        ("FROM sales |> UNPIVOT (amount FOR quarter IN (Q1, Q2))", ["quarter", "amount"]),
+        ("FROM sales |> PIVOT (SUM(amount) FOR quarter IN ('Q1', 'Q2')) p |> SELECT p.Q1", ["q1"]),
+    ]
+    for (sql, expected) in cases {
+        assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == ["sales"]
+        let ctx = query_test_context("bigquery")
+        let fields = query_test_sql(mut ctx, sql)
+        assert ctx.issues.is_empty() && fields.map { c => c.name.clone() } == expected
+    }
+}

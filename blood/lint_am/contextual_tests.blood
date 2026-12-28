@@ -1,0 +1,283 @@
+namespace flowscope
+
+test "AM08 preserves the ON clause when a table alias can precede BY" {
+    for dialect in ["postgres", "snowflake"] {
+        for name in ["sort", "distribute"] {
+            let sql = "SELECT t.k FROM t LEFT JOIN u $name ON $name.k=t.k"
+            assert lint_test_findings(sql, dialect, "LINT_AM_008")?.is_empty()
+            let hits = lint_test_findings(sql, dialect, "LINT_ST_009")?
+            let start = sql.find("$name.k")?
+            assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + name.len() + 2 })
+        }
+    }
+}
+
+test "AM08 and ST07 distinguish a clause starting with a USING call from an alias and constraint" {
+    let sql = "SELECT t.k FROM t JOIN b qualify USING(k)"
+    for dialect in ["bigquery", "snowflake", "redshift", "clickhouse", "mssql"] {
+        let hits = lint_test_findings(sql, dialect, "LINT_AM_008")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: 18, end: 24 })
+        assert lint_test_findings(sql, dialect, "LINT_ST_007")?.is_empty()
+    }
+    for dialect in ["sqlite", "trino"] {
+        let hits = lint_test_findings(sql, dialect, "LINT_ST_007")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: 33, end: 38 })
+        assert lint_test_findings(sql, dialect, "LINT_AM_008")?.is_empty()
+    }
+    let alias = sql.replace("b qualify", "b AS qualify")
+    assert lint_test_findings(alias, "bigquery", "LINT_ST_007")?.len() == 1
+    assert lint_test_findings(alias, "bigquery", "LINT_AM_008")?.is_empty()
+    let limit = sql.replace("qualify", "LIMIT")
+    let paging = lint_test_findings(limit, "ansi", "LINT_AM_009")?
+    assert paging.len() == 1 && paging[0].span == .Some(Span { start: 25, end: limit.len() })
+    assert lint_test_findings(limit, "ansi", "LINT_ST_007")?.is_empty()
+}
+
+test "Join keywords after a trailing dot keep their lint role without editing the field" {
+    let sql = "SELECT u.k FROM u JOIN v ON u.k = v.left JOIN w ON w.k=v.k"
+    let config = lint_test_selection("LINT_AM_005", r#"{"AM05":{"fully_qualify_join_types":"both"}}"#)?
+    for dialect in ["mssql", "oracle"] {
+        assert lint_test_findings(sql, dialect, "LINT_AM_008")?.is_empty()
+        let hits = lint_test_findings(sql, dialect, "LINT_AM_005")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: 18, end: 22 })
+        let unused = lint_test_findings(sql, dialect, "LINT_ST_011")?
+        assert unused.len() == 1 && unused[0].span == .Some(Span { start: 46, end: 47 })
+        let issues = lint_source(sql, dialect, config, .None)
+        assert issues.len() == 2 && issues[1].span == .Some(Span { start: 36, end: 40 })
+        assert issues[1].autofix.is_none()
+        assert fix_sql(sql, dialect, config, FixOptions { include_unsafe: true }).sql ==
+            sql.replace("JOIN v", "INNER JOIN v")
+        let quoted = sql.replace(".left", ".\"left\"")
+        assert lint_test_findings(quoted, dialect, "LINT_AM_005")?.len() == 2
+        assert lint_test_findings(quoted, dialect, "LINT_ST_011")?.is_empty()
+    }
+}
+
+test "AM05 and ST09 keep clause names inside the complete ON condition" {
+    for (dialect, predicate) in [
+        ("ansi", "u.x * window = 1"), ("ansi", "u.x LIKE window ESCAPE '!'"),
+        ("ansi", "u.x LIKE semi"), ("ansi", "conflict(u.x)"),
+        ("mysql", "u.x DIV offset > 1"), ("postgres", "u.x ILIKE qualify"),
+        ("teradata", "u.x EQ prewhere"),
+    ] {
+        let sql = "SELECT u.k FROM u JOIN v ON $predicate JOIN w ON w.k=v.k"
+        let hits = lint_test_findings(sql, dialect, "LINT_AM_005")?
+        let second = sql.find("JOIN w")?
+        assert hits.len() == 2 && hits[1].span == .Some(Span { start: second, end: second + 4 })
+        assert lint_test_findings(sql, dialect, "LINT_AM_008")?.is_empty()
+        assert lint_test_findings(sql, dialect, "LINT_AM_009")?.is_empty()
+        let order = lint_test_findings(sql, dialect, "LINT_ST_009")?
+        let start = sql.find("w.k")?
+        assert order.len() == 1 && order[0].span == .Some(Span { start, end: start + 3 })
+    }
+    let nested = "SELECT u.k FROM u JOIN v ON u.id NOT LIKE qualify AND EXISTS (SELECT 1 FROM x JOIN y USING(k))"
+    assert lint_test_findings(nested, "ansi", "LINT_ST_007")?.len() == 1
+    let paged = "$nested WHERE u.k > 1 LIMIT 2"
+    let paging = lint_test_findings(paged, "ansi", "LINT_AM_009")?
+    assert paging.len() == 1 && paging[0].span == .Some(Span { start: paged.find("LIMIT")?, end: paged.len() })
+    let left = "SELECT u.k FROM u JOIN v ON u.k LIKE semi LEFT JOIN w ON w.k=v.k"
+    let unused = lint_test_findings(left, "ansi", "LINT_ST_011")?
+    let at = left.find("w ON")?
+    assert unused.len() == 1 && unused[0].span == .Some(Span { start: at, end: at + 1 })
+    let sorted = "SELECT u.x FROM u JOIN v ON u.x LIKE qualify ORDER BY u.x LIMIT 2"
+    assert lint_test_findings(sorted, "ansi", "LINT_AM_009")?.is_empty()
+}
+
+test "AM04 and AM07 separate physical VALUE and VALUES names from scalar rows in brackets" {
+    for (dialect, source) in [
+        ("ansi", "values"), ("postgres", "values AS x"), ("ansi", "values.some_func(1) z"),
+        ("postgres", "values.some_func(1) z"), ("sparksql", "values AS x"), ("databricks", "values AS x"),
+        ("mysql", "value()"), ("mysql", "values()"), ("mariadb", "value()"), ("mariadb", "values()"),
+    ] {
+        let sql = "SELECT * FROM ($source) UNION ALL SELECT 1"
+        let hits = lint_test_findings(sql, dialect, "LINT_AM_004")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: 7, end: 8 })
+        assert lint_test_findings(sql, dialect, "LINT_AM_007")?.is_empty()
+    }
+    for dialect in ["sparksql", "databricks"] {
+        let sql = "SELECT * FROM (values x) UNION ALL SELECT 1"
+        assert lint_test_findings(sql, dialect, "LINT_AM_004")?.is_empty()
+        let hits = lint_test_findings(sql, dialect, "LINT_AM_007")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: 0, end: sql.len() })
+    }
+    let named = "SELECT * FROM values AS x LEFT JOIN b ON b.k=x.k"
+    let config = fix_config(["LINT_ST_009"])
+    assert fix_sql(named, "postgres", config, FixOptions {}).sql == named.replace("b.k=x.k", "x.k=b.k")
+}
+
+test "AM05 holds changes where an inline row or its alias can be a native join type" {
+    let config = fix_config(["LINT_AM_005"])
+    for (dialect, source) in [
+        ("sparksql", "values LEFT"), ("databricks", "values RIGHT"),
+        ("databricks", "values LEFT OUTER"), ("duckdb", "values (1) SEMI"), ("duckdb", "values (1) ANTI"),
+        ("duckdb", "values (1) ASOF"), ("sparksql", "values SEMI"),
+    ] {
+        let sql = "SELECT 1 FROM $source JOIN b USING(k)"
+        let hits = lint_test_findings(sql, dialect, "LINT_AM_005")?
+        let start = sql.find("JOIN")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + 4 })
+        assert hits[0].autofix.is_none()
+        assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: true }).changed
+        assert lint_test_findings(sql, dialect, "LINT_ST_011")?.is_empty()
+    }
+    let positional = "SELECT 1 FROM values (1) POSITIONAL JOIN b"
+    let hits = lint_test_findings(positional, "duckdb", "LINT_AM_005")?
+    assert hits.len() == 1 && hits[0].autofix.is_none()
+    assert lint_test_findings(positional, "duckdb", "LINT_AM_008")?.len() == 1
+    assert !fix_sql(positional, "duckdb", config, FixOptions { include_unsafe: true }).changed
+    let explicit = positional.replace("POSITIONAL", "AS x POSITIONAL")
+    for code in ["LINT_AM_005", "LINT_AM_008"] { assert lint_test_findings(explicit, "duckdb", code)?.is_empty() }
+    for name in ["RIGHT", "RIGHT SEMI", "RIGHT ANTI", "RIGHT OUTER", "x ANTI"] {
+        let sql = "SELECT 1 FROM VALUES (1) $name JOIN b ON b.k=t.k"
+        let hits = lint_test_findings(sql, "materialize", "LINT_AM_005")?
+        let start = sql.find("JOIN")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + 4 })
+        assert hits[0].autofix.is_none()
+    }
+    for name in ["LEFT OUTER", "FULL OUTER", "AS x RIGHT OUTER"] {
+        let sql = "SELECT 1 FROM VALUES (1) $name JOIN b ON b.k=t.k"
+        assert lint_test_findings(sql, "materialize", "LINT_AM_005")?.is_empty()
+    }
+    for dialect in ["sparksql", "databricks"] {
+        let sql = "SELECT * FROM (values LEFT JOIN b ON b.k=values.k) UNION ALL SELECT 1"
+        assert lint_test_findings(sql, dialect, "LINT_AM_007")?.len() == 1
+        for code in ["LINT_AM_004", "LINT_ST_009"] { assert lint_test_findings(sql, dialect, code)?.is_empty() }
+        let named = "SELECT * FROM values AS x LEFT JOIN b ON b.k=x.k"
+        assert lint_test_findings(named, dialect, "LINT_AM_005")?.is_empty()
+    }
+}
+
+test "AM05 and ST11 track contextual aliases after table calls and before join types" {
+    for dialect in ["mysql", "mariadb"] {
+        for source in ["u.f(1, 2)", "(SELECT k FROM t)", "(VALUES (1))"] {
+            let sql = "SELECT 1 FROM $source SEMI JOIN b ON t.k=b.k"
+            let hits = lint_test_findings(sql, dialect, "LINT_AM_005")?
+            let start = sql.find("JOIN")?
+            assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + 4 })
+            assert hits[0].autofix.is_none()
+        }
+    }
+    let sql = "SELECT 1 FROM t OUTER JOIN b ON b.k=t.k"
+    assert lint_test_findings(sql, "snowflake", "LINT_AM_005")?.len() == 1
+    assert lint_test_findings(sql, "snowflake", "LINT_ST_009")?.is_empty()
+    let named = sql.replace("OUTER JOIN", "OUTER LEFT JOIN")
+    let hits = lint_test_findings(named, "snowflake", "LINT_ST_011")?
+    assert hits.len() == 2 && hits[0].span == .Some(Span { start: 14, end: 21 })
+    assert hits[1].span == .Some(Span { start: 32, end: 33 })
+    let used = named.replace("b.k=t.k", "b.k=OUTER.k")
+    let right = lint_test_findings(used, "snowflake", "LINT_ST_011")?
+    assert right.len() == 1 && right[0].span == hits[1].span
+    assert lint_test_findings(used, "snowflake", "LINT_ST_009")?.len() == 1
+    let sided = sql.replace("OUTER JOIN", "LEFT OUTER JOIN")
+    assert lint_test_findings(sided, "snowflake", "LINT_AM_005")?.is_empty()
+    assert lint_test_findings(sided, "snowflake", "LINT_ST_009")?.len() == 1
+}
+
+test "AM04 and AM07 retain scalar VALUES before a join-like alias" {
+    for (dialect, rows) in [("trino", "VALUES SEMI SEMI"), ("databricks", "VALUES LEFT OUTER"),
+        ("sparksql", "VALUES LEFT ASOF"), ("oracle", "VALUES SEMI SEMI")] {
+        let sql = "SELECT * FROM ($rows JOIN b USING(k)) UNION ALL SELECT 1"
+        let width = lint_test_findings(sql, dialect, "LINT_AM_007")?
+        assert width.len() == 1 && width[0].span == .Some(Span { start: 0, end: sql.len() })
+        assert lint_test_findings(sql, dialect, "LINT_AM_004")?.is_empty()
+        let joins = lint_test_findings(sql, dialect, "LINT_AM_005")?
+        let start = sql.find("JOIN")?
+        assert joins.len() == 1 && joins[0].span == .Some(Span { start, end: start + 4 })
+    }
+}
+
+test "AM08 and ST11 keep the alias of the VALUES table distinct from the row label" {
+    let sql = "SELECT 1 FROM VALUES (1) x OUTER LEFT JOIN b"
+    let joins = lint_test_findings(sql, "materialize", "LINT_AM_008")?
+    assert joins.len() == 1 && joins[0].span == .Some(Span { start: 33, end: 44 })
+    let aliases = lint_test_findings(sql, "materialize", "LINT_ST_011")?
+    assert aliases.len() == 2 && aliases[0].span == .Some(Span { start: 14, end: 32 })
+    assert aliases[1].span == .Some(Span { start: 43, end: 44 })
+    let plain = "SELECT 1 FROM t OUTER JOIN b ON b.k=t.k"
+    for dialect in ["materialize", "databricks"] {
+        let named = lint_test_findings(plain, dialect, "LINT_AM_005")?
+        assert named.len() == 1 && named[0].span == .Some(Span { start: 22, end: 26 })
+        assert lint_test_findings(plain, dialect, "LINT_ST_009")?.is_empty()
+        let left = plain.replace("OUTER JOIN", "LEFT OUTER JOIN")
+        assert lint_test_findings(left, dialect, "LINT_AM_005")?.is_empty()
+        assert lint_test_findings(left, dialect, "LINT_ST_009")?.len() == 1
+    }
+}
+
+test "AM04 and AM07 resolve an anonymous wildcard against the first nested query" {
+    for sql in ["SELECT * WHERE EXISTS (SELECT 1)", "SELECT *, (SELECT 1) FROM (SELECT * FROM t)"] {
+        assert lint_test_findings(sql, "ansi", "LINT_AM_004")?.is_empty()
+    }
+    for sql in ["SELECT *, (SELECT * FROM x)", "SELECT *, (SELECT 1) FROM t",
+        "SELECT *, (SELECT 1) FROM (SELECT * FROM t) s"] {
+        let hits = lint_test_findings(sql, "ansi", "LINT_AM_004")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: 7, end: 8 })
+    }
+    let set_sql = "SELECT *, (SELECT 1) UNION ALL SELECT 1"
+    let hits = lint_test_findings(set_sql, "ansi", "LINT_AM_007")?
+    assert hits.len() == 1 && hits[0].span == .Some(Span { start: 0, end: set_sql.len() })
+    assert lint_test_findings("$set_sql,2", "ansi", "LINT_AM_007")?.is_empty()
+}
+
+test "AM04 and AM09 keep DuckDB FROM expressions within the correct set operand" {
+    assert lint_test_findings("SELECT * LIMIT FROM t", "duckdb", "LINT_AM_004")?.is_empty()
+    let named = lint_test_findings("SELECT t.* LIMIT FROM t", "duckdb", "LINT_AM_004")?
+    assert named.len() == 1 && named[0].span == .Some(Span { start: 9, end: 10 })
+    let sql = "SELECT 1 UNION ALL SELECT *"
+    for code in ["LINT_AM_004", "LINT_AM_009"] {
+        assert lint_test_findings("$sql QUALIFY FROM t LIMIT 3", "duckdb", code)?.is_empty()
+    }
+    let hits = lint_test_findings("$sql LIMIT FROM t", "duckdb", "LINT_AM_004")?
+    assert hits.len() == 1 && hits[0].span == .Some(Span { start: 26, end: 27 })
+    let grouped = "(SELECT k, * LIMIT FROM t) UNION ALL SELECT 1,2"
+    assert lint_test_findings(grouped, "duckdb", "LINT_ST_006")?.is_empty()
+    assert lint_test_findings(grouped, "duckdb", "LINT_AM_009")?.len() == 1
+}
+
+test "AM07 and ST06 use DuckDB MINUS as a set operator only with a right query" {
+    let mismatch = "SELECT a MINUS SELECT 1,2"
+    let hits = lint_test_findings(mismatch, "duckdb", "LINT_AM_007")?
+    assert hits.len() == 1 && hits[0].span == .Some(Span { start: 0, end: mismatch.len() })
+    let set_sql = "SELECT lower(v),x MINUS SELECT a,b"
+    assert lint_test_findings(set_sql, "duckdb", "LINT_ST_006")?.is_empty()
+    assert lint_test_findings(set_sql, "duckdb", "LINT_AM_007")?.is_empty()
+    let named = "SELECT t.k FROM t LEFT JOIN u AS minus ON minus.k=t.k"
+    let config = fix_config(["LINT_ST_009"])
+    assert fix_sql(named, "duckdb", config, FixOptions {}).sql == named.replace("minus.k=t.k", "t.k=minus.k")
+}
+
+test "ST06 and ST09 keep PostgreSQL MINUS operands separate from projection labels" {
+    let sql = "SELECT count(*), k FROM x MINUS SELECT 1,2"
+    assert lint_test_findings(sql, "postgres", "LINT_ST_006")?.is_empty()
+    assert !fix_sql(sql, "postgres", fix_config(["LINT_ST_006"]), FixOptions {}).changed
+    let join = "SELECT x.k FROM x JOIN y ON y.k=x.k MINUS SELECT 1"
+    let issues = lint_test_findings(join, "postgres", "LINT_ST_009")?
+    let at = join.find("y.k")?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: at, end: at + 3 })
+    assert fix_sql(join, "postgres", fix_config(["LINT_ST_009"]), FixOptions {}).sql == join.replace("y.k=x.k", "x.k=y.k")
+    let alias = "SELECT lower(v), x minus FROM t"
+    check_utility(alias, "postgres")?
+    assert fix_sql(alias, "postgres", fix_config(["LINT_ST_006"]), FixOptions {}).sql ==
+        "SELECT x minus, lower(v) FROM t"
+}
+
+test "AM04 distinguishes multiplication by a call from a wildcard after a modifier" {
+    let config = fix_config(["LINT_AM_004"])
+    for dialect in ["bigquery", "sparksql"] {
+        let call = "SELECT DISTINCT ON(x) * 2 AS foo FROM t"
+        assert lint_source(call, dialect, config, .None).is_empty()
+    }
+    let distinct = "SELECT DISTINCT ON(x) * FROM t"
+    let wildcard = lint_test_findings(distinct, "postgres", "LINT_AM_004")?
+    assert wildcard.len() == 1 && wildcard[0].span == .Some(Span { start: 22, end: 23 })
+    for (dialect, expr) in [
+        ("ansi", "TOP(v)"), ("redshift", "TOP(v)"), ("snowflake", "TOP(v)"),
+        ("clickhouse", "TOP(v)"), ("databricks", "TOP(3)"),
+    ] {
+        let sql = "SELECT $expr * 2 AS x FROM t"
+        assert lint_test_findings(sql, dialect, "LINT_AM_004")?.is_empty()
+    }
+    let star = "SELECT TOP(3) * FROM t"
+    let hits = lint_test_findings(star, "mssql", "LINT_AM_004")?
+    assert hits.len() == 1 && hits[0].span == .Some(Span { start: 14, end: 15 })
+}

@@ -1,0 +1,90 @@
+namespace flowscope
+
+@derive(Copy, Eq)
+priv enum ValSqliteMutation { Standalone, Trigger, TempTrigger }
+
+// SQLite write targets have one optional schema and require AS for a
+// table alias. Persistent triggers cannot qualify the target table.
+priv fn val_sqlite_aliased_name(mut p: ValParser, context: ValSqliteMutation, implicit: bool = false) fails { ValError } {
+    if context == .Trigger { val_sqlite_ident(mut p)? }
+    else { val_sqlite_name(mut p)? }
+    if implicit {
+        let start = p.i
+        val_alias(mut p, true)?
+        if p.i > start && val_matches(p, "(") { val_sqlite_names(mut p)? }
+    } else if val_take(mut p, "AS") { val_sqlite_ident(mut p)? }
+}
+
+priv fn val_sqlite_insert_target(mut p: ValParser, context: ValSqliteMutation) fails { ValError } {
+    val_sqlite_aliased_name(mut p, context)?
+    if val_matches(p, "(") { val_sqlite_names(mut p)? }
+}
+
+priv fn val_sqlite_target(mut p: ValParser, context: ValSqliteMutation = .Standalone) fails { ValError } {
+    // SQLFluff reuses table aliases for standalone UPDATE and DELETE.
+    val_sqlite_aliased_name(mut p, context, p.lint_extensions && context == .Standalone)?
+    if context != .Standalone { return }
+    if val_take(mut p, "NOT") { val_need(mut p, "INDEXED")? }
+    else if val_take(mut p, "INDEXED") {
+        val_need(mut p, "BY")?
+        val_sqlite_ident(mut p)?
+    }
+}
+
+// DEFAULT VALUES can return rows but has no upsert tail. A conflict
+// clause without a target is the catch-all and must be the last one.
+priv fn val_sqlite_insert_source(mut p: ValParser, context: ValSqliteMutation) fails { ValError } {
+    if context == .Standalone && val_take(mut p, "DEFAULT") { val_need(mut p, "VALUES")? }
+    else {
+        val_sqlite_select_start(p)?
+        val_query(mut p)?
+        while val_take(mut p, "ON") {
+            val_need(mut p, "CONFLICT")?
+            let targeted = val_matches(p, "(")
+            val_insert_conflict(mut p)?
+            if !targeted { break }
+        }
+    }
+    if context == .Standalone { val_dml_returning(mut p)? }
+}
+
+// Both kinds of trigger omit DEFAULT VALUES, index hints, RETURNING
+// and paging. Leave their statement delimiter to the trigger body.
+priv fn val_sqlite_dml(mut p: ValParser, context: ValSqliteMutation = .Standalone) fails { ValError } {
+    if val_take(mut p, "INSERT") || val_take(mut p, "REPLACE") {
+        if p.t[p.i - 1].word("INSERT") {
+            val_conflict(mut p)
+            val_require_conflict_action(mut p)?
+        }
+        val_need(mut p, "INTO")?
+        val_sqlite_insert_target(mut p, context)?
+        val_sqlite_insert_source(mut p, context)?
+        return
+    }
+    if val_take(mut p, "UPDATE") {
+        val_conflict(mut p)
+        val_require_conflict_action(mut p)?
+        val_sqlite_target(mut p, context)?
+        val_need(mut p, "SET")?
+        val_assignments(mut p)?
+        if val_take(mut p, "FROM") { val_tables(mut p)? }
+    } else if val_take(mut p, "DELETE") {
+        val_need(mut p, "FROM")?
+        val_sqlite_target(mut p, context)?
+    } else { fail val_expected(p, "an SQL statement") }
+    if val_take(mut p, "WHERE") { val_expr(mut p)? }
+    if context == .Standalone {
+        val_dml_returning(mut p)?
+        val_sqlite_mutation_limit(mut p)?
+    }
+}
+
+// SQLITE_ENABLE_UPDATE_DELETE_LIMIT adds paging to both mutations.
+// RETURNING precedes it. ORDER BY is meaningful only with a LIMIT.
+priv fn val_sqlite_mutation_limit(mut p: ValParser) fails { ValError } {
+    if val_pair(mut p, "ORDER", "BY") {
+        val_order_list(mut p)?
+        val_need(mut p, "LIMIT")?
+    } else if !val_take(mut p, "LIMIT") { return }
+    val_sqlite_limit(mut p)?
+}

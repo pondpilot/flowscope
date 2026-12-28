@@ -1,0 +1,98 @@
+namespace flowscope
+
+test "SQL*Plus command lint distinguishes status keywords, signed codes and literal payloads" {
+    let config = lint_test_selection("LINT_LT_001")?
+    let source = "WHENEVER   OSERROR   EXIT   42   COMMIT"
+    let issues = lint_source(source, "oracle", config, .None)
+    assert issues.len() == 4
+    assert issues[0].message == "Expected only single space before 'OSERROR' keyword. Found '   '."
+    assert issues[1].message == "Expected only single space before 'EXIT' keyword. Found '   '."
+    assert issues[2].message == "Expected only single space before numeric literal. Found '   '."
+    assert issues[3].message == "Expected only single space before 'COMMIT' keyword. Found '   '."
+    let sql = "PROMPT keep   THIS\r\nWHENEVER SQLERROR EXIT -1 ROLLBACK\r\nWHENEVER OSERROR EXIT +1\r\n$source\r\nSHOW   ERRORS"
+    let fixed = fix_sql(sql, "oracle", config, FixOptions {})
+    assert fixed.sql == "PROMPT keep   THIS\r\nWHENEVER SQLERROR EXIT -1 ROLLBACK\r\nWHENEVER OSERROR EXIT +1\r\nWHENEVER OSERROR EXIT 42 COMMIT\r\nSHOW ERRORS"
+    assert !fix_sql(fixed.sql, "oracle", config, FixOptions {}).changed
+    let upper_config = lint_test_selection("LINT_CP_001", r#"{"CP01":{"capitalisation_policy":"upper"}}"#)?
+    let commands = "set define off\nset suffix sql\nset null missing\nwhenever sqlerror exit :status rollback\nshow errors procedure pkg.run\nprompt keep   case"
+    let upper_fixed = fix_sql(commands, "oracle", upper_config, FixOptions {})
+    assert upper_fixed.sql == "SET DEFINE OFF\nSET SUFFIX sql\nSET NULL missing\nWHENEVER SQLERROR EXIT :status ROLLBACK\nSHOW ERRORS PROCEDURE pkg.run\nprompt keep   case"
+}
+
+test "lint and fixes skip client text, COPY data, and foreign scripts without disabling following SQL" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["JJ01","LT01","CP01","CV04"],"ruleConfigs":{"core":{"warn_unused_ignores":true}}}"#)?
+    for (dialect, prefix, query) in [
+        ("databricks", "%python\n  print('{{x}}')  \n# -- noqa: disable=LT01\n-- COMMAND ----------\n%sql\n", "SELECT  1;\n"),
+        ("oracle", "PROMPT Hi   {{x}} -- noqa: disable=LT01\n", "SELECT  1 FROM dual;\n"),
+        ("oracle", "@reports/{{x}}.sql param   a\n", "SELECT  1 FROM dual;\n"),
+        ("postgres", "\\echo Hello    world -- noqa: disable=LT01\n", "SELECT  1;\n"),
+        ("postgres", "COPY t FROM STDIN;\n1  {{x}}\n2   3\n-- noqa: disable=LT01\n\\.\n", "SELECT  1;\n"),
+        ("greenplum", "COPY t FROM STDIN WITH (FORMAT CSV);\r\n2   3\r\n-- noqa?\r\n\\.\r\n", "SELECT  1;\r\n"),
+        ("exasol", "CREATE LUA SCRIPT a AS\nprint('{{x}}')  \n/\n", "SELECT  1;\n"),
+    ] {
+        let sql = "$prefix$query"
+        let issues = lint_source(sql, dialect, config, .None)
+        // Client commands can still report a separate lineage warning.
+        issues.retain { item => item.code != "UNSUPPORTED_SYNTAX" || item.severity != "warning" }
+        assert issues.len() == 1 && issues[0].code == "LINT_LT_001"
+        assert issues[0].span is .Some(s) && s.start == prefix.len() + 6
+        for unsafe in [false, true] {
+            let options = FixOptions { include_unsafe: unsafe }
+            let result = fix_sql(sql, dialect, config, options)
+            assert result.sql == "$prefix${query.replace("  ", " ")}"
+            assert !fix_sql(result.sql, dialect, config, options).changed
+        }
+    }
+}
+
+test "psql output arguments retain their exact spacing without shielding nearby SQL" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["JJ01","LT01","CP01"]}"#)?
+    for text in [
+        "\\g (format=csv tuples_only=on)  'a  file.csv'\n",
+        "\\gx (title='{{x}}')   :outfile \\\\ ",
+        "\\echo  hello \\x  auto \\g\n",
+    ] {
+        let sql = "SELECT  1 ${text}SELECT  2;"
+        let expected = "SELECT 1 ${text}SELECT 2;"
+        for unsafe in [false, true] {
+            let options = FixOptions { include_unsafe: unsafe }
+            let fixed = fix_sql(sql, "postgres", config, options)
+            assert fixed.sql == expected
+            assert !fix_sql(fixed.sql, "postgres", config, options).changed
+        }
+    }
+}
+
+test "standalone COPY and ordinary identifiers do not protect unrelated statements" {
+    let config = lint_test_selection("LINT_LT_001")?
+    for (dialect, sql) in [
+        ("postgres", "COPY t FROM STDIN; SELECT  1;"),
+        ("postgres", "COPY t TO STDOUT; SELECT  1;"),
+        ("oracle", "SELECT\n    prompt,  id FROM t"),
+    ] {
+        let result = fix_sql(sql, dialect, config, FixOptions {})
+        assert result.sql == sql.replace("  1", " 1").replace(",  id", ", id")
+    }
+}
+
+test "a foreign tag cannot hide a separate Jinja edit in the SQL portion of a script" {
+    let config = lint_test_selection("LINT_JJ_001")?
+    let options = FixOptions { include_unsafe: true }
+    for (dialect, prefix) in [
+        ("databricks", "%python\nprint('{{x}}')\n-- COMMAND ----------\n%sql\n"),
+        ("postgres", "COPY t FROM STDIN;\n1  {{x}}\n\\.\n"),
+        ("exasol", "CREATE LUA SCRIPT a AS\nprint('{{x}}')  \n/\n"),
+    ] {
+        let sql = "${prefix}SELECT '{{1}}';\n"
+        for mode in ["auto", "jinja"] {
+            let template: Option<std.json.Value> = if mode == "jinja" {
+                .Some(std.json.Value.parse(r#"{"mode":"jinja","context":{"x":2}}"#)?)
+            } else { .None }
+            let issues = lint_source(sql, dialect, config, template)
+            issues.retain { item => item.code != "UNSUPPORTED_SYNTAX" || item.severity != "warning" }
+            assert issues.len() == 1 && issues[0].code == "LINT_JJ_001"
+            assert issues[0].span is .Some(s) && s.start >= prefix.len()
+            assert fix_sql(sql, dialect, config, options, template).sql == "${prefix}SELECT '{{ 1 }}';\n"
+        }
+    }
+}

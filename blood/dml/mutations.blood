@@ -5,6 +5,7 @@ priv struct DmlTable {
     priv start: u64
     priv end: u64
     priv alias: Option<str>
+    priv remote: bool = false
 }
 
 // Only a TableFactor::Table can be written. Ordinary named functions are
@@ -23,23 +24,55 @@ priv fn dml_function_factor(name: str, dialect: str) -> bool {
 priv fn dml_named_table(mut ctx: Context, t: Vec<Token>, first: u64, last: u64) -> Option<DmlTable> {
     // sqlparser folds parentheses around a lone table into the table factor,
     // including any alias outside them. A nested join remains a separate AST.
-    let start = first
+    // STREAM and LATERAL in a Spark write target or MERGE source
+    // are object names. Only a FROM factor admits those prefixes.
+    let spark = dialect_family(ctx.reg.dialect) == "databricks"
+    let start = if spark { first } else { rel_object_start(t, first, last, ctx.reg.dialect) }
     let end = last
     let outer: Option<u64> = .None
     while start < end && t[start].text == "(" {
         let close = matching_paren(t, start)
-        if close >= end || rel_is_query(t, start + 1, close) ||
+        if close >= end || rel_is_query(t, start + 1, close, ctx.reg.dialect) ||
             rel_from_items(t, start + 1, close, ctx.reg.dialect).len() != 1 { return .None }
-        if outer.is_none() { outer = rel_alias_at(t, close + 1, end) }
+        if outer.is_none() { outer = rel_alias_at(t, close + 1, end, ctx.reg.dialect) }
         start += 1
         end = close
     }
-    if start >= end || !rel_name_part(t[start]) || t[start].word("LATERAL") { return .None }
-    let stop = std.num.min(end, ddl_name_end(t, start, ctx.reg.dialect))
-    if stop == start + 1 && stop < end && t[stop].text == "(" &&
-        dml_function_factor(t[start].upper, ctx.reg.dialect) { return .None }
-    let after = rel_table_suffix(t, stop, end)
-    let alias = if outer.is_some() { outer } else { rel_alias_at(t, after, end) }
+    if start >= end { return .None }
+    if rel_mssql_rowset(t, start, end, ctx.reg.dialect) is .Some(rowset) {
+        let .Some(path) = rowset.path else { return .None }
+        let alias = if outer.is_some() { outer } else { rel_alias_at(t, rowset.end, end, ctx.reg.dialect) }
+        return .Some(DmlTable {
+            start: path.start, end: path.end, remote: true
+            raw: rel_table_name(t, path.start, path.end, ctx.reg.dialect)
+            alias: rel_alias_name(t, alias, ctx.reg.dialect)
+        })
+    }
+    if ctx.reg.dialect == "bigquery" && rel_bigquery_group_rows(t, start, end) { return .None }
+    if !rel_name_part(t[start]) && !rel_omitted_owner(t[start], ctx.reg.dialect) ||
+        !spark && val_lateral_prefix(t.view_of()[..end], start, ctx.reg.dialect) { return .None }
+    let stop = rel_name_end(t, start, end, ctx.reg.dialect)
+    if stop < end && t[stop].text == "(" {
+        if stop == start + 1 && dml_function_factor(t[start].upper, ctx.reg.dialect) { return .None }
+        if ctx.reg.dialect != "generic" &&
+            !rel_parenthesized_suffix(t, stop, matching_paren(t, stop), ctx.reg.dialect) { return .None }
+    }
+    let suffix = stop
+    if suffix < end && dialect_family(ctx.reg.dialect) == "postgres" &&
+        (t[suffix].text == "*" || start == first + 2 && t[suffix].text == ")") { suffix += 1 }
+    let after = if spark { suffix } else { rel_table_suffix(t, suffix, end, ctx.reg.dialect) }
+    if ctx.reg.dialect == "mariadb" && after + 1 < end && t[after].word("FOR") && t[after + 1].word("PORTION") {
+        let p = ValParser { t: t.view_of()[..end], i: after, dialect: ctx.reg.dialect, sql: "" }
+        if (try val_mariadb_portion(mut p)).is_ok() { after = p.i }
+    }
+    // Table hints and Spark MERGE source options precede the alias.
+    if (spark || dialect_family(ctx.reg.dialect) == "mssql") && after + 1 < end && t[after].word("WITH") &&
+        t[after + 1].text == "(" { after = infer_step(t, after + 1, end) }
+    // The mutation grammar has already separated the following clause.
+    // WITH and WHERE can be ordinary implicit aliases inside that range.
+    let alias: Option<u64> = if outer.is_some() { outer }
+        else if spark && after < end && !t[after].word("AS") { .Some(after) }
+        else { rel_alias_at(t, after, end, ctx.reg.dialect) }
     let next = if alias is .Some(i) { i + 1 } else { after }
     if next + 1 < end && (t[next].upper is "PIVOT" | "UNPIVOT" | "MATCH_RECOGNIZE") { return .None }
     // Double-quoted names can be lexed as literals. Keep their first
@@ -50,10 +83,11 @@ priv fn dml_named_table(mut ctx: Context, t: Vec<Token>, first: u64, last: u64) 
             ctx.identifier_spans.insert(key, t[start].span())
         }
     }
+    let .Some(raw) = ddl_object_name(t, start, stop, ctx.reg.dialect) else { return .None }
     .Some(DmlTable {
-        raw: ddl_name(t, start, stop, ctx.reg.dialect)
+        raw
         start, end: stop
-        alias: rel_alias_name(t, alias)
+        alias: rel_alias_name(t, alias, ctx.reg.dialect)
     })
 }
 
@@ -64,8 +98,10 @@ priv fn dml_factor(mut ctx: Context, t: Vec<Token>, start: u64, end: u64,
                    target: Option<str>, nesting: u64) {
     if start >= end { return }
     if dml_named_table(mut ctx, t, start, end) is .Some(table) {
-        rel_source(mut ctx, t, table.raw, table.alias, target)
-        if t[table.start].word("IDENTIFIER") {
+        let occurrence = rel_named_occurrence(t, table.start, table.end, ctx.reg.dialect, table.remote)
+        rel_source(mut ctx, t, table.raw, table.alias, target, occurrence, [], table.remote)
+        if ctx.reg.dialect == "bigquery" { rel_bigquery_tail(mut ctx, t, table.end, end, target) }
+        if occurrence.is_none() && t[table.start].word("IDENTIFIER") {
             let key = resolve_table(ctx.reg, table.raw).canonical
             if ctx.table_node_ids.lookup(key) is .Some(id) {
                 dml_extended_span(mut ctx, t, table.start, table.end, table.raw, id)
@@ -77,13 +113,19 @@ priv fn dml_factor(mut ctx: Context, t: Vec<Token>, start: u64, end: u64,
     // here would create extra instances when its operands name the same table.
     if t[start].text == "(" && nesting < 100 {
         let close = matching_paren(t, start)
-        if close < end && !rel_is_query(t, start + 1, close) {
+        if close < end && !rel_is_query(t, start + 1, close, ctx.reg.dialect) {
             let items = rel_from_items(t, start + 1, close, ctx.reg.dialect)
             if items.len() > 1 || dml_at(t, start + 1) == "(" {
                 dml_sources(mut ctx, t, items, target, nesting + 1)
                 return
             }
         }
+    }
+    // A derived write owns an explicit scope. Its RETURNING or OUTPUT
+    // expressions can still qualify fields of a derived USING source.
+    if !ctx.scopes.is_empty() {
+        analyze_from(mut ctx, t, start, end, target)
+        return
     }
     ctx.scopes.push(Scope { id: ctx.next_scope_id })
     analyze_from(mut ctx, t, start, end, target)
@@ -95,6 +137,7 @@ priv fn dml_sources(mut ctx: Context, t: Vec<Token>, items: Vec<RelFromItem>,
     let pending: Vec<u64> = []
     for i in 0..items.len() {
         let item = items[i]
+        if item.hint.end > 0 { query_clause_queries(mut ctx, t, item.hint, target) }
         if !item.kind.is_empty() {
             ctx.current_join = .Some(item.kind.clone())
             ctx.current_condition = rel_condition(item, t, ctx.reg.dialect)
@@ -103,7 +146,9 @@ priv fn dml_sources(mut ctx: Context, t: Vec<Token>, items: Vec<RelFromItem>,
             } else { .Some("${item.kind}_JOIN") }
             pending.push(i)
         }
-        dml_factor(mut ctx, t, item.start, item.end, target, nesting)
+        if item.join_pivot is .Some(pivot) {
+            rel_join_output(mut ctx, t, item.start, pivot, target, nesting)
+        } else { dml_factor(mut ctx, t, item.start, item.end, target, nesting) }
         // Snowflake permits consecutive ON clauses. Analyze the
         // inner condition before its enclosing one, including FK updates.
         let next = if i + 1 < items.len() { items[i + 1].start } else { t.len() }
@@ -122,12 +167,14 @@ priv fn dml_sources(mut ctx: Context, t: Vec<Token>, items: Vec<RelFromItem>,
     }
 }
 
-priv fn dml_column(mut ctx: Context, parent: Option<str>, name: str, qualified: Option<str>) {
+priv fn dml_column(mut ctx: Context, parent: Option<str>, name: str, qualified: Option<str>,
+                   canonical_name: Option<CanonicalName> = .None) {
     let id = add_node(mut ctx, Node {
         id: column_id(parent, name)
         node_type: "column"
         label: name.clone()
         qualified_name: qualified.clone()
+        canonical_name: canonical_name.clone()
     })
     if parent is .Some(owner) {
         add_edge(mut ctx, Edge { source: owner.clone(), target: id, edge_type: "ownership" })
@@ -136,32 +183,47 @@ priv fn dml_column(mut ctx: Context, parent: Option<str>, name: str, qualified: 
 
 // UPDATE, DELETE and MERGE read their target before recording it as written.
 // Import every known column, including when projection lineage is disabled.
-priv fn dml_target_name(mut ctx: Context, t: Vec<Token>, raw: str, alias: Option<str>) -> Option<str> {
-    rel_source(mut ctx, t, raw, alias, .None)
+priv fn dml_target_name(mut ctx: Context, t: Vec<Token>, raw: str, alias: Option<str>,
+                        occurrence: Option<RelOccurrence> = .None, remote: bool = false) -> Option<str> {
+    rel_source(mut ctx, t, raw, alias, .None, occurrence, [], remote)
     let canonical = resolve_table(ctx.reg, raw).canonical
     let kind = relation_kind(ctx.tracker, canonical)
     let target = ctx.table_node_ids.get(canonical) ?? node_id(kind, canonical)
-    record_produced(mut ctx, canonical, kind)
     let parent: Option<str> = .Some(target)
-    if schema_lookup(ctx.reg, canonical) is .Some(table) {
-        for col in table.columns {
-            dml_column(mut ctx, parent, col.name, .Some("$canonical.${col.name}"))
-        }
-    }
+    dml_record_target(mut ctx, canonical, kind, parent)
     move parent
 }
 
+priv fn dml_record_target(mut ctx: Context, canonical: str, kind: str, parent: Option<str>) {
+    record_produced(mut ctx, canonical, kind)
+    if schema_lookup(ctx.reg, canonical) is .Some(table) {
+        for col in table.columns {
+            let field: Option<CanonicalName> = if ctx.reg.dialect == "oracle" && canonical.contains("@") {
+                .Some(rel_oracle_canonical(canonical, .Some(col.name.clone())))
+            } else { .None }
+            dml_column(mut ctx, parent, col.name, .Some("$canonical.${col.name}"), field)
+        }
+    }
+}
+
 priv fn dml_target(mut ctx: Context, t: Vec<Token>, start: u64, end: u64) -> Option<str> {
-    let .Some(table) = dml_named_table(mut ctx, t, start, end) else { return .None }
-    let target = dml_target_name(mut ctx, t, table.raw, table.alias)
-    if target is .Some(id) { dml_extended_span(mut ctx, t, table.start, table.end, table.raw, id) }
+    let span = dml_inline_source(t, start, end, ctx.reg.dialect) ?? Span { start, end }
+    let .Some(table) = dml_named_table(mut ctx, t, span.start, span.end) else { return .None }
+    let occurrence = rel_named_occurrence(t, table.start, table.end, ctx.reg.dialect, table.remote)
+    let target = dml_target_name(mut ctx, t, table.raw, table.alias, occurrence, table.remote)
+    // DELETE visits its destination again as the first FROM source.
+    if ctx.reg.dialect == "bigquery" && !t[0].word("DELETE") {
+        rel_bigquery_tail(mut ctx, t, table.end, end, target)
+    }
+    if occurrence.is_none() && target is .Some(id) { dml_extended_span(mut ctx, t, table.start, table.end, table.raw, id) }
     move target
 }
 
 // A clause follows a complete factor or expression. In particular a
 // keyword after AS, JOIN or an operator, or before '=', can be a name.
-priv fn dml_boundary(t: Vec<Token>, i: u64, first: u64) -> bool {
+priv fn dml_boundary(t: Vec<Token>, i: u64, first: u64, dialect: str) -> bool {
     if i <= first || dml_at(t, i + 1) == "=" { return false }
+    if dialect == "duckdb" && i >= first + 2 && val_duck_named_marker(t.view_of(), i - 2) { return true }
     // The first word may be a relation, even if it also names an operator.
     if i == first + 1 { return t[first].kind == "word" || query_after_value(t, i, first) }
     if t[i - 2].word("USING") && t[i - 1].kind == "word" { return true }
@@ -169,24 +231,24 @@ priv fn dml_boundary(t: Vec<Token>, i: u64, first: u64) -> bool {
     query_after_value(t, i, first)
 }
 
-priv fn dml_clause(t: Vec<Token>, start: u64, end: u64, key: str) -> u64 {
+priv fn dml_clause(t: Vec<Token>, start: u64, end: u64, key: str, dialect: str) -> u64 {
     let i = start
     while i < end {
-        if t[i].word(key) && dml_boundary(t, i, start) { return i }
-        i = dml_step(t, i, end)
+        if t[i].word(key) && dml_boundary(t, i, start, dialect) { return i }
+        i = dml_step(t, i, end, dialect)
     }
     end
 }
 
 // Neither a RETURNING/OUTPUT projection nor an ORDER/LIMIT clause is
 // analyzed by the statement visitor. These names are legal columns too.
-priv fn dml_body_end(t: Vec<Token>, start: u64) -> u64 {
+priv fn dml_body_end(t: Vec<Token>, start: u64, dialect: str) -> u64 {
     let i = start
     while i < t.len() {
         let tail = (t[i].upper is "RETURNING" | "OUTPUT" | "LIMIT") ||
             (t[i].word("ORDER") && dml_at(t, i + 1) == "BY")
-        if tail && dml_boundary(t, i, start) { return i }
-        i = dml_step(t, i, t.len())
+        if tail && dml_boundary(t, i, start, dialect) { return i }
+        i = dml_step(t, i, t.len(), dialect)
     }
     t.len()
 }
@@ -206,6 +268,13 @@ priv fn dml_assignment_name(reg: Registry, t: Vec<Token>, start: u64, end: u64,
     }
     let parts: Vec<str> = []
     let i = start
+    if dialect_family(reg.dialect) == "databricks" {
+        // Spark permits IDENTIFIER('d.v') or d.IDENTIFIER('`a.b`').
+        // A computed component leaves the assignment target unknown.
+        let .Some(raw) = rel_spark_name(t, start, end, reg.dialect) else { return .None }
+        for part in split_qualified_identifiers(raw) { parts.push(unquote(part)) }
+        i = end
+    }
     while i < end {
         if t[i].text == "." {
             if i > start && t[i - 1].text == "." { parts.push("") }
@@ -233,22 +302,57 @@ priv fn dml_assignment_name(reg: Registry, t: Vec<Token>, start: u64, end: u64,
 // later pass visits subqueries in earlier assignments. Tuple targets are
 // validated individually but don't create target-side column nodes.
 priv fn dml_assignment_list(mut ctx: Context, t: Vec<Token>, start: u64, end: u64,
-                            target: Option<str>, mut expressions: Vec<DmlExpression>) {
+                            target: Option<str>, mut expressions: Vec<DmlExpression>, project: bool) {
+    let spark = dialect_family(ctx.reg.dialect) == "databricks"
+    let mssql = dialect_family(ctx.reg.dialect) == "mssql"
     for (a, b) in dml_list(t, start, end) {
         let tuple = t[a].text == "("
-        let op = if tuple { matching_paren(t, a) + 1 } else { ddl_name_end(t, a, ctx.reg.dialect) }
-        if op <= a || op + 1 >= b || t[op].text != "=" { continue }
+        let p = ValParser { t: t.view_of()[..b], i: a, sql: "", dialect: ctx.reg.dialect }
+        // A variable can capture the result of an assignment. Only the
+        // column after the capture can belong to the destination table.
+        let variable = mssql && val_key(p).starts_with("@") && !val_mssql_assignment_capture(mut p)
+        let first = p.i
+        let op = if tuple { matching_paren(t, a) + 1 } else if spark {
+            if (try val_dml_column(mut p)).is_err() { continue }
+            p.i
+        } else if mssql {
+            if variable { p.i += 1 }
+            else if (try val_mssql_target_name(mut p)).is_err() { continue }
+            p.i
+        } else { ddl_name_end(t, a, ctx.reg.dialect) }
+        if op <= first || op + 1 >= b { continue }
+        p.i = op
+        if mssql && t[op].text == "(" {
+            // In body.WRITE(value, offset, length), body is the receiver.
+            // A method name alone identifies no physical column.
+            if op >= first + 3 && t[op - 2].text == "." && t[op - 3].text != "." &&
+                dml_assignment_name(ctx.reg, t, first, op - 2, mut expressions) is .Some(name) {
+                dml_column(mut ctx, target, name, .None)
+            }
+            for (x, y) in dml_list(t, op + 1, b - 1) { expressions.push(.Value(x, y)) }
+            continue
+        }
+        if dialect_family(ctx.reg.dialect) == "postgres" {
+            while val_key(p) == "[" { p.i = infer_step(t, p.i, b) }
+        }
+        if !val_take(mut p, "=") && !((spark || ctx.reg.dialect == "sqlite") && val_take(mut p, "==")) &&
+            !(mssql && val_mssql_compound_assignment(mut p)) { continue }
         if tuple {
             for (x, y) in dml_list(t, a + 1, op - 1) {
                 let _ = dml_assignment_name(ctx.reg, t, x, y, mut expressions)
             }
-        } else if dml_assignment_name(ctx.reg, t, a, op, mut expressions) is .Some(name) &&
-            t[op - 1].text != ")" {
+        } else if !variable && dml_assignment_name(ctx.reg, t, first, op, mut expressions) is .Some(name) &&
+            (spark || t[op - 1].text != ")") {
             // A SET target must end in a static identifier. MERGE INSERT
             // instead uses the last static component anywhere in its path.
-            dml_column(mut ctx, target, name, .None)
+            if project && ctx.column_lineage {
+                let refs = column_refs_with_warning(mut ctx, t, p.i, b)
+                let expr: Option<str> = if projection_simple(t, p.i, b, ctx.reg.dialect) { .None }
+                    else { .Some(format_sql(t, p.i, b, ctx.reg.dialect)) }
+                let _ = add_output(mut ctx, target, name, refs, expr, .None, .None, false)
+            } else { dml_column(mut ctx, target, name, .None) }
         }
-        expressions.push(.Value(op + 1, b))
+        expressions.push(.Value(p.i, b))
     }
 }
 
@@ -267,30 +371,32 @@ priv fn dml_expressions(mut ctx: Context, t: Vec<Token>, expressions: Vec<DmlExp
     }
 }
 
-priv fn dml_update(mut ctx: Context, t: Vec<Token>) {
-    let start = dml_conflict(t)
-    let set = dml_clause(t, start, t.len(), "SET")
-    if set >= t.len() || start >= set { return }
-    let end = dml_body_end(t, set + 1)
-    let selection = dml_clause(t, set + 1, end, "WHERE")
-    let before = dml_clause(t, start, set, "FROM")
-    let after = dml_clause(t, set + 1, selection, "FROM")
-    let items = rel_from_items(t, start, before, ctx.reg.dialect)
-    let target = dml_target(mut ctx, t, start, items[0].end)
-    if target.is_none() { dml_sources(mut ctx, t, items, .None, 0) }
-    if before < set || after < selection {
-        let (first, stop) = if before < set { (before + 1, set) } else { (after + 1, selection) }
-        let sources = rel_from_items(t, first, stop, ctx.reg.dialect)
+priv fn dml_update(mut ctx: Context, t: Vec<Token>, returning: Option<str>) {
+    let .Ok(ranges) = try dml_update_ranges(t, 1, t.len(), ctx.reg.dialect) else { return }
+    if ctx.reg.dialect is "mysql" | "mariadb" { dml_mysql_mutation(mut ctx, t, ranges); return }
+    let range = ranges.target
+    let items = rel_from_items(t, range.start, range.end, ctx.reg.dialect)
+    let name = dml_alias_target(t, ranges, ctx.reg.dialect) ?? Span { start: range.start, end: items[0].end }
+    let target: Option<str> = if ranges.function {
+        query_clause_queries(mut ctx, t, QueryRange { start: range.start, end: range.end }, .None)
+        .None
+    } else { dml_target(mut ctx, t, name.start, name.end) }
+    if target.is_none() && !ranges.function { dml_sources(mut ctx, t, items, .None, 0) }
+    dml_mssql_clauses(mut ctx, t, ranges.output, target)
+    if ranges.source.start < ranges.source.end {
+        let sources = rel_from_items(t, ranges.source.start, ranges.source.end, ctx.reg.dialect)
         dml_sources(mut ctx, t, sources, target, 0)
     }
-
     // Joins attached to the UPDATE target visit just the relation factor.
     for i in 1..items.len() {
         ctx.operation = .Some("JOIN")
         dml_factor(mut ctx, t, items[i].start, items[i].end, target, 0)
     }
     let expressions: Vec<DmlExpression> = []
-    dml_assignment_list(mut ctx, t, set + 1, after, target, mut expressions)
-    if selection < end { expressions.push(.Value(selection + 1, end)) }
+    dml_assignment_list(mut ctx, t, ranges.values.start, ranges.values.end, target, mut expressions, returning.is_some())
+    let selection = ranges.selection
+    if selection.start < selection.end { expressions.push(.Value(selection.start, selection.end)) }
     dml_expressions(mut ctx, t, expressions)
+    let after = std.num.max(ranges.values.end, std.num.max(ranges.source.end, selection.end))
+    dml_returning(mut ctx, t, after, target, returning, ranges.result)
 }

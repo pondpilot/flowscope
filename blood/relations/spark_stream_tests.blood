@@ -1,0 +1,122 @@
+namespace flowscope
+
+test "Spark STREAM unwraps named inputs without turning the wrapper or feed into a table" {
+    for source in [
+        "STREAM metrics", "STREAM (metrics)", "LATERAL STREAM metrics",
+        "STREAM (IDENTIFIER('metrics')) WITH (k=1) IDENTIFIED BY feed",
+        "STREAM metrics CHANGES FROM VERSION 1 EXCLUSIVE WITH (k=2) IDENTIFIED BY feed",
+        "metrics VERSION AS OF 'tag' WITH (k=1)", "metrics CHANGES FROM VERSION 1 TO VERSION 2",
+        "metrics@v1", "metrics FOR SYSTEM_TIME AS OF :at", "metrics WITH (k=1) TABLESAMPLE (10 ROWS)",
+    ] {
+        let sql = "SELECT m.* FROM $source AS m(x,a,b,v,w)"
+        assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == ["metrics"]
+        let ctx = rel_spark_bin_context()
+        let fields = query_test_sql(mut ctx, sql)
+        assert ctx.tracker.consumed.map { source => source.canonical.clone() } == ["metrics"]
+        assert fields.map { field => field.name.clone() } == ["x", "a", "b", "v", "w"]
+        assert fields[1].data_type == .Some("TIMESTAMP") && query_source_flow(ctx, "metrics", "ts_start", "a")
+        assert ctx.issues.is_empty()
+    }
+    let prefix = "SELECT 'π'; SELECT s.id FROM STREAM ("
+    let name = "IDENTIFIER('db.`metrics.λ`')"
+    let sql = "$prefix$name) IDENTIFIED BY feed AS s"
+    assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == ["db.`metrics.λ`"]
+    let result = analyze_at(AnalyzeRequest { dialect: "sparksql", sql }, 0)
+    let span = Span { start: prefix.len(), end: prefix.len() + name.len() }
+    assert result.nodes.any { n => n.node_type == "table" && n.name_spans == [span] }
+}
+
+test "Spark STREAM functions visit only argument sources and retain ordinary function and alias meanings" {
+    for source in ["STREAM (f(TABLE(src))) AS m", "STREAM f(TABLE(SELECT * FROM src)) IDENTIFIED BY feed AS m",
+        "STREAM (IDENTIFIER(:fn)(TABLE(src))) IDENTIFIED BY feed m"] {
+        let sql = "SELECT m.a FROM $source"
+        assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == ["src"]
+        let ctx = rel_alias_context("sparksql")
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.tracker.consumed.map { c => c.canonical.clone() } == ["src"]
+        assert ctx.issues.is_empty()
+    }
+    for source in ["STREAM (f(1)) IDENTIFIED BY feed", "STREAM f(1)", "stream(x,y)", "stream((x))",
+        "stream(1)", "stream()", "stream watermark(x)", "stream (values(1))",
+        "values(1) WATERMARK x DELAY OF INTERVAL 1 DAY"] {
+        let sql = "SELECT * FROM $source"
+        assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?).is_empty()
+        let ctx = query_test_context("sparksql")
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.tracker.consumed.is_empty()
+    }
+    for source in ["stream VERSION AS OF 1", "stream CHANGES FROM VERSION 1", "stream WATERMARK x DELAY OF INTERVAL 1 DAY"] {
+        let sql = "SELECT * FROM $source"
+        assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == ["stream"]
+    }
+    for source in ["stream AS a", "stream AS", "stream AS AS a"] {
+        let sql = "SELECT * FROM $source"
+        assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == ["AS"]
+        let ctx = query_test_context("sparksql")
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.tracker.consumed.map { c => c.canonical.clone() } == ["as"]
+    }
+    assert extract_tables(parse_sql_with_dialect("SELECT * FROM stream AS a", "databricks")?) == ["stream"]
+    assert extract_tables(parse_sql_with_dialect("SELECT * FROM stream(src)", "databricks")?).is_empty()
+    assert extract_tables(parse_sql_with_dialect("SELECT * FROM stream(src)", "postgres")?).is_empty()
+}
+
+test "Spark generated watermark fields never become invented input columns without a schema" {
+    let sql = "SELECT event_time, other, m.id FROM STREAM (events) WATERMARK ts AS event_time DELAY OF INTERVAL 2 HOURS AS m"
+    let result = analyze_at(AnalyzeRequest { dialect: "sparksql", sql }, 0)
+    assert !result.summary.has_errors
+    assert !(result.nodes.any { n => n.qualified_name == .Some("events.event_time") })
+    for field in ["id", "ts", "other"] {
+        assert result.nodes.any { n => n.qualified_name == .Some("events.$field") }
+    }
+}
+
+test "Spark named watermarks precede bare stars and leave qualified fields on the source" {
+    for (expr, kind) in [("a", "INTEGER"), ("s.b", "TEXT"), ("CAST(a AS DATE)", "DATE")] {
+        let ctx = rel_alias_context("sparksql")
+        let sql = "SELECT * FROM src WATERMARK $expr AS tm DELAY OF INTERVAL 2 HOURS s"
+        let _ = parse_sql_with_dialect(sql, "sparksql")?
+        let fields = query_test_sql(mut ctx, sql)
+        assert fields.map { f => f.name.clone() } == ["tm", "a", "b"]
+        assert fields[0].data_type == .Some(kind.clone())
+    }
+    for source in ["metrics", "STREAM (metrics) IDENTIFIED BY feed", "metrics TABLESAMPLE (2 ROWS)",
+        "(SELECT * FROM metrics)", "(metrics)"] {
+        for label in ["AS event_time", "event_time", "AS IDENTIFIER('event_time')"] {
+            let input = "$source WATERMARK to_timestamp(ts_start) $label DELAY OF INTERVAL 1 DAY AS m"
+            let sql = "SELECT * FROM $input"
+            assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == ["metrics"]
+            let ctx = rel_spark_bin_context()
+            let fields = query_test_sql(mut ctx, sql)
+            assert fields.map { c => c.name.clone() } == ["event_time","id","ts_start","ts_end","value","weight"]
+            assert fields[0].data_type == .Some("TIMESTAMP")
+            assert ctx.issues.is_empty() && ctx.scopes.is_empty()
+            let qualified = rel_spark_bin_context()
+            let columns = query_test_sql(mut qualified, "SELECT m.* FROM $input")
+            assert columns.map { c => c.name.clone() } == ["id","ts_start","ts_end","value","weight"]
+            assert qualified.issues.is_empty()
+        }
+    }
+    let ordinary = rel_spark_bin_context()
+    let cols = query_test_sql(mut ordinary, "SELECT * FROM metrics WATERMARK ts_start DELAY OF INTERVAL 2 HOURS")
+    assert cols.map { c => c.name.clone() } == ["id","ts_start","ts_end","value","weight"]
+    assert query_source_flow(ordinary, "metrics", "ts_start", "ts_start")
+}
+
+test "Spark watermark and snapshot scalar queries have isolated sources even with column lineage disabled" {
+    let snapshot = "metrics SYSTEM_TIME AS OF (SELECT max(ts) FROM snapshot_clock)"
+    let sql = "SELECT event_time, m.id FROM $snapshot WATERMARK (SELECT max(ts) FROM event_clock) AS event_time DELAY OF INTERVAL 2 HOURS AS m"
+    assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == ["metrics"]
+    for enabled in [false, true] {
+        let ctx = rel_spark_bin_context()
+        ctx.column_lineage = enabled
+        let fields = query_test_sql(mut ctx, sql)
+        assert ctx.tracker.consumed.map { c => c.canonical.clone() } == ["metrics","snapshot_clock","event_clock"]
+        assert ctx.edges.all { e => ctx.node_index.contains(e.source) && ctx.node_index.contains(e.target) }
+        if enabled {
+            assert fields.map { c => c.name.clone() } == ["event_time","id"]
+            assert query_source_flow(ctx, "metrics", "id", "id")
+            assert !(ctx.nodes.any { n => n.qualified_name == .Some("metrics.event_time") })
+        } else { assert !ctx.nodes.any { n => n.node_type == "column" } }
+    }
+}

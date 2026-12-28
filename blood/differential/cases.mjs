@@ -12,7 +12,7 @@ export function* sqlfluffCases(checkout, lint = false) {
   const base = join(checkout, 'test', 'fixtures', 'dialects');
   for (const dir of readdirSync(base, { withFileTypes: true }).sort(byName)) {
     if (!dir.isDirectory()) continue;
-    const dialect = { tsql: 'mssql', sparksql: 'databricks' }[dir.name] ?? dir.name;
+    const dialect = dir.name === 'tsql' ? 'mssql' : dir.name;
     if (!dialects.includes(dialect)) continue;
     const folder = join(base, dir.name);
     for (const file of readdirSync(folder, { withFileTypes: true }).sort(byName)) {

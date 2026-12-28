@@ -1,0 +1,199 @@
+namespace flowscope
+
+// Static identifiers can be written as bare names, quoted names or
+// literal IDENTIFIER clauses. Window declarations compare exact names,
+// while CTE declarations compare them without regard to case.
+priv fn val_spark_identifier_text(t: [Token], i: u64) -> str {
+    let close = val_spark_literal_end(t, i)
+    if close < t.len() {
+        let parts = val_spark_literal_parts(t, i + 1, close, "sparksql", true)
+        if parts.len() == 1 { return unquote(parts[0].text) }
+    }
+    unquote(t[i].text)
+}
+
+// ALL and DISTINCT can name the first column. Spark prefers a quantifier
+// when the next token can begin a complete named expression. In particular,
+// FROM t is itself an expression with an alias, but FROM db.t or FROM t AS x
+// cannot be one. Keep the same decision available to the projection walker.
+priv fn val_spark_quantifier_name(t: [Token], i: u64) -> bool {
+    if !(val_at(t, i) is "ALL" | "DISTINCT") { return false }
+    let next = val_at(t, i + 1)
+    let operand = val_at(t, i + 2)
+    match next {
+        "" | ";" | ")" | "," | "." | "[" | "::" | "|>" | "UNION" | "INTERSECT" | "EXCEPT" | "MINUS" => true,
+        "ORDER" | "GROUP" | "SORT" | "CLUSTER" | "DISTRIBUTE" => operand == "BY",
+        "SELECT" => {
+            // FROM t SELECT ALL SELECT 1 projects the column ALL in
+            // the first body. A bare SELECT with an alias is itself a
+            // valid projection and keeps the quantifier instead.
+            if i + 2 >= t.len() { return false }
+            let after = val_at(t, i + 3)
+            (t[i + 2].kind is "number" | "string") ||
+                operand == "*" && (after is "" | ")" | ";" | "," | "SELECT" | "|>") ||
+                t[i + 2].ident() && !(operand is "AS" | "FROM") &&
+                ((after is "(" | "." | "[") || i + 3 < t.len() && t[i + 3].kind == "operator")
+        },
+        "MAP" | "REDUCE" => val_spark_script_start(t, i + 1),
+        "BETWEEN" => true,
+        "IS" => operand == "NOT",
+        "*" => {
+            if i + 2 >= t.len() || (operand is "AS" | "FROM" | "WHERE" | "EXCEPT" | "QUALIFY" | "HAVING") {
+                return false
+            }
+            (t[i + 2].kind is "number" | "string") || (operand is "(" | "?" | ":") ||
+                t[i + 2].ident() && (val_at(t, i + 3) is "(" | "." | "[")
+        },
+        "FROM" | "WHERE" | "HAVING" | "QUALIFY" | "LIMIT" | "OFFSET" => {
+            if operand is "" | ")" | ";" | "," { return false }
+            if !t[i + 2].ident() { return true }
+            !(val_at(t, i + 3) is "" | ";" | ")" | "," | "|>" | "FROM" | "WHERE" | "HAVING" | "QUALIFY" |
+                "GROUP" | "ORDER" | "WINDOW" | "LIMIT" | "OFFSET" | "UNION" | "INTERSECT" | "EXCEPT" |
+                "MINUS" | "DISTRIBUTE" | "SORT" | "CLUSTER")
+        },
+        _ => t[i + 1].kind == "operator" && !(next is "+" | "-" | "!" | "~" | "?") &&
+            val_precedence(ValParser { t, i: i + 1, sql: "", dialect: "sparksql" }) > 0,
+    }
+}
+
+// ROLLUP and CUBE accept nonempty expressions, including row constructors,
+// and can be ordinary scalar calls in a larger expression. Only GROUPING
+// SETS has its own grammar for an empty group or another grouping list.
+priv fn val_spark_group_sets(mut p: ValParser, nested: bool) fails { ValError } {
+    val_enter(mut p)?
+    val_need(mut p, "(")?
+    loop {
+        if nested && val_pair(mut p, "GROUPING", "SETS") { val_spark_group_sets(mut p, true)? }
+        else if !val_pair(mut p, "(", ")") { val_expr(mut p)? }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+    p.level -= 1
+}
+
+priv fn val_spark_group_by(mut p: ValParser) fails { ValError } {
+    let sets = false
+    loop {
+        if val_pair(mut p, "GROUPING", "SETS") {
+            sets = true
+            val_spark_group_sets(mut p, true)?
+        } else { val_expr(mut p)? }
+        if !val_take(mut p, ",") { break }
+    }
+    // Legacy GROUP BY keys WITH ROLLUP and keys GROUPING SETS (...) are
+    // mutually exclusive. Neither suffix follows a grouping-set list.
+    if sets { return }
+    if val_take(mut p, "WITH") {
+        if !val_take(mut p, "ROLLUP") { val_need(mut p, "CUBE")? }
+    } else if val_pair(mut p, "GROUPING", "SETS") { val_spark_group_sets(mut p, false)? }
+}
+
+// Spark resolves references between declarations as it builds a WINDOW
+// clause. A reference can point forward, but its target must be a complete
+// specification. References from OVER expressions are resolved separately.
+priv fn val_spark_windows(mut p: ValParser) fails { ValError } {
+    let definitions: Map<str, bool> = []
+    let references: Vec<u64> = []
+    loop {
+        let name = p.i
+        val_spark_static_identifier(mut p)?
+        let key = val_spark_identifier_text(p.t, name)
+        if definitions.contains(key) {
+            fail ValError { text: "Duplicate window name", offset: .Some(p.t[name].start) }
+        }
+        val_need(mut p, "AS")?
+        let start = p.i
+        let spec = val_matches(p, "(")
+        if spec {
+            val_window(mut p)?
+            if p.i == start + 3 && p.t[start + 1].ident() || val_spark_literal_end(p.t, start + 1) + 2 == p.i {
+                references.push(start + 1)
+                spec = false
+            }
+        } else {
+            val_spark_static_identifier(mut p)?
+            references.push(start)
+        }
+        definitions.insert(move key, spec)
+        if !val_take(mut p, ",") { break }
+    }
+    for i in references {
+        if !(definitions.lookup(val_spark_identifier_text(p.t, i)) ?? false) {
+            fail ValError { text: "Expected a window specification in the same WINDOW clause", offset: .Some(p.t[i].start) }
+        }
+    }
+}
+
+// Spark applies result clauses to a whole query term. A FROM-first
+// statement can also apply them separately to each of its bodies.
+// DISTRIBUTE BY and SORT BY are the only compatible pair of orderings.
+priv fn val_spark_organization(mut p: ValParser) fails { ValError } {
+    let order = val_pair(mut p, "ORDER", "BY")
+    if order { val_order_list(mut p)? }
+    let cluster = val_pair(mut p, "CLUSTER", "BY")
+    if cluster { val_expr_list(mut p)? }
+    let distribute = val_pair(mut p, "DISTRIBUTE", "BY")
+    if distribute { val_expr_list(mut p)? }
+    let sort = val_pair(mut p, "SORT", "BY")
+    if sort { val_order_list(mut p)? }
+    if !p.lint_extensions && (order && cluster || (order || cluster) && (distribute || sort)) {
+        fail val_error(p, "Incompatible Spark query result clauses")
+    }
+    if val_take(mut p, "WINDOW") { val_spark_windows(mut p)? }
+    if val_take(mut p, "LIMIT") {
+        val_expr(mut p)?
+        if val_take(mut p, "OFFSET") { val_expr(mut p)? }
+    } else if p.lint_extensions {
+        if val_take(mut p, "OFFSET") { val_lint_offset_rows(mut p)? }
+        if val_take(mut p, "FETCH") { val_lint_fetch(mut p)? }
+    } else if val_take(mut p, "OFFSET") { val_expr(mut p)? }
+}
+
+// Leave the cursor after one body. Return the boundary before its own
+// ordering and paging so query visitors can attribute those expressions
+// to the right projection, including in a sequence of SELECTs.
+priv fn val_spark_from_body(mut p: ValParser) -> (Option<ValTransform>, u64) fails { ValError } {
+    let script: Option<ValTransform> = .None
+    if val_take(mut p, "SELECT") && !val_transform_start(p) { val_select(mut p, true)? }
+    else {
+        script = .Some(val_query_transform(mut p)?)
+        if val_take(mut p, "WHERE") { val_expr(mut p)? }
+    }
+    let end = p.i
+    val_spark_organization(mut p)?
+    (script, end)
+}
+
+// In scalar parentheses VALUES may be a column or a function call.
+// A bare expression after VALUES, or a relation alias following its
+// parenthesized rows, establishes a query without binding any names.
+priv fn val_spark_scalar_values(t: [Token], at: u64) -> bool {
+    if at + 1 >= t.len() { return false }
+    let next = t[at + 1]
+    if next.text != "(" {
+        if (next.kind is "number" | "string") || (next.text is "?" | ":" | "+" | "-" | "~" | "!") { return true }
+        if next.text == "*" { return val_at(t, at + 2) == ")" }
+        if !next.ident() || (next.upper is "AS" | "IS" | "IN" | "NOT" | "LIKE" | "BETWEEN") { return false }
+        return val_precedence(ValParser { t, i: at + 1, sql: "", dialect: "sparksql" }) == 0
+    }
+    if val_at(t, at + 2) is "SELECT" | "WITH" { return true }
+    if val_at(t, at + 2) == ")" { return false }
+    let multiple = false
+    for i in at + 2..t.len() {
+        if t[i].depth == t[at].depth + 1 {
+            if t[i].word("AS") { return true }
+            if t[i].text == "=>" || t[i].word("DISTINCT") && val_at(t, i + 1) != ")" { return false }
+        }
+        if t[i].depth > t[at].depth || (t[i].text is "," | "(") { continue }
+        if t[i].text != ")" { return false }
+        let tail = val_at(t, i + 1)
+        if tail is "OVER" | "FILTER" | "WITHIN" | "IGNORE" | "RESPECT" { return false }
+        if tail is "" | ")" { return !multiple }
+        if tail is "AS" | "SELECT" | "FROM" | "ORDER" | "LIMIT" | "OFFSET" |
+            "UNION" | "EXCEPT" | "INTERSECT" | "MINUS" { return true }
+        if t[i + 1].text == "," { multiple = true; continue }
+        if t[i + 1].ident() && (val_at(t, i + 2) is "(" | ")") { return true }
+        return !multiple && val_precedence(ValParser { t, i: i + 1, sql: "", dialect: "sparksql" }) > 0
+    }
+    false
+}

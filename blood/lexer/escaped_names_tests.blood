@@ -1,0 +1,85 @@
+namespace flowscope
+
+test "native names preserve the distinction between adjacent aliases and escaped delimiters" {
+    let sql = "SELECT `col``col` FROM `source``s`"
+    let big = parse_sql_with_dialect(sql, "bigquery")?
+    let click = parse_sql_with_dialect(sql, "clickhouse")?
+    assert big[0].tokens.len() == 6 && big[0].tokens[1].text == "`col`"
+    assert click[0].tokens.len() == 4 && click[0].tokens[1].text == "`col``col`"
+    assert extract_tables(big) == ["`source`"]
+    let config = fix_config(["LINT_AL_009"])
+    let options = FixOptions {}
+    assert fix_sql(sql, "bigquery", config, options).sql == "SELECT `col` FROM `source``s`"
+    assert !fix_sql(sql, "clickhouse", config, options).changed
+    for dialect in ["bigquery", "clickhouse"] {
+        for invalid in [r"SELECT `a\`", r"SELECT `a\`; SELECT 2", r"SELECT 1 AS `a\`; SELECT +"] {
+            assert (try parse_sql_with_dialect(invalid, dialect)).is_err()
+            assert lex_failed(lex(invalid, dialect), dialect)
+        }
+    }
+}
+
+test "an escaped name owns apparent comments and separators throughout the batch" {
+    for dialect in ["bigquery", "clickhouse"] {
+        for name in [r"`π\` = NULL --`", r"`a\` ; /*`", r"`a\\\` --`", r"`a\`x\\`", r"`a\\`", r"`a\\\\`"] {
+            let first = "SELECT $name AS label FROM src"
+            let second = "SELECT `b` FROM dst"
+            let sql = "-- é\n$first; $second;"
+            lex_assert_split(sql, dialect, [first.clone(), second.clone()])
+            for tokens in [lex(sql, dialect), lex_with_comments(sql, dialect)] {
+                let i: u64 = if tokens[0].kind == "comment" { 2 } else { 1 }
+                assert tokens[i].text == name && tokens[i].kind == "quoted"
+                for t in tokens { assert sql[t.start..t.end] == t.text }
+            }
+            let batch = parse_sql_with_dialect(sql, dialect)?
+            assert batch.len() == 2 && extract_tables(batch) == ["src", "dst"]
+            let token = batch[0].tokens[1]
+            assert sql[token.start..token.end] == name
+            assert sql[batch[1].span.start..batch[1].span.end] == second
+            let result = analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: dialect.clone() }, 0)
+            assert result.statements.len() == 2 && !result.issues.any { e => e.code == "PARSE_ERROR" }
+            assert result.nodes.any { node => node.node_type == "table" && node.label == "src" }
+            let request = completion_test_request("$first; SELECT `b` FROM ds|t")
+            request.dialect = dialect.clone()
+            let ctx = completion_context(request, true)
+            assert ctx.statement_index == 1 && ctx.token is .Some(t) && t.value == "dst"
+        }
+        let broken = r"SELECT `a\` = NULL --` FROM src; SELECT +;"
+        assert (try parse_sql_with_dialect(broken, dialect)).is_err()
+        let alias = r"SELECT 1 AS `c\` = NULL --`"
+        let parsed = parse_sql_with_dialect(alias, dialect)?
+        assert parsed.len() == 1 && parsed[0].tokens[3].end == alias.len()
+    }
+    let sql = r#"SELECT "a\" = NULL --" AS y, 2 = NULL FROM src; SELECT "b" FROM dst"#
+    let stmts = parse_sql_with_dialect(sql, "clickhouse")?
+    assert stmts.len() == 2 && extract_tables(stmts) == ["src", "dst"]
+    assert stmts[0].tokens[1].end == 22
+}
+
+test "fallback never normalizes a malformed ClickHouse hex escape in an identifier" {
+    for name in [r"`a\`\x`", r#" "foo\"q\x1" "#] {
+        assert (try parse_sql_with_dialect("SELECT $name FROM t", "clickhouse")).is_err()
+    }
+}
+
+test "CV05 changes only comparisons outside escaped names across statements" {
+    let config = fix_config(["LINT_CV_005"])
+    for dialect in ["bigquery", "clickhouse"] {
+        for first in [r"SELECT `π\` = NULL --` FROM src", r"SELECT 1 AS `a\` -- noqa: CV05`", r"SELECT `a\\` FROM src"] {
+            let sql = "$first; SELECT `b` = NULL FROM dst;"
+            let expected = "$first; SELECT `b` IS NULL FROM dst;"
+            let at = sql.find("`b` =")? + 4
+            let issues = lint_source(sql, dialect, config, .None)
+            assert issues.len() == 1 && issues[0].code == "LINT_CV_005"
+            assert issues[0].span == .Some(Span { start: at, end: at + 1 })
+            for include_unsafe in [false, true] {
+                let options = FixOptions { include_unsafe }
+                let fixed = fix_sql(sql, dialect, config, options)
+                assert fixed.sql == expected
+                assert !fix_sql(fixed.sql, dialect, config, options).changed
+            }
+        }
+        let same = r"SELECT `a\\` = NULL, `b` FROM t"
+        assert fix_sql(same, dialect, config, FixOptions {}).sql == same.replace("= NULL", "IS NULL")
+    }
+}

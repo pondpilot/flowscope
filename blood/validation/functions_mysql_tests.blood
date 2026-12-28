@@ -1,0 +1,174 @@
+namespace flowscope
+
+test "MySQL routine resolution depends on qualification, quoting and adjacency" {
+    for dialect in ["mysql", "mariadb"] {
+        for sql in [
+            "SELECT trim, db.trim(x), db.interval(a,b), db.substring(x), db.IF(1), db.insert(1) FROM t",
+            "SELECT `COUNT`(1,2), `LEFT`(), db.count(), arbitrary(x,1,2,3,4,5) FROM t",
+            "SELECT TRIM (x, y), ADDDATE (1), COUNT (), SUBDATE /* gap */ (x), NOW (x), CAST (x) FROM t",
+            "SELECT f(id AS user_id, name AS 'name'), fn(ALL.k, DISTINCT.k) FROM t",
+            "SELECT SESSION_USER(), SYSTEM_USER(), CURRENT_TIMESTAMP(3), SYSDATE(), NOW(), UTC_TIME",
+            "SELECT t._utf8mb4, `_utf8mb4`, _utf8mb4 'x' FROM t",
+        ] { check_val_accept(sql, dialect) }
+        for expr in [
+            "SUM (x) OVER ()", "db.sum(x) OVER ()", "`COUNT`(*)", "TRIM (LEADING 'x' FROM x)",
+            "LEFT(x)", "RIGHT(x,1,2)", "INSERT(x,1,2)", "IF(x,1)", "REPEAT(x)", "ROW(1)",
+            "CURRENT_USER(1)", "SESSION_USER(1)", "SYSTEM_USER(1)", "CURRENT_DATE(3)",
+            "CURRENT_TIMESTAMP(-1)", "NOW(x)", "UTC_TIME(1+1)", "SYSDATE(?)",
+            "foo(*)", "foo(DISTINCT x)", "foo(x ORDER BY y)", "foo(x LIMIT 1)", "foo(x) OVER ()",
+            "foo(x => y)", "db.foo(x AS y)", "_utf8mb4", "_utf8mb4.t", "x NOT NULL",
+        ] { check_val_error("SELECT $expr FROM t", dialect, "sql parser error") }
+        check_val_accept("SELECT DATETIME 'label', DATE '2024-01-01' AS d, a IS NOT NULL FROM t", dialect)
+        check_val_error("SELECT DATETIME 'label' AS d", dialect, "sql parser error")
+        assert extract_tables(parse_sql_with_dialect("SELECT COUNT(*), db.TRIM(id) FROM items", dialect)?) == ["items"]
+    }
+}
+
+test "MySQL and MariaDB separate bare function names from ordinary identifiers" {
+    for dialect in ["mysql", "mariadb"] {
+        check_val_accept("SELECT (select.x), (with.k), db.next(1), db.role(), `window`(x) FROM t", dialect)
+        check_val_accept("SELECT SQL_TSI_DAY(d), SQL_TSI_MONTH(d) FROM t", dialect)
+        for expr in ["role()", "backup (1)", "SQL_TSI_DAY()", "SQL_TSI_MONTH(x,y)", "sum(x) OVER w.k",
+            "sum(x) OVER ().k", "fn(x).y", "db.fn(x).y", "(x).y"] {
+            check_val_error("SELECT $expr FROM t", dialect, "sql parser error")
+        }
+    }
+    for expr in ["rollup(x)", "rollup (x)", "next()", "next (x)", "action(1)"] {
+        check_val_error("SELECT $expr FROM t", "mysql", "sql parser error")
+        check_val_accept("SELECT $expr FROM t", "mariadb")
+    }
+    check_val_accept("SELECT ROWNUM(), JSON_ARRAYAGG(a,b ORDER BY k) FROM t", "mariadb")
+    check_val_error("SELECT ROWNUM(1)", "mariadb", "Expected: )")
+}
+
+test "MySQL character sets and collations distinguish expressions and type modifiers" {
+    for dialect in ["mysql", "mariadb"] {
+        check_val_accept("SELECT CONVERT(v USING 'latin1'), CHAR(65 USING BINARY), v COLLATE 'binary' FROM t", dialect)
+        check_val_accept("SELECT v COLLATE `binary`, v COLLATE utf8mb4_bin FROM t", dialect)
+        for expr in [
+            "v COLLATE BINARY", "v COLLATE DEFAULT", "v COLLATE SELECT", "v COLLATE _latin1",
+            "v COLLATE 'binary'.x", "CHAR(1 USING SELECT)", "CONVERT(v USING DEFAULT)", "CAST(x AS VARCHAR)",
+            "CAST(x AS CHAR BINARY COLLATE DEFAULT)", "CAST(x AS CHAR BYTE COLLATE DEFAULT)",
+            "DATE 1", "TIME NULL", "DATETIME 1", "TIMESTAMP 0x01", "DATE _latin1 '2020-01-01'",
+        ] { check_val_error("SELECT $expr FROM t", dialect, "sql parser error") }
+    }
+    for target in ["CHAR COLLATE DEFAULT", "CHAR COLLATE BINARY", "CHAR(8) ASCII COLLATE latin1_bin",
+        "CHAR(4) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"] {
+        check_val_accept("SELECT CAST(x AS $target)", "mariadb")
+        check_val_error("SELECT CAST(x AS $target)", "mysql", "Expected: )")
+    }
+    check_val_accept("SELECT COLUMN_CREATE(1, 'a' AS CHAR COLLATE binary)", "mariadb")
+    check_val_accept("SELECT CAST(x AS JSON), CAST(y AS GEOMCOLLECTION) FROM t", "mysql")
+    check_val_error("SELECT CAST(x AS unavailable_type)", "mysql", "a cast type")
+}
+
+test "MariaDB sequence calls own a table name and optional SETVAL arguments" {
+    for expr in ["NEXTVAL(.s)", "LASTVAL(db.s)", "NEXT VALUE FOR .s", "PREVIOUS VALUE FOR db.s",
+        "SETVAL(s, 0)", "SETVAL(db.s,-20,TRUE,1)", "SETVAL(.s,+1,0)"] {
+        check_val_accept("SELECT $expr", "mariadb")
+    }
+    for expr in ["NEXTVAL(1)", "LASTVAL()", "NEXTVAL(a.b.c)", "NEXT VALUE FOR a.b.c", "LASTVAL(s).a",
+        "SETVAL(s,x)", "SETVAL(s,1,ON)", "SETVAL(s,1,TRUE,-1)", "SETVAL(s,1,TRUE,0,1)"] {
+        check_val_error("SELECT $expr", "mariadb", "sql parser error")
+    }
+    check_val_accept("SELECT NEXTVAL(1), LASTVAL(), SETVAL(s,x)", "mysql")
+}
+
+test "MySQL JSON_VALUE has a literal path and ordered response clauses" {
+    check_val_accept("SELECT JSON_VALUE(doc, '$.' 'key' RETURNING SIGNED DEFAULT -1 ON EMPTY ERROR ON ERROR) FROM t", "mysql")
+    check_val_accept("SELECT JSON_VALUE(doc, path) FROM t", "mariadb")
+    for expr in ["JSON_VALUE(doc, path)", "JSON_VALUE(doc, ?)", "JSON_VALUE(doc, '$' DEFAULT col ON EMPTY)",
+        "JSON_VALUE(doc, '$' DEFAULT NULL ON ERROR)", "JSON_VALUE(doc, '$' ERROR ON ERROR NULL ON EMPTY)"] {
+        check_val_error("SELECT $expr FROM t", "mysql", "sql parser error")
+    }
+}
+
+test "MySQL keyword functions keep units and conversion clauses in their own positions" {
+    for dialect in ["mysql", "mariadb"] {
+        for expr in [
+            "DATE_ADD(d, INTERVAL 1 + n DAY)", "ADDDATE(d, 3)", "SUBDATE(d, INTERVAL 2 WEEK)",
+            "EXTRACT(DAY_MICROSECOND FROM d)", "TIMESTAMPDIFF(SQL_TSI_MONTH,d,NOW())",
+            "TIMESTAMPADD(MICROSECOND, n, d)", "GET_FORMAT(TIMESTAMP, 'USA')",
+            "CHARACTER(65, 66 USING utf8mb4)", "SUBSTR(v FROM 1 FOR 2)", "MID(v,2,3)",
+            "POSITION('ab' IN v)", "WEIGHT_STRING(v, 1, 2, 3)", "CONVERT(v USING latin1)",
+        ] { check_val_accept("SELECT $expr FROM t", dialect) }
+        for expr in [
+            "DATE_ADD(x,1)", "DATE_SUB(x,INTERVAL 1)", "TIMESTAMPADD(YEAR_MONTH,2,d)",
+            "TIMESTAMPDIFF(n,d,d)", "GET_FORMAT(1,2)", "EXTRACT(WEEKDAY FROM d)",
+            "POSITION(x,y)", "SUBSTRING(x)", "SUBSTR(x,1 FOR 2)", "MID(x FROM 1,2)",
+            "WEIGHT_STRING(x,1)", "WEIGHT_STRING(x AS CHAR)", "CONVERT(x)", "CAST(x)",
+            "CAST(x AS DATE FORMAT 'YYYY')", "CAST(x AT TIME ZONE 'UTC' AS TIME)",
+        ] { check_val_error("SELECT $expr FROM t", dialect, "sql parser error") }
+    }
+    check_val_accept("SELECT CAST(x AT TIME ZONE INTERVAL '+00:00' AS DATETIME(3)) FROM t", "mysql")
+    check_val_accept("SELECT WEIGHT_STRING(x LEVEL 1-3), WEIGHT_STRING(x AS CHAR(8) LEVEL 1 ASC, 2 DESC REVERSE) FROM t", "mariadb")
+    check_val_error("SELECT WEIGHT_STRING(x LEVEL 1-3)", "mysql", "sql parser error")
+}
+
+test "MySQL brace escapes contain an expression and BINARY binds inside predicates" {
+    for dialect in ["mysql", "mariadb"] {
+        for expr in [
+            r#"{FN length("hello")}"#, r#"{ date "1997-10-20" }"#, "{foo 1}", "{fn (x + 1)}",
+            "{fn trim(leading ' ' from x)}", "{fn CAST(x AS BINARY)}", "{t x + y}",
+            "POSITION(BINARY x IN y)", "x BETWEEN BINARY y AND z", "CAST(x AS DECIMAL(4.2))",
+        ] { check_val_accept("SELECT $expr FROM t", dialect) }
+        for expr in [
+            "{fn}", "{fn (}", "{t x from z}", "{?= call func()}", "{foo: bar}", "{fn x y}",
+            "CAST(x AS DECIMAL(1.5,2))", "CAST(x AS CHAR(1e3))", "CAST(x AS TIME(4,2))",
+        ] { check_val_error("SELECT $expr FROM t", dialect, "sql parser error") }
+    }
+    check_val_accept("SELECT CAST(x AS TIME(4.2))", "mariadb")
+    check_val_error("SELECT CAST(x AS TIME(4.2))", "mysql", "sql parser error")
+}
+
+test "MariaDB accepts qualified keyword arguments only on adjacent built-in spellings" {
+    check_val_accept("SELECT oracle_schema.SUBSTR(x FROM 1 FOR 2), mariadb_schema.TRIM(LEADING FROM y), db.TRIM(x,y) FROM t", "mariadb")
+    check_val_error("SELECT oracle_schema.SUBSTR(x FROM 1)", "mysql", "sql parser error")
+    for expr in [
+        "oracle_schema.MID(x FROM 1)", "oracle_schema.SUBSTRING (x FROM 1)",
+        "oracle_schema.`SUBSTR`(x FROM 1)", "mariadb_schema.TRIM (LEADING FROM x)",
+    ] { check_val_error("SELECT $expr", "mariadb", "sql parser error") }
+}
+
+test "MySQL aggregates own their quantifiers, separators and optional windows" {
+    for dialect in ["mysql", "mariadb"] {
+        for expr in [
+            "COUNT(*)", "COUNT(ALL *)", "COUNT(DISTINCT x,y)", "SUM(DISTINCT ALL x)",
+            "COUNT(ALL.x)", "GROUP_CONCAT(DISTINCT a,b ORDER BY a DESC, b SEPARATOR '|')",
+            "GROUP_CONCAT(x SEPARATOR X'7C')", "GROUP_CONCAT(x SEPARATOR 0b01111100)",
+            "GROUP_CONCAT(v ORDER BY v) OVER (PARTITION BY x)", "STDDEV_SAMP(x) OVER ()",
+            "JSON_OBJECTAGG(k,v)", "MAX(x) OVER w",
+        ] { check_val_accept("SELECT $expr FROM t", dialect) }
+        for expr in [
+            "COUNT()", "COUNT(x,y)", "COUNT(DISTINCT *)", "COUNT(t.*)", "COUNT(*, y)",
+            "SUM(*)", "MAX(a,b)", "AVG(DISTINCT x,y)", "SUM(x) IGNORE NULLS OVER ()",
+            "GROUP_CONCAT(ALL x)", "GROUP_CONCAT(x SEPARATOR 2)", "JSON_OBJECTAGG(x)",
+            "BIT_OR(DISTINCT x)", "JSON_ARRAYAGG(x SEPARATOR ',')",
+        ] { check_val_error("SELECT $expr FROM t", dialect, "sql parser error") }
+    }
+    check_val_accept("SELECT JSON_ARRAYAGG(DISTINCT x ORDER BY y LIMIT 1 OFFSET 2) FROM t", "mariadb")
+    check_val_error("SELECT JSON_ARRAYAGG(DISTINCT x ORDER BY y LIMIT 2) FROM t", "mysql", "sql parser error")
+    check_val_accept("SELECT ST_COLLECT(DISTINCT g) OVER (), JSON_OBJECTAGG(ALL k, ALL v) FROM t", "mysql")
+}
+
+test "MySQL window functions distinguish required OVER and dialect-specific argument slots" {
+    for dialect in ["mysql", "mariadb"] {
+        for expr in [
+            "RANK() OVER w", "NTILE(4) OVER (ORDER BY k)", "FIRST_VALUE(k) OVER ()",
+            "LEAD(k,2) OVER (PARTITION BY a ORDER BY b)", "ROW_NUMBER() OVER ()",
+        ] { check_val_accept("SELECT $expr FROM t", dialect) }
+        for expr in [
+            "RANK(1) OVER ()", "ROW_NUMBER()", "ROW_NUMBER(*) OVER ()", "FIRST_VALUE(x)",
+            "LAG() OVER ()", "LEAD(x)", "NTILE() OVER ()", "NTH_VALUE(x) OVER ()",
+        ] { check_val_error("SELECT $expr FROM t", dialect, "sql parser error") }
+    }
+    check_val_accept("SELECT LEAD(x,@n,0) RESPECT NULLS OVER (), NTH_VALUE(v,2) FROM LAST IGNORE NULLS OVER w FROM t", "mysql")
+    check_val_error("SELECT LAG(x,a+1) OVER ()", "mysql", "sql parser error")
+    check_val_error("SELECT LAST_VALUE(x)", "mysql", "sql parser error")
+    check_val_accept("SELECT LAST_VALUE(x,y), RANK (), LAG(x,a+1) OVER (), MEDIAN(x) OVER (PARTITION BY a) FROM t", "mariadb")
+    check_val_accept("SELECT PERCENTILE_CONT(.5) WITHIN GROUP (ORDER BY k DESC) OVER (PARTITION BY a) FROM t", "mariadb")
+    for expr in [
+        "LAG(x,1,0) OVER ()", "RANK () OVER ()", "LAST_VALUE(x,y) OVER ()", "MEDIAN(x) OVER (ORDER BY a)",
+        "PERCENTILE_DISC(.3) OVER ()", "PERCENTILE_CONT(.5) WITHIN GROUP (ORDER BY k,v) OVER ()",
+    ] { check_val_error("SELECT $expr FROM t", "mariadb", "sql parser error") }
+}

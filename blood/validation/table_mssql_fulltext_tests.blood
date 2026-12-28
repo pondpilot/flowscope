@@ -1,0 +1,35 @@
+namespace flowscope
+
+test "full-text predicates have their own column-list and LANGUAGE grammar" {
+    for dialect in ["mssql", "fabric"] {
+        for fn_name in ["CONTAINS", "FREETEXT"] {
+            for args in ["(d.a, d.b), @term, LANGUAGE @language", "(d.*), 'x', LANGUAGE 0x409",
+                "PROPERTY(title, N'Author'), N'name'", "(*), 'x'", ".dbo.t.x, @q"] {
+                check_val_accept("SELECT * FROM docs d WHERE NOT (($fn_name($args)))", dialect)
+            }
+            for args in ["(d.a,*), @q", "(*, d.b), @q", "((d.a,d.b)), @q", "d..x, @q", "x, 1",
+                "PROPERTY(d.title, 'Author'), 'x'", "x, @q, 2", "x, @q, LANGUAGE @l, LANGUAGE @k"] {
+                assert (try parse_sql_with_dialect("SELECT * FROM docs d WHERE $fn_name($args)", dialect)).is_err()
+            }
+            assert (try parse_sql_with_dialect("SELECT * FROM docs WHERE $fn_name(x, @q)=0", dialect)).is_err()
+        }
+    }
+}
+
+test "full-text tables and semantic rowsets constrain search fields and document keys" {
+    for dialect in ["mssql", "fabric"] {
+        for call in ["CONTAINSTABLE(a.b..docs, PROPERTY(title,'Author'), @q, @n, LANGUAGE @l)",
+            "FREETEXTTABLE(dbo.docs, (*), N'text', LANGUAGE 0x409, 10)",
+            "SEMANTICKEYPHRASETABLE(dbo.docs, (body, title))", "SEMANTICSIMILARITYTABLE(docs, *, -2)",
+            "SEMANTICSIMILARITYDETAILSTABLE(docs, id, @source, id, 'dest')"] {
+            check_val_accept("SELECT * FROM $call AS results", dialect)
+        }
+        for call in ["CONTAINSTABLE(docs, d.a, @q)", "FREETEXTTABLE(docs, (a,*), @q)",
+            "FREETEXTTABLE(@t, *, 'x')", "CONTAINSTABLE(docs, *, @q, 2, 3)",
+            "CONTAINSTABLE(docs, a, 'x', LANGUAGE 1.2)", "SEMANTICKEYPHRASETABLE(docs, (x,), 1)",
+            "SEMANTICSIMILARITYTABLE(docs, *)", "SEMANTICSIMILARITYTABLE(docs, *, 1+2)",
+            "SEMANTICSIMILARITYDETAILSTABLE(docs, *, 1, x, 2)"] {
+            assert (try parse_sql_with_dialect("SELECT * FROM $call AS results", dialect)).is_err()
+        }
+    }
+}

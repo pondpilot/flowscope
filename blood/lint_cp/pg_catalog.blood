@@ -1,0 +1,152 @@
+namespace flowscope
+
+priv fn cp_pg_utility(t: [Token], dialect: str, mut words: Map<u64, CpWord>) {
+    let head = t[0].upper
+    let kind = val_at(t, 1)
+    if head == "EXPLAIN" {
+        cp_pg_explain(t, dialect, mut words)
+    } else if (dialect is "postgres" | "greenplum") &&
+        (head is "VACUUM" | "ANALYZE" | "ANALYSE" | "CLUSTER" | "REINDEX") {
+        cp_pg_maintenance(t, dialect, mut words)
+    } else if dialect == "postgres" && head == "EXECUTE" {
+        words.insert(t[0].start, .Keyword)
+        let _ = cp_object_name(t, 1, .Identifier, mut words)
+    } else if dialect == "postgres" && head == "DECLARE" {
+        for i in 1..t.len() {
+            if t[i].word("FOR") && (val_at(t, i + 1) is "SELECT" | "WITH" | "VALUES" | "TABLE") {
+                cp_query_names(t[i + 1..], dialect, mut words)
+                break
+            }
+        }
+    } else if dialect == "postgres" && head == "SECURITY" && kind == "LABEL" {
+        cp_pg_security_label(t, mut words)
+    } else if dialect == "postgres" && head == "IMPORT" && kind == "FOREIGN" {
+        cp_pg_import_schema(t, mut words)
+    } else if head == "PREPARE" && kind != "TRANSACTION" {
+        words.insert(t[0].start, .Keyword)
+        let after = cp_object_name(t, 1, .Identifier, mut words)
+        let query = cp_signature(t, after, dialect, mut words)
+        if val_at(t, query) == "AS" {
+            words.insert(t[query].start, .Keyword)
+            cp_query_names(t[query + 1..], dialect, mut words)
+        }
+    } else if head is "LISTEN" | "NOTIFY" | "UNLISTEN" {
+        words.insert(t[0].start, .Keyword)
+        let _ = cp_object_name(t, 1, .Identifier, mut words)
+    } else if (head is "FETCH" | "MOVE") && dialect == "postgres" {
+        let end = t.len()
+        if t[end - 1].upper == ";" { end -= 1 }
+        if end > 1 && t[end - 1].ident() {
+            cp_mark_words(t[..end - 1], .Keyword, mut words)
+            words.insert(t[end - 1].start, .Identifier)
+        }
+    } else if head == "SHOW" && dialect == "postgres" &&
+        !(kind is "ALL" | "IS_SUPERUSER" | "LC_COLLATE" | "LC_CTYPE" | "SERVER_ENCODING" | "SERVER_VERSION") {
+        let _ = cp_object_name(t, 1, .Protected, mut words)
+    }
+}
+
+// CREATE and ALTER AGGREGATE use an opaque parameter list. DROP takes
+// ordinary routine signatures unless ORDER BY introduces ordered inputs.
+// The definition list following a CREATE signature has its own grammar.
+priv fn cp_pg_routines(t: [Token], after: u64, dialect: str, aggregate: bool, mut words: Map<u64, CpWord>) {
+    let i = after
+    loop {
+        if aggregate && val_at(t, i) == "(" {
+            let end = cp_group_end(t, i)
+            if end == i { return }
+            if t[0].word("DROP") && !(t[i..end].any { item => item.word("ORDER") }) {
+                let _ = cp_signature(t, i, dialect, mut words)
+            } else { cp_mark_words(t[i..end], .Protected, mut words) }
+            i = end
+            if t[0].word("CREATE") && val_at(t, i) == "(" {
+                cp_pg_aggregate_options(t, i, dialect, mut words)
+                return
+            }
+        } else { i = cp_signature(t, i, dialect, mut words) }
+        if !t[0].word("DROP") || val_at(t, i) != "," { break }
+        i = cp_object_name(t, i + 1, .Function, mut words)
+    }
+    if val_at(t, i) == "RENAME" && val_at(t, i + 1) == "TO" {
+        cp_mark_words(t[i..i + 2], .Keyword, mut words)
+        let _ = cp_object_name(t, i + 2, .Function, mut words)
+    }
+}
+
+priv fn cp_pg_aggregate_options(t: [Token], open: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    let end = cp_group_end(t, open)
+    for i in open + 1..end {
+        if t[i].kind != "word" || t[i].depth != t[open].depth + 1 { continue }
+        if (t[i - 1].text is "(" | ",") && val_at(t, i + 1) == "=" {
+            words.insert(t[i].start, .Type)
+        } else if t[i - 1].text == "=" {
+            if val_at(t, i + 1) == "[" { let _ = cp_declared_type(t, i, dialect, mut words) }
+            else if !(t[i].upper is "NULL" | "TRUE" | "FALSE") {
+                let _ = cp_object_name(t, i, .Identifier, mut words)
+            }
+        }
+    }
+}
+
+// Storage parameters and text search options use identifier segments
+// even when a key or value happens to be a keyword (e.g. locale or ASC).
+priv fn cp_pg_properties(t: [Token], open: u64, mut words: Map<u64, CpWord>, parameters: bool = false) {
+    let end = cp_group_end(t, open)
+    for i in open + 1..end {
+        if t[i].kind != "word" || t[i].depth != t[open].depth + 1 { continue }
+        let value = t[i - 1].text == "="
+        let literal = value && (t[i].upper is "TRUE" | "FALSE" | "NULL")
+        words.insert(t[i].start, if literal { .Literal }
+            else if parameters && !value { .Protected } else { .Identifier })
+    }
+}
+
+// CREATE takes raw foreign option names, ALTER accepts explicit actions
+// and identifiers. A property named "set" with a string value is a name.
+priv fn cp_pg_foreign_options(t: [Token], open: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    let stop = cp_group_end(t, open)
+    let alter = t[0].word("ALTER")
+    let mask = rf_dialect_bit(dialect) << 32
+    for i in open + 1..stop {
+        if t[i].kind != "word" { continue }
+        let action = alter && (t[i].upper is "DROP" | "ADD" | "SET") && (t[i - 1].text is "(" | ",") &&
+            i + 1 < stop && t[i + 1].ident()
+        let role: CpWord = if action { .Keyword }
+            else if alter && (rf_keyword_mask(RF_KEYWORDS, t[i].upper) & mask) == 0 { .Identifier }
+            else { .Protected }
+        words.insert(t[i].start, role)
+    }
+}
+
+priv fn cp_pg_policy(t: [Token], mut words: Map<u64, CpWord>) {
+    for i in 2..t.len() {
+        if t[i].depth != 0 || t[i - 1].text == "." { continue }
+        if t[i].word("ON") {
+            let _ = cp_object_name(t, i + 1, .Identifier, mut words)
+        } else if t[i].word("TO") {
+            let j = i + 1
+            while j < t.len() && t[j].ident() {
+                let builtin = t[j].upper is "PUBLIC" | "CURRENT_USER" | "CURRENT_ROLE" | "SESSION_USER"
+                words.insert(t[j].start, if builtin { .Keyword } else { .Identifier })
+                if val_at(t, j + 1) != "," { break }
+                j += 2
+            }
+        } else if (t[i].upper is "USING" | "CHECK") && val_at(t, i + 1) == "(" {
+            let _ = cp_constraint_group(t, i + 1, "postgres", mut words)
+        }
+    }
+}
+
+priv fn cp_pg_publication(t: [Token], mut words: Map<u64, CpWord>) {
+    let i: u64 = 3
+    while i < t.len() {
+        let at = i
+        i += 1
+        if t[at].depth != 0 || !(t[at].upper is "TABLE" | "SCHEMA" | ",") { continue }
+        if val_at(t, i) is "TABLE" | "TABLES" { continue }
+        if val_at(t, i) == "ONLY" { words.insert(t[i].start, .Keyword); i += 1 }
+        if val_at(t, i) == "CURRENT_SCHEMA" { words.insert(t[i].start, .Keyword); i += 1; continue }
+        i = cp_object_name(t, i, .Identifier, mut words)
+        if val_at(t, i) == "(" { i = cp_constraint_group(t, i, "postgres", mut words) }
+    }
+}

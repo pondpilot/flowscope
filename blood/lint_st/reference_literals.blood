@@ -1,0 +1,148 @@
+namespace flowscope
+
+// CONVERT puts the type before the expression in T-SQL and Redshift
+// and after it in MySQL. The other arguments can reference columns.
+priv fn st_convert_type_end(t: Vec<Token>, start: u64, at: u64, end: u64, dialect: str) -> u64 {
+    if at < start + 2 || !t[at].ident() { return at }
+    let family = dialect_family(dialect)
+    if (family is "mssql" | "redshift") && t[at - 1].text == "(" && (at == start + 2 || t[at - 3].text != ".") &&
+        (t[at - 2].word("CONVERT") || family == "mssql" && t[at - 2].word("TRY_CONVERT")) {
+        let stop = fmt_type_end(t, at, end, dialect)
+        if stop < end && t[stop].text == "," { return stop }
+    }
+    if family == "mysql" && t[at - 1].text == "," && t[at].depth > t[start].depth {
+        let stop = fmt_type_end(t, at, end, dialect)
+        if stop < end && t[stop].text == ")" {
+            let open = cv_open_paren(t, start, stop)
+            if open > start && open < at && t[open - 1].word("CONVERT") &&
+                (open == start + 1 || t[open - 2].text != ".") &&
+                am_item_end(t, open + 1, at) == at - 1 { return stop }
+        }
+    }
+    at
+}
+
+// PostgreSQL and DuckDB parse a collation as a column reference.
+// In these grammars the collation has its own name segment.
+priv fn st_collation_name(dialect: str) -> bool {
+    (dialect_family(dialect) is "mysql" | "mssql" | "sqlite" | "snowflake") || dialect == "databricks"
+}
+
+// A schema on the result type doesn't refer to the FROM list. In
+// Databricks a repeated argument following AS can instead be a column.
+priv fn st_cast_path(t: Vec<Token>, start: u64, at: u64, dialect: str) -> bool {
+    if at <= start { return false }
+    if t[at - 1].word("COLLATE") { return st_collation_name(dialect) }
+    if !(t[at - 1].upper is "::" | "AS") { return false }
+    dialect_family(dialect) is "ansi" | "db2" | "duckdb" | "flink" | "mssql" | "mysql" |
+        "oracle" | "postgres" | "redshift" | "soql" | "vertica"
+}
+
+// SQLFluff's PostgreSQL projection grammar can read x:p as a datatype
+// followed by a client parameter. DuckDB's native prefix alias still
+// determines name binding and whether a later target may move past it.
+priv fn st_colon_target(t: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
+    if end != start + 3 || t[start + 1].text != ":" ||
+        !(dialect == "duckdb" || dialect == "oracle" || dialect_family(dialect) == "postgres") { return false }
+    t[start + 1].end == t[start + 2].start && t[start + 2].ident() &&
+        (t[start].word("INTERVAL") || val_lint_literal_name(t.view_of()[..end], start, dialect))
+}
+
+// In argument lists a colon after an expression is an operator.
+// A parameter after an opening bracket, comma or operator keeps
+// its ordinary parameter role.
+priv fn st_parameter_marker(t: Vec<Token>, start: u64, at: u64, dialect: str) -> bool {
+    if t[at].text == ":" && at > start && t[at].depth > t[start].depth &&
+        ((dialect is "redshift" | "oracle" | "athena") || dialect_family(dialect) == "postgres") &&
+        !am_operand_position(t, at) { return false }
+    lint_parameter_prefix(t.view_of(), at, dialect)
+}
+
+// Mark only the syntax of an interval. Its magnitude may read columns,
+// including in a signed expression or parenthesized call. Some argument
+// grammars end the interval at its first unit and read TO as a column.
+priv fn st_interval_syntax(t: Vec<Token>, start: u64, at: u64, end: u64, dialect: str,
+    mut words: Map<u64, CpWord>) -> bool {
+    let value = at + 1
+    let family = dialect_family(dialect)
+    let nested = t[at].depth > t[start].depth
+    let stop = if nested && at + 4 < end && t[at + 3].word("TO") &&
+        (dialect is "ansi" | "db2" | "teradata" | "trino") { at + 3 } else { end }
+    if t[value].kind == "string" && !t[value].text.starts_with("'") &&
+        ((family is "snowflake" | "mssql") || t[value].upper.starts_with("N'") &&
+            (family is "postgres" | "redshift" | "duckdb")) { return false }
+    let tokens = t.view_of()[..stop]
+    cp_interval_expression(tokens, at, dialect, !nested, mut words)
+    if dialect == "db2" {
+        let field = if t[value].text == "(" { cp_group_end(tokens, value) } else { value + 1 }
+        if field < stop && val_db2_duration(t[field].upper) { words.insert(t[field].start, .Keyword) }
+    }
+    let role = words.get(t[at].start) ?? CpWord.Ordinary
+    if role is .Keyword | .Function | .Type | .Protected {
+        return !(nested && family == "mssql" && t[value].kind == "number")
+    }
+    if nested && family == "mssql" { return false }
+    if (family is "postgres" | "redshift" | "duckdb" | "snowflake") &&
+        t[value].ident() && value + 1 < end && t[value + 1].text == "." { return false }
+    if dialect == "trino" { return false }
+    if dialect == "vertica" { return true }
+    if value + 2 < end && st_unicode_literal(t, value, value + 3, dialect) { return true }
+    t[value].kind is "number" | "string"
+}
+
+// A binding is a literal only in a dialect and position accepting
+// the preceding type. A column before a parameter in an ordinary
+// T-SQL argument list must remain visible to the reference walk.
+priv fn st_bound_literal(t: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
+    if start + 1 >= end { return false }
+    let value = start + 1
+    if !am_parameter_reference(t, value, value + 1, dialect) { return false }
+    val_lint_literal_name(t.view_of()[..end], start, dialect) &&
+        val_lint_literal_datatype(t[start].upper, dialect, false)
+}
+
+// The engine may lex a national, hex or Unicode string as a single
+// token where the lint dialect instead exposes a column and a label.
+priv fn st_prefix_column(token: Token, dialect: str) -> bool {
+    let family = dialect_family(dialect)
+    if dialect == "trino" && st_numeric_label(token, dialect) { return true }
+    if token.kind != "string" { return false }
+    if family == "trino" && val_unicode_token(token, dialect) { return true }
+    if dialect == "sparksql" || dialect == "databricks" {
+        return token.upper.starts_with("N'") || token.text.starts_with("x'")
+    }
+    if family == "mssql" { return token.text.starts_with("n'") }
+    if family == "redshift" { return token.upper.starts_with("N'") }
+    (family is "trino" | "hive" | "bigquery" | "exasol" | "snowflake") && st_split_prefix(token, dialect)
+}
+
+// A single-letter introducer can be a full datatype even with no
+// whitespace before the quote. An adjacent expression in a function
+// also starts a new type position, as in f(t.k custom 'value').
+priv fn st_literal_end(t: Vec<Token>, start: u64, at: u64, end: u64, dialect: str) -> u64 {
+    let value = at + 1
+    let family = dialect_family(dialect)
+    if dialect == "vertica" && t[value].kind == "string" && t[value].upper.starts_with("E'") {
+        return value + 1
+    }
+    if dialect == "trino" && st_numeric_label(t[value], dialect) ||
+        (dialect is "teradata" | "vertica") && st_split_prefix(t[value], dialect) { return at }
+    let after = rf_window_literal_end(t, at, end, dialect)
+    if after > at || family == "mssql" { return after }
+    if t[value].text.starts_with("'") || t[value].kind == "number" {
+        return val_lint_typed_end(t.view_of()[..end], at, dialect)
+    }
+    if value + 3 <= end && st_unicode_literal(t, value, value + 3, dialect) &&
+        val_lint_literal_name(t.view_of()[..end], at, dialect) &&
+        val_lint_literal_datatype(t[at].upper, dialect, false) { return value + 3 }
+    if t[value].kind != "string" { return at }
+    if dialect == "databricks" && t[at].depth == t[start].depth && t[value].text.starts_with("X'") &&
+        val_lint_literal_datatype(t[at].upper, dialect, false) { return value + 1 }
+    if family == "mysql" && (t[at].upper is "DATE" | "TIME" | "TIMESTAMP") &&
+        (t[value].upper.starts_with("X'") || t[value].upper.starts_with("B'")) { return value + 1 }
+    if (family is "postgres" | "duckdb" | "redshift" | "bigquery") &&
+        !t[value].upper.starts_with("N'") && !st_prefix_column(t[value], dialect) &&
+        val_lint_literal_name(t.view_of()[..end], at, dialect) &&
+        val_lint_literal_datatype(t[at].upper, dialect, false) { return value + 1 }
+    at
+}

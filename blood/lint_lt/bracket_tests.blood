@@ -1,0 +1,119 @@
+namespace flowscope
+
+test "LT01 PostgreSQL distinguishes routine signatures and ordinary expressions" {
+    let code = "LINT_LT_001"
+    for (sql, fixed) in [
+        ("COMMENT ON PROCEDURE util.p(integer) IS NULL", "COMMENT ON PROCEDURE util.p (integer) IS NULL"),
+        ("COMMENT ON FUNCTION util.f (integer) IS NULL", "COMMENT ON FUNCTION util.f(integer) IS NULL"),
+        ("SECURITY LABEL ON FUNCTION f(int) IS 'example'", "SECURITY LABEL ON FUNCTION f (int) IS 'example'"),
+        ("CREATE AGGREGATE a(int[]) (SFUNC = plus, STYPE = int[])",
+            "CREATE AGGREGATE a (int [])(SFUNC = plus, STYPE = int[])"),
+        ("DROP AGGREGATE IF EXISTS util.f (int), g (text)", "DROP AGGREGATE IF EXISTS util.f(int), g(text)"),
+        ("DROP AGGREGATE f(int ORDER BY int)", "DROP AGGREGATE f (int ORDER BY int)"),
+        ("CREATE TYPE color AS ENUM('red', 'blue')", "CREATE TYPE color AS ENUM ('red', 'blue')"),
+        ("CREATE TABLE t OF data(a WITH OPTIONS NOT NULL)", "CREATE TABLE t OF data (a WITH OPTIONS NOT NULL)"),
+        ("VACUUM(FULL) t(a), s.u(b)", "VACUUM (FULL) t (a), s.u (b)"),
+        ("ANALYZE t(x), u(y)", "ANALYZE t (x), u (y)"),
+        ("CREATE RULE r AS ON INSERT TO t DO ALSO(NOTIFY x; NOTIFY y; )",
+            "CREATE RULE r AS ON INSERT TO t DO ALSO (NOTIFY x; NOTIFY y;)"),
+        ("FETCH - 2 FROM cur", "FETCH -2 FROM cur"),
+        ("MOVE RELATIVE - 1 IN cur", "MOVE RELATIVE -1 IN cur"),
+        ("SELECT move-2, relative-1 FROM t", "SELECT move - 2, relative - 1 FROM t"),
+    ] { lt_check_reflow(sql, fixed, "postgres", .Null, code) }
+    for sql in ["ALTER PROCEDURE p(int) OWNER TO CURRENT_USER", "DROP AGGREGATE f(VARIADIC int[])",
+        "UPDATE t SET x = 1 RETURNING WITH (OLD AS o) upper(o.name)",
+        "SELECT tbl.enum(x), tbl.only(y) FROM t", "CREATE TABLE t (k bpchar(3))"] {
+        assert lt_test_rule(sql, "postgres", .Null, code).is_empty()
+    }
+}
+
+test "LT01 and LT06 distinguish grouping sets from projection functions at the same depth" {
+    let sql = "SELECT f(x), ROLLUP (x), CUBE (y) FROM t GROUP BY ALL ROLLUP(x), CUBE(y)"
+    let fixed = "SELECT f(x), ROLLUP(x), CUBE(y) FROM t GROUP BY ALL ROLLUP (x), CUBE (y)"
+    lt_check_reflow(sql, fixed, "postgres", .Null, "LINT_LT_001")
+    assert lt_test_rule(fixed, "postgres", .Null, "LINT_LT_006").is_empty()
+    let nested = "SELECT CUBE(a) FROM t GROUP BY f(a), ROLLUP (b) ORDER BY CUBE(c)"
+    for code in ["LINT_LT_001", "LINT_LT_006"] {
+        assert lt_test_rule(nested, "postgres", .Null, code).is_empty()
+    }
+}
+
+test "LT01 expression chains and table paths retain their syntax in BigQuery" {
+    let code = "LINT_LT_001"
+    for (sql, fixed) in [
+        ("SELECT 'abc'\n  .UPPER().REPLACE('A', 'B')", "SELECT 'abc'\n  .UPPER ().REPLACE ('A', 'B')"),
+        ("SELECT t.a[0].n.* EXCEPT (foo) FROM t", "SELECT t.a[0].n.*EXCEPT (foo) FROM t"),
+        ("SELECT t.*EXCEPT (foo) FROM t", "SELECT t.* EXCEPT (foo) FROM t"),
+        ("CREATE TABLE FUNCTION f(t TABLE<x INT64>) RETURNS TABLE<x INT64> AS SELECT * FROM t",
+            "CREATE TABLE FUNCTION f (t TABLE <x INT64>) RETURNS TABLE <x INT64> AS SELECT * FROM t"),
+        ("SELECT WITH(a AS upper ('s'), b AS lower (a), b)", "SELECT WITH(a AS upper('s'), b AS lower(a), b)"),
+        ("SELECT a-b.c FROM project-us-data.ds.t", "SELECT a - b.c FROM project-us-data.ds.t"),
+    ] { lt_check_reflow(sql, fixed, "bigquery", .Null, code) }
+    for sql in ["CREATE MATERIALIZED VIEW t AS REPLICA OF project-abc.ds.t", "SELECT schema.fn(x) FROM t",
+        "SELECT a < b AND b > c FROM t", "BEGIN ASSERT (1 = 1); END;"] {
+        assert lt_test_rule(sql, "bigquery", .Null, code).is_empty()
+    }
+}
+
+test "LT01 dynamic identifiers take arguments in expressions and column lists in DDL" {
+    for dialect in ["snowflake", "databricks"] {
+        for (sql, fixed) in [
+            ("SELECT IDENTIFIER('f') (k)", "SELECT IDENTIFIER('f')(k)"),
+            ("CREATE TABLE IDENTIFIER('t')(c INT)", "CREATE TABLE IDENTIFIER('t') (c INT)"),
+            ("INSERT INTO IDENTIFIER('t')(c) SELECT 1", "INSERT INTO IDENTIFIER('t') (c) SELECT 1"),
+        ] { lt_check_reflow(sql, fixed, dialect, .Null, "LINT_LT_001") }
+    }
+    for (sql, fixed) in [
+        ("ALTER TABLE t ADD SEARCH OPTIMIZATION ON EQUALITY(x), SUBSTRING(y)",
+            "ALTER TABLE t ADD SEARCH OPTIMIZATION ON EQUALITY (x), SUBSTRING (y)"),
+        ("SELECT v::OBJECT(k VARCHAR), v::ARRAY (INT) FROM t",
+            "SELECT v::OBJECT (k VARCHAR), v::ARRAY(INT) FROM t"),
+    ] { lt_check_reflow(sql, fixed, "snowflake", .Null, "LINT_LT_001") }
+    assert lt_test_rule("SELECT substring(x, 2), contains(x, y) FROM t", "snowflake", .Null, "LINT_LT_001").is_empty()
+}
+
+test "LT01 distinguishes type parameters from constructors in nested column declarations" {
+    for (dialect, sql, fixed) in [
+        ("athena", "SELECT CAST(a AS ROW(k ARRAY (MAP(int, int))))",
+            "SELECT CAST(a AS ROW (k ARRAY(MAP (int, int))))"),
+        ("trino", "SELECT CAST(a AS ROW (k ARRAY (MAP(int, int))))",
+            "SELECT CAST(a AS ROW(k ARRAY(MAP (int, int))))"),
+        ("duckdb", "CREATE TABLE t (v STRUCT (k INT))", "CREATE TABLE t (v STRUCT(k INT))"),
+        ("clickhouse", "CREATE TABLE t (k Array (Tuple (Int64, String))) ENGINE = Memory",
+            "CREATE TABLE t (k Array(Tuple(Int64, String))) ENGINE = Memory"),
+        ("oracle", "CREATE TABLE t (x VARCHAR2(30 BYTE), y CHAR(3 CHAR), z NUMBER (5))",
+            "CREATE TABLE t (x VARCHAR2 (30 BYTE), y CHAR (3 CHAR), z NUMBER(5))"),
+        ("oracle", "SELECT CAST(k AS INTERVAL DAY(2) TO SECOND(3)) FROM t",
+            "SELECT CAST(k AS INTERVAL DAY (2) TO SECOND (3)) FROM t"),
+        ("exasol", "SELECT INTERVAL '1' DAY(2) TO SECOND(3)", "SELECT INTERVAL '1' DAY (2) TO SECOND (3)"),
+    ] { lt_check_reflow(sql, fixed, dialect, .Null, "LINT_LT_001") }
+    for dialect in ["athena", "trino"] {
+        assert lt_test_rule("SELECT ROW(a, b), MAP(ARRAY[1], ARRAY[2])", dialect, .Null, "LINT_LT_001").is_empty()
+    }
+    assert lt_test_rule("CREATE TABLE t (x INTERVAL DAY(2) TO SECOND(3))", "exasol", .Null, "LINT_LT_001").is_empty()
+}
+
+test "LT01 scopes transforms, function calls and statement options to the dialect" {
+    let code = "LINT_LT_001"
+    for dialect in ["sparksql", "databricks"] {
+        lt_check_reflow("CREATE TABLE t (id INT, ts TIMESTAMP) PARTITIONED BY (bucket(4, id), days(ts))",
+            "CREATE TABLE t (id INT, ts TIMESTAMP) PARTITIONED BY (bucket (4, id), days (ts))", dialect, .Null, code)
+        lt_check_reflow("SELECT * FROM t PIVOT (sum(k) FOR(x, y) IN (('a', 1)))",
+            "SELECT * FROM t PIVOT (sum(k) FOR (x, y) IN (('a', 1)))", dialect, .Null, code)
+        assert lt_test_rule("SELECT bucket(4, id), days(ts) FROM t", dialect, .Null, code).is_empty()
+    }
+    for (dialect, sql, fixed) in [
+        ("sparksql", "SELECT * FROM STREAM (events)", "SELECT * FROM STREAM(events)"),
+        ("databricks", "SELECT * FROM STREAM(events)", "SELECT * FROM STREAM (events)"),
+        ("duckdb", "CREATE MACRO f(x) AS lower (x)", "CREATE MACRO f(x) AS lower(x)"),
+        ("duckdb", "SELECT 'abcd'^@'a'", "SELECT 'abcd' ^@ 'a'"),
+        ("duckdb", "SELECT f(* COLUMNS(*)) FROM t", "SELECT f(*COLUMNS(*)) FROM t"),
+        ("clickhouse", "WITH sum (x) AS v SELECT v FROM t", "WITH sum(x) AS v SELECT v FROM t"),
+        ("clickhouse", "SELECT * APPLY(sum) FROM t", "SELECT * APPLY (sum) FROM t"),
+        ("materialize", "CREATE INDEX i ON t (lower(v))", "CREATE INDEX i ON t (lower (v))"),
+        ("flink", "ALTER MATERIALIZED TABLE t SET START_MODE = FROM_NOW(INTERVAL '1' HOUR)",
+            "ALTER MATERIALIZED TABLE t SET START_MODE = FROM_NOW (INTERVAL '1' HOUR)"),
+    ] { lt_check_reflow(sql, fixed, dialect, .Null, code) }
+    assert lt_test_rule("CREATE VIEW v AS SELECT lower(n) FROM t", "materialize", .Null, code).is_empty()
+    assert lt_test_rule("SELECT * ~~~ 'a*' FROM t", "duckdb", .Null, code).is_empty()
+}

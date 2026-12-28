@@ -1,0 +1,115 @@
+namespace flowscope
+
+priv fn val_spark_sql_set(mut p: ValParser) fails { ValError } {
+    if val_matches(p, "ROLE") { fail val_expected(p, "configuration key or variable assignment") }
+    if val_pair(mut p, "TIME", "ZONE") {
+        if val_take(mut p, "LOCAL") { return }
+        if val_matches(p, "INTERVAL") && val_spark_interval(mut p, true)? { return }
+        if p.i >= p.t.len() || !val_spark_string(p.t[p.i]) {
+            fail val_expected(p, "LOCAL, a time zone string or an interval")
+        }
+        while p.i < p.t.len() && val_spark_string(p.t[p.i]) { p.i += 1 }
+        return
+    }
+    if val_spark_set_catalog(mut p)? { return }
+    if (val_key(p) is "VAR" | "VARIABLE") && p.i + 1 < p.t.len() &&
+        (val_next_is(p, "(") || p.t[p.i + 1].ident()) {
+        p.i += 1
+        val_spark_variables(mut p)?
+        return
+    }
+    if val_matches(p, "PATH") && (val_next(p) is "=" | "==") && val_spark_path_list(p) {
+        p.i += 2
+        loop {
+            let start = p.i
+            val_spark_static_name(mut p)?
+            if !val_spark_qualified(p, start) && !(p.i == start + 1 &&
+                (val_at(p.t, start) is "PATH" | "DEFAULT_PATH" | "SYSTEM_PATH" | "CURRENT_SCHEMA" | "CURRENT_DATABASE")) {
+                fail ValError { text: "Expected: a catalog-qualified schema in SET PATH", offset: .Some(p.t[start].start) }
+            }
+            if !val_take(mut p, ",") { break }
+        }
+        return
+    }
+    val_spark_config(mut p, false)?
+}
+
+// PATH is also an ordinary configuration key. Only a complete list of
+// names uses SQL path rules. A URI or arbitrary text is a raw value.
+priv fn val_spark_path_list(p: ValParser) -> bool {
+    let probe = ValParser { t: p.t, i: p.i + 2, sql: p.sql, dialect: p.dialect }
+    loop {
+        if (try val_spark_raw_identifier(mut probe)).is_err() { return false }
+        if !(val_key(probe) is "," | "." | "-") { return val_key(probe) is "" | ";" }
+        probe.i += 1
+    }
+}
+
+priv fn val_spark_set_catalog(mut p: ValParser) -> bool fails { ValError } {
+    if !val_matches(p, "CATALOG") || (val_next(p) is "" | ";" | "=" | "==" | ":=" | ".") { return false }
+    if val_next_is(p, ":") && p.t[p.i].end == p.t[p.i + 1].start { return false }
+    p.i += 1
+    val_expr(mut p)?
+    true
+}
+
+priv fn val_spark_variables(mut p: ValParser) fails { ValError } {
+    if !val_matches(p, "(") { val_assignments(mut p)?; return }
+    let _ = val_dml_columns(mut p)?
+    if !val_take(mut p, "==") { val_need(mut p, "=")? }
+    val_need(mut p, "(")?
+    val_query(mut p, .ReadOnly)?
+    val_need(mut p, ")")?
+}
+
+// Spark reads the original key text, including intervening comments.
+// Visitors can supply a token range without the original document.
+priv fn val_spark_key_gap(p: ValParser) -> bool {
+    if p.i == 0 || p.sql.is_empty() { return false }
+    let start = p.t[p.i - 1].end
+    let end = if p.i < p.t.len() { p.t[p.i].start } else { p.sql.len() }
+    start < end && end <= p.sql.len() && p.sql.is_char_boundary(start) && lex_skip_whitespace(p.sql, start) < end
+}
+
+priv fn val_spark_config_key(mut p: ValParser, reset: bool) fails { ValError } {
+    if val_kind(p, "quoted") { p.i += 1; return }
+    let first = p.i
+    if val_spark_key_gap(p) { fail val_expected(p, "a configuration key") }
+    if val_key(p) is "" | ";" { return }
+    if !reset && val_has_pair(p, "-", "V") && p.t[p.i + 1].text == "v" &&
+        p.t[p.i].end == p.t[p.i + 1].start && (val_at(p.t, p.i + 2) is "" | ";") {
+        p.i += 2
+    } else {
+        while p.i < p.t.len() && !(val_key(p) is "=" | "==" | ":=" | ";") {
+            if p.i > first && p.t[p.i - 1].end != p.t[p.i].start { fail val_expected(p, "a contiguous configuration key") }
+            let key = p.t[p.i].text
+            for i in 0..key.len() {
+                if !std.text.is_ascii_alnum(key.byte(i)) && !(key.byte(i) is '_' | '.' | ':' | '\\') {
+                    fail val_expected(p, "a configuration key")
+                }
+            }
+            p.i += 1
+        }
+        if p.i == first && !val_matches(p, ":=") { fail val_expected(p, "a configuration key") }
+    }
+    if val_spark_key_gap(p) { fail val_expected(p, "a configuration key without comments") }
+}
+
+// The first equals sign ends the key. SQLConf permits empty values,
+// additional equals signs and text that is not a SQL expression.
+priv fn val_spark_config(mut p: ValParser, reset: bool) fails { ValError } {
+    let first = p.i
+    val_spark_config_key(mut p, reset)?
+    if reset || (val_key(p) is "" | ";") { return }
+    if val_matches(p, ":=") {
+        if p.i > first && (p.t[first].kind == "quoted" || p.t[p.i - 1].end != p.t[p.i].start) {
+            fail val_expected(p, "a contiguous configuration key")
+        }
+        p.i += 1
+    } else if !val_take(mut p, "==") { val_need(mut p, "=")? }
+    if val_kind(p, "config_value") || val_kind(p, "quoted") && (val_next(p) is "" | ";") { p.i += 1; return }
+    while p.i < p.t.len() && !val_matches(p, ";") {
+        if p.t[p.i].text.contains(";") { fail val_expected(p, "a backtick-quoted configuration value") }
+        p.i += 1
+    }
+}

@@ -1,0 +1,127 @@
+namespace flowscope
+
+test "Spark auto CDC parses streams, change keys and independent clauses" {
+    check_utility("CREATE FLOW catalog.schema.flow1 AS AUTO CDC INTO dest FROM STREAM(source) AS s KEYS (id) TRACK HISTORY ON (val) STORED AS SCD TYPE 2 COLUMNS (id,val) SEQUENCE BY ts APPLY AS DELETE WHEN deleted", "sparksql")?
+    check_val_accept("CREATE STREAMING TABLE t FLOW AUTO CDC FROM (SELECT * FROM STREAM events WHERE flag=1) KEYS (id) SEQUENCE BY seq", "sparksql")
+    check_val_accept("CREATE STREAMING TABLE t FLOW AUTO CDC FROM STREAM src s KEYS (id, v) COLUMNS * EXCEPT (x) SEQUENCE BY struct(ts, id) TRACK HISTORY ON * EXCEPT (id)", "sparksql")
+    check_utility("CREATE FLOW f AS INSERT INTO target SELECT id FROM STREAM(src)", "sparksql")?
+    check_utility("CREATE FLOW f AS INSERT OVERWRITE TABLE t SELECT 1", "sparksql")?
+    check_val_error("CREATE FLOW f AS AUTO CDC INTO dest FROM STREAM src KEYS (id)", "sparksql", "SEQUENCE BY")
+    check_val_error("CREATE FLOW f AS AUTO CDC INTO dest FROM (SELECT * FROM src) KEYS (id) SEQUENCE BY ts", "sparksql", "a streaming source")
+    check_val_error("CREATE FLOW f AS AUTO CDC INTO dest FROM STREAM src KEYS () SEQUENCE BY ts", "sparksql", "identifier, found: )")
+    check_val_error("CREATE FLOW f AS AUTO CDC INTO dest FROM STREAM src KEYS (id) SEQUENCE BY ts COLUMNS *", "sparksql", "EXCEPT, found: EOF")
+    check_val_error("CREATE FLOW f AS AUTO CDC INTO dest FROM STREAM src KEYS (id) SEQUENCE BY ts TRACK HISTORY ON x, y", "sparksql", "Expected: (, found: x")
+}
+
+test "Spark AUTO CDC uses relation grammar for streams, joins and grouped queries" {
+    for source in [
+        "STREAM(f(1)) AS s(id, v)", "STREAM db.t CHANGES FROM VERSION 1 WITH (k=2) IDENTIFIED BY feed",
+        "STREAM src WATERMARK ts DELAY OF INTERVAL 2 MINUTES", "STREAM keys", "STREAM t AS keys(id)",
+        "(STREAM s) TABLESAMPLE(10 ROWS)", "(s JOIN STREAM t ON s.id=t.id)",
+        "(SELECT * FROM batch, STREAM t)", "(SELECT * FROM stream AS a)",
+        "(SELECT * FROM t UNION ALL SELECT * FROM STREAM s)",
+        "(SELECT * FROM t JOIN (SELECT * FROM STREAM s) q ON t.id=q.id) AS src(k,v)",
+        "(WITH q AS (SELECT 1) SELECT * FROM STREAM t WHERE EXISTS (SELECT 1 FROM q))",
+    ] {
+        check_utility("CREATE FLOW f AS AUTO CDC INTO dst FROM $source KEYS (id) SEQUENCE BY ts", "sparksql")?
+    }
+    for source in ["STREAM(1)", "STREAM(x,y)", "STREAM((x))", "STREAM(1+2)"] {
+        check_val_accept("SELECT * FROM $source", "sparksql")
+        for relation in [source.clone(), "(SELECT * FROM $source)"] {
+            let sql = "CREATE STREAMING TABLE dst FLOW AUTO CDC FROM $relation KEYS (id) SEQUENCE BY ts"
+            assert (try parse_sql_with_dialect(sql, "sparksql")).is_err()
+        }
+    }
+    check_val_accept("SELECT * FROM STREAM AS AS t", "sparksql")
+    check_val_accept("SELECT * FROM stream AS s", "databricks")
+}
+
+test "Spark AUTO CDC requires a streaming input in the relation itself" {
+    for query in [
+        "SELECT * FROM t WHERE x IN (SELECT * FROM STREAM s)",
+        "SELECT (SELECT max(x) FROM STREAM s) FROM t",
+        "SELECT * FROM t JOIN v ON EXISTS (SELECT 1 FROM STREAM s)",
+        "WITH q AS (SELECT * FROM STREAM s) SELECT * FROM q",
+        "SELECT * FROM f(TABLE(SELECT * FROM STREAM s))",
+        "SELECT * FROM t ORDER BY k, STREAM(x)",
+    ] {
+        let sql = "CREATE FLOW f AS AUTO CDC INTO dst FROM ($query) KEYS (id) SEQUENCE BY ts"
+        check_val_error(sql, "sparksql", "a streaming source")
+        assert (try parse_sql_input(sql, "sparksql", true)).is_err()
+    }
+    for source in ["STREAM src AS s(x INT)", "STREAM src AS s(x.y)", "STREAM t JOIN u ON t.id=u.id",
+        "STREAM t TABLESAMPLE(10 ROWS)", "STREAM(t) CHANGES FROM VERSION 1", "(STREAM s, t)"] {
+        let sql = "CREATE FLOW f AS AUTO CDC INTO dst FROM $source KEYS (id) SEQUENCE BY ts"
+        assert (try parse_sql_with_dialect(sql, "sparksql")).is_err()
+    }
+}
+
+test "Spark stream detection restores failed probes and enclosing expression scopes" {
+    let sql = "SELECT * FROM STREAM s WHERE"
+    let tokens = lex(sql, "sparksql")
+    let p = ValParser { t: tokens.view_of(), sql, dialect: "sparksql" }
+    for initial in [false, true] {
+        p.spark_streaming = initial
+        assert (try val_query_alternative(mut p, false)).is_err()
+        assert p.i == 0 && p.level == 0 && p.spark_streaming == initial && !p.failed_queries.is_empty()
+    }
+    for expr in ["EXISTS (SELECT * FROM STREAM s)", "EXISTS (SELECT * FROM STREAM s) +"] {
+        let t = lex(expr, "sparksql")
+        for initial in [false, true] {
+            let parser = ValParser { t: t.view_of(), sql: expr, dialect: "sparksql", spark_streaming: initial }
+            assert (try val_expr(mut parser)).is_err() == expr.ends_with("+")
+            assert parser.spark_streaming == initial
+        }
+    }
+}
+
+test "Spark auto CDC enforces clause cardinality and keeps Databricks actions separate" {
+    check_val_error("CREATE FLOW f AS AUTO CDC INTO t FROM STREAM src KEYS (id) SEQUENCE BY x SEQUENCE BY y", "sparksql", "end of statement, found: SEQUENCE")
+    check_val_error("CREATE FLOW f AS AUTO CDC INTO t FROM STREAM src KEYS (id) SEQUENCE BY x COLUMNS (id) COLUMNS (v)", "sparksql", "end of statement, found: COLUMNS")
+    check_val_error("CREATE FLOW f AS AUTO CDC INTO t FROM STREAM src KEYS (id) SEQUENCE BY x APPLY AS DELETE WHEN a APPLY AS DELETE WHEN b", "sparksql", "end of statement, found: APPLY")
+    check_val_error("CREATE FLOW f AS AUTO CDC INTO t FROM STREAM src KEYS (id) APPLY AS TRUNCATE WHEN a SEQUENCE BY x", "sparksql", "DELETE, found: TRUNCATE")
+    check_val_error("CREATE FLOW f AS AUTO CDC INTO t FROM STREAM src KEYS (id) IGNORE NULL UPDATES SEQUENCE BY x", "sparksql", "SEQUENCE BY, found: IGNORE")
+    check_utility("CREATE FLOW f AS AUTO CDC INTO t FROM STREAM src KEYS (id) IGNORE NULL UPDATES APPLY AS TRUNCATE WHEN a SEQUENCE BY x", "databricks")?
+}
+
+test "Spark streaming tables use pipeline columns and exclude physical storage" {
+    check_val_accept("CREATE STREAMING TABLE t (id INT NOT NULL, tag STRING DEFAULT 'x') USING parquet PARTITIONED BY (tag) COMMENT 'events' TBLPROPERTIES (a='b') AS SELECT * FROM STREAM src", "sparksql")
+    check_val_accept("CREATE STREAMING TABLE t (v INT GENERATED ALWAYS AS (1)) CLUSTER BY (v)", "sparksql")
+    check_val_error("CREATE STREAMING TABLE t (id INT PRIMARY KEY)", "sparksql", "Expected: ), found: PRIMARY")
+    check_val_error("CREATE STREAMING TABLE t CLUSTERED BY (id) INTO 4 BUCKETS", "sparksql", "end of statement, found: CLUSTERED")
+    check_val_error("CREATE STREAMING TABLE t OPTIONS (k='v')", "sparksql", "end of statement, found: OPTIONS")
+    check_val_error("CREATE STREAMING TABLE t LOCATION '/data'", "sparksql", "end of statement, found: LOCATION")
+    check_val_error("CREATE STREAMING TABLE t STORED AS PARQUET", "sparksql", "end of statement, found: STORED")
+    check_val_error("CREATE STREAMING TABLE t ROW FORMAT DELIMITED", "sparksql", "end of statement, found: ROW")
+    check_val_error("CREATE STREAMING TABLE t FLOW INSERT BY NAME SELECT 1", "sparksql", "AUTO CDC, found: INSERT")
+    check_val_error("CREATE TABLE t FLOW AUTO CDC FROM STREAM src KEYS (id) SEQUENCE BY seq", "sparksql", "end of statement, found: FLOW")
+}
+
+test "Spark table storage and column descriptors reject conflicting clauses" {
+    check_val_accept("CREATE TABLE t (k INT DEFAULT 1 NOT NULL COMMENT 'key') PARTITIONED BY (p STRING, q DATE)", "sparksql")
+    check_val_accept("CREATE TABLE t (k INT) PARTITIONED BY (k, truncate(a, 2))", "sparksql")
+    check_val_accept("CREATE TABLE t (k INT) USING parquet LOCATION '/data'", "sparksql")
+    check_val_error("CREATE TABLE t (k INT NOT NULL DEFAULT 1 NOT NULL)", "sparksql", "after column definition, found: NOT")
+    check_val_error("CREATE TABLE t (k INT DEFAULT 1 DEFAULT 2)", "sparksql", "after column definition, found: DEFAULT")
+    check_val_error("CREATE TABLE t (k INT COMMENT 'a' COMMENT 'b')", "sparksql", "after column definition, found: COMMENT")
+    check_val_error("CREATE TABLE t PARTITIONED BY (p, q INT)", "sparksql", "either partition declarations or partition expressions")
+    check_val_error("CREATE TABLE t PARTITIONED BY (q INT, truncate(p, 2))", "sparksql", "either partition declarations or partition expressions")
+    check_val_error("CREATE TABLE t USING csv PARTITIONED BY (region) STORED AS PARQUET", "sparksql", "end of statement, found: STORED")
+    check_val_error("CREATE TABLE t USING csv ROW FORMAT DELIMITED", "sparksql", "end of statement, found: ROW")
+    check_val_error("CREATE TABLE t PARTITIONED BY (p) CLUSTER BY (k)", "sparksql", "end of statement, found: CLUSTER")
+}
+
+test "Spark CTAS and views require queries even with a FROM-first source" {
+    check_val_accept("CREATE TABLE t USING parquet WITH s AS (SELECT id FROM src) SELECT * FROM s", "sparksql")
+    check_val_accept("CREATE TABLE t VALUES (1), (2)", "sparksql")
+    check_val_accept("CREATE TABLE t (VALUES (1))", "sparksql")
+    check_val_accept("CREATE TABLE t TABLE src", "sparksql")
+    check_val_accept("CREATE TABLE t FROM src SELECT id", "sparksql")
+    check_val_error("CREATE TABLE t (id INT) AS SELECT 1", "sparksql", "end of statement, found: AS")
+    check_val_accept("CREATE VIEW v AS FROM src SELECT id", "sparksql")
+    check_val_accept("CREATE VIEW v AS SELECT insert FROM t", "sparksql")
+    check_val_error("CREATE VIEW v AS INSERT INTO t VALUES(1)", "sparksql", "a SELECT query, found: INSERT")
+    check_val_error("ALTER VIEW v AS FROM src INSERT INTO t SELECT id", "sparksql", "a SELECT query, found: INSERT")
+    check_val_error("CREATE TABLE t AS WITH s AS (SELECT 1) INSERT INTO t SELECT * FROM s", "sparksql", "a SELECT query, found: INSERT")
+    check_val_error("CREATE TABLE t AS DELETE FROM src", "databricks", "a SELECT query, found: DELETE")
+}

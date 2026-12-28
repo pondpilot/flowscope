@@ -1,0 +1,291 @@
+namespace flowscope
+
+// A completed SELECT is one anonymous relation until a pipe AS names
+// it. Keep that binding even without metadata, so a missing field cannot
+// fall back to every table in the catalog.
+priv struct CompletionPipe {
+    priv tables: Vec<CompletionTable> = []
+    priv columns: Vec<CompletionColumn> = []
+    // RENAME, DROP and SET change unqualified fields. A preceding range
+    // variable still refers to its original columns, including their order.
+    priv qualified: Option<Vec<CompletionColumn>> = .None
+}
+
+priv fn completion_pipe_bind(mut rows: CompletionPipe, alias: Option<str> = .None) {
+    rows.qualified = .None
+    rows.tables = [CompletionTable { name: "", canonical: "", alias: alias.clone() }]
+    for column in mut rows.columns {
+        column.table = alias.clone()
+        column.canonical_table = .None
+    }
+}
+
+// Positional sets and LEFT BY NAME retain the first operand's names.
+// An explicit list, an intersection or a full union can change that list.
+priv fn completion_pipe_set(t: Vec<Token>, prefix: u64, op: Span, right: Span,
+                            request: CompletionRequest, depth: u64, mut defs: CompletionDefinitions,
+                            mut columns: Vec<CompletionColumn>) {
+    if t[op.end - 1].text == ")" {
+        let open = query_after_hint(t, op.start + 1, op.end, "bigquery")
+        while open < op.end && t[open].text != "(" { open += 1 }
+        columns = rel_alias_columns(t, open, op.end, "bigquery").map { name =>
+            CompletionColumn { name: name.clone() }
+        }
+        return
+    }
+    let corresponding = t[op.end - 1].word("CORRESPONDING") && !t[op.end - 2].word("STRICT")
+    let full = t[prefix].word("FULL")
+    if !(full || t[prefix].word("INNER") || corresponding && prefix == op.start) { return }
+    let other = completion_binding_columns(t, right, "", request, false, depth + 1, mut defs)
+    let names: Set<str> = []
+    if full {
+        for column in columns { let _ = names.insert(normalize_identifier(defs.reg, column.name)) }
+        for column in move other {
+            if names.insert(normalize_identifier(defs.reg, column.name)) { columns.push(move column) }
+        }
+    } else {
+        for column in other { let _ = names.insert(normalize_identifier(defs.reg, column.name)) }
+        columns.retain { c => names.contains(normalize_identifier(defs.reg, c.name)) }
+    }
+}
+
+priv fn completion_pipe_source(t: Vec<Token>, source: Span, request: CompletionRequest, depth: u64,
+                               mut defs: CompletionDefinitions, mut rows: CompletionPipe) {
+    let before = rows.columns.len()
+    let tables = completion_tables(t, defs.reg, [], .None, .None, .Some(source))
+    let generated = completion_generated_fields(t, source, .None, defs.reg, tables, true)
+    if (tables.any { table => table.name.is_empty() && table.alias.is_some() }) {
+        let p = ValParser { t: t.view_of()[..source.end], sql: request.sql, dialect: "bigquery", i: source.start }
+        let factors: Vec<Span> = []
+        let visited = try val_visit_tables(mut p) { factor => factors.push(factor) }
+        if visited.is_ok() {
+            for factor in factors { completion_factor(t, factor, request, depth + 1, mut defs) }
+        }
+    }
+    let index: u64 = 0
+    for table in move tables {
+        let key = completion_binding(table, defs.reg)
+        let def = if table.name.is_empty() { defs.derived.get_view(key) }
+            else { defs.ctes.get_view(normalize_identifier(defs.reg, table.name)) }
+        if def is .Some(binding) {
+            let label = table.alias ?? table.name.clone()
+            for column in binding.columns {
+                let copy = column.clone()
+                copy.table = .Some(label.clone())
+                rows.columns.push(move copy)
+            }
+        } else { rows.columns.append_move(completion_columns([table.clone()], defs.reg)) }
+        if generated.lookup(index) is .Some(fields) { rows.columns.append_move(move fields) }
+        rows.tables.push(move table)
+        index += 1
+    }
+    if rows.qualified.is_some() {
+        let original = std.mem.take(mut rows.qualified) ?? []
+        for at in before..rows.columns.len() { original.push(rows.columns[at].clone()) }
+        rows.qualified = .Some(move original)
+    }
+}
+
+// A pipe SELECT projects the preceding row, without an independent FROM.
+// Match each qualified star against that input before rebinding its output.
+priv fn completion_pipe_stars(t: Vec<Token>, stage: Span, rows: CompletionPipe, reg: Registry,
+                              mut fields: Vec<CompletionColumn>) {
+    if !(fields.any { c => c.name == "*" || c.name.ends_with(".*.*") }) { return }
+    let seen: Map<str, bool> = []
+    let first = query_projection_start(t, stage.start + 1, stage.end, "bigquery")
+    for field in move std.mem.take(mut fields) {
+        if first >= stage.end { break }
+        let last = projection_item_end(t, first, stage.end, "bigquery")
+        let bare = field.name == "*"
+        if bare || field.name.ends_with(".*.*") {
+            let options = completion_star_options(t, first, last, reg)
+            let key = if bare { "" } else { normalize_identifier(reg, field.name[..field.name.len() - 4].clone()) }
+            let input = if !bare && rows.qualified is .Some(original) { original.view_of() } else { rows.columns.view_of() }
+            for column in input {
+                if !bare && !items_matches(reg, column.table, key) { continue }
+                completion_star_column(column.name, column.data_type, "", mut options, reg,
+                    CompletionJoinKeys {}, "", mut seen, mut fields)
+            }
+        } else { fields.push(move field) }
+        first = last + 1
+    }
+}
+
+// Resolve a simultaneous rename against the preceding row so swaps keep
+// both columns. SET preserves the field name but replaces its value.
+priv fn completion_pipe_changes(t: Vec<Token>, stage: Span, reg: Registry, mut columns: Vec<CompletionColumn>) {
+    let key = t[stage.start].upper
+    let edits: Map<str, Span> = []
+    for (first, end) in dml_list(t, stage.start + 1, stage.end) {
+        if first >= end { continue }
+        let at = if key == "DROP" { end - 1 } else { first }
+        edits.insert(normalize_identifier(reg, projection_alias_name(t[at], "bigquery")), Span { start: first, end })
+    }
+    if key == "DROP" { columns.retain { c => !edits.contains(normalize_identifier(reg, c.name)) }; return }
+    for column in mut columns {
+        let .Some(edit) = edits.lookup(normalize_identifier(reg, column.name)) else { continue }
+        if key == "RENAME" { column.name = projection_alias_name(t[edit.end - 1], "bigquery") }
+        else if edit.start + 2 < edit.end { column.data_type = infer_expr_type(t, edit.start + 2, edit.end, "bigquery") }
+    }
+}
+
+// The caller bounds the input at the current pipe, or the end of a
+// complete CTE/derived query. Never parse the expression being edited.
+priv fn completion_pipe_input(t: Vec<Token>, start: u64, pipe: u64, end: u64,
+                              request: CompletionRequest, depth: u64, mut defs: CompletionDefinitions) -> Option<CompletionPipe> {
+    if start >= pipe || pipe > end || depth > 50 { return .None }
+    let p = ValParser { t: t.view_of()[..pipe], sql: request.sql, dialect: "bigquery", i: start }
+    if (try val_set_operand(mut p)).is_err() { return .None }
+    let rows = CompletionPipe {}
+    if t[start].upper is "SELECT" | "(" {
+        rows.columns = completion_binding_columns(t, Span { start, end: p.i }, "", request, false, depth + 1, mut defs)
+        completion_pipe_bind(mut rows)
+    } else if t[start].word("FROM") {
+        completion_pipe_source(t, Span { start: start + 1, end: p.i }, request, depth, mut defs, mut rows)
+    } else { return .None }
+    while p.i < pipe {
+        let prefix = p.i
+        let .Some(op) = val_set_operator(mut p) ?? .None else { break }
+        let first = p.i
+        if (try val_set_operand(mut p)).is_err() { return .None }
+        completion_pipe_set(t, prefix, Span { start: op, end: first }, Span { start: first, end: p.i },
+            request, depth, mut defs, mut rows.columns)
+        if t[start].word("FROM") { completion_pipe_bind(mut rows) }
+    }
+    let stages = query_pipe_stages(t, pipe, end, "bigquery")
+    if pipe < end && (stages.is_empty() || stages[stages.len() - 1].end != end) { return .None }
+    for stage in stages {
+        let key = t[stage.start].upper
+        if key is "WHERE" | "LIMIT" | "ORDER" | "DISTINCT" | "TABLESAMPLE" { continue }
+        if query_pipe_star(t, stage) { completion_pipe_bind(mut rows); continue }
+        if key == "AS" {
+            completion_pipe_bind(mut rows, completion_alias_at(t, stage.start + 1, "bigquery"))
+        } else if key == "WITH" {
+            let (_, declarations) = query_with_ranges(t, stage.start, stage.end, "bigquery")
+            for cte in declarations { completion_cte(t, cte, request, false, depth + 1, mut defs) }
+        } else if key is "SELECT" | "EXTEND" {
+            let fields = completion_projection(t, stage.start, stage.end, request, .Some(""), false, mut defs.aliases)
+            completion_pipe_stars(t, stage, rows, defs.reg, mut fields)
+            if key == "SELECT" {
+                rows.columns = move fields
+                completion_pipe_bind(mut rows)
+            } else {
+                for field in mut fields { field.table = .None; field.canonical_table = .None }
+                rows.columns.append_move(move fields)
+            }
+        } else if key == "AGGREGATE" {
+            let .Some((aggregates, keys)) = query_pipe_group_ranges(t, stage, "bigquery") else { return .None }
+            let fields: Vec<Span> = []
+            query_pipe_fields(t, keys.start, keys.end, "bigquery", true, mut fields)
+            query_pipe_fields(t, aggregates.start, aggregates.end, "bigquery", false, mut fields)
+            let seen: Set<str> = []
+            rows.columns.clear()
+            for field in fields {
+                let item = projection_item(t, field.start, field.end, "bigquery")
+                let name = if item.alias is .Some(at) { projection_alias_name(t[at], "bigquery") }
+                    else if projection_simple(t, item.start, item.end, "bigquery") {
+                        expr_identifier_name(t, item.end - 1, "bigquery")
+                    } else { continue }
+                if !seen.insert(normalize_identifier(defs.reg, name)) { continue }
+                rows.columns.push(CompletionColumn { name, data_type: infer_expr_type(t, item.start, item.end, "bigquery") })
+            }
+            completion_pipe_bind(mut rows)
+        } else if key is "RENAME" | "DROP" | "SET" {
+            if rows.qualified.is_none() { rows.qualified = .Some(rows.columns.clone()) }
+            completion_pipe_changes(t, stage, defs.reg, mut rows.columns)
+        } else if query_pipe_set(t, stage, "bigquery") is .Some(op) {
+            for operand in query_pipe_operands(t, op.end, stage.end) {
+                completion_pipe_set(t, stage.start, op, operand, request, depth, mut defs, mut rows.columns)
+            }
+            completion_pipe_bind(mut rows)
+        } else if query_pipe_join(t, stage, "bigquery") is .Some(join) {
+            completion_pipe_source(t, Span { start: join.start, end: join.end }, request, depth, mut defs, mut rows)
+        } else { return .None }
+    }
+    .Some(move rows)
+}
+
+// Correlated scalar queries can see projected pipe columns. A CTE, a
+// derived table or a sibling set operand instead has independent inputs.
+priv fn completion_pipe_inner(t: Vec<Token>, active: u64, request: CompletionRequest, reg: Registry,
+                              independent: bool, mut rows: CompletionPipe) {
+    let scopes = completion_scopes(t, request.sql.len(), "bigquery")
+    let scope = completion_active_scope(scopes, request.cursor_offset)
+    let shadowed: Set<str> = []
+    let inner: Vec<CompletionTable> = []
+    while scope is .Some(id) {
+        let indices = scopes[id].indices
+        if indices.is_empty() || indices[0] <= active || t[indices[0]].depth <= t[active].depth { break }
+        let tables = completion_tables(t, reg, indices, .Some(request.cursor_offset))
+        let first = inner.len()
+        for table in move tables {
+            if !shadowed.contains(completion_binding(table, reg)) { inner.push(move table) }
+        }
+        for i in first..inner.len() { let _ = shadowed.insert(completion_binding(inner[i], reg)) }
+        scope = scopes[id].parent
+    }
+    if independent {
+        rows.tables.clear()
+        rows.columns.clear()
+    } else if !shadowed.is_empty() {
+        rows.tables.retain { table => !shadowed.contains(completion_binding(table, reg)) }
+        rows.columns.retain { c => !(c.table is .Some(name) && shadowed.contains(normalize_identifier(reg, simple_name(name)))) }
+    }
+    let columns = completion_columns(inner, reg)
+    columns.append_move(std.mem.take(mut rows.columns))
+    inner.append_move(std.mem.take(mut rows.tables))
+    rows.columns = move columns
+    rows.tables = move inner
+}
+
+// Find the latest enclosing pipe. A completed subquery inside an operand
+// must not hide its caller's pipeline, even when it contains pipes itself.
+priv fn completion_active_pipe(t: Vec<Token>, request: CompletionRequest, reg: Registry) -> Option<CompletionPipe> {
+    let end = t.len()
+    while end > 0 && t[end - 1].start >= request.cursor_offset { end -= 1 }
+    if end == 0 { return .None }
+    let i = end
+    let active = end
+    let query = completion_query_start(t, 0, end, request)
+    let inner = false
+    let closed: u64 = 0
+    while i > 0 {
+        i -= 1
+        if t[i].text == ")" { closed += 1 }
+        if t[i].text == "(" && closed > 0 { closed -= 1; continue }
+        if closed > 0 { continue }
+        if t[i].text == "|>" && active == end { active = i }
+        if t[i].text != "(" || i + 1 >= end || !(t[i + 1].upper is "SELECT" | "WITH" | "FROM" | "(") { continue }
+        if active < end { query = i + 1; break }
+        inner = true
+    }
+    if active == end || query >= active { return .None }
+    let (start, declarations) = query_with_ranges(t, query, active, "bigquery")
+    let pipe = query_pipe_boundary(t, start, active + 1, "bigquery")
+    if pipe > active { return .None }
+    let defs = CompletionDefinitions { reg }
+    for cte in declarations { completion_cte(t, cte, request, false, 0, mut defs) }
+    let .Some(rows) = completion_pipe_input(t, start, pipe, active, request, 0, mut defs) else { return .None }
+    let stage = Span { start: active + 1, end }
+    let independent = false
+    if stage.start < end {
+        let key = t[stage.start].upper
+        if query_pipe_join(t, stage, "bigquery") is .Some(join) && join.clause > 0 {
+            completion_pipe_source(t, Span { start: join.start, end: join.end }, request, 0, mut defs, mut rows)
+        } else if inner {
+            independent = key == "WITH" || query_pipe_set(t, stage, "bigquery").is_some() ||
+                rel_operator(t, stage.start, end, "bigquery").is_some()
+        }
+    }
+    if rows.qualified.is_some() {
+        let original = std.mem.take(mut rows.qualified) ?? []
+        let parts = items_qualifier(t, request.cursor_offset)
+        if !parts.is_empty() {
+            let key = normalize_identifier(reg, parts[0])
+            if (rows.tables.any { table => completion_binding(table, reg) == key }) { rows.columns = move original }
+        }
+    }
+    if inner { completion_pipe_inner(t, active, request, reg, independent, mut rows) }
+    completion_ambiguity(mut rows.columns, reg)
+    .Some(move rows)
+}

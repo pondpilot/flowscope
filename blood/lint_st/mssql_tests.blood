@@ -1,0 +1,253 @@
+namespace flowscope
+
+test "ST03 keeps omitted T-SQL schema qualifiers separate from CTE names and hints" {
+    for source in ["db..u", "u..z", "u(a)"] {
+        let sql = "WITH u AS (SELECT 1 k) SELECT * FROM $source"
+        let hits = lint_test_findings(sql, "mssql", "LINT_ST_003")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: 5, end: 6 })
+    }
+    for source in ["u", "u (NOLOCK)", "u WITH (NOLOCK)", "u FOR SYSTEM_TIME AS OF @now"] {
+        let sql = "WITH u AS (SELECT 1 k) SELECT * FROM $source"
+        check_utility(sql, "mssql")?
+        assert lint_test_findings(sql, "mssql", "LINT_ST_003")?.is_empty()
+    }
+}
+
+test "ST03 and ST11 see the table inputs of T-SQL rowsets but skip command strings and typed schemas" {
+    let prefix = "SELECT t.k FROM t LEFT JOIN "
+    let with_query = "WITH u AS (SELECT 1 k) SELECT * FROM "
+    for source in ["CONTAINSTABLE(u, *, @q)", "FREETEXTTABLE(u, *, @q)",
+        "OPENXML(@h,'/item') WITH u", "OPENROWSET('provider','connection',u)"] {
+        let sql = "$prefix$source ON u.k=t.k"
+        let hits = lint_test_findings(sql, "mssql", "LINT_ST_011")?
+        let start = prefix.len()
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + source.len() })
+        assert lint_test_findings(sql.replace("SELECT t.k", "SELECT u.k"), "mssql", "LINT_ST_011")?.is_empty()
+        assert lint_test_findings("$with_query$source", "mssql", "LINT_ST_003")?.is_empty()
+    }
+    for source in ["CONTAINSTABLE(dbo.u, *, @q)", "OPENXML(@h,'/item') WITH (u int)",
+        "OPENROWSET('provider','connection','u')", "OPENQUERY(u,'SELECT 1')"] {
+        let unused = lint_test_findings("$with_query$source", "mssql", "LINT_ST_003")?
+        assert unused.len() == 1 && unused[0].span == .Some(Span { start: 5, end: 6 })
+    }
+}
+
+test "ST08 keeps function and unary spacing inside T-SQL TOP counts" {
+    let config = fix_config(["LINT_ST_008"])
+    for (input, expected) in [("CAST (@n AS int)", "CAST(@n AS int)"),
+        ("COALESCE(u.k,t.k)", "COALESCE(u.k, t.k)"), ("- 2", "-2")] {
+        let sql = "SELECT TOP $input 1 + (t.k) FROM t"
+        let hits = lint_test_findings(sql, "mssql", "LINT_ST_008")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: 7, end: 11 + input.len() })
+        let fixed = fix_sql(sql, "mssql", config, FixOptions {})
+        assert fixed.sql == "SELECT TOP $expected 1 + (t.k) FROM t"
+        assert lint_test_findings(fixed.sql, "mssql", "LINT_ST_008")?.is_empty()
+    }
+}
+
+test "ST06 and ST08 keep T-SQL TOP counts and trailing quantifiers at the projection boundary" {
+    let order = fix_config(["LINT_ST_006"])
+    let groups = fix_config(["LINT_ST_008"])
+    for dialect in ["mssql", "fabric"] {
+        for head in ["TOP @n", "TOP (@n)", "TOP 2.5 PERCENT", "TOP (1) WITH TIES DISTINCT",
+            "TOP (SELECT MAX(z.c) FROM z)"] {
+            let select = "SELECT $head (t.k), t.v"
+            let sql = "$select FROM t ORDER BY t.v"
+            let hits = lint_test_findings(sql, dialect, "LINT_ST_006")?
+            assert hits.len() == 1 && hits[0].span == .Some(Span { start: 0, end: select.len() })
+            let fixed = fix_sql(sql, dialect, order, FixOptions {})
+            assert fixed.sql == "SELECT $head t.v, (t.k) FROM t ORDER BY t.v"
+            assert !fix_sql(fixed.sql, dialect, order, FixOptions {}).changed
+            let at = sql.find("(t.k)")?
+            let brackets = lint_test_findings(sql, dialect, "LINT_ST_008")?
+            assert brackets.len() == 1 && brackets[0].span == .Some(Span { start: at, end: at + 5 })
+            assert fix_sql(sql, dialect, groups, FixOptions {}).sql == sql.replace("(t.k)", "t.k")
+        }
+        let tight = "SELECT TOP @n(t.k), t.v FROM t"
+        assert fix_sql(tight, dialect, order, FixOptions {}).sql == "SELECT TOP @n t.v, (t.k) FROM t"
+        assert fix_sql(tight, dialect, groups, FixOptions {}).sql == "SELECT TOP @n t.k, t.v FROM t"
+        assert lint_test_findings("SELECT TOP 1+2 x, t.v FROM t", dialect, "LINT_ST_006")?.is_empty()
+    }
+}
+
+test "ST06 and ST08 preserve T-SQL variable assignment, positional and ambiguous TOP semantics" {
+    for (code, sql) in [
+        ("LINT_ST_006", "SELECT TOP 1 @v=t.k, t.v FROM t"),
+        ("LINT_ST_006", "SELECT TOP 1 @v+=t.k, t.v FROM t"),
+        ("LINT_ST_006", "SELECT SUM(k), t.p FROM t GROUP BY ALL 1"),
+        ("LINT_ST_006", "SELECT TOP 1 + 2 SUM(k), t.p FROM t"),
+        ("LINT_ST_006", "SELECT TOP 2 TOP 1 (t.k), t.v FROM t"),
+        ("LINT_ST_008", "SELECT TOP 1 + 2 (t.k) FROM t"),
+        ("LINT_ST_008", "SELECT TOP 2 TOP 1 (t.k) FROM t"),
+        ("LINT_ST_008", "SELECT TOP (1) (@n=x) FROM t"),
+        ("LINT_ST_008", "SELECT DISTINCT (c=x) FROM t"),
+    ] {
+        let hits = lint_test_findings(sql, "mssql", code)?
+        assert hits.len() == 1 && hits[0].autofix.is_none()
+        let config = fix_config([code.clone()])
+        for allow in [false, true] {
+            assert !fix_sql(sql, "mssql", config, FixOptions { include_unsafe: allow }).changed
+        }
+    }
+    let all = "SELECT SUM(k), t.p FROM t ORDER BY ALL"
+    let hits = lint_test_findings(all, "fabric", "LINT_ST_006")?
+    assert hits.len() == 1 && hits[0].autofix.is_none()
+}
+
+test "ST06 and ST08 preserve the full TOP expression and keep a leading sign out of the count" {
+    let order = fix_config(["LINT_ST_006"])
+    let groups = fix_config(["LINT_ST_008"])
+    for dialect in ["mssql", "fabric"] {
+        for head in ["TOP @n+1", "TOP CASE WHEN t.k=1 THEN 1 ELSE 2 END", "TOP @n*2 PERCENT"] {
+            let sql = "SELECT $head (t.k), t.v FROM t"
+            let ordered = fix_sql(sql, dialect, order, FixOptions {})
+            assert ordered.sql == "SELECT $head t.v, (t.k) FROM t"
+            assert !fix_sql(ordered.sql, dialect, order, FixOptions {}).changed
+            let unwrapped = fix_sql(sql, dialect, groups, FixOptions {})
+            assert unwrapped.sql == "SELECT $head t.k, t.v FROM t"
+            assert !fix_sql(unwrapped.sql, dialect, groups, FixOptions {}).changed
+        }
+        for head in ["TOP @n", "TOP 4", "TOP (4)", "DISTINCT TOP 4"] {
+            for term in ["(-v) id", "(+2) AS id"] {
+                let sql = "SELECT $head $term FROM t"
+                let hits = lint_test_findings(sql, dialect, "LINT_ST_008")?
+                let start = sql.find(term)?
+                assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + 4 })
+                assert hits[0].autofix.is_none()
+                assert !fix_sql(sql, dialect, groups, FixOptions { include_unsafe: true }).changed
+            }
+        }
+        let percent = "SELECT TOP 4 PERCENT (-v) id FROM t"
+        assert fix_sql(percent, dialect, groups, FixOptions {}).sql == "SELECT TOP 4 PERCENT -v id FROM t"
+    }
+}
+
+test "ST09 and ST11 resolve T-SQL aliases after temporal clauses, schemas and table hints" {
+    let config = fix_config(["LINT_ST_009"])
+    for (source, name) in [
+        ("db..u", "u"), ("tempdb..#u b", "b"), ("@u b", "b"),
+        ("dbo.u WITH (NOLOCK) AS b", "b"), ("db..u AS b WITH (NOLOCK)", "b"),
+        ("dbo.u FOR SYSTEM_TIME AS OF @time b", "b"), ("OPENJSON(t.j) WITH (k INT) AS b", "b"),
+    ] {
+        let prefix = "SELECT t.k FROM t LEFT JOIN "
+        let sql = "$prefix$source ON $name.k=t.k"
+        let at = sql.find("$name.k=")?
+        let hits = lint_test_findings(sql, "mssql", "LINT_ST_009")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: at, end: at + name.len() + 2 })
+        let fixed = fix_sql(sql, "mssql", config, FixOptions {})
+        assert fixed.sql == "$prefix$source ON t.k=$name.k"
+        assert !fix_sql(fixed.sql, "mssql", config, FixOptions {}).changed
+        let unused = lint_test_findings(sql, "mssql", "LINT_ST_011")?
+        let start = prefix.len()
+        assert unused.len() == 1 && unused[0].span == .Some(Span { start, end: start + source.len() })
+        assert unused[0].autofix.is_none()
+        let used = sql.replace("SELECT t.k", "SELECT $name.k")
+        assert lint_test_findings(used, "mssql", "LINT_ST_011")?.is_empty()
+    }
+    for source in ["@u", "#u", "##u"] {
+        let sql = "SELECT t.k FROM t LEFT JOIN $source ON $source.k=t.k"
+        check_utility(sql, "mssql")?
+        assert lint_test_findings(sql, "mssql", "LINT_ST_009")?.is_empty()
+    }
+}
+
+test "ST06 and ST09 distinguish T-SQL datatype methods from similarly named calls" {
+    let prefix = "SELECT t.k FROM t LEFT JOIN u ON "
+    let config = fix_config(["LINT_ST_009"])
+    for expr in ["u.geom.STArea()", "u.geom.STBuffer(1).STArea()", "u.geom.STDistance(t.point)",
+        "u.xml.value('(/item)[1]', 'int')", "@v.u.k"] {
+        let sql = "$prefix$expr>=t.n"
+        let hits = lint_test_findings(sql, "mssql", "LINT_ST_009")?
+        let start = prefix.len()
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + expr.len() })
+        let fixed = fix_sql(sql, "mssql", config, FixOptions {})
+        assert fixed.sql == "${prefix}t.n<=$expr"
+        assert !fix_sql(fixed.sql, "mssql", config, FixOptions {}).changed
+    }
+    for expr in ["u.STArea()", "u.geom.starea()", "u.geom.fn(t.k)"] {
+        let sql = "$prefix$expr>t.n"
+        check_utility(sql, "mssql")?
+        assert lint_test_findings(sql, "mssql", "LINT_ST_009")?.is_empty()
+    }
+    let sql = "SELECT u.geom.STArea(), t.k FROM t LEFT JOIN u ON u.k=t.k"
+    assert lint_test_findings(sql, "mssql", "LINT_ST_006")?.is_empty()
+    let ordinary = sql.replace("STArea", "starea")
+    assert fix_sql(ordinary, "mssql", fix_config(["LINT_ST_006"]), FixOptions {}).sql ==
+        "SELECT t.k, u.geom.starea() FROM t LEFT JOIN u ON u.k=t.k"
+}
+
+test "ST09 composes nested T-SQL datatype method comparisons before swapping both operands" {
+    let config = fix_config(["LINT_ST_009"])
+    let select = "SELECT t.k FROM t LEFT JOIN u ON "
+    let lhs = "u.geom.STDistance(CASE WHEN u.a=t.b THEN u.p END)"
+    let rhs = "t.geom.STDistance(CASE WHEN u.x>t.y THEN t.p END)"
+    let sql = "$select$lhs>=$rhs AND u.id=t.id"
+    let hits = lint_test_findings(sql, "mssql", "LINT_ST_009")?
+    assert hits.len() == 1 && hits[0].span == .Some(Span { start: select.len(), end: select.len() + lhs.len() })
+    let first = rhs.replace("u.x>t.y", "t.y<u.x")
+    let second = lhs.replace("u.a=t.b", "t.b=u.a")
+    let fixed = fix_sql(sql, "mssql", config, FixOptions {})
+    assert fixed.sql == "$select$first<=$second AND t.id=u.id"
+    assert !fix_sql(fixed.sql, "mssql", config, FixOptions {}).changed
+    let comment = "$select$lhs /*cmp*/>t.n"
+    assert fix_sql(comment, "mssql", config, FixOptions {}).sql == "$select$second /*cmp*/>t.n"
+}
+
+test "ST10 visits a predicate in a T-SQL assignment or EXEC argument only in the lint grammar" {
+    for dialect in ["mssql", "fabric"] {
+        for sql in ["SELECT @x=@x, @y=b=b FROM t", "EXEC p @x=@x, @flag=b=b"] {
+            let start = sql.find("b=b")? + 1
+            assert (try check_utility(sql, dialect)).is_err()
+            let hits = lint_test_findings(sql, dialect, "LINT_ST_010")?
+            assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + 1 })
+            assert hits[0].autofix.is_none()
+            assert !fix_sql(sql, dialect, fix_config(["LINT_ST_010"]), FixOptions { include_unsafe: true }).changed
+        }
+    }
+}
+
+test "ST11 distinguishes T-SQL parameters, variables, table wildcards and references in TOP" {
+    let tail = "FROM t LEFT JOIN u ON u.k=t.k"
+    for target in ["TOP (@x) t.k", "TOP t.n t.k", "@x=t.k", "t.geom.STBuffer(1).STArea()", "@x"] {
+        let sql = "SELECT $target $tail"
+        let start = sql.find("u ON")?
+        let hits = lint_test_findings(sql, "mssql", "LINT_ST_011")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + 1 })
+    }
+    for target in ["TOP n t.k", "TOP u.n t.k", "@x.k", "@x.u.k", "u.geom.STBuffer(1).STArea()"] {
+        assert lint_test_findings("SELECT $target $tail", "mssql", "LINT_ST_011")?.is_empty()
+    }
+    for clause in ["ORDER BY @v", "GROUP BY ALL @v", "GROUP BY @v"] {
+        assert lint_test_findings("SELECT t.k $tail $clause", "mssql", "LINT_ST_011")?.is_empty()
+    }
+    for clause in ["ORDER BY @v+1", "ORDER BY @@ROWCOUNT"] {
+        assert lint_test_findings("SELECT t.k $tail $clause", "mssql", "LINT_ST_011")?.len() == 1
+    }
+    let sql = "SELECT @u.* FROM t LEFT JOIN @u ON @u.k=t.k LEFT JOIN v ON v.k=t.k"
+    let hits = lint_test_findings(sql, "mssql", "LINT_ST_011")?
+    let start = sql.find("v ON")?
+    assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + 1 })
+    let bare = sql.replace("@u.*", "*")
+    let other = lint_test_findings(bare, "mssql", "LINT_ST_011")?
+    let at = bare.find("@u ON")?
+    assert other.len() == 1 && other[0].span == .Some(Span { start: at, end: at + 2 })
+}
+
+test "ST11 visits T-SQL static arguments and distinguishes full-text settings from bare names" {
+    let tail = "FROM t LEFT JOIN u ON u.k=t.k"
+    for clause in ["WHERE CONTAINS(t.k, @q, LANGUAGE 0x409)", "WHERE FREETEXT(t.k, @q, LANGUAGE 1033)",
+        "WHERE CONTAINS(t.k, @q, LANGUAGE N'English')", "ORDER BY t.k DESC, t.[DESC]"] {
+        let sql = "SELECT t.k $tail $clause"
+        let hits = lint_test_findings(sql, "mssql", "LINT_ST_011")?
+        let start = sql.find("u ON")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + 1 })
+    }
+    for clause in ["WHERE FREETEXT(u.k, @q, LANGUAGE 1033)", "WHERE dbo.f(t.k, language)=1",
+        "ORDER BY t.k DESC, t. DESC"] {
+        assert lint_test_findings("SELECT t.k $tail $clause", "mssql", "LINT_ST_011")?.is_empty()
+    }
+    for input in ["x", "u.k"] {
+        assert lint_test_findings("SELECT @v::Parse($input), t.k $tail", "mssql", "LINT_ST_011")?.is_empty()
+    }
+    assert lint_test_findings("SELECT @v::Parse(t.k), t.k $tail", "mssql", "LINT_ST_011")?.len() == 1
+}

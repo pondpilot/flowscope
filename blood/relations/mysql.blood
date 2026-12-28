@@ -1,0 +1,21 @@
+namespace flowscope
+
+// Only the bare keyword represents the singleton row. `dual`, db.dual
+// and MariaDB's .dual all refer to ordinary objects.
+priv fn rel_mysql_dual(t: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
+    (dialect is "mysql" | "mariadb") && start + 1 == end && t[start].word("DUAL")
+}
+
+// MariaDB accepts a history point after a partition selector and also
+// after a derived query. Both forms place the alias after the point.
+priv fn rel_mysql_suffix(t: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
+    let i = start
+    if i + 1 < end && t[i].word("PARTITION") && t[i + 1].text == "(" {
+        i = infer_step(t, i + 1, end)
+    }
+    if dialect == "mariadb" && i < end && t[i].word("FOR") {
+        let p = ValParser { t: t.view_of()[..end], i, dialect, sql: "" }
+        if (try val_table_version(mut p)).is_ok() { return p.i }
+    }
+    i
+}

@@ -1,0 +1,134 @@
+namespace flowscope
+
+// NOW is a built-in only with an adjacent opening parenthesis. SQLFluff
+// also uses bare NOW in both timestamp attributes.
+priv fn val_mysql_now(mut p: ValParser) -> bool fails { ValError } {
+    if val_matches(p, "NOW") {
+        if !val_next_is(p, "(") { return p.lint_extensions && val_take(mut p, "NOW") }
+        if p.t[p.i].end != p.t[p.i + 1].start { return false }
+    } else if !(val_key(p) is "CURRENT_TIMESTAMP" | "LOCALTIMESTAMP" | "LOCALTIME") { return false }
+    p.i += 1
+    val_mysql_time_precision(mut p)?
+    true
+}
+
+// MySQL accepts a signed literal or an expression enclosed in its own
+// parentheses. NOW is additionally valid in a field definition. MariaDB
+// admits a single ungrouped primary expression, e.g. a function call,
+// but arithmetic and predicates must still be enclosed.
+priv fn val_mysql_column_default(mut p: ValParser, alter: bool = false) fails { ValError } {
+    if val_matches(p, "(") { val_check_expr(mut p)?; return }
+    if val_mysql_signed_number(mut p)? || val_mysql_literal(mut p)? { return }
+    let maria = p.dialect == "mariadb"
+    if (maria || !alter || p.lint_extensions) && val_mysql_now(mut p)? { return }
+    if val_literal_type(val_key(p)) && p.i + 1 < p.t.len() && p.t[p.i + 1].kind == "string" {
+        fail val_expected(p, "DATE, TIME or TIMESTAMP")
+    }
+    if !maria || val_kind(p, "string") || (val_key(p) is "~" | "!" | "NOT" | "BINARY" | ":") ||
+        (val_question_param(p) && !val_matches(p, "?")) ||
+        (val_matches(p, "INTERVAL") && !val_mysql_interval_call(p.t, p.i + 1)) {
+        fail val_expected(p, "a default literal or parenthesized expression")
+    }
+    let start = p.i
+    val_subexpr(mut p, 50)?
+    // COLLATE following an ungrouped default is a field attribute, not
+    // part of ALTER COLUMN ... SET DEFAULT.
+    if p.i >= start + 3 && p.t[p.i - 2].word("COLLATE") { p.i -= 2 }
+}
+
+@derive(Copy, Eq)
+priv enum ValMysqlField { Ordinary, Serial, Generated, Row }
+
+priv fn val_mysql_generated_field(mut p: ValParser) -> ValMysqlField fails { ValError } {
+    if val_take(mut p, "GENERATED") { val_need(mut p, "ALWAYS")? }
+    else if !val_matches(p, "AS") { return .Ordinary }
+    val_need(mut p, "AS")?
+    if p.dialect == "mariadb" && val_take(mut p, "ROW") {
+        if !val_take(mut p, "START") { val_need(mut p, "END")? }
+        return .Row
+    }
+    val_check_expr(mut p)?
+    val_generated_storage(mut p)
+    .Generated
+}
+
+// MariaDB's generated, system-period and SERIAL columns have progressively
+// larger subsets of the ordinary field attributes. In MySQL a generated
+// column can still have storage-engine metadata and inline CHECKs.
+priv fn val_mysql_field_attribute(mut p: ValParser, kind: ValMysqlField) -> bool fails { ValError } {
+    let maria = p.dialect == "mariadb"
+    if val_take(mut p, "COMMENT") { let _ = val_mysql_string_value(mut p)?; return true }
+    if val_take(mut p, "UNIQUE") { let _ = val_take(mut p, "KEY"); return true }
+    if val_take(mut p, "INVISIBLE") { return true }
+    if maria && kind == .Generated { return false }
+    if val_pair(mut p, "NOT", "NULL") {
+        if maria { let _ = val_take(mut p, "ENABLE") }
+        return true
+    }
+    if val_pair(mut p, "PRIMARY", "KEY") || (maria && val_take(mut p, "KEY")) { return true }
+    if kind == .Row { return false }
+    if maria {
+        if val_mariadb_engine_option(mut p)? || val_triple(mut p, "WITH", "SYSTEM", "VERSIONING") ||
+            val_triple(mut p, "WITHOUT", "SYSTEM", "VERSIONING") { return true }
+        if kind == .Serial { return false }
+        if p.lint_extensions && val_take(mut p, "VISIBLE") { return true }
+    } else {
+        if val_key(p) is "CONSTRAINT" | "CHECK" {
+            if val_take(mut p, "CONSTRAINT") && !val_matches(p, "CHECK") { val_mysql_identifier(mut p)? }
+            val_need(mut p, "CHECK")?
+            val_mysql_check(mut p)?
+            return true
+        }
+        if val_take(mut p, "SRID") {
+            if !val_kind(p, "number") && !val_mysql_hex_literal(p) { fail val_expected(p, "an expression") }
+            val_mysql_bounded_uint(mut p, 4294967295)?
+            // FlowScope also accepts integer arithmetic in an SRID.
+            while val_take(mut p, "+") || val_take(mut p, "-") { val_mysql_bounded_uint(mut p, 4294967295)? }
+            return true
+        }
+        if val_mysql_column_option(mut p, kind == .Generated)? { return true }
+    }
+    if val_take(mut p, "NULL") { return true }
+    if kind == .Generated { return false }
+    if val_take(mut p, "DEFAULT") { val_mysql_column_default(mut p)? }
+    else if val_pair(mut p, "ON", "UPDATE") {
+        if !val_mysql_now(mut p)? { fail val_expected(p, "CURRENT_TIMESTAMP") }
+    } else { return val_take(mut p, "AUTO_INCREMENT") || (maria && val_triple(mut p, "SERIAL", "DEFAULT", "VALUE")) }
+    true
+}
+
+priv fn val_mysql_field(mut p: ValParser, change: bool = false) fails { ValError } {
+    let maria = p.dialect == "mariadb"
+    let serial = maria && val_matches(p, "SERIAL")
+    let field = p.i
+    val_mysql_scalar_type(mut p, .Column)?
+    let collated = !maria && val_take(mut p, "COLLATE")
+    if collated { val_mysql_charset_value(mut p)? }
+    let kind: ValMysqlField = if serial { .Serial } else { val_mysql_generated_field(mut p)? }
+    let start = p.i
+    let compressed = false
+    loop {
+        if val_mysql_field_attribute(mut p, kind)? { continue }
+        if (!collated || maria) && (kind == .Ordinary || !maria) && val_take(mut p, "COLLATE") {
+            if maria { val_mysql_ident_or_text(mut p)? }
+            else { val_mysql_charset_value(mut p)? }
+            collated = true
+        } else if kind == .Ordinary && p.i > start && !compressed && val_mariadb_compression(mut p)? {
+            // The older column attribute cannot repeat type compression.
+            for i in field..start {
+                if p.t[i].word("COMPRESSED") { fail val_error(p, "Duplicate column compression") }
+            }
+            compressed = true
+        } else { break }
+    }
+    if maria && val_take(mut p, "CHECK") { val_mysql_check(mut p)? }
+    // ALTER ... CHANGE and MODIFY take only a field definition. Inline
+    // references follow the definition in CREATE TABLE and ADD COLUMN.
+    if change || maria && (kind == .Row || kind == .Generated) { return }
+    if maria && val_take(mut p, "CONSTRAINT") {
+        if !(val_key(p) is "REFERENCES" | "CHECK") { val_mysql_identifier(mut p)? }
+        if p.lint_extensions && val_take(mut p, "CHECK") { val_mysql_check(mut p)?; return }
+        val_need(mut p, "REFERENCES")?
+    } else if !val_take(mut p, "REFERENCES") { return }
+    val_references(mut p)?
+}

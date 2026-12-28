@@ -1,37 +1,66 @@
 namespace flowscope
 
+priv struct LtKeywordPosition {
+    priv mode: str = "leading"
+    priv attached: bool = false
+}
+
 priv struct LtKeywordOptions {
-    priv positions: Map<str, str> = []
+    priv positions: Map<str, LtKeywordPosition> = []
+    priv tsql: bool = false
     priv exclude_window: bool = false
     priv exclude_aggregate: bool = false
+    priv exclude_within: bool = false
+    priv exclude_order_pipe: bool = false
+    priv exclude_where_pipe: bool = false
 }
 
 priv fn lt_keyword_options(doc: LintInput) -> LtKeywordOptions {
-    let options = LtKeywordOptions {}
+    let options = LtKeywordOptions { tsql: dialect_family(doc.dialect) == "mssql" }
+    // These four clauses carry a leading keyword policy in SQLFluff.
+    // SELECT and FROM only have a default wrapping hint for long lines.
+    if doc.dialect != "generic" {
+        for key in ["where_clause", "groupby_clause", "orderby_clause", "having_clause"] {
+            options.positions.insert(key.clone(), LtKeywordPosition {})
+        }
+        options.exclude_window = true
+        options.exclude_aggregate = true
+        options.exclude_within = true
+        options.exclude_order_pipe = true
+        options.exclude_where_pipe = true
+    }
     let config = lint_options(doc, "LINT_LT_014")
+    if config.is_null() { config = lt_layout_types(doc) }
     if !config.is_object() { return options }
     for key in [
         "select_clause", "from_clause", "where_clause", "join_clause", "join_on_condition",
         "orderby_clause", "groupby_clause", "partitionby_clause", "qualify_clause", "data_type",
-        "having_clause", "limit_clause"
+        "having_clause", "limit_clause", "sortby_clause", "distributeby_clause", "clusterby_clause"
     ] {
         let .Some(clause) = config.get_view(key) else { continue }
         let position = lt_string(clause, "keyword_line_position")
-        match position {
-            "leading" | "trailing" | "alone" | "none" => options.positions.insert(key.clone(), position),
+        if (key is "orderby_clause" | "where_clause") && position.is_empty() &&
+            !lt_string(clause, "keyword_line_position_exclusions").is_empty() { position = "leading" }
+        let parts = position.split(":")
+        match parts[0] {
+            "leading" | "trailing" | "alone" | "none" => options.positions.insert(key.clone(),
+                LtKeywordPosition { mode: parts[0].clone(), attached: parts.contains("attached") }),
             _ => continue,
         }
-        if key != "orderby_clause" { continue }
+        if clause.get_view("keyword_line_position_exclusions").is_none() { continue }
         let exclusions = lt_string(clause, "keyword_line_position_exclusions")
+        if key == "where_clause" { options.exclude_where_pipe = exclusions.contains("pipe_operator_clause") }
+        if key != "orderby_clause" { continue }
+        options.exclude_window = false
+        options.exclude_aggregate = false
+        options.exclude_within = false
+        options.exclude_order_pipe = false
         for part in exclusions.split(",") {
             match part.trim_view() {
                 "window_specification" => options.exclude_window = true,
                 "aggregate_order_by" => options.exclude_aggregate = true,
-                "__none__" => {
-                    options.exclude_window = false
-                    options.exclude_aggregate = false
-                    break
-                },
+                "withingroup_clause" => options.exclude_within = true,
+                "pipe_operator_clause" => options.exclude_order_pipe = true,
                 _ => (),
             }
         }
@@ -39,7 +68,7 @@ priv fn lt_keyword_options(doc: LintInput) -> LtKeywordOptions {
     options
 }
 
-// With no clause policies, only consider a top-level SELECT that starts its
+// Generic SQL with no clause policies considers a top-level SELECT that starts its
 // line. Its first inline clause is inconsistent if any major clause follows.
 priv fn lt_major_clauses(sql: str, tokens: [Token], st: LtStatement, mut issues: Vec<Issue>) {
     let select = tokens.len()
@@ -73,98 +102,363 @@ priv fn lt_join_modifier(word: str) -> bool {
     }
 }
 
-priv fn lt_clause_after(sql: str, start: u64, end: u64) -> bool {
-    let stop = std.bytes.find_byte(sql, start, end, '\n')
-    let first = start + lt_nonspace_start(sql[start..stop])
-    for i in first..stop {
-        let b = sql.byte(i)
-        if b != ')' && b != ']' && !std.text.is_ascii_space(b) { return true }
+priv fn lt_join_keyword(word: str, dialect: str) -> bool {
+    match word {
+        "NATURAL" => !(dialect_family(dialect) is "bigquery" | "mssql" | "db2"),
+        "SEMI" => dialect_family(dialect) is "databricks" | "hive" | "clickhouse" | "duckdb",
+        "ANTI" => dialect_family(dialect) is "databricks" | "clickhouse" | "duckdb",
+        "POSITIONAL" => dialect == "duckdb",
+        "ASOF" => dialect is "duckdb" | "clickhouse" | "snowflake",
+        "GLOBAL" | "ANY" | "ALL" => dialect == "clickhouse",
+        _ => lt_join_modifier(word),
     }
-    false
 }
 
-priv fn lt_position_keyword(sql: str, st: LtStatement, position: str, span: Span, mut issues: Vec<Issue>) {
-    if position == "none" { return }
-    let line = lt_line_start(sql, span.start, st.start)
-    let before = !sql[line..span.start].trim_view().is_empty()
+// A line break beyond a comment still determines the keyword's position.
+// Only the adjacent whitespace can be reindented, and joining a line is
+// safe only when the two tokens have no intervening comment.
+priv fn lt_position_keyword(doc: LintInput, policy: LtKeywordPosition, first: u64, after: u64, clause: str,
+                            styles: Map<str, LtStyle>, newline: str, mut ctx: LtKeywordContext, mut issues: Vec<Issue>) {
+    let position = policy.mode
+    if position == "none" || (after == doc.tokens.len() && !(clause is "limit_clause" | "data_type")) { return }
+    let sql = doc.sql
+    let token = doc.tokens[first]
+    let prev = if first > 0 { doc.tokens[first - 1].end } else { 0 }
+    let next = if after < doc.tokens.len() { doc.tokens[after].start } else { sql.len() }
+    let end = doc.tokens[after - 1].end
+    let left = prev + lt_nonspace_end(sql[prev..token.start])
+    if first == 0 && left == 0 { return }
+    // FROM introduces an indented table expression. Any intervening
+    // comments precede that indent and belong to the keyword span.
+    if clause == "from_clause" { end += lt_nonspace_end(sql[end..next]) }
+    let right = end + lt_nonspace_start(sql[end..next])
+    let before = lt_source_break(doc, prev, token.start)
+    let following = lt_source_break(doc, end, next)
+    if doc.is_templated && ((!before && lt_newline(sql[prev..token.start])) ||
+        (!following && lt_newline(sql[end..next])) || lint_ignored_anchor(doc, token.span())) { return }
+    // Adjacent clauses can share a gap. In T-SQL the PARTITION BY
+    // expression belongs to its keyword span, so an immediately
+    // following ORDER BY sees the break already planned there.
+    let changed = false
+    let previous = ""
+    let reindented = false
+    let split_note = false
+    if !issues.is_empty() {
+        let last = issues[issues.len() - 1]
+        if last.code == "LINT_LT_014" && last.autofix is .Some(fix) && !fix.edits.is_empty() {
+            let edit = fix.edits[fix.edits.len() - 1]
+            if left > prev && edit.span.start == prev && edit.span.end <= left && lt_newline(edit.replacement) {
+                before = true
+                split_note = fix.edits.len() > 1 && lt_newline(fix.edits[0].replacement) &&
+                    !lt_newline(sql[prev..token.start])
+            } else if edit.span.end == token.start && edit.span.start == prev {
+                previous = edit.replacement.clone()
+                changed = true
+                before = lt_newline(previous)
+            } else if edit.span.end == token.start && edit.span.start > prev &&
+                edit.span.start == lt_line_start(sql, token.start, prev) && left == prev {
+                // An edit to the indentation alone still affects the
+                // indent transferred to the following expression.
+                previous = newline.clone()
+                previous.push(edit.replacement)
+                changed = true
+                reindented = true
+            }
+        }
+    }
+    if (before && following && !policy.attached) || (position == "trailing" && following && !before) {
+        if clause == "partitionby_clause" && dialect_family(doc.dialect) == "mssql" &&
+            first > ctx.st.first && (position is "trailing" | "alone") &&
+            after < doc.tokens.len() && doc.tokens[after].word("ORDER") && !doc.is_templated {
+            ctx.partition = .Some(LtKeywordBoundary { first, after, alone: position == "alone" })
+        }
+        return
+    }
+    if position == "leading" && before && !following { return }
+    let prior = lt_keyword_gap(doc, left, token.start, true)
+    let following_gap = lt_keyword_gap(doc, end, right, false)
     let edits: Vec<IssuePatchEdit> = []
-    if before != (position == "trailing") {
-        let start = st.start + lt_nonspace_end(sql[st.start..span.start])
-        edits.push(lt_edit(start, span.start, if before { "\n" } else { " " }))
+    if !changed {
+        if position == "trailing" {
+            if !policy.attached && left == prev && ctx.partition is .Some(boundary) && boundary.after == first {
+                lt_window_break(doc, boundary, prior, newline, styles, mut ctx, mut edits)
+            } else if first > 0 && prior.tag == .Literal {
+                lt_keyword_join(doc, first, clause, styles, mut ctx, mut edits)
+            }
+        } else if position == "leading" || !lt_newline(sql[prior.start..token.start]) {
+            let across = policy.attached && lt_newline(sql[following_gap.end..right])
+            let indent: view str = if across { "" } else { sql[end..following_gap.end] }
+            lt_keyword_break(sql, prior, true, indent, newline, mut edits)
+            // When both clauses require this break, leave the inline
+            // comment with its original clause. The break after the
+            // comment also satisfies the previous keyword's policy.
+            if split_note && !edits.is_empty() {
+                let last = issues.len() - 1
+                if std.mem.replace(mut issues[last].autofix, .None) is .Some(fix) {
+                    let _ = fix.edits.try_pop()
+                    issues[last].autofix = .Some(move fix)
+                }
+            }
+        }
     }
-    if position != "leading" && lt_clause_after(sql, span.end, st.end) {
-        edits.push(lt_edit(span.end, lt_skip_inline(sql, span.end), "\n"))
+    if position == "leading" {
+        if following_gap.tag == .Literal { lt_keyword_join(doc, after, "", styles, mut ctx, mut edits) }
+        else { lt_keyword_split_join(sql, following_gap, right, mut edits) }
+    } else if (position == "trailing" && !reindented && (prior.tag != .Empty || !lt_newline(sql[prior.start..token.start]))) ||
+        (position == "alone" && !following && !following_gap.inner && (lt_keyword_can_break(prior, true) ||
+        prior.start == token.start || lt_newline(sql[prior.start..token.start]))) {
+        let gap: view str = if changed { previous }
+            else if policy.attached && lt_newline(sql[left..prior.start]) { "" }
+            else { sql[prior.start..token.start] }
+        lt_keyword_break(sql, following_gap, false, gap, newline, mut edits)
     }
-    if edits.is_empty() { return }
-    issues.push(lt_issue("LINT_LT_014", "Keyword clauses should follow a standard for being before/after newlines.",
-        st.index, .Some(span), move edits))
+    let keyword = token.text
+    let message = "The '$keyword' keyword should always ${lt_required_break(position)}."
+    issues.push(lt_issue("LINT_LT_014", message, ctx.st.index, .Some(token.span()), move edits))
 }
 
-priv fn lt_keywords(sql: str, tokens: [Token], st: LtStatement, options: LtKeywordOptions, mut issues: Vec<Issue>) {
+priv fn lt_keyword_end(doc: LintInput, st: LtStatement, clause: str, start: u64) -> u64 {
+    let after = start
+    if clause is "select_clause" | "data_type" {
+        let target = if clause == "select_clause" {
+            let (first, _) = lint_projection_start(doc.tokens, after, st.limit, doc.dialect)
+            first
+        } else if after < st.limit && doc.tokens[after].text == "<" && val_angle_type(doc.tokens[after - 1].upper) {
+            after + 1
+        } else if after < st.limit && doc.tokens[after - 1].word("BINARY") && doc.tokens[after].word("VARYING") {
+            after + (if after + 1 < st.limit && doc.tokens[after + 1].text == "(" { 2 } else { 1 })
+        } else {
+            fmt_type_end(doc.tokens, after - 1, st.limit, doc.dialect)
+        }
+        while after < target {
+            after += 1
+            if doc.tokens[after - 1].text is "(" | "<" { break }
+        }
+    } else if dialect_family(doc.dialect) == "mssql" && clause == "partitionby_clause" {
+        // There is no indent after BY in T-SQL. Reflow stops at the
+        // first segment of the final partition expression, or earlier
+        // if an argument introduces its own indent.
+        let depth = doc.tokens[start - 1].depth
+        let indent = st.limit
+        let item = start
+        while after < st.limit {
+            let t = doc.tokens[after]
+            if t.depth < depth { break }
+            if t.depth == depth {
+                if t.upper is "ORDER" | "ROWS" | "RANGE" { break }
+                if t.text == "," { item = after + 1 }
+                if t.text == "(" || t.word("CASE") { indent = std.num.min(indent, after + 1) }
+            }
+            after += 1
+        }
+        after = std.num.min(after, std.num.min(indent, item + 1))
+    } else if doc.dialect == "exasol" && clause == "limit_clause" {
+        while after < st.limit && (doc.tokens[after].kind == "number" || (doc.tokens[after].upper is "," | "OFFSET")) {
+            after += 1
+        }
+    }
+    after
+}
+
+// DELETE and COPY can contain a FROM keyword without a from_clause.
+// An inner SELECT still has independent clause layout.
+priv fn lt_query_from(tokens: [Token], i: u64, dialect: str) -> bool {
+    if i > 0 && tokens[i - 1].word("DISTINCT") { return false }
+    if tokens[i].depth == tokens[0].depth {
+        if tokens[0].upper is "GRANT" | "DENY" | "REVOKE" { return false }
+        if dialect_family(dialect) == "postgres" && tokens[0].word("COPY") { return false }
+    }
+    if i == 0 || !tokens[i - 1].word("DELETE") { return true }
+    match dialect_family(dialect) {
+        "postgres" | "duckdb" | "bigquery" | "mssql" | "snowflake" | "redshift" | "exasol" => false,
+        "mysql" => {
+            for j in i + 1..tokens.len() {
+                if tokens[j].depth != tokens[i].depth { continue }
+                if tokens[j].word("USING") { return false }
+                if tokens[j].word("WHERE") { break }
+            }
+            true
+        },
+        _ => true,
+    }
+}
+
+// Some dialects reuse WHERE inside statement-specific syntax without
+// a query's where_clause. Limit those exclusions to their own scope so
+// that a SELECT inside COPY, CREATE VIEW or an upsert still reflows.
+priv fn lt_query_where(tokens: [Token], i: u64, dialect: str, query: bool, conflict: bool) -> bool {
+    if i >= 2 && tokens[i - 1].text == "(" && tokens[i - 2].word("FILTER") { return false }
+    if i + 2 < tokens.len() && tokens[i + 1].word("CURRENT") && tokens[i + 2].word("OF") { return false }
+    if tokens[i].depth != tokens[0].depth { return true }
+    if conflict { return false }
+    let head = tokens[0].upper
+    match dialect {
+        "materialize" => head != "SHOW",
+        "postgres" => head != "COPY" && !(i > 1 && (head is "CREATE" | "ALTER") &&
+            (tokens[1].upper is "PUBLICATION" | "INDEX" ||
+                (i > 2 && tokens[1].word("UNIQUE") && tokens[2].word("INDEX")))),
+        "databricks" => !(head is "REFRESH" | "REORG" | "OPTIMIZE") &&
+            !(head == "CACHE" && i > 1 && tokens[1].word("SELECT")) &&
+            !(head == "CREATE" && i > 0 && tokens[i - 1].word("REPLACE")),
+        "snowflake" => !(!query && (head is "ALTER" | "CREATE") && i > 0 &&
+            (tokens[i - 1].upper is "IMMUTABLE" | "FROZEN")),
+        "trino" => head != "ALTER",
+        _ => true,
+    }
+}
+
+priv fn lt_sequence_over(tokens: [Token], i: u64) -> bool {
+    if i < 4 || !tokens[i - 1].ident() { return false }
+    let name = lt_name_prefix(tokens, i - 1)
+    name >= 3 && tokens[name - 3].word("NEXT") && tokens[name - 2].word("VALUE") &&
+        tokens[name - 1].word("FOR")
+}
+
+priv fn lt_keywords(doc: LintInput, tokens: [Token], st: LtStatement, options: LtKeywordOptions,
+                    styles: Map<str, LtStyle>, newline: str,
+                    mut issues: Vec<Issue>) {
+    let sql = doc.sql
     if options.positions.is_empty() {
         lt_major_clauses(sql, tokens, st, mut issues)
         return
     }
+    if tokens.is_empty() || (doc.dialect == "postgres" && tokens[0].text == "\\") { return }
+    let prior = issues.len()
+    let roles = if styles.contains("alias_expression") && doc.dialect != "generic" {
+        cp_identifier_roles(tokens, doc.dialect)
+    } else { lt_reference_roles(tokens, doc.dialect, styles) }
+    let ctx = LtKeywordContext { st, roles: move roles }
+    let query = false
+    let conflict = false
+    let types = options.positions.contains("data_type")
+    let declaration = tokens[0].upper is "CREATE" | "ALTER" | "DECLARE"
+    let aggregate_pipe: Vec<u64> = []
     let window: Option<u64> = .None
     let calls: Vec<u64> = []
-    let seen_join = false
+    let within: Option<u64> = .None
+    let joins: Vec<u64> = []
     let i: u64 = 0
     while i < tokens.len() {
+        let first = i
         let t = tokens[i]
         i += 1
         if t.text == ")" {
             if window == .Some(t.depth) { window = .None }
-            if !calls.is_empty() && calls[calls.len() - 1] == t.depth { let _ = calls.pop() ?? 0 }
+            if within == .Some(t.depth) { within = .None }
+            if !calls.is_empty() && tokens[calls[calls.len() - 1]].depth == t.depth { let _ = calls.pop() ?? 0 }
+            if !joins.is_empty() && joins[joins.len() - 1] > t.depth { let _ = joins.pop() ?? 0 }
         }
-        if !t.ident() { continue }
+        if doc.dialect == "bigquery" {
+            // The GROUP BY attached to an AGGREGATE pipe is a list of
+            // pipe arguments. A subquery can have its own query clauses.
+            if !aggregate_pipe.is_empty() && (t.depth < aggregate_pipe[aggregate_pipe.len() - 1] ||
+                (t.text == "|>" && t.depth == aggregate_pipe[aggregate_pipe.len() - 1])) {
+                let _ = aggregate_pipe.pop() ?? 0
+            }
+            if t.text == "|>" && i < tokens.len() && tokens[i].word("AGGREGATE") {
+                aggregate_pipe.push(t.depth)
+            }
+        }
+        if t.kind != "word" || (first > 0 && tokens[first - 1].text == ".") { continue }
+        if t.depth == tokens[0].depth {
+            if t.word("SELECT") { query = true }
+            if (doc.dialect is "postgres" | "sqlite") && t.word("CONFLICT") &&
+                first > 0 && tokens[first - 1].word("ON") { conflict = true }
+        }
         let paren = i < tokens.len() && tokens[i].text == "("
-        if t.word("OVER") {
-            if paren { window = .Some(t.depth) }
+        let pipe = first > 0 && tokens[first - 1].text == "|>"
+        if t.word("OVER") || (t.word("AS") && paren && i + 1 < tokens.len() &&
+            (tokens[i + 1].upper is "PARTITION" | "ORDER")) {
+            // NEXT VALUE FOR ... OVER has its own order-by clause.
+            if paren && !(options.tsql && lt_sequence_over(tokens, first)) { window = .Some(t.depth) }
             continue
         }
-        if lt_join_modifier(t.upper) || t.word("JOIN") { seen_join = true }
-        let start = t.start
-        let end = t.end
+        if first > 0 && tokens[first - 1].word("WITHIN") && t.word("GROUP") && paren {
+            if doc.dialect != "vertica" { within = .Some(t.depth) }
+            continue
+        }
+        let join = !joins.is_empty() && joins[joins.len() - 1] == t.depth
+        let in_call = !calls.is_empty() && tokens[calls[calls.len() - 1]].depth + 1 == t.depth
+        if join && (t.upper is "WHERE" | "SELECT" | "HAVING" | "GROUP" | "ORDER" | "UNION" | "LIMIT") {
+            let _ = joins.pop() ?? 0
+        }
         let clause = match t.upper {
-            "FROM" => "from_clause",
-            "WHERE" => "where_clause",
-            "ON" if seen_join => "join_on_condition",
+            "FROM" => {
+                if in_call || !lt_query_from(tokens, first, doc.dialect) { continue }
+                "from_clause"
+            },
+            "WHERE" => {
+                if (pipe && options.exclude_where_pipe) ||
+                    !lt_query_where(tokens, first, doc.dialect, query, conflict) { continue }
+                "where_clause"
+            },
+            "ON" if join && !(val_at(tokens, i) is "CONFLICT" | "DUPLICATE") => "join_on_condition",
             "QUALIFY" => "qualify_clause",
-            "SELECT" => "select_clause",
-            "HAVING" => "having_clause",
-            "LIMIT" => "limit_clause",
+            "SELECT" => {
+                if !lt_projection_head(doc, st, st.first + first) { continue }
+                "select_clause"
+            },
+            "HAVING" => {
+                if doc.dialect == "bigquery" && i < tokens.len() && (tokens[i].upper is "MIN" | "MAX") && in_call { continue }
+                "having_clause"
+            },
+            "LIMIT" if !options.tsql => "limit_clause",
             "JOIN" => {
-                let j = i - 1
-                while j > 0 && lt_join_modifier(tokens[j - 1].upper) &&
-                    !sql[tokens[j - 1].start..start].contains("\n") {
-                    j -= 1
-                    start = tokens[j].start
+                if !join { joins.push(t.depth) }
+                while first > 0 && lt_join_keyword(tokens[first - 1].upper, doc.dialect) {
+                    first -= 1
                 }
-                if paren { calls.push(t.depth) }
                 "join_clause"
             },
-            "ORDER" | "GROUP" | "PARTITION" => {
+            "APPLY" if options.tsql && first > 0 && (tokens[first - 1].upper is "CROSS" | "OUTER") => {
+                first -= 1
+                "join_clause"
+            },
+            "ORDER" | "GROUP" | "PARTITION" | "SORT" | "CLUSTER" | "DISTRIBUTE" => {
                 if i >= tokens.len() || !tokens[i].word("BY") { continue }
-                end = tokens[i].end
+                if first > 0 && tokens[first - 1].word("FOR") && (doc.dialect is "mysql" | "mariadb" | "postgres") {
+                    continue
+                }
+                if !aggregate_pipe.is_empty() && aggregate_pipe[aggregate_pipe.len() - 1] == t.depth &&
+                    (t.upper is "GROUP" | "ORDER") { continue }
                 i += 1
                 if t.word("ORDER") {
-                    if (options.exclude_window && window.is_some()) ||
-                        (options.exclude_aggregate && !calls.is_empty()) { continue }
+                    if doc.dialect == "clickhouse" && (tokens[0].upper is "CREATE" | "ALTER") &&
+                        t.depth == tokens[0].depth && !query { continue }
+                    if (pipe && options.exclude_order_pipe) ||
+                        (options.exclude_window && window.is_some()) ||
+                        (options.exclude_within && within.is_some()) ||
+                        (options.exclude_aggregate && in_call) { continue }
                     "orderby_clause"
-                } else if t.word("GROUP") { "groupby_clause" } else { "partitionby_clause" }
+                } else {
+                    match t.upper {
+                        "GROUP" => "groupby_clause",
+                        "SORT" => "sortby_clause",
+                        "CLUSTER" => "clusterby_clause",
+                        "DISTRIBUTE" => "distributeby_clause",
+                        _ => "partitionby_clause",
+                    }
+                }
             },
-            "DOUBLE" | "NOT" => {
-                if i >= tokens.len() || !tokens[i].word(if t.word("DOUBLE") { "PRECISION" } else { "NULL" }) { continue }
-                end = tokens[i].end
-                i += 1
-                "data_type"
-            },
+            _ if types && lt_type_head(tokens, first, doc.dialect, declaration && !query, calls) => "data_type",
             _ => {
-                if paren { calls.push(t.depth) }
+                if paren && i + 1 < tokens.len() && !(tokens[i + 1].upper is "SELECT" | "WITH" | "FROM") &&
+                    !(t.upper is "MATCH_RECOGNIZE" | "IN") &&
+                    !(doc.dialect == "exasol" && first > 0 && tokens[first - 1].word("SCRIPT")) {
+                    calls.push(first)
+                }
                 continue
             },
         }
-        let .Some(position) = options.positions.get_view(clause) else { continue }
-        lt_position_keyword(sql, st, position, Span { start, end }, mut issues)
+        // Hive's distribution clauses inherit ORDER BY unless the child
+        // type has its own keyword policy.
+        let key = if doc.dialect == "hive" && (clause is "sortby_clause" | "distributeby_clause" | "clusterby_clause") &&
+            !options.positions.contains(clause) { "orderby_clause" } else { clause }
+        let .Some(position) = options.positions.get_view(key) else { continue }
+        let after = lt_keyword_end(doc, st, clause, st.first + i)
+        lt_position_keyword(doc, position, st.first + first, after, clause, styles, newline, mut ctx, mut issues)
+    }
+    if ctx.invalid_wildcard {
+        for j in prior..issues.len() { issues[j].autofix = .None }
     }
 }

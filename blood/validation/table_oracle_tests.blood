@@ -1,0 +1,134 @@
+namespace flowscope
+
+test "Oracle flashback intervals report expressions without endpoint keywords or aliases" {
+    for clause in ["VERSIONS BETWEEN TIMESTAMP SYSTIMESTAMP - INTERVAL '10' MINUTE AND SYSTIMESTAMP - INTERVAL '1' MINUTE",
+        "VERSIONS BETWEEN SCN MINVALUE AND MAXVALUE", "VERSIONS BETWEEN SCN :lo AND (:hi + 1)",
+        "VERSIONS PERIOD FOR valid_time BETWEEN MINVALUE AND :hi",
+        "VERSIONS PERIOD FOR valid_time BETWEEN :lo AND MAXVALUE",
+        "AS OF PERIOD FOR valid_time TIMESTAMP '2025-01-01 00:00:00'",
+        "VERSIONS BETWEEN SCN 1 AND 2 AS OF SCN :snapshot"] {
+        check_val_accept("SELECT s.k FROM sales $clause s JOIN dim d ON s.k=d.k", "oracle")
+    }
+    check_val_accept("SELECT versions.k FROM sales versions WHERE versions.k > 0", "oracle")
+    let sql = "PARTITION FOR (1, 2 + 3) VERSIONS BETWEEN SCN MINVALUE AND (:hi + 1) AS OF SCN :snapshot s"
+    let tokens = lex(sql, "oracle")
+    let p = ValParser { t: tokens.view_of(), sql, dialect: "oracle" }
+    let points: Vec<str> = []
+    val_oracle_version_values(mut p, { span =>
+        points.push(sql[tokens[span.start].start..tokens[span.end - 1].end].clone())
+    })?
+    assert points == ["1", "2 + 3", "(:hi + 1)", ":snapshot"]
+    assert val_key(p) == "S"
+}
+
+test "Oracle flashback rejects missing bounds, mixed clauses and invalid partition keys" {
+    for clause in ["VERSIONS BETWEEN SCN AND 2", "VERSIONS BETWEEN SCN 1 AND", "VERSIONS BETWEEN SCN 1 OR 2",
+        "VERSIONS BETWEEN SCN 1 AND 2 AND 3", "VERSIONS BETWEEN SCN MAXVALUE AND 2",
+        "VERSIONS BETWEEN SCN 1 AND MINVALUE", "VERSIONS BETWEEN TIMESTAMP NULL AND MAXVALUE",
+        "VERSIONS PERIOD valid_time BETWEEN 1 AND 2", "VERSIONS PERIOD FOR valid_time BETWEEN NULL AND 2",
+        "AS OF PERIOD FOR valid_time", "AS OF PERIOD FOR 2 SYSDATE", "AS OF TIMESTAMP MAXVALUE",
+        "AS OF SCN (NULL)", "AS OF SCN 1 AS OF SCN 2", "AS OF SCN 10 VERSIONS BETWEEN SCN 1 AND 2",
+        "PARTITION (1)", "PARTITION ('q1')", "PARTITION (NULL)", "PARTITION (DEFAULT)", "SUBPARTITION()", "PARTITION(p)@remote",
+        "PARTITION FOR (:key)", "SUBPARTITION FOR (1, MAXVALUE)", "PARTITION FOR (DEFAULT)"] {
+        assert (try parse_sql_with_dialect("SELECT * FROM sales $clause", "oracle")).is_err()
+    }
+    check_val_accept("SELECT * FROM sales SUBPARTITION FOR (DATE '2025-01-01', 'A')", "oracle")
+    check_val_accept("SELECT * FROM sales@remote.site AS OF SCN 10", "oracle")
+}
+
+test "Oracle snapshot and subquery restrictions stop at their query boundaries" {
+    for sql in ["SELECT * FROM sales AS OF SCN NVL((SELECT MAX(k) FROM q), 0)",
+        "SELECT * FROM sales AS OF TIMESTAMP (SELECT d FROM q)",
+        "SELECT * FROM sales AS OF SCN 2 s WHERE EXISTS (SELECT 1 FROM q) FOR UPDATE",
+        "SELECT * FROM sales AS OF SCN 2 s JOIN (SELECT k FROM q) x ON s.k=x.k FOR UPDATE",
+        "SELECT * FROM sales AS OF SCN 2 s FOR UPDATE OF s.k"] {
+        let tokens = lex(sql, "oracle")
+        let p = ValParser { t: tokens.view_of(), sql, dialect: "oracle" }
+        assert (try val_query(mut p, .Statement)).is_err()
+        assert !p.oracle_as_of && p.expression_context == .Ordinary
+    }
+    for sql in ["SELECT * FROM sales AS OF SCN 1 WHERE id IN (SELECT id FROM q)",
+        "SELECT * FROM sales WHERE id IN (SELECT id FROM q AS OF SCN 1) FOR UPDATE",
+        "SELECT * FROM sales WHERE EXISTS (SELECT 1 FROM q AS OF SCN 1) AND EXISTS (SELECT 1 FROM z) FOR UPDATE",
+        "SELECT * FROM sales AS OF SCN 1; SELECT * FROM sales FOR UPDATE"] {
+        check_val_accept(sql, "oracle")
+    }
+}
+
+test "Oracle SAMPLE distinguishes a percentage from the optional uint32 seed" {
+    for suffix in ["SAMPLE (.000001)", "SAMPLE BLOCK (1e-6) SEED (0)", "SAMPLE (99.999999999999999999)",
+        "SAMPLE (9.999999999999999999E1) SEED (4294967295) AS OF SCN :scn"] {
+        check_val_accept("SELECT * FROM t $suffix s", "oracle")
+    }
+    for suffix in ["SAMPLE (0)", "SAMPLE (100)", "SAMPLE (.000000999999999999999999)", "SAMPLE (1e-7)",
+        "SAMPLE (-1)", "SAMPLE (10 PERCENT)", "SAMPLE 10", "SAMPLE BLOCK 5", "TABLESAMPLE SYSTEM (10)",
+        "SAMPLE (10) SEED (4294967296)", "SAMPLE (10) SEED (-1)", "SAMPLE (10) SEED (1.5)",
+        "SAMPLE (10) SEED (:n)", "SAMPLE (10) REPEATABLE (2)"] {
+        assert (try parse_sql_with_dialect("SELECT * FROM t $suffix", "oracle")).is_err()
+    }
+}
+
+test "Oracle partitioned outer joins attach one parenthesized key list to either input" {
+    let sql = "PARTITION BY (a.k, TRUNC(a.dt)) RIGHT JOIN b USING (k)"
+    let tokens = lex(sql, "oracle")
+    let p = ValParser { t: tokens.view_of(), sql, dialect: "oracle" }
+    let .Some(keys) = val_oracle_join_partition(mut p)? else { assert false; return }
+    assert keys.start == 3 && tokens[keys.end].text == ")" && val_key(p) == "RIGHT"
+    for join in ["LEFT", "LEFT OUTER", "RIGHT", "RIGHT OUTER"] {
+        check_val_accept("SELECT * FROM a PARTITION BY (a.k) $join JOIN b USING (k)", "oracle")
+        check_val_accept("SELECT * FROM a $join JOIN b PARTITION BY (b.k, b.d) ON a.k=b.k", "oracle")
+        check_val_accept("SELECT * FROM a PARTITION BY (k) NATURAL $join JOIN b", "oracle")
+    }
+    check_val_accept("SELECT * FROM a LEFT JOIN b PARTITION BY (k) USING (k) JOIN c ON c.id=(SELECT MAX(k) FROM d)", "oracle")
+    check_val_accept("SELECT * FROM inventory PARTITION BY (product) RIGHT OUTER JOIN times ON (times.time_id=inventory.time_id)", "oracle")
+    for source in ["a PARTITION BY (k)", "a PARTITION BY () LEFT JOIN b USING (k)",
+        "a PARTITION BY k LEFT JOIN b USING (k)", "a PARTITION BY (k) LEFT JOIN b PARTITION BY (k) USING (k)",
+        "a PARTITION BY (k) FULL OUTER JOIN b USING (k)", "a INNER JOIN b PARTITION BY (b.k) ON a.k=b.k",
+        "a PARTITION BY (k) CROSS JOIN b", "a LEFT JOIN b PARTITION BY (k)", "a LEFT JOIN b PARTITION BY (k) USING (b.k)",
+        "a PARTITION BY (k) RIGHT JOIN b ON EXISTS (SELECT 1 FROM q)",
+        "a LEFT JOIN b PARTITION BY (b.k) ON COALESCE((SELECT k FROM q),1)=a.k"] {
+        assert (try parse_sql_with_dialect("SELECT * FROM $source", "oracle")).is_err()
+    }
+}
+
+test "Oracle lint uses ANSI sampling after a table alias" {
+    let config = fix_config(["LINT_LT_001"])
+    for suffix in ["TABLESAMPLE SYSTEM (10)", "t TABLESAMPLE BERNOULLI (0.5) REPEATABLE (2)",
+        "AS t TABLESAMPLE SYSTEM (100)", "TABLESAMPLE BERNOULLI (0)"] {
+        check_query_lint_only("SELECT * FROM sales $suffix", "oracle")
+    }
+    for suffix in ["TABLESAMPLE (10)", "TABLESAMPLE SYSTEM (-1)", "TABLESAMPLE SYSTEM (n)",
+        "TABLESAMPLE BERNOULLI (1) SEED (2)", "TABLESAMPLE SYSTEM (10) REPEATABLE ()",
+        "TABLESAMPLE SYSTEM (10) t", "SAMPLE (10) REPEATABLE (1)", "SAMPLE (100)"] {
+        assert fix_errors(lint_source("SELECT * FROM sales $suffix", "oracle", config, .None), "PARSE_ERROR")
+    }
+}
+
+test "Oracle database links end before flashback and table aliases" {
+    for source in ["hr.sales@remote.site", "hr.sales@\"origin.site\"", "hr.sales @\"origin.site\"",
+        "hr.\"Sales.A\"@\"origin.site\"", "hr.sales@ remote.site", "hr.sales @ remote.site"] {
+        check_val_accept("SELECT s.k FROM $source s", "oracle")
+        check_val_accept("SELECT s.k FROM $source AS OF SCN 5 s", "oracle")
+    }
+    for source in ["hr.sales@", "hr.sales @", "hr.sales@ AS OF SCN 5", "hr.sales@ WHERE k=1",
+        "hr.sales@'site'", "hr.sales @ origin."] {
+        assert (try parse_sql_with_dialect("SELECT * FROM $source", "oracle")).is_err()
+    }
+}
+
+test "Oracle partition extensions require local tables but a partitioned join can use a link" {
+    for source in ["hr.sales@.site", "hr.sales@ .site", "hr.sales @.site",
+        "hr.sales@origin.site PARTITION(p)", "hr.sales@origin SUBPARTITION FOR (1)",
+        "hr.sales@\"origin.site\" PARTITION(p)", "hr.sales @origin PARTITION FOR (2025)"] {
+        for sql in ["SELECT * FROM $source", "UPDATE $source SET k=1", "DELETE FROM $source WHERE k=2"] {
+            assert (try parse_sql_with_dialect(sql, "oracle")).is_err()
+        }
+    }
+    for source in ["hr.sales PARTITION(p)", "hr.\"sales@site\" SUBPARTITION FOR (1)",
+        "hr.sales@origin.site", "hr.sales@\"origin.site\""] {
+        for sql in ["SELECT * FROM $source", "UPDATE $source SET k=1", "DELETE FROM $source WHERE k=2"] {
+            assert parse_sql_with_dialect(sql, "oracle")?.len() == 1
+        }
+    }
+    check_val_accept("SELECT * FROM hr.sales@origin.site PARTITION BY (k) LEFT JOIN r ON r.id=sales.id", "oracle")
+}

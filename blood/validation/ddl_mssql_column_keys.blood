@@ -1,0 +1,64 @@
+namespace flowscope
+
+priv fn val_mssql_column_master(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "WITH")?
+    val_need(mut p, "(")?
+    let seen = Set.new<str>()
+    let count: u64 = 0
+    loop {
+        if !seen.insert(val_key(p).to_owned()) { fail val_expected(p, "a distinct column master key option") }
+        if val_take(mut p, "ENCLAVE_COMPUTATIONS") {
+            val_need(mut p, "(")?
+            val_need(mut p, "SIGNATURE")?
+            val_need(mut p, "=")?
+            val_mssql_binary(mut p, true)?
+            val_need(mut p, ")")?
+        } else {
+            if !val_take(mut p, "KEY_STORE_PROVIDER_NAME") { val_need(mut p, "KEY_PATH")? }
+            val_need(mut p, "=")?
+            val_mssql_text(mut p)?
+        }
+        count += 1
+        if !val_take(mut p, ",") { break }
+    }
+    if count < 2 { fail val_expected(p, "at least two column master key options") }
+    val_need(mut p, ")")?
+}
+
+priv fn val_mssql_column_key(mut p: ValParser, alter: bool) fails { ValError } {
+    if alter {
+        let drop = val_take(mut p, "DROP")
+        if !drop { val_need(mut p, "ADD")? }
+        val_need(mut p, "VALUE")?
+        if drop {
+            val_need(mut p, "(")?
+            val_need(mut p, "COLUMN_MASTER_KEY")?
+            val_need(mut p, "=")?
+            val_mssql_source_ident(mut p)?
+            val_need(mut p, ")")?
+            return
+        }
+    } else {
+        val_need(mut p, "WITH")?
+        val_need(mut p, "VALUES")?
+    }
+    val_mssql_column_key_value(mut p)?
+    if !alter && val_take(mut p, ",") { val_mssql_column_key_value(mut p)? }
+}
+
+// Each value specifies exactly three named fields, in any order.
+priv fn val_mssql_column_key_value(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    let seen = Set.new<str>()
+    for i in 0..3 {
+        if i != 0 { val_need(mut p, ",")? }
+        let key = val_mssql_setting(mut p, mut seen)?
+        match p.t[key].upper {
+            "COLUMN_MASTER_KEY" => val_mssql_source_ident(mut p)?,
+            "ALGORITHM" => val_mssql_text(mut p)?,
+            "ENCRYPTED_VALUE" => val_mssql_binary(mut p, true)?,
+            _ => { p.i = key; fail val_expected(p, "a column encryption key option") },
+        }
+    }
+    val_need(mut p, ")")?
+}

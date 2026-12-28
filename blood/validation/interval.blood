@@ -1,12 +1,146 @@
 namespace flowscope
 
-// PostgreSQL interval *types* have a narrow set of valid leading and
-// trailing fields. A literal can additionally specify a unit after its value.
+// A range takes one string in the exact form selected by its end fields,
+// e.g. D H:M for DAY TO MINUTE and H:M:S.f for HOUR TO SECOND.
+// Spark bounds the total, supports fractional seconds and limits
+// non-leading time fields to two digits. ClickHouse bounds each integer
+// independently and permits additional leading zeroes.
+priv fn val_compound_interval(text: str, first: str, last: str, spark: bool, outer_negative: bool = false,
+                              timezone: bool = false, watermark: bool = false) -> bool {
+    if !fmt_interval_range(first, last) { return false }
+    let total = ValSparkInterval {}
+    let negative = outer_negative != text.starts_with("-")
+    let i: u64 = if text.starts_with("-") || text.starts_with("+") { 1 } else { 0 }
+    let field = first.clone()
+    loop {
+        let start = i
+        i = lex_digits(text, i, 10, false)
+        if i == start { return false }
+        if field != first {
+            if spark && field != "MONTH" && i > start + 2 { return false }
+            let maximum: u64 = if field == "MONTH" { 11 } else if field == "HOUR" { 23 } else { 59 }
+            if (std.num.parse_u64(text[start..i]) ?? 60) > maximum { return false }
+        } else if !spark && (std.num.parse_u64(text[start..i]) ?? std.u64.MAX) > 9223372036854775807 {
+            return false
+        }
+        if spark && field == "SECOND" && i < text.len() && text.byte(i) == '.' {
+            if i + 1 == text.len() { return false }
+            i = text.len()
+        }
+        if spark && !val_spark_interval_add(mut total, text[start..i], field, negative) { return false }
+        if field == last {
+            if timezone && first == "YEAR" && total.amount != 0 { return false }
+            return i == text.len() && (!timezone || val_spark_zone_offset(total)) &&
+                (!watermark || val_spark_delay(total))
+        }
+        let delimiter: u8 = if field == "YEAR" { '-' } else if field == "DAY" { ' ' } else { ':' }
+        if i == text.len() || text.byte(i) != delimiter { return false }
+        i += 1
+        field = match field {
+            "YEAR" => "MONTH",
+            "DAY" => "HOUR",
+            "HOUR" => "MINUTE",
+            _ => "SECOND",
+        }
+    }
+}
+
+// A typed interval constrains the trailing field by the leading one.
+// Oracle also allows an explicit leading precision before TO.
 priv fn val_interval_options(mut p: ValParser) fails { ValError } {
-    if p.dialect != "generic" && p.dialect != "postgres" { return }
+    if p.dialect is "trino" | "snowflake" {
+        if infer_interval_field(val_key(p)) { val_interval_qualifier(mut p)? }
+        else if p.dialect == "snowflake" && !p.lint_extensions { fail val_expected(p, "an interval qualifier") }
+        return
+    }
+    if p.dialect == "duckdb" {
+        if !val_duck_interval_unit(val_key(p)) { return }
+        let first = p.i
+        p.i += 1
+        if val_take(mut p, "TO") {
+            if !fmt_interval_range(val_interval_field_name(p.t[first].upper, true), val_interval_field_name(val_key(p), true)) {
+                fail val_expected(p, "a valid trailing interval field")
+            }
+            p.i += 1
+        }
+        return
+    }
+    if !(dialect_family(p.dialect) is "generic" | "postgres" | "oracle" | "databricks" |
+        "ansi" | "trino" | "flink" | "teradata" | "redshift" | "dremio" | "exasol" | "vertica") { return }
+    if p.dialect == "generic" && (val_key(p) is "DAYS" | "MONTHS" | "YEARS" | "HOURS" | "MINUTES" | "SECONDS") {
+        p.i += 1
+        return
+    }
+    val_interval_range(mut p)?
+}
+
+// Return only the root subtraction, which can be wrapped in more
+// parentheses before its interval qualifier. Rows have no such root.
+priv fn val_trino_group(mut p: ValParser) -> u64 fails { ValError } {
+    p.i += 1
+    let root = val_expr_root(mut p, 0)?
+    let row = val_take(mut p, ",")
+    if row { val_expr_list(mut p)? }
+    val_need(mut p, ")")?
+    let difference = !row && val_at(p.t, root) == "-"
+    // A bare field following a group can be a projection alias.
+    if infer_interval_field(val_key(p)) && !(val_next(p) is "" | ";" | "," | "FROM" |
+        "WHERE" | "GROUP" | "HAVING" | "ORDER" | "LIMIT" | "OFFSET" | "UNION" | "INTERSECT" | "EXCEPT") {
+        if !difference { fail val_expected(p, "a parenthesized subtraction before an interval qualifier") }
+        val_interval_qualifier(mut p)?
+        return p.t.len()
+    }
+    if difference { root } else { p.t.len() }
+}
+
+// Snowflake permits plural fields on literals but uses singular names
+// in type declarations. Trino uses singular names in both positions.
+priv fn val_interval_field_name(word: str, plural: bool) -> view str {
+    if plural && word.ends_with("S") { word[..word.len() - 1] } else { word }
+}
+
+priv fn val_interval_precision(mut p: ValParser, fractional: bool) fails { ValError } {
+    if p.dialect == "trino" { val_trino_type_parameter(mut p)?; return }
+    let digits = if val_kind(p, "number") { std.num.parse_u64(val_key(p)) ?? 10 } else { 10 }
+    if digits > 9 || (!fractional && digits == 0) {
+        if fractional { fail val_expected(p, "a fractional second precision from 0 to 9") }
+        fail val_expected(p, "an interval precision from 1 to 9")
+    }
+    p.i += 1
+}
+
+// Only SECOND allows a pair of precisions, or a precision at the end
+// of a field range. Trino also qualifies parenthesized differences.
+priv fn val_interval_qualifier(mut p: ValParser, plural: bool = false) fails { ValError } {
+    let first = p.i
+    p.i += 1
+    if val_take(mut p, "(") {
+        val_interval_precision(mut p, false)?
+        if val_interval_field_name(p.t[first].upper, plural) == "SECOND" && val_take(mut p, ",") {
+            val_interval_precision(mut p, true)?
+        }
+        val_need(mut p, ")")?
+    }
+    if val_take(mut p, "TO") {
+        let last = val_interval_field_name(val_key(p), plural)
+        if !fmt_interval_range(val_interval_field_name(p.t[first].upper, plural), last) {
+            fail val_expected(p, "a valid trailing interval field")
+        }
+        let second = last == "SECOND"
+        p.i += 1
+        if second && val_take(mut p, "(") {
+            val_interval_precision(mut p, true)?
+            val_need(mut p, ")")?
+        }
+    }
+}
+
+priv fn val_interval_range(mut p: ValParser) fails { ValError } {
     if val_take(mut p, "YEAR") {
+        if p.dialect is "oracle" | "flink" | "exasol" { val_precision(mut p)? }
         if val_take(mut p, "TO") { val_need(mut p, "MONTH")? }
     } else if val_take(mut p, "DAY") {
+        if p.dialect is "oracle" | "flink" | "exasol" { val_precision(mut p)? }
         if val_take(mut p, "TO") &&
             !val_take(mut p, "HOUR") && !val_take(mut p, "MINUTE") && !val_take(mut p, "SECOND") {
             fail val_expected(p, "one of HOUR or MINUTE or SECOND")
@@ -28,13 +162,122 @@ priv fn val_precision(mut p: ValParser) fails { ValError } {
     }
 }
 
+// INTERVAL can be a column or an alias. A following operator or
+// clause belongs to the enclosing expression or query.
+priv fn val_interval_name(p: ValParser) -> bool {
+    if p.dialect == "duckdb" && val_kind(p, "quoted") && !val_duck_interval_unit(val_next(p)) { return true }
+    if val_key(p) is "+" | "-" | "~" {
+        let after = val_at(p.t, p.i + 2)
+        if val_interval_field(after, p.dialect) || (after is "." | "::" | "(") { return false }
+        if p.dialect == "clickhouse" && after == "AS" && val_interval_field(val_at(p.t, p.i + 4), p.dialect) { return false }
+    }
+    val_list_end(p) || val_precedence(p) > 0 || val_matches(p, ".") ||
+        (val_key(p) is "," | "AS" | "WHEN" | "THEN" | "ELSE" | "ASC" | "DESC" | "NULLS")
+}
+
+// An interval value takes a single suffix unit. A leading unit or
+// range instead belongs to the type and requires a string afterward.
+// Otherwise INTERVAL is a column and the next name can be its alias.
+priv fn val_duck_interval(mut p: ValParser) fails { ValError } {
+    if val_kind(p, "number") || val_duck_string_at(p.t, p.i) || val_matches(p, "(") {
+        val_interval_value(mut p)?
+        return
+    }
+    let start = p.i
+    val_interval_options(mut p)?
+    if p.i == start && (!(val_key(p) is "[" | "ARRAY") || !val_duck_prefix_candidate(p, start - 1)) { return }
+    // Preserve the shared expression form with an explicit fractional
+    // end field. This precision is not valid on a stored DuckDB type.
+    if p.i == start + 3 && val_interval_field_name(p.t[p.i - 1].upper, true) == "SECOND" && val_take(mut p, "(") {
+        val_interval_precision(mut p, true)?
+        val_need(mut p, ")")?
+        return
+    }
+    let _ = val_duck_dimensions(mut p)?
+    val_duck_string(mut p)?
+}
+
+priv fn val_lint_unitless(t: [Token], end: u64, d: view str) -> bool {
+    let key = val_at(t, end)
+    if val_interval_field(key, d) || key == "TO" { return false }
+    !(key is "+" | "-" | "*" | "/" | "AND" | "OR") || val_lint_operand_follows(t, end)
+}
+
+// Some lint grammars allow the value without a trailing unit. Leave
+// explicit fields, field ranges and Spark's embedded multi-field values
+// to the ordinary interval grammar, including its overflow checks.
+priv fn val_lint_interval(mut p: ValParser) -> bool {
+    let d = p.dialect
+    let i = p.i + 1
+    if i >= p.t.len() { return false }
+    let value = p.t[i]
+    if !val_lint_unitless(p.t, i + 1, d) { return false }
+    if value.kind == "string" && value.text.starts_with("'") {
+        if d == "sparksql" {
+            for j in 0..value.text.len() {
+                if lex_ascii_space(value.text.byte(j)) { return false }
+            }
+        }
+        if !(dialect_family(d) is "ansi" | "clickhouse" | "hive" | "databricks" | "trino") {
+            return false
+        }
+    } else if !(d is "sparksql" | "databricks") ||
+        !(value.kind == "number" || (value.upper is "NULL" | "TRUE" | "FALSE")) { return false }
+    p.i = i + 1
+    true
+}
+
 priv fn val_interval(mut p: ValParser) fails { ValError } {
     p.i += 1
+    if p.dialect == "duckdb" {
+        // Token-only visitors also see incomplete interval expressions.
+        // Retain their prefix boundary when a field closes the fragment.
+        let fragment = p.sql.is_empty() && p.i + 1 < p.t.len() && val_duck_interval_unit(p.t[p.t.len() - 1].upper)
+        if !p.lint_extensions && !fragment || val_duck_interval_unit(val_key(p)) &&
+            (val_next_is(p, "TO") || val_duck_string_at(p.t, p.i + 1)) {
+            val_duck_interval(mut p)?
+            return
+        }
+        // SQLFluff accepts a dynamic magnitude without parentheses.
+        // The unit is mandatory, even after a complete column path.
+        if p.lint_extensions && (val_next(p) is "." | "(") && val_lint_literal_name(p.t, p.i, p.dialect) {
+            val_expr(mut p)?
+            if !val_duck_interval_unit(val_key(p)) { fail val_expected(p, "a datetime unit") }
+            p.i += 1
+            return
+        }
+    }
+    if p.dialect == "snowflake" {
+        // Session variables share the lexer's string token kind. Check
+        // them before the fallback for a column named INTERVAL, which
+        // would otherwise accept the rejected value as a projection alias.
+        if val_matches(p, "?") || val_snow_parameter(p) && !p.lint_extensions ||
+            val_kind(p, "number") && !(p.lint_extensions && val_interval_field(val_next(p), p.dialect)) {
+            fail val_expected(p, "a quoted Snowflake interval value")
+        }
+    }
+    if (p.dialect is "mysql" | "mariadb") && val_mysql_interval_call(p.t, p.i) {
+        p.i += 1
+        val_expr_list(mut p)?
+        val_need(mut p, ")")?
+        return
+    }
+    if ((p.dialect is "duckdb" | "postgres" | "clickhouse") || p.lint_extensions &&
+        (p.dialect is "databricks" | "redshift" | "greenplum" | "materialize" | "mssql" | "fabric" | "vertica")) &&
+        val_interval_name(p) { return }
+    if (dialect_family(p.dialect) is "generic" | "postgres") &&
+        (val_key(p) is "IS" | "END" | "ROWS" | "RANGE" | "GROUPS" |
+            "=" | "<>" | "!=" | "<" | ">" | "<=" | ">=") { return }
     let start = p.i
     let level = p.level
     // Try the type-qualified spelling first. A bare INTERVAL followed
     // by its value is the same parse when there were no type options.
-    if p.dialect == "generic" || p.dialect == "postgres" {
+    if p.dialect == "postgres" && !p.sql.is_empty() && val_matches(p, "(") {
+        val_precision(mut p)?
+        val_interval_value(mut p)?
+        return
+    }
+    if p.dialect == "generic" || val_in_family(p, "postgres") {
         if (try val_interval_options(mut p)).is_ok() && p.i != start {
             let .Err(e) = try val_interval_value(mut p) else { return }
             if e.text == "recursion limit exceeded" { fail e }
@@ -43,12 +286,13 @@ priv fn val_interval(mut p: ValParser) fails { ValError } {
         p.level = level
     }
     let .Err(error) = try val_interval_value(mut p) else { return }
-    if p.dialect != "snowflake" || error.text == "recursion limit exceeded" { fail error }
+    if p.dialect != "snowflake" || error.text == "recursion limit exceeded" ||
+        (start < p.t.len() && p.t[start].kind == "string") { fail error }
     // Snowflake also permits a column or function named INTERVAL.
     let failed = p.i
     p.level = level
     p.i = start
-    if val_key(p) == "(" {
+    if val_matches(p, "(") {
         // The group itself may already have parsed successfully and a
         // subsequent precision or qualifier failed. Reuse its boundary.
         for i in start + 1..failed {
@@ -66,8 +310,132 @@ priv fn val_interval(mut p: ValParser) fails { ValError } {
     }
 }
 
+priv fn val_click_interval_unit(key: str) -> view str {
+    match key {
+        "YEAR" | "YEARS" | "YY" | "YYYY" | "SQL_TSI_YEAR" => "YEAR",
+        "QUARTER" | "QUARTERS" | "Q" | "QQ" | "SQL_TSI_QUARTER" => "QUARTER",
+        "MONTH" | "MONTHS" | "M" | "MM" | "SQL_TSI_MONTH" => "MONTH",
+        "WEEK" | "WEEKS" | "WK" | "WW" | "SQL_TSI_WEEK" => "WEEK",
+        "DAY" | "DAYS" | "D" | "DD" | "SQL_TSI_DAY" => "DAY",
+        "HOUR" | "HOURS" | "H" | "HH" | "SQL_TSI_HOUR" => "HOUR",
+        "MINUTE" | "MINUTES" | "N" | "MI" | "SQL_TSI_MINUTE" => "MINUTE",
+        "SECOND" | "SECONDS" | "S" | "SS" | "SQL_TSI_SECOND" => "SECOND",
+        "MILLISECOND" | "MILLISECONDS" | "MS" | "SQL_TSI_MILLISECOND" => "MILLISECOND",
+        "MICROSECOND" | "MICROSECONDS" | "SQL_TSI_MICROSECOND" => "MICROSECOND",
+        "NANOSECOND" | "NANOSECONDS" | "NS" | "SQL_TSI_NANOSECOND" => "NANOSECOND",
+        _ => "",
+    }
+}
+
+// Date parts and intervals inspect the decoded literal, including a
+// leading partial octet in a bit or hex string. Only ASCII bytes can
+// form a unit, a number or a compound interval.
+priv fn val_click_unit_text(t: Token) -> str {
+    if t.kind != "string" { return "" }
+    if t.text.starts_with(r"$") { return desc_inline_value(t, "clickhouse", true) ?? "" }
+    if (t.upper.starts_with("X'") || t.upper.starts_with("B'")) && t.text.len() >= 3 && t.text.ends_with("'") {
+        let bits = t.upper.starts_with("B'")
+        let radix: u8 = if bits { 2 } else { 16 }
+        let width: u64 = if bits { 8 } else { 2 }
+        let end = t.text.len() - 1
+        if lex_digits(t.text, 2, radix, false) != end { return "" }
+        let i: u64 = 2
+        let result = ""
+        while i < end {
+            let next = i + (end - i - 1) % width + 1
+            let value = std.num.parse_u64_radix(t.text[i..next], radix) ?? 128
+            if value >= 128 { return "" }
+            result.push_scalar(value.to_u32())
+            i = next
+        }
+        return move result
+    }
+    let width = lex_click_string_width(t.text)
+    if width == 0 { return "" }
+    let end = t.text.len() - width
+    if width == 3 || !t.text.contains("\\") { return t.text[width..end].clone() }
+    let result = ""
+    let i: u64 = width
+    while i < end {
+        let ch = t.text.decode_char(i)
+        i += ch.len
+        if ch.c == '\\' && i < end {
+            let prefix = if t.text.byte(i) == 'x' { "E" } else { "" }
+            result.push_scalar(lex_literal_escape(t.text, mut i, end, prefix, "clickhouse"))
+        } else { result.push_char(ch.c) }
+    }
+    move result
+}
+
+// A quoted single-unit magnitude uses the numeric literal grammar,
+// including signs, exponents, digit separators and radix prefixes.
+priv fn val_click_interval_number(token: Token) -> bool {
+    let value = val_click_unit_text(token).trim()
+    let i: u64 = if value.starts_with("+") || value.starts_with("-") { 1 } else { 0 }
+    if i == value.len() { return false }
+    if upper(value[i..value.len()].clone()) is "NAN" | "INF" | "INFINITY" { return true }
+    if !std.text.is_ascii_digit(value.byte(i)) && !(value.byte(i) == '.' && i + 1 < value.len() &&
+        std.text.is_ascii_digit(value.byte(i + 1))) { return false }
+    let (stop, kind) = lex_numeric(value, i, "clickhouse", 0)
+    kind == "number" && stop == value.len()
+}
+
+// WITH FILL FROM ... TO now() can follow a single-unit interval. A
+// second unit after TO commits to the compound grammar, which accepts
+// only a single quoted value and an optional sign inside the quotes.
+priv fn val_click_interval_suffix(mut p: ValParser, start: u64) fails { ValError } {
+    let after = p.i
+    if !val_interval_unit(p) { let _ = val_click_argument_alias(mut p, true)? }
+    if !val_interval_unit(p) {
+        // interval(x) is an ordinary call and interval x a column alias.
+        p.i = after
+        if p.t[start].text == "(" { return }
+        if p.i == start + 1 && p.t[start].ident() {
+            p.i = start
+            return
+        }
+        fail val_error(p, "INTERVAL requires a unit after the literal value")
+    }
+    if val_next_is(p, "TO") && val_interval_field(val_at(p.t, p.i + 2), p.dialect) {
+        let first = val_click_interval_unit(val_key(p))
+        let last = val_click_interval_unit(p.t[p.i + 2].upper)
+        let token = p.t[start]
+        if p.i != start + 1 || !val_compound_interval(val_click_unit_text(token), first, last, false) {
+            p.i = start
+            fail val_expected(p, "a valid compound interval")
+        }
+        p.i += 2
+    } else if p.t[start].kind == "string" && !val_click_interval_number(p.t[start]) {
+        p.i = start
+        fail val_expected(p, "a numeric interval value")
+    }
+    p.i += 1
+}
+
 priv fn val_interval_value(mut p: ValParser) fails { ValError } {
-    let required = p.dialect is "ansi" | "bigquery" | "clickhouse" | "databricks" | "hive" | "mysql"
+    let start = p.i
+    let duck_literal = p.dialect == "duckdb" && p.i > 0 && p.t[p.i - 1].word("INTERVAL") &&
+        (val_kind(p, "string") || val_kind(p, "number"))
+    if p.dialect == "duckdb" && !p.lint_extensions && (duck_literal || val_matches(p, "(")) {
+        // Parentheses enclose one value. A tuple or a scalar subquery
+        // needs a second pair, as in INTERVAL ((SELECT n)) DAY.
+        if val_take(mut p, "(") {
+            val_expr(mut p)?
+            val_need(mut p, ")")?
+        } else if val_kind(p, "number") { p.i += 1 }
+        else { val_duck_string(mut p)? }
+        if val_duck_interval_unit(val_key(p)) { p.i += 1 }
+        if val_matches(p, "TO") { fail val_error(p, "DuckDB interval literals accept a single unit") }
+        return
+    }
+    let required = dialect_family(p.dialect) is "ansi" | "bigquery" | "clickhouse" | "databricks" |
+        "hive" | "mysql" | "trino"
+    if (dialect_family(p.dialect) is "databricks" | "clickhouse" | "trino") && val_kind(p, "string") &&
+        val_embedded_interval_unit(p.t[p.i], p.dialect) {
+        p.i += 1
+        return
+    }
+    if p.dialect == "teradata" && val_teradata_hex(p.t, p.i + 1) { fail val_expected(p, "an interval value") }
     if required { val_expr(mut p)? }
     else {
         // This is one prefix, without the infix and subscript operators
@@ -76,7 +444,26 @@ priv fn val_interval_value(mut p: ValParser) fails { ValError } {
         val_prefix(mut p)?
         p.level -= 1
     }
+    if p.dialect == "clickhouse" { val_click_interval_suffix(mut p, start)?; return }
+    if p.dialect == "snowflake" && infer_interval_field(val_interval_field_name(val_key(p), true)) {
+        val_interval_qualifier(mut p, true)?
+        return
+    }
+    // A MySQL interval has one unit, including compound spellings such
+    // as DAY_SECOND. TO may start the next SYSTEM_TIME bound in MariaDB.
+    if (p.dialect is "mysql" | "mariadb") && !p.lint_extensions && start > 0 && p.t[start - 1].word("INTERVAL") {
+        // Standalone intervals also have a compatibility form with
+        // plural units. Date arithmetic uses the server unit grammar.
+        let standalone = start < 2 || !(p.t[start - 2].upper is "+" | "-" | ",")
+        if !val_mysql_interval_unit(val_key(p)) &&
+            !(standalone && val_key(p).ends_with("S") && val_interval_unit(p)) {
+            fail val_error(p, "INTERVAL requires a unit after the literal value")
+        }
+        p.i += 1
+        return
+    }
     if val_take(mut p, "SECOND") {
+        if p.dialect == "teradata" && val_teradata_postfix(p.t, p.i) { return }
         if val_take(mut p, "(") {
             val_uint(mut p)?
             if val_take(mut p, ",") { val_uint(mut p)? }
@@ -86,10 +473,58 @@ priv fn val_interval_value(mut p: ValParser) fails { ValError } {
     }
     if val_interval_unit(p) { val_date_field(mut p)? }
     else if required { fail val_error(p, "INTERVAL requires a unit after the literal value") }
+    if p.dialect == "teradata" && val_teradata_postfix(p.t, p.i) { return }
     val_precision(mut p)?
-    if val_take(mut p, "TO") {
-        let second = val_key(p) == "SECOND"
+    if val_matches(p, "TO") {
+        if duck_literal { fail val_error(p, "DuckDB interval literals accept a single unit") }
+        p.i += 1
+        let second = val_matches(p, "SECOND")
         val_date_field(mut p)?
         if second { val_precision(mut p)? }
+    } else if dialect_family(p.dialect) is "databricks" | "hive" {
+        // A Spark multi-unit interval has one INTERVAL keyword followed
+        // by repeated signed magnitudes and units.
+        while val_kind(p, "number") || val_kind(p, "string") ||
+            ((val_key(p) is "+" | "-") && p.i + 1 < p.t.len() && (p.t[p.i + 1].kind is "number" | "string")) {
+            let unit = if val_key(p) is "+" | "-" { p.i + 2 } else { p.i + 1 }
+            if !val_interval_field(val_at(p.t, unit), p.dialect) { break }
+            p.i = unit + 1
+        }
     }
+}
+
+// A quoted interval can contain several signed magnitudes and units. A
+// unit-like suffix alone cannot satisfy a dialect's required unit.
+priv fn val_embedded_interval_unit(token: Token, dialect: str) -> bool {
+    if dialect == "clickhouse" {
+        let value = upper(val_click_unit_text(token).clone())
+        return val_embedded_interval_text(value, dialect)
+    }
+    if !token.upper.starts_with("'") || !token.upper.ends_with("'") || token.upper.len() < 2 { return false }
+    val_embedded_interval_text(token.upper[1..token.upper.len() - 1], dialect)
+}
+
+priv fn val_embedded_interval_text(text: str, dialect: str) -> bool {
+    let end = text.len()
+    let i = lex_skip_whitespace(text, 0)
+    while i < end {
+        if text.byte(i) is '+' | '-' { i += 1 }
+        let first = i
+        i = lex_digits(text, i, 10, false)
+        if i < end && text.byte(i) == '.' {
+            let dot = i
+            i = lex_digits(text, i + 1, 10, false)
+            if dot == first && i == dot + 1 { return false }
+        } else if i == first { return false }
+        let unit = lex_skip_whitespace(text, i)
+        if unit == i { return false }
+        i = unit
+        while i < end && (std.text.is_ascii_alpha(text.byte(i)) || text.byte(i) == '_') { i += 1 }
+        if !val_interval_field(text[unit..i], dialect) { return false }
+        let next = lex_skip_whitespace(text, i)
+        if next == end { return true }
+        if next == i { return false }
+        i = next
+    }
+    false
 }

@@ -1,0 +1,44 @@
+namespace flowscope
+
+// TimeSeries distinguishes a named target from an inner table. The
+// same inner table can receive a COLUMNS clause and a separate ENGINE
+// clause. The old DATA and METRICS aliases select the same targets.
+priv fn val_clickhouse_time_series(mut p: ValParser, engine: u64 -> ()) fails { ValError } {
+    let targets: Set<str> = []
+    let columns: Set<str> = []
+    let engines: Set<str> = []
+    loop {
+        let key = if val_take(mut p, "SAMPLES") || val_take(mut p, "DATA") { "samples" }
+            else if val_pair(mut p, "RECENT", "SAMPLES") { "recent samples" }
+            else if val_take(mut p, "TAGS") { "tags" }
+            else if val_pair(mut p, "TIME", "RANGES") { "time ranges" }
+            else if val_pair(mut p, "METRIC", "FAMILIES") || val_take(mut p, "METRICS") { "metric families" }
+            else { break }
+        let inner = val_take(mut p, "INNER")
+        if !inner && !val_matches(p, "ENGINE") {
+            if columns.contains(key) || engines.contains(key) || !targets.insert(key.clone()) {
+                fail val_expected(p, "a distinct TimeSeries target")
+            }
+            // Storage metadata requires a concrete destination. A
+            // parameter can name the outer table but not this target.
+            val_name(mut p)?
+            continue
+        }
+        if targets.contains(key) { fail val_expected(p, "an inner TimeSeries target") }
+        if inner && val_take(mut p, "UUID") { val_clickhouse_uuid(mut p, true)? }
+        if inner && val_take(mut p, "COLUMNS") {
+            if !columns.insert(key.clone()) { fail val_expected(p, "one COLUMNS clause per target") }
+            if val_has_pair(p, "(", ")") { fail val_expected(p, "non-empty inner columns") }
+            val_columns(mut p)?
+        } else {
+            if !engines.insert(key.clone()) { fail val_expected(p, "one ENGINE per target") }
+            if val_take(mut p, "ENGINE") {
+                let _ = val_take(mut p, "=")
+                engine(p.i)
+                val_clickhouse_call(mut p)?
+            }
+            val_clickhouse_keys(mut p)?
+            let _ = val_settings(mut p)?
+        }
+    }
+}

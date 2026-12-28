@@ -1,0 +1,184 @@
+namespace flowscope
+
+test "RF02 and RF03 visit Hive's first distribution clause and Spark keeps identifier checks" {
+    let q = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"},"RF06":{"prefer_quoted_identifiers":true}}"#
+    let code = "LINT_RF_003"
+    for d in ["hive", "impala", "sparksql", "databricks"] {
+        let ordered = "SELECT c.id FROM customers AS c ORDER BY id DISTRIBUTE BY city SORT BY price"
+        let sorted = rf_test(ordered, d, q)?
+        assert rf_test_count(sorted, "LINT_RF_006") == 7
+        assert rf_test_fix(ordered, sorted, code) == ordered.replace("BY id", "BY c.id")
+        for clause in ["SORT BY city DESC", "DISTRIBUTE BY city", "CLUSTER BY city",
+                       "DISTRIBUTE BY city SORT BY price DESC"] {
+            let sql = "SELECT id FROM customers AS c $clause"
+            let issues = rf_test(sql, d, q)?
+            let hive = d is "hive" | "impala"
+            let expected = sql.replace("SELECT id", "SELECT c.id")
+            if hive { expected = expected.replace("BY city", "BY c.city") }
+            assert rf_test_fix(sql, issues, code) == expected
+            let refs: u64 = if clause.contains("price") { 5 } else { 4 }
+            assert rf_test_count(issues, "LINT_RF_006") == refs
+            let join = "SELECT 1 FROM p JOIN q ON p.id=q.id $clause"
+            let multi = rf_test_count(rf_test(join, d, q)?, "LINT_RF_002")
+            assert multi == (if hive { 1 } else { 0 })
+        }
+    }
+}
+
+test "RF03 keeps DB2 cursor modes and isolation levels out of ORDER and WHERE" {
+    let config = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"},"RF06":{"prefer_quoted_identifiers":true}}"#
+    for tail in ["FOR READ ONLY", "FOR FETCH ONLY", "WITH CS", "WITH UR", "WITH RS USE AND KEEP SHARE LOCKS",
+                 "FOR READ ONLY WITH RR USE AND KEEP EXCLUSIVE LOCKS"] {
+        let sql = "SELECT id FROM tab AS t WHERE amount>0 ORDER BY price $tail"
+        let issues = rf_test(sql, "db2", config)?
+        assert rf_test_fix(sql, issues, "LINT_RF_003") ==
+            "SELECT t.id FROM tab AS t WHERE t.amount>0 ORDER BY t.price $tail"
+        assert rf_test_count(issues, "LINT_RF_006") == 5
+    }
+}
+
+test "RF06 checks lock target names without applying RF03 to them" {
+    let config = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"},"RF06":{"prefer_quoted_identifiers":true}}"#
+    for d in ["postgres", "mysql", "mariadb", "oracle"] {
+        let sql = "SELECT id FROM people p ORDER BY price FOR UPDATE OF p NOWAIT"
+        let issues = rf_test(sql, d, config)?
+        assert rf_test_count(issues, "LINT_RF_006") == 5
+        assert rf_test_fix(sql, issues, "LINT_RF_003") == "SELECT p.id FROM people p ORDER BY p.price FOR UPDATE OF p NOWAIT"
+    }
+    let multiple = "SELECT 1 FROM p, q FOR SHARE OF p, q SKIP LOCKED"
+    let found = rf_test(multiple, "postgres", config)?
+    assert rf_test_count(found, "LINT_RF_006") == 4 && rf_test_count(found, "LINT_RF_002") == 0
+    let limit = "SELECT * FROM people AS p LIMIT 1 FOR UPDATE OF p"
+    assert rf_test_count(rf_test(limit, "postgres", config)?, "LINT_RF_006") == 3
+    let column = "SELECT * FROM people p FOR UPDATE OF p.name"
+    assert rf_test_count(rf_test(column, "oracle", config)?, "LINT_RF_006") == 4
+}
+
+test "AL05 and AL07 preserve lock target bindings including after LIMIT" {
+    let options = std.json.Value.parse(r#"{"ruleConfigs":{"AL07":{"force_enable":true}}}"#)?
+    for tail in ["FOR UPDATE OF p", "LIMIT 1 FOR UPDATE OF p", "FOR SHARE OF p NOWAIT"] {
+        let sql = "SELECT id FROM people AS p $tail"
+        assert al_test(sql, "postgres", "LINT_AL_005").is_empty()
+        for d in ["postgres", "mysql", "mariadb"] {
+            let issues = al_test(sql, d, "LINT_AL_005")
+            assert !issues.any { v => v.autofix.is_some() }
+            let forbid = al_test_config(sql, d, options)
+            assert rf_test_count(forbid, "LINT_AL_007") == 1
+            let lock = tail.replace("OF p", "OF people")
+            assert forbid.any { v => v.code == "LINT_AL_007" && al_test_fix(sql, v) == "SELECT id FROM people $lock" }
+        }
+    }
+    let other = "SELECT 1 FROM people AS p JOIN accounts AS a ON 1=1 FOR UPDATE OF a"
+    let unused = al_test(other, "mysql", "LINT_AL_005")
+    assert unused.any { v => al_test_fix(other, v) == other.replace(" AS p", "") }
+}
+
+test "RF03 reports Exasol INVALID KEY columns without inserting a forbidden qualifier" {
+    let config = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"},"RF06":{"prefer_quoted_identifiers":true}}"#
+    for key in ["WITH INVALID UNIQUE", "WITH INVALID PRIMARY KEY", "INVALID UNIQUE"] {
+        let sql = "SELECT price $key (id) FROM sales"
+        let issues = rf_test(sql, "exasol", config)?
+        assert rf_test_count(issues, "LINT_RF_006") == 3 && rf_test_count(issues, "LINT_RF_003") == 2
+        assert rf_test_fix(sql, issues, "LINT_RF_003") == "SELECT sales.price $key (id) FROM sales"
+        let star = "SELECT * $key (id) FROM sales"
+        assert rf_test_fix(star, rf_test(star, "exasol", config)?, "LINT_RF_003") == star
+    }
+}
+
+test "RF06 sees MATCH_CONDITION operands outside Snowflake's join predicate" {
+    let sql = "SELECT 1 FROM trades t ASOF JOIN quotes q MATCH_CONDITION(t.trade_time>=last_trade) ON t.k=q.k"
+    let issues = rf_test(sql, "snowflake", r#"{"RF06":{"prefer_quoted_identifiers":true}}"#)?
+    assert rf_test_count(issues, "LINT_RF_006") == 11
+    assert rf_test_count(issues, "LINT_RF_002") == 0
+}
+
+
+test "RF checks page count names independently of SELECT qualification" {
+    let cfg = r#"{"RF01":{"force_enable":true},"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    for d in ["ansi", "postgres", "duckdb", "redshift", "sqlite", "clickhouse"] {
+        let sql = "SELECT id FROM tab AS a LIMIT n + 1 OFFSET max(o)"
+        rf_write_names(sql, d, "id tab a n o")?
+        let issues = rf_test(sql, d, cfg)?
+        assert rf_test_fix(sql, issues, "LINT_RF_003") == sql.replace("SELECT id", "SELECT a.id")
+        let path = "SELECT a.id FROM tab AS a LIMIT missing.qty"
+        rf_write_names(path, d, "a id tab a missing qty")?
+        assert rf_test_count(rf_test(path, d, cfg)?, "LINT_RF_001") == 0
+    }
+    rf_write_names("SELECT id FROM tab LIMIT ALL", "ansi", "id tab ALL")?
+    rf_write_names("SELECT id FROM tab LIMIT ALL OFFSET n", "postgres", "id tab n")?
+    rf_write_names("SELECT a.id FROM tab AS a OFFSET n ROWS FETCH NEXT k ROWS ONLY", "db2", "a id tab a n k")?
+    rf_write_names("SELECT a.id FROM tab AS a LIMIT n FOR UPDATE OF a NOWAIT", "redshift", "a id tab a n a")?
+}
+
+test "Paging subqueries keep outer aliases and resolve local shadowing" {
+    let cfg = r#"{"RF01":{"force_enable":true},"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    for d in ["ansi", "postgres", "duckdb", "sqlite", "redshift"] {
+        let prefix = "SELECT 1 FROM people AS p LIMIT"
+        let correlated = "$prefix (SELECT max(c.n) FROM caps AS c WHERE c.id=p.id)"
+        rf_write_names(correlated, d, "people p c n caps c c id p id")?
+        assert al_test(correlated, d, "LINT_AL_005").is_empty()
+        assert rf_test_count(rf_test(correlated, d, cfg)?, "LINT_RF_001") == 0
+        let typo = correlated.replace("=p.id", "=missing.id")
+        assert rf_test_count(rf_test(typo, d, cfg)?, "LINT_RF_001") == 1
+        let local = "$prefix (SELECT p.n FROM caps AS p)"
+        let unused = al_test(local, d, "LINT_AL_005")
+        assert unused.len() == 1
+        assert al_test_fix(local, unused[0]) == local.replace("people AS p", "people")
+        let inner = "SELECT p.id FROM people AS p LIMIT 1 OFFSET (SELECT n FROM caps AS c)"
+        let issues = rf_test(inner, d, cfg)?
+        assert rf_test_count(issues, "LINT_RF_002") == 1 && rf_test_count(issues, "LINT_RF_003") == 1
+    }
+}
+
+test "T-SQL OFFSET and FETCH count references participate in ORDER BY without adding row dependencies" {
+    let cfg = r#"{"RF01":{"force_enable":true},"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    for d in ["mssql", "fabric"] {
+        let prefix = "SELECT p.id FROM people AS p ORDER BY p.id"
+        let sql = "$prefix OFFSET n ROWS FETCH NEXT x ROWS ONLY"
+        rf_write_names(sql, d, "p id people p p id n x")?
+        let issues = rf_test(sql, d, cfg)?
+        assert rf_test_count(issues, "LINT_RF_003") == 2
+        assert rf_test_fix(sql, issues, "LINT_RF_003") == sql
+        let typo = "$prefix OFFSET (SELECT q.n FROM caps AS c) ROWS"
+        assert rf_test_count(rf_test(typo, d, cfg)?, "LINT_RF_001") == 1
+        let params = "$prefix OFFSET @offset ROWS FETCH NEXT @size ROWS ONLY"
+        assert (try parse_sql_with_dialect(params, d)).is_ok()
+        rf_write_names(params, d, "p id people p p id")?
+        let direct = "SELECT 1 FROM tab AS t ORDER BY 1 OFFSET t.pos ROWS"
+        assert al_test(direct, d, "LINT_AL_005").is_empty()
+    }
+}
+
+test "PostgreSQL family and Redshift locks distinguish alias targets from paths" {
+    for d in ["postgres", "greenplum", "materialize", "redshift"] {
+        let sql = "SELECT 1 FROM src AS a FOR UPDATE OF a"
+        assert al_test(sql, d, "LINT_AL_005").is_empty()
+        let other = "SELECT 1 FROM src AS a FOR UPDATE OF b"
+        let issues = al_test(other, d, "LINT_AL_005")
+        assert issues.len() == 1
+        assert al_test_fix(other, issues[0]) == "SELECT 1 FROM src FOR UPDATE OF b"
+    }
+}
+
+test "Clause names remain available in projection, source and alias positions" {
+    for (d, key) in [("ansi", "offset"), ("postgres", "top"), ("sqlite", "fetch"),
+                     ("sparksql", "limit"), ("bigquery", "returning"), ("snowflake", "top")] {
+        let sql = "SELECT $key(5), $key, $key.x FROM src AS $key"
+        let findings = al_test(sql, d, "LINT_AL_003")
+        assert findings.len() == 1
+        assert findings[0].span is .Some(span) && span.start == 7
+    }
+    for d in ["sqlite", "trino"] {
+        rf_write_names("SELECT * FROM qualify", d, "qualify")?
+        rf_write_names("SELECT * FROM t qualify", d, "t qualify")?
+    }
+    for (d, name) in [("mysql", "top"), ("mariadb", "top"), ("trino", "returning")] {
+        let sql = "SELECT * FROM tab $name"
+        rf_write_names(sql, d, "tab $name")?
+        assert al_test(sql, d, "LINT_AL_001").len() == 1
+    }
+    for d in ["sparksql", "databricks"] {
+        rf_write_names("SELECT id FROM src LIMIT max(bound_col)", d, "id src bound_col")?
+        rf_write_names("SELECT id FROM src LIMIT :page_size", d, "id src page_size")?
+    }
+}

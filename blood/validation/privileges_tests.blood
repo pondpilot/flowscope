@@ -1,5 +1,22 @@
 namespace flowscope
 
+test "BigQuery grants take resource paths and literal or parameter principals" {
+    for sql in [
+        "GRANT SELECT(a, n.x, n.y.z), INSERT(b) ON MATERIALIZED VIEW ds.v TO 'group:readers', @service",
+        "REVOKE EXECUTE ON SCRIPT project.ds.proc FROM @@`system.name`, ?",
+        "GRANT `roles/bigquery.dataViewer` ON EXTERNAL TABLE my-project.ds.t TO 'user:ann@example.com'",
+        "REVOKE `roles/run.invoker` ON PROJECT `my-project` FROM 'connection:project.us.conn'",
+        "GRANT ALL PRIVILEGES ON ds.1table TO 'user:' 'name'", "GRANT SELECT ON table.x TO @p"
+    ] { check_utility(sql, "bigquery")? }
+    for sql in [
+        "GRANT role TO 'user:a'", "GRANT SELECT ON t TO user", "GRANT SELECT ON t TO 'u', v",
+        "GRANT SELECT ON t, u TO 'user'", "GRANT SELECT(*) ON t TO 'u'", "GRANT SELECT(a,) ON t TO 'u'",
+        "GRANT SELECT ON t TO 'u' WITH GRANT OPTION", "GRANT SELECT ON t TO B'user'",
+        "DENY SELECT ON t TO 'u'", "REVOKE SELECT ON t TO 'u'", "REVOKE SELECT ON t FROM @x.y",
+        "REVOKE SELECT ON t FROM 'u' CASCADE"
+    ] { assert (try parse_sql_with_dialect(sql, "bigquery")).is_err() }
+}
+
 test "privilege actions separate column lists from action and grantee lists" {
     check_val_accept("GRANT SELECT(a,b),UPDATE(c) ON TABLE s.t,s.u TO ROLE reader,writer WITH GRANT OPTION", "postgres")
     check_val_accept("GRANT SELECT(x,), INSERT(y) ON TABLE t TO reader", "duckdb")
@@ -16,11 +33,69 @@ test "privilege actions separate column lists from action and grantee lists" {
 
 test "privileges reject malformed actions, targets and grant options at their first token" {
     check_val_error("GRANT SELECT, ON t TO x", "generic", "Expected: a privilege keyword, found: ON")
-    check_val_error("GRANT SELECT ON SCHEMA::sales TO x", "mssql", "Expected: identifier, found: ::")
-    check_val_error("DENY SELECT TO x", "mssql", "DENY statements must specify an object")
+    check_val_accept("GRANT SELECT ON SCHEMA::sales TO x", "mssql")
+    check_val_error("GRANT SELECT ON SCHEMA::", "mssql", "Expected: identifier, found: EOF")
+    check_val_error("GRANT SELECT ON SCHEMA::sales TO x", "postgres", "Expected: identifier, found: ::")
+    check_val_error("DENY SELECT TO x", "generic", "DENY statements must specify an object")
+    check_val_error("DENY SELECT ON TO x", "mssql", "an identifier, found: TO")
     check_val_error("GRANT CREATE TABLE ON db TO x", "postgres", "Expected: TO, found: TABLE")
     check_val_error("GRANT APPLY MASKING ON db TO x", "snowflake", "Expected: GRANT APPLY type, found: MASKING")
     check_val_error("GRANT ALL ON db TO x WITH ADMIN OPTION", "generic", "end of statement, found: WITH")
     check_val_error("REVOKE ALL ON t FROM x WITH GRANT OPTION", "generic", "end of statement, found: WITH")
     check_val_error("GRANT ALL ON t TO x AS", "generic", "Expected: identifier, found: EOF")
+}
+
+test "T-SQL privileges distinguish permission kinds and the securable class" {
+    check_utility("GRANT VIEW ANY DEFINITION TO auditor; DENY ALTER ANY USER TO guest", "mssql")?
+    check_utility("REVOKE GRANT OPTION FOR SELECT, INSERT (c) ON OBJECT::dbo.t TO usr CASCADE AS admin", "mssql")?
+    check_utility("GRANT REFERENCES ON XML SCHEMA COLLECTION::dbo.types TO mapper WITH GRANT OPTION", "fabric")?
+    check_utility("GRANT ALTER ANY DATABASE SCOPED CONFIGURATION ON DATABASE::a TO dbo", "mssql")?
+    check_utility("DENY CONTROL ON ASYMMETRIC KEY::somekey TO a, b CASCADE", "mssql")?
+    check_val_error("GRANT ALTER ANY UNKNOWN ON DATABASE::db TO x", "mssql", "permission object, found: UNKNOWN")
+    check_val_error("REVOKE GRANT OPTION FOR SELECT ON OBJECT::dbo.t", "mssql", "FROM, found: EOF")
+}
+
+test "PostgreSQL privileges separate membership options from object permissions" {
+    check_utility("GRANT alpha, beta TO link WITH ADMIN OPTION, INHERIT FALSE, SET TRUE GRANTED BY CURRENT_ROLE", "postgres")?
+    check_utility("REVOKE ADMIN OPTION FOR parent FROM child GRANTED BY admin CASCADE", "greenplum")?
+    check_utility("GRANT EXECUTE ON FUNCTION s.f(a IN text, b OUT text), s.g(VARIADIC x int[]) TO app", "postgres")?
+    check_utility("GRANT SET, ALTER SYSTEM ON PARAMETER work_mem, plpgsql.extra_warnings TO app", "postgres")?
+    check_utility("GRANT USAGE ON FOREIGN DATA WRAPPER fdw TO PUBLIC, alice; GRANT SELECT ON LARGE OBJECT 123 TO joe", "postgres")?
+    check_val_error("GRANT foo ON TABLE t TO x", "postgres", "privilege keyword, found: foo")
+    check_val_error("GRANT foo TO x WITH INHERIT", "postgres", "TRUE, FALSE or OPTION, found: EOF")
+    check_val_error("GRANT EXECUTE ON ALL ROUTINES IN DATABASE a TO x", "postgres", "SCHEMA, found: DATABASE")
+}
+
+test "MySQL and MariaDB roles and hosts apply only to a complete account" {
+    check_utility("GRANT SELECT ON `db`.`orders` TO 'svc'@'localhost'; REVOKE SELECT ON db.* FROM CURRENT_USER()", "mariadb")?
+    check_utility("GRANT 'role-a'@'%', 'role-b'@'%' TO 'app'@'localhost' WITH ADMIN OPTION", "mysql")?
+    check_utility("GRANT PROXY ON 'reader'@'host' TO 'proxy'@'host' WITH GRANT OPTION", "mysql")?
+    check_utility("SET DEFAULT ROLE 'writer'@'%' TO 'app'@'localhost'; SET ROLE ALL EXCEPT 'guest', 'robot'", "mysql")?
+    // A trailing @ supplies an empty host. Whitespace terminates that
+    // host and must not silently attach a following token to the account.
+    for dialect in ["mysql", "mariadb"] {
+        check_utility("GRANT SELECT ON t TO 'svc'@", dialect)?
+        check_utility("GRANT SELECT ON t TO svc@; GRANT SELECT ON t TO 'svc'@, 'u'", dialect)?
+        check_utility("GRANT SELECT ON t TO svc@127.0.0.1, svc@'host'", dialect)?
+        for host in ["@@host", "@ 'host'", "@host@other", "@%", "@,"] {
+            assert (try parse_sql_with_dialect("GRANT SELECT ON t TO 'svc'$host", dialect)).is_err()
+        }
+    }
+    check_val_error("GRANT SELECT ON t TO CURRENT_USER(1)", "mysql", "), found: 1")
+    check_val_error("SET ROLE ALL EXCEPT", "mysql", "identifier, found: EOF")
+}
+
+test "cloud privileges retain collection scope, target signatures, roles and grantees" {
+    check_utility("GRANT INHERITED SELECT ON ALL DYNAMIC TABLES IN SCHEMA db.s TO DATABASE ROLE db.reader", "snowflake")?
+    check_utility("GRANT USAGE ON FUNCTION dmfs.positive(TABLE(NUMBER, NUMBER)) TO ROLE analyst", "snowflake")?
+    check_utility("REVOKE USAGE ON FUTURE FILE FORMATS IN DATABASE d FROM ROLE a", "snowflake")?
+    check_utility("GRANT ALTER, DROP FOR TEMPLATES IN SCHEMA s TO ROLE dev WITH GRANT OPTION", "redshift")?
+    check_utility("GRANT USAGE ON DATASHARE sales TO ACCOUNT '123456' VIA DATA CATALOG", "redshift")?
+    check_utility("GRANT `roles/bigquery.dataViewer` ON TABLE my-project.ds.t TO 'user:alice@example.com'", "bigquery")?
+    check_utility("GRANT READ VOLUME, WRITE VOLUME ON VOLUME prod.public.files TO `data-team`", "databricks")?
+    check_utility("GRANT ALTER ADD PROJECTION, ALTER MATERIALIZE PROJECTION ON db.t TO usr", "clickhouse")?
+    check_utility("GRANT CREATE ANY MATERIALIZED VIEW, GLOBAL QUERY REWRITE TO hr WITH ADMIN OPTION", "oracle")?
+    check_val_error("GRANT USAGE ON FUTURE FILE FORMATS IN TO ROLE x", "snowflake", "SCHEMA, found: TO")
+    check_val_error("GRANT ALL FOR TABLES IN REGION us TO app", "redshift", "DATABASE, found: REGION")
+    check_val_error("GRANT ALTER ADD INVALID ON db.t TO user1", "clickhouse", "ALTER privilege, found: INVALID")
 }

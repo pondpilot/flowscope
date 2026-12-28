@@ -1,0 +1,89 @@
+namespace flowscope
+
+// Qualified object names admit reserved words after the first dot.
+// A literal may only be the final part. The table-reference grammar
+// limits that alternative to an ordinary single-quoted token.
+@derive(Copy, Eq)
+priv enum ValDuckName { Object, Table, Relation, Identifier, Path, TableMacro }
+
+priv fn val_duck_qualified(mut p: ValParser, kind: ValDuckName = .Object) fails { ValError } {
+    let first = p.i
+    loop {
+        if val_kind(p, "string") {
+            if kind == .Relation && val_plain_literal(p) { p.i += 1; return }
+            if kind == .Object || kind == .Table { val_duck_string(mut p, kind == .Table)?; return }
+            fail val_expected(p, "identifier")
+        }
+        // A table macro reserves keywords in every qualifier. Its
+        // final component follows the ordinary routine-name grammar.
+        if p.i == first || kind == .Path || kind == .TableMacro && val_next_is(p, ".") {
+            val_duck_command_name(mut p)?
+        }
+        else { val_duck_ident(mut p, true)? }
+        if !val_take(mut p, ".") { break }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ValDuckOptions { Set, Reset, Index }
+
+priv fn val_duck_option_name(mut p: ValParser) -> str fails { ValError } {
+    let start = p.i
+    if val_kind(p, "string") { val_duck_string(mut p)? }
+    else { val_duck_ident(mut p, true)? }
+    let name = upper(unquote(p.t[start].text))
+    if p.t[start].kind == "string" { return name }
+    while val_take(mut p, ".") {
+        val_duck_ident(mut p, true)?
+        name.push(".")
+        name.push(upper(unquote(p.t[p.i - 1].text)))
+    }
+    name
+}
+
+// Property values have ordered alternatives: a leading number or string
+// is already a complete value. Parentheses admit a larger expression.
+priv fn val_duck_option_value(mut p: ValParser, kind: ValDuckOptions) fails { ValError } {
+    if val_take(mut p, "NONE") || val_take(mut p, "NULL") { return }
+    if kind == .Reset { fail val_expected(p, "an option without a value") }
+    if val_kind(p, "string") && !val_duck_parameter(p) { val_duck_string(mut p)?; return }
+    if val_kind(p, "number") { p.i += 1; return }
+    if val_duck_reserved(p) && (val_next(p) is "," | ")") && (kind != .Index || !val_matches(p, "DEFAULT")) {
+        p.i += 1
+        return
+    }
+    if kind == .Index {
+        if val_take(mut p, "(") {
+            val_enter(mut p)?
+            val_duck_option_value(mut p, kind)?
+            p.level -= 1
+            val_need(mut p, ")")?
+        } else {
+            val_need(mut p, "-")?
+            if !val_kind(p, "number") { fail val_expected(p, "a number") }
+            p.i += 1
+        }
+        return
+    }
+    val_expr(mut p)?
+}
+
+priv fn val_duck_options(mut p: ValParser, kind: ValDuckOptions = .Set) fails { ValError } {
+    val_need(mut p, "(")?
+    let seen = Set.new<str>()
+    loop {
+        let start = p.i
+        if !seen.insert(val_duck_option_name(mut p)?) {
+            p.i = start
+            fail val_expected(p, "a distinct option")
+        }
+        if val_take(mut p, "=") {
+            // DuckDB tokenizes =* as one operator. A wildcard value
+            // needs a separator after the assignment.
+            if val_matches(p, "*") && p.t[p.i - 1].end == p.t[p.i].start { fail val_expected(p, "an option value") }
+            val_duck_option_value(mut p, kind)?
+        }
+        if !val_take(mut p, ",") || val_matches(p, ")") { break }
+    }
+    val_need(mut p, ")")?
+}

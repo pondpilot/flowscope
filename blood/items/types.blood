@@ -1,5 +1,60 @@
 namespace flowscope
 
+/// Schema metadata stores nested fields as a type string. Let the dialect
+/// type parser consume each field so commas in DECIMAL and nested structures
+/// never become sibling field names.
+priv fn items_struct_fields(data_type: str, dialect: str) -> Vec<CompletionColumn> {
+    let tokens = lex(data_type, dialect)
+    let p = ValParser { t: tokens.view_of(), i: 0, sql: data_type, dialect }
+    if !val_take(mut p, "STRUCT") { return [] }
+    let angle = val_take(mut p, "<")
+    if !angle && !val_take(mut p, "(") { return [] }
+    let fields: Vec<CompletionColumn> = []
+    while val_ident_at(p) {
+        let name = unquote(tokens[p.i].text)
+        p.i += 1
+        let _ = val_take(mut p, ":")
+        if !val_ident_at(p) { return [] }
+        let start = tokens[p.i].start
+        let .Ok(extra) = try val_nested_type(mut p, true) else { return [] }
+        let end = tokens[p.i - 1].end - if extra { 1 } else { 0 }
+        fields.push(CompletionColumn { name, data_type: .Some(data_type[start..end].clone()) })
+        if extra || !val_take(mut p, ",") {
+            if !extra && !val_take(mut p, if angle { ">" } else { ")" }) { return [] }
+            if p.i == tokens.len() { return move fields }
+            return []
+        }
+    }
+    []
+}
+
+/// A relation binding wins over a same-named field. Without an owner the
+/// first field must resolve to exactly one visible column.
+priv fn items_struct_columns(
+    columns: Vec<CompletionColumn>, parts: Vec<str>, reg: Registry,
+) -> Vec<CompletionColumn> {
+    if columns.is_empty() || parts.is_empty() || parts.len() > 50 ||
+        !(dialect_family(reg.dialect) is "databricks" | "hive" | "bigquery" | "duckdb") { return [] }
+    let first = normalize_identifier(reg, parts[0])
+    let qualified = parts.len() > 1 && (columns.any { column => items_matches(reg, column.table, first) })
+    let start: u64 = if qualified { 1 } else { 0 }
+    let fields: Vec<CompletionColumn> = []
+    for i in start..parts.len() {
+        let key = normalize_identifier(reg, parts[i])
+        let source = if i == start { columns.view_of() } else { fields.view_of() }
+        let data_type: Option<str> = .None
+        for column in source {
+            if qualified && i == start && !items_matches(reg, column.table, first) { continue }
+            if normalize_identifier(reg, column.name) != key { continue }
+            if data_type.is_some() || column.data_type.is_none() { return [] }
+            data_type = column.data_type.clone()
+        }
+        let .Some(name) = data_type else { return [] }
+        fields = items_struct_fields(name, reg.dialect)
+    }
+    move fields
+}
+
 // Casts are directional. An unknown type leaves the column's score unchanged.
 priv fn items_type_score(data_type: Option<str>, expected: Option<str>) -> i32 {
     let .Some(target) = expected else { return 0 }
@@ -8,13 +63,18 @@ priv fn items_type_score(data_type: Option<str>, expected: Option<str>) -> i32 {
     if normalize_type_name(source).is_some() { -50 } else { 0 }
 }
 
-priv fn items_column_type(identifier: str, tables: Vec<CompletionTable>, reg: Registry) -> Option<str> {
+priv fn items_column_type(
+    identifier: str, owner: Option<str>, tables: Vec<CompletionTable>, reg: Registry,
+) -> Option<str> {
+    let result: Option<str> = .None
     for table in tables {
+        if tables.len() > 1 && owner is .Some(key) && completion_binding(table, reg) != key { continue }
         let .Some(name) = schema_lookup_column_type(reg, table.canonical, identifier) else { continue }
         let canonical = normalize_type_name(name)
-        if canonical.is_some() { return canonical }
+        if result.is_some() && result != canonical { return .None }
+        result = canonical
     }
-    .None
+    result
 }
 
 // Walk backwards to the comparison at the current nesting level, then to its
@@ -38,8 +98,12 @@ priv fn items_expected_type(
         } else if depth == 0 && token.kind == "word" && (token.upper is "AND" | "OR") {
             return .None
         } else if found_comparison {
-            if token.kind == "quoted" || (token.kind == "word" && !completion_keyword(token.upper)) {
-                return items_column_type(token.text, context.tables_in_scope, reg)
+            if token.ident() {
+                let owner: Option<str> = if index >= 2 && tokens[index - 1].text == "." &&
+                    tokens[index - 2].ident() {
+                    .Some(normalize_identifier(reg, unquote(tokens[index - 2].text)))
+                } else { .None }
+                return items_column_type(token.text, owner, context.tables_in_scope, reg)
             }
         } else if depth == 0 {
             if token.kind == "word" && (token.upper is "WHERE" | "FROM" | "SELECT" | "HAVING" | "ON" | "JOIN") {
@@ -51,4 +115,26 @@ priv fn items_expected_type(
         }
     }
     .None
+}
+
+/// A CAST's AS belongs to its nearest enclosing parenthesis. An alias AS
+/// outside the call, or inside a nested query, must not request data types.
+priv fn items_type_position(tokens: Vec<Token>, end: u64, dialect: str) -> bool {
+    if end == 0 { return false }
+    let prev = tokens[end - 1]
+    if prev.text == "::" {
+        return dialect_family(dialect) is "generic" | "postgres" | "duckdb" | "redshift" |
+            "snowflake" | "databricks" | "vertica" | "clickhouse"
+    }
+    if prev.text == "(" && end > 1 && dialect_family(dialect) == "mssql" &&
+        tokens[end - 2].upper is "CONVERT" | "TRY_CONVERT" { return true }
+    if !prev.word("AS") || prev.depth == 0 { return false }
+    let i = end - 1
+    while i > 1 {
+        i -= 1
+        if tokens[i].depth < prev.depth {
+            return tokens[i].text == "(" && tokens[i - 1].upper is "CAST" | "TRY_CAST" | "SAFE_CAST"
+        }
+    }
+    false
 }

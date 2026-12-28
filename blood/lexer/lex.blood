@@ -1,7 +1,7 @@
 namespace flowscope
 
 @derive(Copy, Eq)
-priv enum LexMode { Significant, Document, WithComments, Primary, EscapeNames }
+priv enum LexMode { Significant, Document, LintDocument, WithComments, Primary, LintSource, EscapeNames, CompatNames, RawStrings }
 
 /// Lex the SQL without changing source spelling. Keywords are words so that
 /// the consumer can interpret contextual keywords and partial SQL.
@@ -12,15 +12,21 @@ pub fn lex(sql: str, dialect: str) -> Vec<Token> {
 /// Keep original executable-comment boundaries alongside the expanded
 /// token stream. The parser also needs unfinished block comments to report
 /// their EOF positions, including an EOF inside an executable comment.
-/// It must try the original quote boundaries before any dialect recovery.
 pub fn lex_document(sql: str, dialect: str, mut executable: Vec<Span>) -> Vec<Token> {
     lex_tokens(sql, dialect, .Document) { span => executable.push(span) }
+}
+
+// Physical name boundaries keep apparent comments inside an escaped
+// identifier from swallowing the remainder of a batch.
+priv fn lex_native_names(sql: str, dialect: str) -> bool {
+    (dialect == "bigquery" && sql.contains("``")) ||
+        ((dialect is "bigquery" | "clickhouse") && (sql.contains("\\`") || sql.contains("\\\"")))
 }
 
 /// Re-scan only the quoted identifiers for the BigQuery and ClickHouse
 /// retry. A statement slice can start anywhere in the original document.
 priv fn lex_escaped_document(sql: str, dialect: str, base: u64) -> Vec<Token> {
-    let tokens = lex_tokens(sql, dialect, .EscapeNames, { _ => () })
+    let tokens = lex_tokens(sql, dialect, .CompatNames, { _ => () })
     if base > 0 {
         for token in mut tokens {
             token.start += base
@@ -41,10 +47,18 @@ pub fn lex_primary(sql: str, dialect: str) -> Vec<Token> {
 }
 
 priv fn lex_tokens(sql: str, dialect: str, mode: LexMode, record: Span -> ()) -> Vec<Token> {
-    let primary = mode == .Primary
-    let document = mode == .Document || mode == .EscapeNames
-    let comments = primary || mode == .WithComments
-    let redshift = dialect == "redshift"
+    // The editor projects executable comments onto their opener. Lint
+    // needs the physical name and comment spans even in those documents.
+    let primary = mode == .Primary || mode == .LintSource &&
+        !lex_has_executable(sql, dialect) && !lex_native_names(sql, dialect)
+    let lint_numbers = (mode is .LintDocument | .LintSource) && lex_lint_digit_names(dialect)
+    let document = mode == .Document || mode == .LintDocument || mode == .EscapeNames || mode == .CompatNames || mode == .RawStrings
+    let comments = primary || mode is .WithComments | .LintSource
+    let family = dialect_family(dialect)
+    let literal_newlines = family is "redshift" | "postgres" | "duckdb"
+    let client = family == "postgres" ||
+        (dialect is "mysql" | "mariadb" | "oracle" | "exasol" | "athena" | "snowflake" | "databricks" | "sparksql")
+    let state = LexClient {}
     let after_literal = false
     let after_line_comment = false
     let newline = false
@@ -65,55 +79,104 @@ priv fn lex_tokens(sql: str, dialect: str, mode: LexMode, record: Span -> ()) ->
         }
         let start = i
         let b = sql.byte(i)
-        let original = primary || mode == .Document || (mode == .EscapeNames && b != '`' && b != '"')
-        let (end, kind) = if redshift && after_literal && lex_ascii_space(b) {
-            // sqlparser consumes a line comment's terminating LF or CRLF.
-            // Our editor spans exclude it. Skip it for concatenation too.
+        let original = primary || mode == .Document || mode == .LintDocument || mode == .CompatNames ||
+            (mode == .EscapeNames && b != '`' && b != '"') ||
+            (mode == .RawStrings && !(b is 'r' | 'R'))
+        let (end, kind) = if mode == .CompatNames && (b == '`' || (b == '"' && dialect == "clickhouse")) {
+            (lex_compat_name(sql, start).end, "quoted")
+        } else if literal_newlines && after_literal && lex_ascii_space(b) {
+            // In Redshift a line comment consumes its terminating newline.
+            // PostgreSQL can continue a string on the very next line.
             let gap = if after_line_comment { i + if b == '\r' { 2 } else { 1 } } else { i }
             let (end, line) = lex_whitespace(sql, gap)
             newline = newline || line
             after_line_comment = false
             (end, "space")
         } else {
-            lex_read(sql[..limit], i, dialect, prev, original)
+            if client && resume == 0 {
+                lex_script_scan(sql[..limit], i, dialect, family, prev, original, mut state)
+            } else {
+                lex_dialect_scan(sql[..limit], i, dialect, family, prev, original, mode is .LintDocument | .LintSource)
+            }
         }
-        // /*!50110 ... */ is SQL, with the version digits stripped. Limit
-        // the inner scanner to the body. sqlparser expands only one layer.
-        if kind == "comment" && resume == 0 && (dialect == "mysql" || dialect == "generic") &&
-            end >= i + 5 && sql[i..end].starts_with("/*!") && sql[i..end].ends_with("*/") &&
-            lex_block(sql, i, lex_nested_comments(dialect)).closed {
-            record(Span { start, end })
-            resume = end
-            limit = end - 2
-            i += 3
-            while i < limit && std.text.is_ascii_digit(sql.byte(i)) { i += 1 }
-            if !primary { mapped = i }
-            continue
+        if b == '*' && end > start + 1 && family == "postgres" &&
+            (mode is .LintDocument | .LintSource) && lex_lint_pg_star(tokens.view_of(), sql[start..end]) {
+            end = start + 1
+        }
+        if lint_numbers && (b == '.' || std.text.is_ascii_digit(b)) &&
+            (kind is "number" | "symbol" || kind == "word" && (family is "mysql" | "hive") && prev == '.') &&
+            lex_lint_number(sql[..limit], start, end, kind, dialect, prev) is .Some(pair) {
+            end = pair.0
+            kind = pair.1
+        }
+        if family == "mssql" && kind == "word" && end == start + 2 && std.text.eq_ignore_ascii_case(sql[start..end], "go") {
+            if lex_go_line(sql, start) is .Some(batch) {
+                kind = "batch"
+                end = batch.1
+            }
+        }
+        // Expand one executable layer. Retain the physical boundaries for
+        // diagnostics, edits and statement spans.
+        if kind == "comment" && resume == 0 && b == '/' && end >= i + 5 {
+            let body = lex_executable_body(sql, i, dialect)
+            // The editor's statement splitter can recover a trailing
+            // comment boundary. Check the strict extent for analysis.
+            let recover = !document || mode == .LintDocument
+            if body != i && (!recover || end == sql.len()) &&
+                !lex_sql_block(sql, i, dialect, recover).closed {
+                end = sql.len()
+            } else if body != i {
+                record(Span { start, end })
+                resume = end
+                limit = end - 2
+                i = body
+                if !primary { mapped = i }
+                continue
+            }
         }
         let first = mapped
         mapped = if mapped == i { end } else { lex_hint_offset(sql, i, end, mapped) }
         i = end
-        prev = lex_previous(b, kind)
+        // In ClickHouse the previous significant token determines
+        // whether a dot begins a number or selects a tuple element.
+        // A BigQuery path can have trivia after a field separator.
+        if family == "clickhouse" && kind == "number" { prev = 'w' }
+        else if family == "bigquery" && b == '?' { prev = 'w' }
+        else if !(kind is "space" | "comment") ||
+            !(family == "clickhouse" || family == "bigquery" && prev == '.') { prev = lex_previous(b, kind) }
         // The body of a hint has its own EOF. Preserve a malformed final
         // token there, including an unfinished nested block comment, so
         // later outer tokens cannot hide a tokenizer error.
         let unclosed = end == limit && (resume != 0 || (document && kind == "comment")) &&
             lex_unterminated(sql[start..end], kind, dialect)
         let newline_before = newline && b == '\''
-        if redshift && kind != "space" {
-            after_line_comment = kind == "comment" && b == '-'
-            if kind != "comment" {
-                after_literal = b == '\''
+        if literal_newlines && kind != "space" {
+            after_line_comment = family == "redshift" && kind == "comment" && b == '-'
+            // In DuckDB a block comment interrupts a continued string,
+            // even if a newline appears on either side of the block.
+            if kind != "comment" || (family == "duckdb" && b == '/') {
+                after_literal = b == '\'' || ((family == "postgres" || family == "duckdb") &&
+                    kind == "string" && sql.byte(end - 1) == '\'')
                 newline = false
             }
         }
         if kind == "space" || (kind == "comment" && !comments && !(document && unclosed)) { continue }
-        if b == ')' && depth > 0 { depth -= 1 }
+        let opens = b == '(' && kind == "symbol"
+        if b == ')' && kind == "symbol" && depth > 0 { depth -= 1 }
         let text = sql[start..end].clone()
-        let normalized = if kind == "operator" { lex_operator_key(text, dialect) } else { upper(text) }
+        let normalized = match kind {
+            "batch" => ";",
+            "script" => "<SCRIPT>",
+            "stage_path" => "<STAGE_PATH>",
+            "config_value" => "<CONFIG_VALUE>",
+            "copy_data" => "<COPY_DATA>",
+            "null" => "NULL",
+            "operator" => lex_operator_key(text, family),
+            _ => upper(text),
+        }
         tokens.push(Token { text, upper: normalized, kind, start: first, end: mapped, depth, newline_before })
         if unclosed { break }
-        if b == '(' { depth += 1 }
+        if opens { depth += 1 }
     }
     move tokens
 }
@@ -135,11 +198,17 @@ priv fn lex_hint_offset(sql: str, start: u64, end: u64, from: u64) -> u64 {
 /// decimal fractions. Whitespace resets this context.
 priv fn lex_previous(b: u8, kind: str) -> u8 {
     if kind == "word" || kind == "quoted" { return 'w' }
-    if kind == "symbol" && b == '.' { return '.' }
+    if kind == "symbol" && (b == '.' || b == ')' || b == ']') { return b }
     0
 }
 
 priv fn lex_ascii_space(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+// SQL Server extends Unicode whitespace with C0 controls and the
+// zero-width space. Batch separators use the same definition.
+priv fn lex_sql_space(c: std.text.Char, mssql: bool) -> bool {
+    std.text.is_whitespace(c) || mssql && (c <= 0x20 || c == 0x200b)
+}
 
 priv fn lex_whitespace(sql: str, start: u64) -> (u64, bool) {
     let end = start
@@ -153,64 +222,259 @@ priv fn lex_whitespace(sql: str, start: u64) -> (u64, bool) {
     (end, newline)
 }
 
+// DuckDB scans the complete number after ? or $ before checking for
+// an integer position. A fraction or exponent cannot become an alias.
+priv fn lex_duck_parameter_end(sql: str, start: u64) -> u64 {
+    let end = lex_digits(sql, start + 1, 10, true)
+    if end == start + 1 { return end }
+    if end < sql.len() && sql.byte(end) == '.' { end = lex_digits(sql, end + 1, 10, true) }
+    if end < sql.len() && (sql.byte(end) is 'e' | 'E') {
+        // A final marker belongs to the unfinished number. Before a
+        // delimiter, e can instead start a standalone alias.
+        if end + 1 == sql.len() { return end + 1 }
+        end = lex_exponent(sql, end, true)
+    }
+    end
+}
+
 /// Scan a token without allocating source or normalized text. The batch
 /// splitter and linter reuse this scanner when they only need boundaries.
 priv fn lex_read(sql: str, start: u64, dialect: str, prev: u8, primary: bool) -> (u64, str) {
+    lex_dialect_scan(sql, start, dialect, dialect_family(dialect), prev, primary)
+}
+
+priv fn lex_dialect_scan(
+    sql: str, start: u64, dialect: str, family: str, prev: u8, primary: bool, lint: bool = false,
+) -> (u64, str) {
+    // SQLFluff can split a wildcard from a following operator (t.*=1).
+    // Keep the same physical boundaries for the lint parser and edits.
+    if dialect == "duckdb" && !lint {
+        let b = sql.byte(start)
+        if b == '#' { return (start + 1, "operator") }
+        if lex_duck_symbol(b) {
+            let end = lex_symbol_end(sql, start, true)
+            if end > start { return (end, "operator") }
+        }
+    }
+    if (dialect is "mysql" | "mariadb") && sql.byte(start) == '@' {
+        // Dots are part of an unquoted @user.name. A system variable
+        // instead separates its scope and identifier at a dot. Leave
+        // quotes, comments and following punctuation to the usual scanner.
+        let i = start + 1
+        let system = i < sql.len() && sql.byte(i) == '@'
+        if system { i += 1 }
+        let name = i
+        while i < sql.len() {
+            let b = sql.byte(i)
+            if b >= 128 { i += std.text.decode_char(sql, i).len }
+            else if std.text.is_ascii_alnum(b) || (b is '_' | '$') || b == '.' && !system { i += 1 }
+            else { break }
+        }
+        return (i, if i == name { "operator" } else { "word" })
+    }
+    if dialect is "mysql" | "mariadb" {
+        let b = sql.byte(start)
+        if b == '/' && sql[start..].starts_with("/*") {
+            return (lex_sql_block(sql, start, dialect, true).end, "comment")
+        }
+        // Adjacent unary negations are separate operators. Only !=
+        // joins a leading exclamation mark to the following character.
+        if b == '!' && (start + 1 == sql.len() || sql.byte(start + 1) != '=') {
+            return (start + 1, "operator")
+        }
+        if dialect == "mariadb" && start + 1 < sql.len() {
+            if b == '.' && sql.byte(start + 1) == '.' { return (start + 2, "symbol") }
+            if b == '\\' && sql.byte(start + 1) == 'N' { return (start + 2, "null") }
+        }
+        if std.text.is_ascii_digit(b) || b == '.' && start + 1 < sql.len() && std.text.is_ascii_digit(sql.byte(start + 1)) {
+            // A name directly after a separator bypasses the number
+            // scanner. A range separator starts a new expression.
+            if prev == '.' && b != '.' && !(dialect == "mariadb" && start >= 2 && sql.byte(start - 2) == '.') {
+                return (lex_word_end(sql, start, family, true), "word")
+            }
+            return lex_numeric(sql, start, family, prev, dialect)
+        }
+    }
+    // Spark treats 0x-prefixed words as identifiers. X'…' is the binary
+    // literal form. Keep the distinction before the shared radix scanner.
+    if dialect == "sparksql" {
+        let b = sql.byte(start)
+        let next: u8 = if start + 1 < sql.len() { sql.byte(start + 1) } else { 0 }
+        // A positional marker never consumes the next token. In ?1x
+        // the digit-leading name is a projection alias, while ?1 fails.
+        if b == '?' { return (start + 1, "operator") }
+        if b == '0' && (next is 'x' | 'X') { return (lex_word_tail(sql, start + 2, family), "word") }
+        if b == '.' && next == '_' { return (start + 1, "symbol") }
+        if std.text.is_ascii_digit(b) || b == '.' && std.text.is_ascii_digit(next) {
+            return lex_numeric(sql, start, family, prev, dialect)
+        }
+    }
+    if dialect == "trino" {
+        let b = sql.byte(start)
+        let next: u8 = if start + 1 < sql.len() { sql.byte(start + 1) } else { 0 }
+        if std.text.is_ascii_digit(b) || b == '.' && std.text.is_ascii_digit(next) {
+            return lex_trino_number(sql, start)
+        }
+        // A dollar sign can be the end anchor of a row pattern. Only
+        // double dollars introduce a routine body in Trino.
+        if b == '$' && next != '$' { return (start + 1, "symbol") }
+        if (std.text.is_ascii_alpha(b) || b == '_') && next != '\'' && next != '&' {
+            return (lex_trino_name_end(sql, start), "word")
+        }
+        if b == '-' && next == '-' { return (lex_line_end(sql, start + 2), "comment") }
+    }
+    if dialect == "starrocks" && sql.byte(start) == '#' { return (start + 1, "symbol") }
+    if dialect == "singlestore" {
+        let rest: view str = sql[start..sql.len()]
+        if rest.starts_with(":>") { return (start + 2, "operator") }
+        if rest.starts_with("!:>") || rest.starts_with(r"::$") || rest.starts_with("::%") ||
+            rest.starts_with("::?") { return (start + 3, "operator") }
+        if rest.starts_with("E'") || rest.starts_with("e'") {
+            return (lex_quoted(sql, start + 1, true).end, "string")
+        }
+    }
+    // MySQL and MariaDB switch to a variable or host token at @ even
+    // when there is no whitespace, as in USING@var and user@host.
+    lex_scan(sql, start, family, prev, primary, dialect is "mysql" | "mariadb")
+}
+
+priv fn lex_scan(sql: str, start: u64, dialect: str, prev: u8, primary: bool, split_at: bool = false) -> (u64, str) {
     let b = sql.byte(start)
     let n = sql.len()
     if lex_ascii_space(b) {
         let (end, _) = lex_whitespace(sql, start)
         return (end, "space")
     }
+    if b < 0x20 && dialect == "mssql" { return (start + 1, "space") }
     let next: u8 = if start + 1 < n { sql.byte(start + 1) } else { 0 }
-    if (b == '-' && next == '-' && (dialect != "mysql" ||
-        (start + 2 < n && std.text.is_whitespace(std.text.decode_char(sql, start + 2).c)))) ||
-        (b == '#' && (dialect == "mysql" || dialect == "bigquery" || dialect == "snowflake" || dialect == "hive")) ||
-        (b == '/' && next == '/' && dialect == "snowflake") {
+    if (b == '-' && next == '-' && (dialect != "mysql" || start + 2 == n ||
+        std.text.is_whitespace(std.text.decode_char(sql, start + 2).c))) ||
+        (b == '#' && (dialect == "mysql" || dialect == "bigquery" || dialect == "snowflake" || dialect == "hive" || dialect == "ansi")) ||
+        (b == '#' && dialect == "clickhouse" && (next == '!' || next == ' ')) ||
+        (b == '/' && next == '/' && lex_slash_comment(sql, start, dialect)) {
         return (lex_comment_end(sql, start + 1, dialect), "comment")
     }
     if b == '/' && next == '*' {
         return (lex_block(sql, start, lex_nested_comments(dialect)).end, "comment")
     }
-    if b == '\'' || (b == '"' && (dialect == "mysql" || dialect == "bigquery" || dialect == "databricks")) {
+    if b == ':' && dialect == "mssql" && std.text.is_ascii_alpha(next) {
+        let end = lex_sqlcmd_end(sql, start)
+        if end > start { return (end, "batch") }
+    }
+    if b == '\'' || (b == '"' && (dialect is "mysql" | "bigquery" | "databricks" | "hive")) {
         return (lex_string(sql, start, dialect).end, "string")
     }
-    if b == '"' || (b == '`' && dialect != "mssql" && dialect != "oracle" && dialect != "postgres") ||
-        (b == '[' && lex_bracket_name(sql, start, dialect)) {
+    if b == '"' && (dialect == "drill" || dialect == "solr") { return (start + 1, "symbol") }
+    if dialect == "ansi" && (b == '"' || b == '`') { return (lex_ansi_quote(sql, start).end, "quoted") }
+    if b == '"' || (b == '`' && !(dialect is "mssql" | "oracle" | "postgres" | "dremio" | "druid")) ||
+        (b == '[' && !(dialect == "redshift" && (prev is 'w' | ')' | ']')) && lex_bracket_name(sql, start, dialect)) {
         if primary && dialect != "redshift" { return (lex_quoted(sql, start, false).end, "quoted") }
         return (lex_delimited_name(sql, start, dialect).end, "quoted")
     }
-    if b == '$' && dialect != "mysql" && dialect != "hive" {
-        if dialect != "sqlite" {
-            let dollar = lex_dollar(sql, start, true)
+    if b == '$' && next == '{' && (dialect == "databricks" || dialect == "hive") {
+        let end = lex_variable_end(sql, start)
+        if end > start { return (end, "word") }
+    }
+    if dialect == "mssql" && (b == '$' || b >= 128) && lex_currency(std.text.decode_char(sql, start).c) {
+        let (end, kind) = lex_money(sql, start)
+        if end > start { return (end, kind) }
+    }
+    if dialect == "sqlite" && (b is ':' | '@' | '#') {
+        // A double colon by itself is a cast in SQLFluff. A third colon
+        // can start the namespace of a SQLite parameter such as :::name.
+        if b == ':' && next == ':' && !sql[start..].starts_with(":::") { return (start + 2, "operator") }
+        let (end, kind) = lex_parameter(sql, start, true)
+        // SQLite reserves # followed by a digit for an internal register.
+        if b == '#' && std.text.is_ascii_digit(next) { return (end, "symbol") }
+        return (end, move kind)
+    }
+    if b == '$' && dialect != "mysql" && dialect != "hive" && dialect != "db2" {
+        if dialect == "duckdb" && std.text.is_ascii_digit(next) {
+            return (lex_duck_parameter_end(sql, start), "string")
+        }
+        if dialect == "duckdb" && next == '"' {
+            // Keep quoted parameter names intact, including doubled quotes.
+            // Leave an unfinished name for the quoted identifier diagnostic.
+            let name = lex_quoted(sql, start + 1, false)
+            if name.closed { return (name.end, if name.end == start + 3 { "symbol" } else { "string" }) }
+        }
+        // In a GoogleSQL row pattern, $$ is two anchors. Keep $name
+        // together so it cannot be mistaken for an anchor and a symbol.
+        if dialect != "sqlite" && dialect != "bigquery" {
+            let dollar = lex_dollar(sql, start, dialect != "clickhouse", dialect == "duckdb")
+            // ClickHouse gives a complete heredoc priority over a word.
+            // Without a closing tag, $tag$name is an ordinary identifier.
+            if dialect == "clickhouse" && (dollar.end == start || !dollar.closed) {
+                if next == '_' || std.text.is_ascii_alnum(next) {
+                    return (lex_word_tail(sql, start + 1, dialect), "word")
+                }
+                if next != '$' { return (start + 1, "symbol") }
+            }
             if dollar.end != start { return (dollar.end, "string") }
         }
-        return (lex_parameter_end(sql, start, dialect == "sqlite"), "string")
+        return lex_parameter(sql, start, dialect == "sqlite")
     }
     // A qualified ._name must immediately follow a word token. Record a
     // malformed prefix here while the scanner still knows about whitespace
     // and executable comments, which can leave gaps in the reported spans.
-    if b == '.' && next == '_' && prev != 'w' { return (start + 2, "symbol") }
+    if b == '.' && next == '.' && (dialect == "oracle" || dialect == "exasol") { return (start + 2, "symbol") }
+    if b == '.' && next == '_' && prev != 'w' && !(dialect is "duckdb" | "clickhouse" | "bigquery") {
+        return (start + 2, "symbol")
+    }
     if std.text.is_ascii_digit(b) || (b == '.' && std.text.is_ascii_digit(next)) {
+        // BigQuery path components after the first can start with a
+        // digit. A leading decimal fraction must still be a number.
+        if dialect == "bigquery" {
+            if b == '.' && (prev is 'w' | ')' | ']') { return (start + 1, "symbol") }
+            if b != '.' && prev == '.' { return (lex_word_end(sql, start, dialect), "word") }
+        }
+        if dialect == "soql" {
+            let end = lex_soql_date(sql, start)
+            if end > start { return (end, "string") }
+        }
         return lex_numeric(sql, start, dialect, prev)
     }
+    if (dialect == "postgres" || dialect == "trino") && (b == 'U' || b == 'u') &&
+        next == '&' && start + 2 < n && sql.byte(start + 2) == '"' {
+        return (lex_quoted(sql, start + 2, false).end, "quoted")
+    }
     if lex_word_start(sql, start, dialect) {
-        if next == '\'' || next == '"' || next == '&' || next == 'q' || next == 'Q' {
+        if next == '\'' || next == '"' || next == '&' || next == 'q' || next == 'Q' ||
+            (dialect == "bigquery" && (next is 'R' | 'r' | 'B' | 'b') && (b is 'R' | 'r' | 'B' | 'b')) {
             let literal = lex_string(sql, start, dialect)
             if !primary && dialect == "bigquery" && std.text.ascii_upper(b) == 'R' &&
                 next == '"' && literal.end > start + 3 && sql.byte(literal.end - 2) == '\\' {
                 // The BigQuery parser retries a raw double-quoted literal
                 // containing an escaped quote before giving up.
-                let recovered = lex_quoted(sql, start + 1, true)
+                let recovered = lex_quoted(sql, start + 1, true, false)
                 if recovered.closed { return (recovered.end, "string") }
             }
             if literal.end != start { return (literal.end, "string") }
         }
-        return (lex_word_end(sql, start, dialect), "word")
+        let end = lex_word_end(sql, start, dialect, split_at)
+        if dialect == "soql" && prev != '.' {
+            let relative = lex_soql_relative(sql, start, end)
+            if relative > start { return (relative, "string") }
+        }
+        return (end, "word")
     }
     if b >= 128 {
         let ch = std.text.decode_char(sql, start)
-        if std.text.is_whitespace(ch.c) { return (start + ch.len, "space") }
+        if dialect == "clickhouse" {
+            if ch.c == 0x2212 { return (start + ch.len, "operator") }
+            if ch.c == 0x2018 || ch.c == 0x201c {
+                return (lex_curved_quote(sql, start).end, if ch.c == 0x2018 { "string" } else { "quoted" })
+            }
+            // ClickHouse treats zero-width separators and BOM as whitespace
+            // between tokens, but excludes the Ogham space mark.
+            if ch.c == 0x1680 { return (start + ch.len, "symbol") }
+            if ch.c == 0x180e || (ch.c >= 0x200b && ch.c <= 0x200d) || ch.c == 0x2060 || ch.c == 0xfeff {
+                return (start + ch.len, "space")
+            }
+        }
+        if lex_sql_space(ch.c, dialect == "mssql") || (dialect == "duckdb" && lex_duckdb_space(ch.c)) {
+            return (start + ch.len, "space")
+        }
         return (start + ch.len, "symbol")
     }
     match b {
@@ -223,6 +487,8 @@ priv fn lex_read(sql: str, start: u64, dialect: str, prev: u8, primary: bool) ->
 /// in one pass so a literal backslash before a doubled quote is preserved.
 pub fn unquote(name: str) -> str {
     if name.len() < 2 { return name.clone() }
+    if name.byte(0) == 0xe2 && lex_quote_width(name) == 3 { return name[3..name.len() - 3].clone() }
+    if name.starts_with("U&\"") || name.starts_with("u&\"") { return unicode_identifier(name) }
     let last = name.len() - 1
     let first = name.byte(0)
     let close = if first == '[' { ']' } else { first }

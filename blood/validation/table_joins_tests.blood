@@ -1,0 +1,283 @@
+namespace flowscope
+
+test "ClickHouse join strictness, array expressions and table visits stay distinct" {
+    check_val_accept("SELECT * FROM events e FINAL GLOBAL ANY LEFT JOIN users u USING id, region", "clickhouse")
+    check_val_accept("SELECT * FROM a AS a1 LEFT SEMI OUTER JOIN b USING (id) RIGHT ANTI JOIN c USING name", "clickhouse")
+    check_val_accept("SELECT * FROM a GLOBAL PASTE JOIN b PASTE JOIN c", "clickhouse")
+    check_val_accept("SELECT * FROM a LEFT ASOF JOIN b USING ticker, ts", "clickhouse")
+    check_val_accept("SELECT * FROM a ASOF LEFT JOIN b ON a.ts >= b.ts", "clickhouse")
+    check_val_accept("SELECT * FROM a ASOF JOIN b", "clickhouse")
+    check_val_accept("SELECT * FROM a LEFT ASOF JOIN b", "clickhouse")
+    check_val_error("SELECT * FROM a ASOF JOIN b ON", "clickhouse", "Expected: an expression")
+    check_val_error("SELECT * FROM a LEFT ASOF JOIN b USING", "clickhouse", "Expected: identifier")
+    check_val_error("SELECT * FROM a RIGHT ASOF JOIN b", "clickhouse", "Expected: LEFT or INNER ASOF JOIN")
+    check_val_accept("SELECT v FROM view(SELECT xs FROM src) AS q ARRAY JOIN q.xs AS v WHERE v > 0", "clickhouse")
+    check_val_accept("SELECT * FROM table PREWHERE active QUALIFY row_number() OVER (ORDER BY id) = 1", "clickhouse")
+    let sql = "SELECT tag FROM events e LEFT ARRAY JOIN e.tags AS tag, [1, 2] AS n INNER ALL JOIN dim d USING id"
+    assert extract_tables(parse_sql_with_dialect(sql, "clickhouse")?) == ["events", "dim"]
+    check_val_error("SELECT * FROM a ANY LEFT ALL JOIN b ON true", "clickhouse", "Expected: JOIN, found: ALL")
+    check_val_error("SELECT * FROM a ANY ANY JOIN b USING id", "clickhouse", "Expected: JOIN, found: ANY")
+    check_val_error("SELECT * FROM a LEFT ARRAY JOIN WHERE id=1", "clickhouse", "Expected: an array expression")
+    check_val_error("SELECT * FROM a JOIN b USING id,", "clickhouse", "Expected: identifier, found: EOF")
+    check_val_error("SELECT * FROM a JOIN b USING id", "postgres", "a list of columns in parentheses")
+    check_val_error("SELECT * FROM a LEFT ANY JOIN b", "postgres", "expected OUTER, SEMI, ANTI or JOIN")
+    check_val_error("SELECT * FROM a GLOBAL", "clickhouse", "Expected: JOIN")
+}
+
+test "CROSS JOIN constraints and directed ordering are dialect-specific" {
+    check_val_accept("SELECT * FROM a CROSS JOIN b ON a.id=b.id LEFT JOIN c ON b.id=c.id", "sqlite")
+    check_val_accept("SELECT * FROM a CROSS JOIN b USING (id)", "sqlite")
+    check_val_accept("SELECT * FROM a NATURAL CROSS JOIN b", "sqlite")
+    check_val_error("SELECT * FROM a NATURAL CROSS JOIN b ON a.id=b.id", "sqlite", "end of statement, found: ON")
+    check_val_error("SELECT * FROM a CROSS JOIN b ON", "sqlite", "Expected: an expression")
+    check_val_accept("SELECT * FROM a CROSS DIRECTED JOIN b", "snowflake")
+    check_val_error("SELECT * FROM a CROSS DIRECTED JOIN b ON true", "snowflake", "end of statement, found: ON")
+    for dialect in ["generic", "postgres"] {
+        check_val_error("SELECT * FROM a CROSS JOIN b ON true", dialect, "end of statement, found: ON")
+        check_val_error("SELECT * FROM a CROSS DIRECTED JOIN b", dialect, "JOIN or APPLY after CROSS")
+    }
+}
+
+test "ASOF syntax follows the source dialect and validates the condition" {
+    check_val_accept("SELECT * FROM a ASOF LEFT JOIN b USING (ticker, ts)", "duckdb")
+    check_val_accept("SELECT * FROM a ASOF JOIN b ON a.ts >= b.ts", "duckdb")
+    check_val_accept("SELECT * FROM a ASOF JOIN b MATCH_CONDITION(a.ts >= b.ts) ON a.id=b.id", "snowflake")
+    check_val_accept("SELECT * FROM a POSITIONAL JOIN b", "duckdb")
+    check_val_accept("SELECT * FROM a JOIN BY (TYPE right_anti) b USING (k)", "duckdb")
+    check_val_accept("SELECT * FROM a LEFT JOIN b APPROX NEAREST 3 BY DISTANCE abs(a.id-b.id)", "duckdb")
+    check_val_error("SELECT * FROM a ASOF JOIN b", "duckdb", "Expected: ON or USING after ASOF JOIN")
+    check_val_error("SELECT * FROM a ASOF JOIN b ON a.ts >= b.ts", "snowflake", "Expected: MATCH_CONDITION")
+    check_val_error("SELECT * FROM a POSITIONAL JOIN b ON a.k=b.k", "duckdb", "end of statement, found: ON")
+    check_val_error("SELECT * FROM a JOIN BY (TYPE wrong) b USING (k)", "duckdb", "Expected: a join type")
+    check_val_error("SELECT * FROM a JOIN b NEAREST 1 BY abs(a.x-b.x)", "duckdb", "Expected: DISTANCE or SIMILARITY")
+    check_val_error("SELECT * FROM a JOIN b NEAREST 1 BY DISTANCE", "duckdb", "Expected: an expression")
+}
+
+test "Vertica typed NATURAL joins keep their optional predicates" {
+    for kind in ["INNER", "LEFT OUTER", "RIGHT OUTER", "FULL OUTER"] {
+        check_val_accept("SELECT * FROM a NATURAL $kind JOIN b ON a.id=b.id", "vertica")
+        check_val_accept("SELECT * FROM a NATURAL $kind JOIN b USING (id)", "vertica")
+        check_val_error("SELECT * FROM a NATURAL $kind JOIN b ON", "vertica", "Expected: an expression")
+        check_val_error("SELECT * FROM a NATURAL $kind JOIN b ON a.id=b.id", "postgres", "end of statement, found: ON")
+    }
+    check_val_error("SELECT * FROM a NATURAL JOIN b USING (id)", "vertica", "end of statement, found: USING")
+    check_val_error("SELECT * FROM a NATURAL LEFT JOIN b ON true", "vertica", "end of statement, found: ON")
+}
+
+test "join hints bind to a join and nested joins take their own predicates" {
+    check_val_accept("SELECT * FROM a INNER DIRECTED JOIN b ON a.x=b.x LEFT OUTER DIRECTED JOIN c USING (x)", "snowflake")
+    check_val_accept("SELECT * FROM a LEFT LOOP JOIN b INNER HASH JOIN c ON b.x=c.x ON a.x=b.x", "mssql")
+    check_val_accept("SELECT * FROM a FULL OUTER MERGE JOIN b ON a.x=b.x", "mssql")
+    check_val_accept("SELECT * FROM a AS t NOT INDEXED JOIN b INDEXED BY i ON t.x=b.x", "sqlite")
+    check_val_accept("SELECT * FROM a NULLAWARE ANTI JOIN b ON a.x=b.x", "vertica")
+    check_val_error("SELECT * FROM a INNER DIRECTED JOIN", "snowflake", "Expected: identifier")
+    check_val_error("SELECT * FROM a INNER HASH JOIN b ON a.x=b.x", "postgres", "Expected: JOIN, found: HASH")
+    check_val_error("SELECT * FROM a INDEXED BY", "sqlite", "Expected: identifier")
+}
+
+test "UNNEST aliases do not consume join predicates or offset clauses" {
+    check_val_accept("SELECT * FROM a LEFT JOIN UNNEST(a.xs) x WITH OFFSET ON true", "bigquery")
+    check_val_accept("SELECT * FROM a, a.items AS item WITH OFFSET i WHERE i>0", "bigquery")
+    check_val_accept("SELECT * FROM a CROSS JOIN LATERAL UNNEST(a.xs, a.ys) WITH ORDINALITY AS t(x,y,i)", "postgres")
+    for dialect in ["trino", "presto", "athena"] {
+        check_val_accept("SELECT * FROM a CROSS JOIN UNNEST(a.xs,a.ys) WITH ORDINALITY AS t(x,y,i)", dialect)
+        check_val_error("SELECT * FROM UNNEST() AS t", dialect, "Expected: an expression")
+        check_val_error("SELECT * FROM UNNEST(arr) WITH OFFSET AS n", dialect, "end of statement, found: WITH")
+    }
+    check_val_error("SELECT * FROM UNNEST(arr) AS x WITH", "bigquery", "end of statement, found: WITH")
+    check_val_error("SELECT * FROM UNNEST(arr) AS x(y)", "bigquery", "UNNEST accepts one range variable")
+    check_val_error("SELECT * FROM (SELECT)", "sparksql", "Expected: an expression")
+}
+
+test "grouped source lists and deferred join constraints stay dialect-specific" {
+    for dialect in ["generic", "postgres", "mysql", "mssql", "fabric", "snowflake"] {
+        check_val_accept("SELECT * FROM a JOIN b JOIN c ON b.id=c.id ON a.id=b.id", dialect)
+        check_val_accept("SELECT * FROM a JOIN b JOIN c USING(id) USING(id)", dialect)
+        check_val_accept("SELECT * FROM a LEFT JOIN b CROSS JOIN c ON a.id=b.id", dialect)
+        check_val_error("SELECT * FROM a JOIN b JOIN c ON true ON true ON true", dialect, "end of statement, found: ON")
+        check_val_error("SELECT * FROM a JOIN b NATURAL JOIN c USING(id) USING(id)", dialect, "end of statement, found: USING")
+        check_val_error("SELECT * FROM a JOIN b USING(id) USING(x)", dialect, "end of statement, found: USING")
+    }
+    check_val_accept("INSERT INTO dst SELECT * FROM a JOIN b JOIN c ON b.id=c.id ON CONFLICT (k) DO NOTHING", "generic")
+    check_val_accept("INSERT INTO dst SELECT * FROM a JOIN b JOIN c USING (id) ON DUPLICATE KEY UPDATE k=1", "mysql")
+    check_val_accept("SELECT * FROM a JOIN b ON conflict.id=b.id", "generic")
+    check_val_accept("SELECT * FROM a JOIN b ON conflict(id) WHERE x", "generic")
+    check_val_accept("INSERT INTO dst SELECT * FROM a JOIN b ON conflict(id) JOIN c ON true ON CONFLICT (id) DO NOTHING", "generic")
+    check_val_accept("INSERT INTO dst SELECT * FROM a JOIN b JOIN c ON true ON CONFLICT (id) WHERE id > 0 DO NOTHING", "generic")
+    check_val_error("SELECT * FROM a JOIN b JOIN c ON true ON", "generic", "Expected: an expression")
+    check_val_error("SELECT * FROM a JOIN b JOIN c USING(id) USING()", "generic", "Expected: identifier")
+    check_val_accept("SELECT * FROM (a, b JOIN c ON b.id=c.id)", "mysql")
+    check_val_accept("SELECT * FROM (a, LATERAL (SELECT id FROM b) AS q)", "generic")
+    check_val_accept("SELECT * FROM (((a t)))", "ansi")
+    check_val_accept("SELECT * FROM (a)", "redshift")
+    check_val_error("SELECT * FROM (a,)", "generic", "Expected: identifier")
+    check_val_error("SELECT * FROM (a)", "postgres", "Expected: joined table")
+    check_val_error("SELECT * FROM t LEFT JOIN ((SELECT 1) AS x) ON 1=1", "postgres", "Expected: joined table")
+}
+
+test "join conditions cannot stand in for a missing right relation or predicate" {
+    for dialect in ["generic", "ansi", "postgres", "duckdb", "snowflake", "mssql", "clickhouse", "sparksql"] {
+        check_val_error("SELECT * FROM a JOIN ON", dialect, "a relation after JOIN")
+        check_val_error("SELECT * FROM a JOIN ON id", dialect, "a relation after JOIN")
+        check_val_error("SELECT * FROM a JOIN USING", dialect, "a relation after JOIN")
+        check_val_error("SELECT * FROM a JOIN b ON ON", dialect, "an expression after ON")
+    }
+    check_val_accept("SELECT * FROM a JOIN \"on\" AS b ON a.k=b.k", "postgres")
+    check_val_accept("SELECT * FROM a JOIN b AS on ON a.k=on.k", "generic")
+    check_val_accept("SELECT * FROM a JOIN using(id) AS b ON a.k=b.k", "ansi")
+}
+
+test "BigQuery defers join predicates only outside comma cross joins" {
+    check_val_accept("FROM A JOIN B JOIN C JOIN D USING (w) ON B.x=C.y ON A.z=B.x", "bigquery")
+    check_val_accept("FROM A, B JOIN (C JOIN D ON C.x=D.y) ON B.z=C.x", "bigquery")
+    check_val_accept("FROM A, (B RIGHT JOIN C ON TRUE)", "bigquery")
+    check_val_accept("FROM A, (B FULL JOIN C ON TRUE)", "bigquery")
+    check_val_error("FROM A, B JOIN C JOIN D ON C.x=D.y ON B.z=C.x", "bigquery", "end of statement, found: ON")
+    check_val_error("FROM A, B RIGHT JOIN C ON TRUE", "bigquery", "a parenthesized RIGHT or FULL JOIN")
+    check_val_error("FROM A, B FULL JOIN C ON TRUE", "bigquery", "a parenthesized RIGHT or FULL JOIN")
+    check_val_error("FROM A JOIN B JOIN C USING (k) ON true ON false", "bigquery", "end of statement, found: ON")
+    check_val_accept("SELECT * FROM A, B FULL JOIN C ON TRUE", "postgres")
+}
+
+test "PostgreSQL qualified joins require a condition for every pending source" {
+    check_val_accept("SELECT * FROM a JOIN b JOIN c USING (k) AS bc ON a.k=bc.k", "postgres")
+    check_val_accept("SELECT * FROM a LEFT JOIN LATERAL (SELECT a.k) x ON true", "postgres")
+    check_val_accept("SELECT * FROM a CROSS JOIN b NATURAL FULL JOIN c", "postgres")
+    check_val_error("SELECT * FROM a JOIN b", "postgres", "ON or USING after JOIN")
+    check_val_error("SELECT * FROM a JOIN b JOIN c ON true", "postgres", "ON or USING after JOIN")
+    check_val_error("SELECT * FROM a LEFT JOIN b WHERE a.k=b.k", "postgres", "ON or USING after JOIN")
+    check_val_error("SELECT * FROM a JOIN b USING (a.k)", "postgres", "Expected: )")
+    check_val_error("SELECT * FROM a JOIN b USING ('key')", "postgres", "identifier")
+    check_val_error("SELECT * FROM a CROSS APPLY f(a.i)", "postgres", "JOIN after CROSS")
+    check_val_error("SELECT * FROM a OUTER APPLY f(a.i)", "postgres", "before OUTER")
+    check_val_error("SELECT * FROM a LEFT SEMI JOIN b USING (k)", "postgres", "OUTER or JOIN")
+    check_val_error("SELECT * FROM a RIGHT ANTI JOIN b ON true", "postgres", "OUTER or JOIN")
+}
+
+test "PostgreSQL uses column identifiers for USING and its optional alias" {
+    check_val_accept("SELECT * FROM t JOIN u USING (\"left\") AS \"user\"", "postgres")
+    check_val_error("SELECT * FROM t JOIN u USING (left)", "postgres", "identifier, found: left")
+    check_val_error("SELECT * FROM t JOIN u USING (id) AS user", "postgres", "identifier, found: user")
+    check_val_error("SELECT * FROM t tt ASOF JOIN u MATCH_CONDITION(tt.id>u.id) ON true", "postgres", "end of statement, found: ASOF")
+    check_val_error("SELECT * FROM t NATURAL SEMI JOIN u", "postgres", "a join type after NATURAL")
+}
+
+test "SQLite distinguishes an upsert after a completed join from a conflicting predicate" {
+    check_val_accept("SELECT * FROM a JOIN b ON conflict(b.id)", "sqlite")
+    check_val_accept("INSERT INTO t SELECT a.id FROM a JOIN b USING(id) ON CONFLICT DO NOTHING", "sqlite")
+    check_val_accept("INSERT INTO t SELECT a.id FROM a JOIN b ON true ON CONFLICT DO NOTHING", "sqlite")
+    check_val_accept("INSERT INTO t SELECT id FROM a WHERE true ON CONFLICT(id) DO NOTHING", "sqlite")
+    for source in ["a", "a, b", "a JOIN b", "a CROSS JOIN b", "a NATURAL JOIN b", "(a)"] {
+        check_val_error("INSERT INTO t SELECT 1 FROM $source ON CONFLICT(id) DO NOTHING", "sqlite", "WHERE before ON CONFLICT")
+    }
+}
+
+test "ClickHouse table functions can take a query in place of scalar arguments" {
+    for name in ["view", "obfuscate", "EVAL", "ObFuScAtE"] {
+        check_val_accept("SELECT * FROM $name(SELECT x FROM src) q WHERE q.x > 0", "clickhouse")
+        check_val_accept("SELECT * FROM $name(WITH q AS (SELECT 1) SELECT * FROM q)", "clickhouse")
+        check_val_accept("SELECT * FROM $name((SELECT 1) UNION ALL SELECT 2)", "clickhouse")
+        check_val_accept("SELECT * FROM remote('localhost', $name(SELECT * FROM src))", "clickhouse")
+        let expected = if name == "EVAL" { "), found: x" } else { "), found: FORMAT" }
+        check_val_error("SELECT * FROM $name(SELECT x FROM src FORMAT CSV)", "clickhouse", expected)
+    }
+    check_val_accept("SELECT * FROM eval('select 1')", "clickhouse")
+    check_val_accept("SELECT * FROM eval((SELECT x FROM src))", "clickhouse")
+    check_val_accept("SELECT * FROM view(a,b)", "clickhouse")
+    check_val_accept("SELECT * FROM view(SELECT x FROM src SETTINGS threads=2) FINAL", "clickhouse")
+    check_val_accept("SELECT * FROM viewIfPermitted(SELECT x FROM src ELSE null('x Int8'))", "clickhouse")
+    check_val_accept("SELECT * FROM viewIfPermitted(SELECT 1 ELSE db.f())", "clickhouse")
+    for sql in ["view()", "view(1)", "obfuscate()", "obfuscate(x)", "obfuscate((SELECT 1))",
+        "view((SELECT 1))", "viewIfPermitted(SELECT * FROM t)", "viewIfPermitted(SELECT 1 ELSE x)",
+        "viewIfPermitted(SELECT 1 ELSE 42)", "db.view(SELECT 1)", "viewExplain(SELECT 1)", "f(SELECT 1)"] {
+        assert (try parse_sql_with_dialect("SELECT * FROM $sql", "clickhouse")).is_err()
+    }
+    check_val_error("SELECT * FROM obfuscate(SELECT 1)", "postgres", "an expression, found: SELECT")
+}
+
+test "ClickHouse query arguments retain the fallback function and share the recursion limit" {
+    let sql = "viewIfPermitted(SELECT x FROM src ELSE view(SELECT y FROM fallback))"
+    let t = lex(sql, "clickhouse")
+    let p = ValParser { t: t.view_of(), sql, i: 1, dialect: "clickhouse" }
+    let span = val_click_query_arg(mut p)?.get()?
+    assert span.start == 2 && span.end == 6
+    assert t[span.end].word("ELSE") && p.i == t.len()
+    let input = "numbers(1)"
+    for _ in 0..54 { input = "viewIfPermitted(SELECT 1 ELSE $input)" }
+    check_val_error("SELECT * FROM $input", "clickhouse", "recursion limit exceeded")
+}
+
+test "lint can read NATURAL as a table alias before a constrained BigQuery or T-SQL join" {
+    let config = fix_config(["LINT_LT_001"])
+    let sql = "SELECT a.x FROM a NATURAL LEFT JOIN b ON b.id=a.id"
+    for dialect in ["bigquery", "mssql", "fabric"] {
+        check_val_error(sql, dialect, "end of statement, found: ON")
+        assert !fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+        for incomplete in ["SELECT a.x FROM a NATURAL LEFT JOIN b ON", "SELECT a.x FROM a NATURAL LEFT JOIN",
+            "SELECT a.x FROM a x NATURAL LEFT JOIN b ON b.id=x.id",
+            "SELECT * FROM a NATURAL CROSS JOIN b ON true"] {
+            assert fix_errors(lint_source(incomplete, dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+    assert fix_errors(lint_source(sql, "postgres", config, .None), "PARSE_ERROR")
+}
+
+test "BigQuery lint also permits NATURAL as an explicit SQLFluff alias" {
+    let config = fix_config(["LINT_LT_001"])
+    for sql in ["SELECT * FROM a AS natural JOIN b", "SELECT * FROM a AS natural INNER JOIN b ON b.x=1",
+        "SELECT x AS natural FROM a"] {
+        assert (try parse_sql_with_dialect(sql, "bigquery")).is_err()
+        assert !fix_errors(lint_source(sql, "bigquery", config, .None), "PARSE_ERROR")
+    }
+    check_val_accept("SELECT * FROM a AS `natural` JOIN b", "bigquery")
+    check_val_accept("SELECT * FROM a NATURAL JOIN b", "bigquery")
+    for suffix in ["JOIN", "JOIN b ON", "CROSS JOIN b ON true"] {
+        assert fix_errors(lint_source("SELECT * FROM a AS natural $suffix", "bigquery", config, .None), "PARSE_ERROR")
+    }
+}
+
+test "T-SQL lint allows an alias named USING only before a complete ON clause" {
+    let config = fix_config(["LINT_LT_001"])
+    for dialect in ["mssql", "fabric"] {
+        for alias in ["using", "USING (id)", "USING (id, value)"] {
+            let sql = "SELECT t.id FROM t LEFT JOIN u $alias ON using.id=t.id"
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+            assert !fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+        }
+        for suffix in ["USING ON", "USING (id) ON", "USING (id) USING(id)",
+            "USING (id INT) ON id=1", "USING (id,) ON id=1", "USING () ON id=1"] {
+            assert fix_errors(lint_source("SELECT * FROM t JOIN u $suffix", dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+}
+
+test "T-SQL can join a relation named using when its ON clause follows" {
+    let sql = "WITH using AS (SELECT id FROM u) SELECT t.id FROM t LEFT JOIN using ON using.id=t.id"
+    for dialect in ["mssql", "fabric"] {
+        check_val_accept(sql, dialect)
+        check_val_accept("SELECT * FROM t JOIN using AS u ON u.id=t.id", dialect)
+        check_val_accept("SELECT * FROM t JOIN using u ON u.id=t.id", dialect)
+        check_val_error("SELECT * FROM t JOIN using WHERE t.id=1", dialect, "a relation after JOIN")
+        check_val_error("SELECT * FROM t JOIN using ON", dialect, "an expression")
+    }
+    check_val_error("SELECT * FROM t JOIN using ON using.id=t.id", "ansi", "a relation after JOIN")
+}
+
+test "T-SQL CROSS JOIN separates a table or alias named USING from an outer predicate" {
+    for dialect in ["mssql", "fabric"] {
+        for source in ["using CROSS JOIN t", "t CROSS JOIN using", "t CROSS JOIN using using",
+            "t CROSS JOIN dbo.q using", "t CROSS JOIN dbo.q using WITH (NOLOCK)",
+            "t CROSS JOIN (SELECT 1 AS id) using", "t CROSS APPLY f() using",
+            "t CROSS JOIN q using (NOLOCK)", "t CROSS JOIN q using TABLESAMPLE (10 PERCENT)",
+            "t CROSS JOIN q using WHERE using.id=1", "t JOIN using ON using.id=t.id",
+            "t JOIN q USING(id)", "t JOIN q CROSS JOIN r USING(id)"] {
+            check_val_accept("SELECT * FROM $source", dialect)
+        }
+        for source in ["t CROSS JOIN q u using", "t CROSS JOIN q USING(id)",
+            "t CROSS JOIN q WITH (NOLOCK) using", "t CROSS JOIN (SELECT 1) using WITH (NOLOCK)",
+            "t CROSS JOIN q using ON t.id=q.id", "t JOIN q using", "t JOIN using WHERE t.id=1"] {
+            assert (try parse_sql_with_dialect("SELECT * FROM $source", dialect)).is_err()
+        }
+    }
+    check_val_error("SELECT * FROM t CROSS JOIN q using", "ansi", "end of statement, found: using")
+}

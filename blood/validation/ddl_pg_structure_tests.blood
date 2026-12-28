@@ -1,0 +1,168 @@
+namespace flowscope
+
+test "PostgreSQL CREATE scopes and replacement apply to the intended object kinds" {
+    check_val_accept("CREATE LOCAL TEMP TABLE reports (i int)", "postgres")
+    check_val_accept("CREATE UNLOGGED SEQUENCE counter", "postgres")
+    check_val_accept("CREATE OR REPLACE GLOBAL TEMPORARY VIEW reports AS SELECT 1", "postgres")
+    check_val_accept("CREATE OR REPLACE TEMP RECURSIVE VIEW r(i) AS SELECT 1", "postgres")
+    check_val_accept("CREATE OR REPLACE PROCEDURE report() LANGUAGE SQL AS 'SELECT 1'", "postgres")
+    check_val_error("CREATE OR REPLACE TABLE t AS SELECT 1", "postgres", "after CREATE OR REPLACE, found: TABLE")
+    check_val_error("CREATE OR ALTER PROCEDURE report() LANGUAGE SQL AS 'SELECT 1'", "postgres", "an object type after CREATE")
+    check_val_error("CREATE LOCAL GLOBAL TEMP TABLE t (i int)", "postgres", "TEMP or TEMPORARY")
+    check_val_error("CREATE TEMP INDEX ix ON t(i)", "postgres", "after TEMP, found: INDEX")
+    check_val_error("CREATE TEMP MATERIALIZED VIEW v AS SELECT 1", "postgres", "after TEMP, found: MATERIALIZED")
+    check_val_error("CREATE UNLOGGED VIEW v AS SELECT 1", "postgres", "TABLE or SEQUENCE after UNLOGGED")
+    check_val_error("CREATE UNLOGGED MATERIALIZED VIEW v AS SELECT 1", "postgres", "TABLE or SEQUENCE after UNLOGGED")
+    check_val_error("CREATE TRANSIENT TABLE t (id int)", "postgres", "an object type after CREATE")
+    check_val_error("CREATE EXTERNAL TABLE t (id int)", "postgres", "an object type after CREATE")
+    check_val_error("CREATE VIRTUAL TABLE ft USING fts5 (x)", "postgres", "an object type after CREATE")
+    check_val_error("CREATE ALGORITHM=MERGE VIEW v AS SELECT 1", "postgres", "an object type after CREATE")
+    check_val_error("CREATE SQL SECURITY DEFINER VIEW v AS SELECT 1", "postgres", "an object type after CREATE")
+    check_val_error("CREATE SECRET s", "postgres", "an object type after CREATE")
+    check_val_error("CREATE CONNECTOR c", "postgres", "an object type after CREATE")
+}
+
+test "PostgreSQL constraint triggers require AFTER and FOR EACH ROW" {
+    check_val_accept("CREATE CONSTRAINT TRIGGER tr AFTER INSERT ON t FROM src DEFERRABLE FOR EACH ROW EXECUTE FUNCTION f()", "postgres")
+    check_val_accept("CREATE OR REPLACE TRIGGER tr BEFORE UPDATE ON t FOR ROW EXECUTE FUNCTION f()", "postgres")
+    check_val_accept("CREATE SCHEMA s CREATE CONSTRAINT TRIGGER tr AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()", "postgres")
+    check_val_error("CREATE OR REPLACE CONSTRAINT TRIGGER tr AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()", "postgres", "after CREATE OR REPLACE, found: CONSTRAINT")
+    check_val_error("CREATE CONSTRAINT TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()", "postgres", "AFTER, found: BEFORE")
+    check_val_error("CREATE CONSTRAINT TRIGGER tr AFTER INSERT ON t EXECUTE FUNCTION f()", "postgres", "FOR, found: EXECUTE")
+    check_val_error("CREATE CONSTRAINT TRIGGER tr AFTER INSERT ON t FOR ROW EXECUTE FUNCTION f()", "postgres", "EACH, found: ROW")
+    check_val_error("CREATE CONSTRAINT TRIGGER tr AFTER INSERT ON t FOR EACH STATEMENT EXECUTE FUNCTION f()", "postgres", "ROW, found: STATEMENT")
+    check_val_error("CREATE CONSTRAINT TRIGGER tr AFTER INSERT ON t NOT VALID FOR EACH ROW EXECUTE FUNCTION f()", "postgres", "FOR, found: NOT")
+    check_val_error("CREATE CONSTRAINT TRIGGER tr AFTER INSERT ON t REFERENCING NEW TABLE n FOR EACH ROW EXECUTE FUNCTION f()", "postgres", "FOR, found: REFERENCING")
+    check_val_error("CREATE TRIGGER tr AFTER INSERT ON t FROM src EXECUTE FUNCTION f()", "postgres", "FROM only on a constraint trigger")
+    check_val_error("CREATE TRIGGER tr AFTER INSERT ON t DEFERRABLE EXECUTE FUNCTION f()", "postgres", "EXECUTE, found: DEFERRABLE")
+}
+
+test "PostgreSQL index targets and ALTER TABLE share explicit descendant syntax" {
+    check_val_accept("CREATE INDEX ix ON ONLY (app.t) (id)", "postgres")
+    check_val_accept("CREATE UNIQUE INDEX ix ON app.t * USING btree (id)", "postgres")
+    check_val_accept("ALTER TABLE ONLY (app.t) ADD COLUMN v int", "postgres")
+    check_val_error("CREATE INDEX ix ON ONLY (app.t) * (id)", "postgres", "a list of columns in parentheses, found: *")
+    check_val_error("CREATE INDEX ix ON ONLY (app.t (id)", "postgres", "Expected: ), found: (")
+    check_val_error("CREATE INDEX ix ON (app.t) (id)", "postgres", "identifier, found: (")
+}
+
+test "PostgreSQL DROP DATABASE accepts only a single name and the FORCE option" {
+    check_val_accept("DROP DATABASE IF EXISTS reports WITH (FORCE)", "postgres")
+    check_val_accept("DROP DATABASE reports (FORCE)", "postgres")
+    check_val_error("DROP DATABASE reports CASCADE", "postgres", "end of statement, found: CASCADE")
+    check_val_error("DROP DATABASE reports RESTRICT", "postgres", "end of statement, found: RESTRICT")
+    check_val_error("DROP DATABASE reports, stage", "postgres", "end of statement, found: ,")
+    check_val_error("DROP DATABASE reports WITH ()", "postgres", "FORCE, found: )")
+    check_val_error("DROP STAGE s", "postgres", "a PostgreSQL object type after DROP")
+    check_val_error("DROP STREAM s", "postgres", "a PostgreSQL object type after DROP")
+    check_val_error("DROP CONNECTOR s", "postgres", "a PostgreSQL object type after DROP")
+    check_val_error("DROP SECRET s", "postgres", "a PostgreSQL object type after DROP")
+}
+
+test "PostgreSQL ALTER TABLE distinguishes individual statements from action lists" {
+    check_val_accept("ALTER TABLE ONLY (app.t) RENAME COLUMN old TO fresh", "postgres")
+    check_val_accept("ALTER FOREIGN TABLE IF EXISTS src SET SCHEMA remote", "postgres")
+    check_val_accept("ALTER TABLE t ADD partition int, ADD COLUMN IF NOT EXISTS k text, ALTER k SET NOT NULL", "postgres")
+    check_val_accept("ALTER TABLE t ADD IF NOT EXISTS x int, ADD CONSTRAINT uq UNIQUE USING INDEX ix", "postgres")
+    check_val_accept("ALTER TABLE t ALTER COLUMN k OPTIONS (SET column_name 'new'), OPTIONS (ADD schema_name 'public')", "postgres")
+    check_val_accept("ALTER FOREIGN TABLE t ALTER x SET GENERATED ALWAYS, ALTER y OPTIONS (DROP column_name)", "postgres")
+    check_val_accept("ALTER TABLE t ALTER CONSTRAINT fk", "postgres")
+    check_val_accept("ALTER TABLE t ALTER CONSTRAINT nn NO INHERIT", "postgres")
+    check_val_error("ALTER TABLE t ADD IF NOT EXISTS COLUMN x int", "postgres", "a column name, found: COLUMN")
+    check_val_error("ALTER TABLE t ADD LIKE src", "postgres", "a column or constraint after ADD")
+    check_val_error("ALTER TABLE t RENAME COLUMN x TO y, DROP k", "postgres", "end of statement, found: ,")
+    check_val_error("ALTER TABLE t ADD x INT, SET SCHEMA app", "postgres", "a combinable ALTER TABLE action")
+    check_val_error("ALTER TABLE t ATTACH PARTITION p DEFAULT, SET LOGGED", "postgres", "end of statement, found: ,")
+    check_val_error("ALTER TABLE t ADD x INT, DETACH PARTITION p", "postgres", "a combinable ALTER TABLE action")
+    check_val_error("ALTER FOREIGN TABLE t DETACH PARTITION p", "postgres", "an ALTER FOREIGN TABLE action")
+    check_val_error("ALTER FOREIGN TABLE t RENAME CONSTRAINT old TO fresh", "postgres", "an ALTER FOREIGN TABLE action")
+    check_val_error("ALTER TABLE t ALTER COLUMN x OPTIONS (SET name)", "postgres", "string literal, found: )")
+    check_val_error("ALTER TABLE t ALTER COLUMN x SET RESTART WITH 3", "postgres", "RESTART must be used without SET")
+    check_val_error("ALTER TABLE t DROP COLUMN x, ALGORITHM=INSTANT", "postgres", "after ALTER TABLE, found: ALGORITHM")
+    check_val_error("ALTER TABLE t SET TBLPROPERTIES (k=1)", "postgres", "after ALTER TABLE, found: SET")
+    check_val_error("ALTER TABLE t ON CLUSTER prod ADD id int", "postgres", "after ALTER TABLE, found: ON")
+    check_val_error("ALTER TABLE t MODIFY id int", "postgres", "after ALTER TABLE, found: MODIFY")
+    check_val_error("ALTER TABLE t ADD id int LOCATION 'file'", "postgres", "end of statement, found: LOCATION")
+    check_val_error("ALTER ICEBERG TABLE t ADD id int", "postgres", "found: ICEBERG")
+    check_val_error("ALTER CONNECTOR c SET URL 'path'", "postgres", "found: CONNECTOR")
+}
+
+test "PostgreSQL storage options precede column qualifiers and table options end at TABLESPACE" {
+    check_val_accept("CREATE TABLE t (v text STORAGE EXTENDED COMPRESSION lz4 OPTIONS (column_name 'col') COLLATE app.c NOT NULL) USING heap WITH (fillfactor=80) TABLESPACE ts", "postgres")
+    check_val_accept("CREATE TABLE t (x int CONSTRAINT n NOT NULL NO INHERIT, v text DEFAULT 'value' COLLATE app.c)", "postgres")
+    check_val_accept("CREATE TABLE t (x int PRIMARY KEY USING INDEX TABLESPACE ts, y int UNIQUE NULLS NOT DISTINCT WITH (fillfactor=90))", "postgres")
+    check_val_error("CREATE TABLE t (v text COMPRESSION lz4 STORAGE EXTENDED)", "postgres", "after column definition, found: STORAGE")
+    check_val_error("CREATE TABLE t (v text NOT NULL COMPRESSION lz4)", "postgres", "after column definition, found: COMPRESSION")
+    check_val_error("CREATE TABLE t (v text CONSTRAINT c STORAGE EXTERNAL)", "postgres", "constraint details after CONSTRAINT <name>")
+    check_val_error("CREATE TABLE t (v text CONSTRAINT c COLLATE app.c)", "postgres", "constraint details after CONSTRAINT <name>")
+    check_val_error("CREATE TABLE t (v text COLLATE a COLLATE b)", "postgres", "a single column collation")
+    check_val_error("CREATE TABLE t (v text CHARACTER SET utf8)", "postgres", "after column definition, found: CHARACTER")
+    check_val_error("CREATE TABLE t (v text COMMENT 'abc')", "postgres", "after column definition, found: COMMENT")
+    check_val_error("CREATE TABLE t (v int INVISIBLE)", "postgres", "after column definition, found: INVISIBLE")
+    check_val_error("CREATE TABLE t (v int DEFAULT 1 DEFAULT 2)", "postgres", "a single default or generation clause")
+    check_val_error("CREATE TABLE t (v int GENERATED ALWAYS AS IDENTITY DEFAULT 7)", "postgres", "a single default or generation clause")
+    check_val_error("ALTER TABLE t ADD v int NULL NOT NULL", "postgres", "consistent column nullability")
+    check_val_error("CREATE TABLE t (v int) TABLESPACE ts TABLESPACE ts2", "postgres", "end of statement, found: TABLESPACE")
+    check_val_error("CREATE TABLE t (v int) ENGINE=InnoDB", "postgres", "end of statement, found: ENGINE")
+    check_val_error("CREATE TABLE t ENGINE=InnoDB AS SELECT 1", "postgres", "a table definition or AS, found: ENGINE")
+    check_val_error("CREATE TABLE t (v int) START TRANSACTION", "postgres", "end of statement, found: START")
+    check_val_error("CREATE TABLE t OF typ (LIKE src)", "postgres", "an inherited column or constraint")
+    check_val_error("CREATE TYPE mood AS ENUM (X'41')", "postgres", "a string literal for an enum label")
+}
+
+test "PostgreSQL constraint attributes depend on kind and column or table placement" {
+    check_val_accept("CREATE TABLE t (x int, CHECK (x >= 0) NOT DEFERRABLE INITIALLY IMMEDIATE NOT VALID)", "postgres")
+    check_val_accept("CREATE TABLE t (x int, NOT NULL x NOT VALID, UNIQUE (x) INCLUDE (y))", "postgres")
+    check_val_accept("CREATE TABLE t (x int REFERENCES ref(id) NOT ENFORCED, FOREIGN KEY (x) REFERENCES source(id) NOT VALID)", "postgres")
+    check_val_error("CREATE TABLE t (x int, UNIQUE USING INDEX ix)", "postgres", "a column list for this key constraint")
+    check_val_error("ALTER TABLE t ADD UNIQUE NULLS NOT DISTINCT USING INDEX ix", "postgres", "a column list for this key constraint")
+    check_val_error("CREATE TABLE t (x int PRIMARY KEY INCLUDE (y))", "postgres", "after column definition, found: INCLUDE")
+    check_val_error("CREATE TABLE t (x int PRIMARY KEY NOT VALID)", "postgres", "after column definition, found: NOT")
+    check_val_error("CREATE TABLE t (x int, UNIQUE (x) ENFORCED)", "postgres", "after column definition, found: ENFORCED")
+    check_val_error("CREATE TABLE t (x int, EXCLUDE (x WITH =) NO INHERIT)", "postgres", "after column definition, found: NO")
+    check_val_error("ALTER TABLE t ADD CONSTRAINT uq UNIQUE (x) NOT VALID", "postgres", "end of statement, found: NOT")
+    check_val_error("CREATE TABLE t (x int NOT NULL NOT VALID)", "postgres", "after column definition, found: NOT")
+    check_val_error("CREATE TABLE t (x int REFERENCES ref(id) NOT VALID)", "postgres", "after column definition, found: NOT")
+    check_val_error("CREATE TABLE t (x int CHECK (x > 0) ENFORCED NO INHERIT)", "postgres", "after column definition, found: NO")
+    check_val_error("CREATE TABLE t (x int CHECK (x > 0) INITIALLY IMMEDIATE)", "postgres", "after column definition, found: INITIALLY")
+}
+
+test "PostgreSQL SQLFluff extensions retain complete DDL clauses only during lint" {
+    let ranges: Vec<Span> = []
+    for sql in [
+        "CREATE OR REPLACE MATERIALIZED VIEW mv AS SELECT 1",
+        "CREATE GLOBAL TABLE t (x int)",
+        "CREATE OR REPLACE TEMP FUNCTION f() RETURNS int LANGUAGE SQL AS 'SELECT 1'",
+        "CREATE TYPE mood AS ENUM (happy, sad)",
+        "CREATE TRIGGER tr INSTEAD OF DELETE ON t FROM parent DEFERRABLE INITIALLY DEFERRED FOR EACH STATEMENT EXECUTE FUNCTION f()",
+        "CREATE OR REPLACE CONSTRAINT TRIGGER tr BEFORE INSERT ON t EXECUTE FUNCTION f()",
+        "ALTER TABLE t ALTER id SET RESTART WITH 3",
+        "ALTER TABLE t ADD CONSTRAINT uq UNIQUE (x) NOT VALID",
+        "CREATE TABLE t (x int REFERENCES ref(id) NOT VALID)",
+        "CREATE TABLE t (x int COLLATE a COLLATE b)",
+        "CREATE TABLE t (x int) TABLESPACE ts TABLESPACE ts2",
+        "CREATE TABLE t (x int, EXCLUDE (x WITH =) NOT DEFERRABLE INITIALLY IMMEDIATE NO INHERIT)",
+    ] {
+        assert (try val_parse_ranges_with_dialect(sql, lex(sql, "postgres"), "postgres", mut ranges)).is_err()
+        let _ = val_parse_ranges_with_dialect(sql, lex(sql, "postgres"), "postgres", mut ranges, true)?
+        assert ranges.len() == 1
+    }
+    for sql in [
+        "CREATE OR REPLACE MATERIALIZED VIEW mv AS",
+        "CREATE OR REPLACE TABLE t AS SELECT 1",
+        "CREATE TEMP INDEX ix ON t (x)",
+        "CREATE TYPE mood AS ENUM (happy,)",
+        "CREATE TRIGGER tr AFTER INSERT ON t DEFERRABLE EXECUTE FUNCTION f()",
+        "CREATE TRIGGER tr AFTER INSERT ON t FROM parent INITIALLY FOR EACH ROW EXECUTE FUNCTION f()",
+        "CREATE OR REPLACE CONSTRAINT TRIGGER tr BEFORE INSERT ON t EXECUTE FUNCTION",
+        "ALTER TABLE t ALTER id SET RESTART WITH",
+        "ALTER TABLE t ALTER id SET RESTART WITH 3 RESTART WITH 5",
+        "ALTER TABLE t ADD CONSTRAINT uq UNIQUE (x) NOT",
+        "CREATE TABLE t (x int REFERENCES ref(id) NOT VALID NOT VALID)",
+        "CREATE TABLE t (x int COLLATE a COLLATE)",
+        "CREATE TABLE t (x int) TABLESPACE ts TABLESPACE",
+        "CREATE TABLE t (x int, EXCLUDE (x WITH =) NO)",
+    ] {
+        assert (try val_parse_ranges_with_dialect(sql, lex(sql, "postgres"), "postgres", mut ranges, true)).is_err()
+    }
+}

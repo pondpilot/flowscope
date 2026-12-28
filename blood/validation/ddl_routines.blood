@@ -1,0 +1,377 @@
+namespace flowscope
+
+// The verb alone is insufficient to choose the parameter and body grammar.
+// Native script bodies still go through the shared statement parser.
+priv fn val_vendor_routine(mut p: ValParser) -> bool fails { ValError } {
+    let function = val_matches(p, "FUNCTION")
+    let procedure = val_matches(p, "PROCEDURE")
+    match dialect_family(p.dialect).to_owned() {
+        "databricks" if function || procedure => {
+            p.i += 1
+            val_spark_routine(mut p, procedure)?
+        },
+        "trino" if function => val_trino_function(mut p, true)?,
+        "exasol" if function => {
+            p.i += 1
+            val_exasol_function(mut p)?
+        },
+        "oracle" if function || procedure => {
+            p.i += 1
+            val_oracle_routine(mut p, function)?
+        },
+        "oracle" if val_matches(p, "PACKAGE") => {
+            p.i += 1
+            val_oracle_package(mut p, false)?
+        },
+        "oracle" if val_has_pair(p, "TYPE", "BODY") => {
+            p.i += 1
+            val_oracle_package(mut p, true)?
+        },
+        "mysql" if function || procedure => {
+            p.i += 1
+            val_mysql_routine(mut p, function)?
+        },
+        "mysql" if val_matches(p, "EVENT") => {
+            p.i += 1
+            val_mysql_event(mut p)?
+        },
+        "mssql" if procedure || val_matches(p, "PROC") => {
+            p.i += 1
+            val_mssql_procedure(mut p)?
+        },
+        "postgres" if procedure => {
+            p.i += 1
+            val_name(mut p)?
+            val_function_params(mut p, false)?
+            let start = p.i
+            val_postgres_function(mut p)?
+            if p.i == start { fail val_expected(p, "procedure body") }
+        },
+        "snowflake" if procedure || function || val_matches(p, "SECURE") ||
+            (val_has_pair(p, "AGGREGATE", "FUNCTION")) => {
+            if val_take(mut p, "SECURE") {
+                if !val_take(mut p, "TEMPORARY") { let _ = val_take(mut p, "TEMP") }
+            }
+            let aggregate = val_take(mut p, "AGGREGATE")
+            let is_procedure = !aggregate && val_matches(p, "PROCEDURE")
+            if !is_procedure && !val_matches(p, "FUNCTION") { fail val_expected(p, "FUNCTION or PROCEDURE") }
+            p.i += 1
+            val_if_not_exists(mut p)
+            val_name(mut p)?
+            val_snow_routine_definition(mut p, is_procedure)?
+        },
+        _ => return false,
+    }
+    true
+}
+
+// MariaDB parameters anchor a column type to [schema.]table.column
+// and a row type to [schema.]table. A local declaration may instead
+// refer to a variable, cursor or record field.
+priv fn val_mysql_routine_type(mut p: ValParser, parameter: bool = false) fails { ValError } {
+    if p.dialect != "mariadb" || !(val_key(p) is "ROW" | "TYPE") { val_mysql_scalar_type(mut p)?; return }
+    let row = val_take(mut p, "ROW")
+    if row && val_take(mut p, "(") {
+        loop {
+            val_mysql_identifier(mut p)?
+            val_mysql_scalar_type(mut p)?
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+        return
+    }
+    val_need(mut p, "TYPE")?
+    val_need(mut p, "OF")?
+    val_mysql_identifier(mut p)?
+    if parameter && !row {
+        val_need(mut p, ".")?
+        val_mysql_identifier(mut p, true)?
+    } else if !parameter && val_take(mut p, ".") { val_mysql_identifier(mut p, true)? }
+    if val_take(mut p, ".") { val_mysql_identifier(mut p, true)? }
+}
+
+priv fn val_mysql_variable_declaration(mut p: ValParser) fails { ValError } {
+    val_mysql_label(mut p)?
+    while val_take(mut p, ",") { val_mysql_label(mut p)? }
+    if val_key(p) is "CURSOR" | "CONDITION" { fail val_expected(p, "a variable data type") }
+    val_mysql_routine_type(mut p)?
+    if val_take(mut p, "DEFAULT") { val_expr(mut p)? }
+}
+
+priv fn val_mysql_scalar_type(mut p: ValParser, context: ValMysqlTypeContext = .Routine) fails { ValError } {
+    if p.dialect is "mysql" | "mariadb" { val_mysql_field_type(mut p, context)?; return }
+    let start = p.i
+    val_type(mut p)?
+    if p.t[start].upper is "INT" | "INTEGER" | "TINYINT" | "SMALLINT" | "MEDIUMINT" | "MIDDLEINT" | "BIGINT" |
+        "INT1" | "INT2" | "INT3" | "INT4" | "INT8" | "REAL" | "FLOAT" | "FLOAT4" | "FLOAT8" |
+        "DOUBLE" | "DEC" | "DECIMAL" | "NUMERIC" | "FIXED" {
+        let sign = p.t[p.i - 1].upper is "SIGNED" | "UNSIGNED"
+        let zero = false
+        loop {
+            if !sign && (val_take(mut p, "SIGNED") || val_take(mut p, "UNSIGNED")) { sign = true }
+            else if !zero && val_take(mut p, "ZEROFILL") { zero = true }
+            else { break }
+        }
+    }
+    if !(p.t[start].upper is "CHAR" | "CHARACTER" | "VARCHAR" | "NVARCHAR" | "NCHAR" | "NATIONAL" |
+        "TEXT" | "TINYTEXT" | "MEDIUMTEXT" | "LONGTEXT" | "ENUM" | "SET" | "LONG") { return }
+    let binary = val_take(mut p, "BINARY")
+    if val_mysql_charset(mut p) { val_ident(mut p)? }
+    else if !val_take(mut p, "ASCII") { let _ = val_take(mut p, "UNICODE") }
+    if !binary { let _ = val_take(mut p, "BINARY") }
+    if val_take(mut p, "COLLATE") { val_ident(mut p)? }
+}
+
+// An unqualified name followed directly by RETURNS selects a loadable
+// function. These take a result class and shared library name, without
+// a parameter list, DEFINER or SQL body.
+priv fn val_mysql_udf(mut p: ValParser) fails { ValError } {
+    val_mysql_identifier(mut p)?
+    val_need(mut p, "RETURNS")?
+    if !(val_key(p) is "INT" | "INT4" | "INTEGER" | "REAL" | "STRING" | "DEC" | "DECIMAL") {
+        fail val_expected(p, "INTEGER, REAL, STRING or DECIMAL")
+    }
+    p.i += 1
+    val_need(mut p, "SONAME")?
+    let _ = val_mysql_string_value(mut p)?
+}
+
+priv fn val_mysql_routine(mut p: ValParser, function: bool, definer: bool = false, aggregate: bool = false) fails { ValError } {
+    val_if_not_exists(mut p)
+    if p.dialect is "mysql" | "mariadb" {
+        if function && !definer && val_next_is(p, "RETURNS") { val_mysql_udf(mut p)?; return }
+        if aggregate && p.dialect == "mysql" { fail val_expected(p, "loadable aggregate function") }
+        if val_mysql_builtin_call(p) { fail val_expected(p, "routine name") }
+        val_mysql_object_name(mut p)?
+    } else { val_name(mut p)? }
+    val_mysql_parameters(mut p, function)?
+    val_mysql_characteristics(mut p, .Create)?
+    val_mysql_routine_body(mut p, function)?
+}
+
+priv fn val_mysql_parameters(mut p: ValParser, function: bool) fails { ValError } {
+    val_need(mut p, "(")?
+    if !val_take(mut p, ")") {
+        loop {
+            if (!function || p.dialect == "mariadb") && (val_key(p) is "IN" | "OUT" | "INOUT") { p.i += 1 }
+            if p.dialect is "mysql" | "mariadb" { val_mysql_identifier(mut p)? }
+            else { val_ident(mut p)? }
+            val_mysql_routine_type(mut p, true)?
+            if p.dialect == "mariadb" && val_take(mut p, "DEFAULT") { val_expr(mut p)? }
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+    }
+    if function {
+        val_need(mut p, "RETURNS")?
+        val_mysql_scalar_type(mut p)?
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ValMysqlCharacteristics { Create, Alter, Package }
+
+priv fn val_mysql_characteristics(mut p: ValParser, context: ValMysqlCharacteristics) fails { ValError } {
+    loop {
+        if val_take(mut p, "COMMENT") { val_ddl_quoted(mut p)? }
+        else if val_pair(mut p, "SQL", "SECURITY") {
+            if !val_take(mut p, "DEFINER") && !val_take(mut p, "INVOKER") {
+                fail val_expected(p, "DEFINER or INVOKER")
+            }
+        } else if context == .Package { break }
+        else if context == .Create && (val_pair(mut p, "NOT", "DETERMINISTIC") || val_take(mut p, "DETERMINISTIC")) {
+            continue
+        } else if !val_pair(mut p, "LANGUAGE", "SQL") && !val_pair(mut p, "CONTAINS", "SQL") &&
+            !val_pair(mut p, "NO", "SQL") && !val_triple(mut p, "READS", "SQL", "DATA") &&
+            !val_triple(mut p, "MODIFIES", "SQL", "DATA") { break }
+    }
+}
+
+// A package specification contains only signatures. A body can start
+// with shared variables, followed by local declarations or definitions
+// and an optional initialization section. Every member owns its ';'.
+priv fn val_mariadb_package(mut p: ValParser, replace: bool) fails { ValError } {
+    let body = val_take(mut p, "BODY")
+    if !replace { val_if_not_exists(mut p) }
+    val_mysql_object_name(mut p)?
+    val_mysql_characteristics(mut p, .Package)?
+    let start = p.i
+    if body {
+        while val_take(mut p, "DECLARE") {
+            val_mysql_variable_declaration(mut p)?
+            val_need(mut p, ";")?
+        }
+    }
+    while val_key(p) is "PROCEDURE" | "FUNCTION" {
+        let function = val_matches(p, "FUNCTION")
+        p.i += 1
+        if val_mysql_builtin_call(p) { fail val_expected(p, "routine name") }
+        val_mysql_identifier(mut p)?
+        val_mysql_parameters(mut p, function)?
+        val_mysql_characteristics(mut p, .Create)?
+        if body && !val_matches(p, ";") { val_mysql_routine_body(mut p, function)? }
+        val_need(mut p, ";")?
+    }
+    if body {
+        if p.i == start { fail val_expected(p, "a package variable or routine") }
+        while p.i < p.t.len() && !val_matches(p, "END") {
+            if val_matches(p, "DECLARE") { fail val_expected(p, "declarations before package routines") }
+            val_script_statement(mut p)?
+            val_need(mut p, ";")?
+        }
+    }
+    val_need(mut p, "END")?
+}
+
+priv fn val_mysql_routine_body(mut p: ValParser, function: bool) fails { ValError } {
+    if function && !(val_key(p) is "BEGIN" | "RETURN" | "IF" | "CASE" | "LOOP" | "REPEAT" | "WHILE") &&
+        !(p.dialect == "mariadb" && val_matches(p, "FOR")) && !val_next_is(p, ":") {
+        fail val_expected(p, "RETURN or compound function body")
+    }
+    val_body(mut p)?
+}
+
+// Both event schedules and INTERVAL expressions take the server's
+// interval production. SQL_TSI_ aliases exist only for the eight
+// single fields from YEAR through SECOND, excluding MICROSECOND.
+priv fn val_mysql_interval_unit(key: str) -> bool {
+    key is "YEAR" | "QUARTER" | "MONTH" | "WEEK" | "DAY" | "HOUR" | "MINUTE" | "SECOND" | "MICROSECOND" |
+        "SQL_TSI_YEAR" | "SQL_TSI_QUARTER" | "SQL_TSI_MONTH" | "SQL_TSI_WEEK" | "SQL_TSI_DAY" |
+        "SQL_TSI_HOUR" | "SQL_TSI_MINUTE" | "SQL_TSI_SECOND" | "YEAR_MONTH" | "DAY_HOUR" | "DAY_MINUTE" |
+        "DAY_SECOND" | "DAY_MICROSECOND" | "HOUR_MINUTE" | "HOUR_SECOND" | "HOUR_MICROSECOND" |
+        "MINUTE_SECOND" | "MINUTE_MICROSECOND" | "SECOND_MICROSECOND"
+}
+
+priv fn val_mysql_schedule(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "ON")?
+    val_need(mut p, "SCHEDULE")?
+    if val_take(mut p, "AT") { val_expr(mut p)? }
+    else {
+        val_need(mut p, "EVERY")?
+        if p.lint_extensions && (p.dialect is "mysql" | "mariadb") && val_matches(p, "INTERVAL") &&
+            val_mysql_interval_unit(val_next(p)) {
+            // SQLFluff also treats the bare word interval as a placeholder.
+            p.i += 1
+        } else if p.dialect is "mysql" | "mariadb" {
+            // The duration is an expression and a separate unit. A
+            // leading INTERVAL literal must participate in arithmetic.
+            if val_matches(p, "INTERVAL") && !val_mysql_qualifier(p) && !val_mysql_interval_call(p.t, p.i + 1) {
+                val_interval(mut p)?
+                val_need(mut p, "+")?
+            }
+            val_expr(mut p)?
+        }
+        else if val_kind(p, "number") { val_uint(mut p)? }
+        else if val_kind(p, "word") { val_ident(mut p)? }
+        else { val_ddl_quoted(mut p)? }
+        if !val_mysql_interval_unit(val_key(p)) { fail val_expected(p, "event interval unit") }
+        p.i += 1
+        if val_take(mut p, "STARTS") { val_expr(mut p)? }
+        if val_take(mut p, "ENDS") { val_expr(mut p)? }
+    }
+}
+
+priv fn val_mysql_event(mut p: ValParser, alter: bool = false) fails { ValError } {
+    if !alter { val_if_not_exists(mut p) }
+    let native = p.dialect is "mysql" | "mariadb"
+    if native { val_mysql_object_name(mut p)? }
+    else { val_name(mut p)? }
+    let start = p.i
+    if !alter || (val_has_pair(p, "ON", "SCHEDULE")) { val_mysql_schedule(mut p)? }
+    if val_pair(mut p, "ON", "COMPLETION") {
+        let _ = val_take(mut p, "NOT")
+        val_need(mut p, "PRESERVE")?
+    }
+    if alter && val_pair(mut p, "RENAME", "TO") {
+        if native { val_mysql_object_name(mut p)? }
+        else { val_name(mut p)? }
+    }
+    if val_take(mut p, "DISABLE") {
+        if val_take(mut p, "ON") && !(p.dialect == "mariadb" && val_take(mut p, "REPLICA")) { val_need(mut p, "SLAVE")? }
+    }
+    else { let _ = val_take(mut p, "ENABLE") }
+    if val_take(mut p, "COMMENT") { val_ddl_quoted(mut p)? }
+    if alter && p.i > start && !val_matches(p, "DO") { return }
+    val_need(mut p, "DO")?
+    val_body(mut p)?
+}
+
+priv fn val_snow_routine_type(mut p: ValParser) fails { ValError } {
+    if val_key(p) is "AS" | "LANGUAGE" | "DEFAULT" | "EXECUTE" | "RETURNS" | "COPY" | "HANDLER" {
+        fail val_expected(p, "routine data type")
+    }
+    if !val_triple(mut p, "VARCHAR", "(", ")") { val_type(mut p)? }
+}
+
+priv fn val_snow_caller(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "OWNER") { return }
+    let _ = val_take(mut p, "RESTRICTED")
+    val_need(mut p, "CALLER")?
+}
+
+// Named and anonymous procedures share their entire definition. SQL and
+// foreign-language source in quoted strings are single tokens. An external
+// handler can supply the implementation instead of a quoted body.
+priv fn val_snow_routine_definition(mut p: ValParser, procedure: bool) fails { ValError } {
+    val_need(mut p, "(")?
+    if !val_take(mut p, ")") {
+        loop {
+            let mode = procedure && (val_key(p) is "IN" | "OUT" | "INPUT" | "OUTPUT")
+            if mode { p.i += 1 }
+            val_ident(mut p)?
+            if !mode && procedure && (val_key(p) is "IN" | "OUT" | "INPUT" | "OUTPUT") { p.i += 1 }
+            val_snow_routine_type(mut p)?
+            if val_take(mut p, "DEFAULT") { val_expr(mut p)? }
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+    }
+    let grants = false
+    if val_matches(p, "COPY") || (!procedure && val_matches(p, "IGNORE")) { val_snow_grants(mut p, mut grants)? }
+    val_need(mut p, "RETURNS")?
+    if !val_triple(mut p, "TABLE", "(", ")") { val_snow_routine_type(mut p)? }
+    if !val_pair(mut p, "NOT", "NULL") { let _ = val_take(mut p, "NULL") }
+    let handler = false
+    let language = false
+    loop {
+        if !language && val_take(mut p, "LANGUAGE") {
+            if !(val_key(p) is "SQL" | "PYTHON" | "JAVASCRIPT" | "JAVA" | "SCALA") {
+                fail val_expected(p, "routine language")
+            }
+            language = true
+            p.i += 1
+        }
+        else if val_matches(p, "COPY") || (!procedure && val_matches(p, "IGNORE")) { val_snow_grants(mut p, mut grants)? }
+        else if val_function_on_null(mut p) ||
+            val_take(mut p, "VOLATILE") || val_take(mut p, "IMMUTABLE") || val_take(mut p, "MEMOIZABLE") {
+            continue
+        } else if procedure && val_pair(mut p, "EXECUTE", "AS") {
+            val_snow_caller(mut p)?
+        } else if val_take(mut p, "IMPORTS") || val_take(mut p, "PACKAGES") {
+            val_need(mut p, "=")?
+            val_need(mut p, "(")?
+            if val_take(mut p, ")") { continue }
+            val_comment_value(mut p)?
+            while val_take(mut p, ",") { val_comment_value(mut p)? }
+            val_need(mut p, ")")?
+        } else if val_take(mut p, "EXTERNAL_ACCESS_INTEGRATIONS") {
+            val_need(mut p, "=")?
+            val_names(mut p)?
+        } else if val_take(mut p, "SECRETS") {
+            val_need(mut p, "=")?
+            val_snow_string_map(mut p, true)?
+        } else if val_take(mut p, "ARTIFACT_REPOSITORY") {
+            val_need(mut p, "=")?
+            val_name(mut p)?
+        } else if val_key(p) is "HANDLER" | "RUNTIME_VERSION" | "COMMENT" | "TARGET_PATH" {
+            if val_matches(p, "HANDLER") { handler = true }
+            p.i += 1
+            val_need(mut p, "=")?
+            val_comment_value(mut p)?
+        } else { break }
+    }
+    if handler && !val_matches(p, "AS") { return }
+    val_need(mut p, "AS")?
+    if procedure && (val_key(p) is "DECLARE" | "BEGIN") { val_body(mut p)? }
+    else { val_comment_value(mut p)? }
+}

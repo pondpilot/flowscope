@@ -1,0 +1,30 @@
+namespace flowscope
+
+test "PostgreSQL routine type references name a qualified column" {
+    check_val_accept("CREATE FUNCTION find_owner(accounts.name%TYPE) RETURNS app.accounts.id%TYPE AS 'SELECT 1' LANGUAGE SQL", "postgres")
+    check_val_accept("CREATE FUNCTION ids() RETURNS SETOF app.accounts.id % TYPE LANGUAGE SQL AS 'SELECT id FROM app.accounts'", "postgres")
+    check_val_error("CREATE FUNCTION f(x int%TYPE) RETURNS int LANGUAGE SQL AS 'SELECT x'", "postgres", "a qualified column before %TYPE")
+    check_val_error("CREATE FUNCTION f() RETURNS x%TYPE AS 'SELECT 1' LANGUAGE SQL", "postgres", "a qualified column before %TYPE")
+    check_val_error("CREATE FUNCTION f() RETURNS app.x%ROWTYPE AS 'SELECT 1' LANGUAGE SQL", "postgres", "TYPE, found: ROWTYPE")
+}
+
+test "PostgreSQL routine transforms require a type per entry and atomic bodies allow empty statements" {
+    check_val_accept("CREATE FUNCTION f(x int) RETURNS int LANGUAGE SQL AS 'SELECT x' TRANSFORM FOR TYPE int, FOR TYPE app.money[]", "postgres")
+    check_val_accept("CREATE FUNCTION cond() RETURNS bool BEGIN ATOMIC ;;RETURN false;; END", "postgres")
+    check_val_accept("CREATE PROCEDURE change() LANGUAGE SQL BEGIN ATOMIC ;UPDATE t SET a=1;; END", "postgres")
+    check_val_error("CREATE FUNCTION f() RETURNS int TRANSFORM TYPE int AS 'SELECT 1'", "postgres", "FOR, found: TYPE")
+    check_val_error("CREATE FUNCTION f() RETURNS int TRANSFORM FOR TYPE int, text AS 'SELECT 1'", "postgres", "FOR, found: text")
+    check_val_error("CREATE FUNCTION f() RETURNS int TRANSFORM FOR TYPE int TRANSFORM FOR TYPE text", "postgres", "TRANSFORM specified more than once")
+    check_val_error("CREATE FUNCTION f() RETURNS int BEGIN ATOMIC ;;RETURN 1 END", "postgres", "Expected: ;, found: END")
+}
+
+test "PostgreSQL base types expose only mutable properties to ALTER TYPE" {
+    check_val_accept("CREATE TYPE app.s (INPUT=sin, OUTPUT=sout, ALIGNMENT=integer, STORAGE=main)", "postgres")
+    check_utility("ALTER TYPE app.s SET (STORAGE=extended, RECEIVE=app.srecv, SEND=app.ssend, TYPMOD_IN=sin, TYPMOD_OUT=sout, ANALYZE=NONE, SUBSCRIPT=handler)", "postgres")?
+    check_val_error("ALTER TYPE app.s SET (INPUT=sin)", "postgres", "a mutable base type property")
+    check_val_error("ALTER TYPE app.s SET (STORAGE=main, STORAGE=plain)", "postgres", "a distinct base type property")
+    check_val_error("ALTER TYPE app.s SET (STORAGE=DEFAULT)", "postgres", "storage value")
+    check_val_error("CREATE TYPE app.s (PREFERRED=)", "postgres", "TRUE or FALSE")
+    check_utility("ALTER DATABASE app CONNECTION_LIMIT 123", "postgres")?
+    check_val_error("ALTER DATABASE app CONNECTION_LIMIT", "postgres", "a value, found: EOF")
+}

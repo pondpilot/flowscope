@@ -1,5 +1,24 @@
 namespace flowscope
 
+test "BigQuery keyword labels do not name a transaction or a mutation" {
+    for sql in ["BEGIN: BEGIN END begin", "TABLE: LOOP END LOOP",
+        "INSERT: BEGIN RETURN; END insert", "UPDATE: LOOP BREAK update; END LOOP UPDATE"] {
+        check_utility(sql, "bigquery")?
+        assert val_statement_type(lex(sql, "bigquery"), "bigquery") == "UNKNOWN"
+    }
+    for sql in ["BEGIN END", "BEGIN", "BEGIN TRANSACTION", "BEGIN READ ONLY", "BEGIN ISOLATION LEVEL x", "COMMIT"] {
+        assert val_statement_type(lex(sql, "bigquery"), "bigquery") == "TRANSACTION"
+    }
+}
+
+test "ClickHouse REPLACE DICTIONARY is DDL and not a row replacement" {
+    let sql = "REPLACE DICTIONARY db.d (id UInt64, label String) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE src)) LAYOUT(FLAT()) LIFETIME(0)"
+    check_val_accept(sql, "clickhouse")
+    assert val_statement_type(lex(sql, "clickhouse"), "clickhouse") == "UNKNOWN"
+    check_val_error("REPLACE DICTIONARY db.d", "clickhouse", "(, found: EOF")
+    assert !val_replace_ddl("mysql", "DICTIONARY")
+}
+
 test "statement type follows the root query operation" {
     assert statement_type([]) == "UNKNOWN"
     assert statement_type(lex("WITH t AS (SELECT 1) INSERT INTO u SELECT * FROM t", "generic")) == "WITH"
@@ -20,6 +39,14 @@ test "statement type follows the root query operation" {
     assert statement_type(lex("SELECT as UNION SELECT y FROM t", "generic")) == "UNION"
     assert statement_type(lex("SELECT x FROM t |> UNION DISTINCT (SELECT 1)", "bigquery")) == "SELECT"
     assert statement_type(lex("VALUES (1) UNION ALL BY NAME SELECT 2", "duckdb")) == "UNION"
+}
+
+test "DuckDB pivot aliases are top-level queries with the SELECT wire label" {
+    for sql in ["PIVOT_WIDER t ON year USING sum(v)", "PIVOT_LONGER t ON jan, feb INTO NAME m VALUE v"] {
+        let statements = parse_sql_with_dialect(sql, "duckdb")?
+        assert statements.len() == 1 && statements[0].kind == "SELECT"
+        assert (try parse_sql_with_dialect(sql, "generic")).is_err()
+    }
 }
 
 test "statement type distinguishes DDL, administrative and unknown statements" {
@@ -73,11 +100,64 @@ test "CREATE labels consume both OR clauses and object modifiers after view para
     let options = "CREATE ALGORITHM=MERGE DEFINER=user SQL SECURITY INVOKER"
     assert statement_type(lex("$options SECURE MATERIALIZED VIEW v AS SELECT 1", "generic")) == "CREATE_VIEW"
     assert statement_type(lex("CREATE DEFINER=def UNIQUE INDEX ix ON t(i)", "generic")) == "CREATE_INDEX"
+    assert statement_type(lex("CREATE DEFINER=foo@% VIEW v AS SELECT 1", "generic")) == "CREATE_VIEW"
+    assert statement_type(lex("CREATE DEFINER=foo% VIEW v AS SELECT 1", "generic")) == "UNKNOWN"
     let external = "CREATE DEFINER=def EXTERNAL TABLE t(i INT) STORED AS TEXTFILE LOCATION 'path'"
     assert statement_type(lex(external, "generic")) == "CREATE_TABLE"
 }
 
+test "dialect object modifiers preserve the statement kind" {
+    for (dialect, sql, expected) in [
+        ("oracle", "CREATE OR REPLACE NO FORCE EDITIONABLE VIEW v AS SELECT 1 FROM dual", "CREATE_VIEW"),
+        ("oracle", "CREATE NONEDITIONABLE PROCEDURE p AS BEGIN NULL; END", "CREATE_PROCEDURE"),
+        ("oracle", r"CREATE PRIVATE TEMPORARY TABLE ora$ptt_t AS SELECT x FROM t", "CREATE_TABLE_AS"),
+        ("oracle", "CREATE DATABASE LINK other USING 'remote'", "UNKNOWN"),
+        ("greenplum", "CREATE READABLE EXTERNAL WEB TEMP TABLE t (id INT)", "CREATE_TABLE"),
+        ("greenplum", "CREATE WRITABLE EXTERNAL TABLE t (id INT)", "CREATE_TABLE"),
+        ("sparksql", "CREATE OR REFRESH STREAMING LIVE TABLE t (id int)", "CREATE_TABLE"),
+        ("databricks", "ALTER EXTERNAL LOCATION shared SET OWNER TO owner", "UNKNOWN"),
+        ("postgres", "CREATE UNLOGGED TABLE t(i int)", "CREATE_TABLE"),
+        ("postgres", "ALTER MATERIALIZED VIEW mv RENAME TO summary", "ALTER_VIEW"),
+        ("fabric", "CREATE OR ALTER PROC p AS SELECT 1", "CREATE_PROCEDURE"),
+        ("mssql", "BULK INSERT dbo.t FROM 'file.csv'", "INSERT"),
+        ("clickhouse", "DROP TEMPORARY TABLE t", "DROP"),
+        ("clickhouse", "REPLACE TABLE t ENGINE = MergeTree ORDER BY n AS SELECT n FROM s", "CREATE_TABLE_AS"),
+        ("clickhouse", "REPLACE TEMPORARY TABLE t AS SELECT * FROM src", "CREATE_TABLE_AS"),
+        ("teradata", "REPLACE VIEW v AS SELECT 1", "CREATE_VIEW"),
+        ("mariadb", "REPLACE INTO t VALUES (1)", "INSERT"),
+        ("mysql", "CREATE SPATIAL INDEX idx ON t(p)", "CREATE_INDEX"),
+        ("mariadb", "CREATE FULLTEXT INDEX ft ON t(message)", "CREATE_INDEX"),
+        ("mariadb", "CREATE AGGREGATE FUNCTION my_sum RETURNS INTEGER SONAME 'sum.so'", "CREATE_FUNCTION"),
+        ("duckdb", "DROP TEMP SECRET s", "UNKNOWN"),
+        ("materialize", "CREATE DEFAULT INDEX ON t", "CREATE_INDEX"),
+        ("bigquery", "CREATE OR REPLACE TABLE FUNCTION f() AS (SELECT 1)", "CREATE_FUNCTION"),
+        ("bigquery", "CREATE TEMP AGGREGATE FUNCTION f(x INT64) AS (SUM(x))", "CREATE_FUNCTION"),
+        ("bigquery", "CREATE TABLE function (id INT64)", "CREATE_TABLE"),
+        ("bigquery", "DROP TABLE FUNCTION IF EXISTS db.f", "DROP_FUNCTION"),
+        ("bigquery", "CREATE AI INDEX i ON t(AUTO COLUMNS)", "CREATE_INDEX"),
+        ("bigquery", "CREATE SEARCH INDEX i ON t(ALL COLUMNS)", "CREATE_INDEX"),
+        ("bigquery", "CREATE VECTOR INDEX i ON t(v) OPTIONS(index_type='IVF')", "CREATE_INDEX"),
+        ("bigquery", "DROP VECTOR INDEX i ON t", "DROP"),
+        ("generic", "CREATE VECTOR INDEX i ON t(v)", "UNKNOWN"),
+        ("snowflake", "CREATE SECURE DATA METRIC FUNCTION f(t TABLE(i INT)) RETURNS NUMBER AS '1'", "CREATE_FUNCTION"),
+        ("flink", "CREATE TEMPORARY SYSTEM FUNCTION f AS 'com.test.F'", "CREATE_FUNCTION"),
+        ("flink", "ALTER TEMPORARY SYSTEM FUNCTION f AS 'com.test.F'", "ALTER_FUNCTION"),
+        ("flink", "DROP TEMPORARY SYSTEM FUNCTION IF EXISTS f", "DROP_FUNCTION"),
+        ("flink", "ALTER MATERIALIZED TABLE mt SUSPEND", "ALTER_TABLE"),
+    ] { assert val_statement_type(lex(sql, dialect), dialect) == expected }
+}
+
 test "CREATE TABLE query markers are distinct from storage and ordering expressions" {
+    for dialect in ["databricks", "sparksql"] {
+        for (sql, kind) in [
+            ("CREATE TABLE tab1 (SELECT * FROM tab2)", "CREATE_TABLE_AS"),
+            ("CREATE TABLE tab1 (WITH q AS (SELECT 1) SELECT * FROM q)", "CREATE_TABLE_AS"),
+            ("CREATE TABLE tab1 (i INT, `select` STRING)", "CREATE_TABLE"),
+        ] {
+            let rows = parse_sql_with_dialect(sql, dialect)?
+            assert rows.len() == 1 && rows[0].kind == kind
+        }
+    }
     for option in ["ORDER BY select", "PRIMARY KEY as", "ROW FORMAT DELIMITED FIELDS TERMINATED BY as",
                    "STORED AS INPUTFORMAT select OUTPUTFORMAT 'fmt'"] {
         let sql = "CREATE TABLE t $option"

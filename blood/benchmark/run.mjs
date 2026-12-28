@@ -12,6 +12,7 @@ import { engines } from '../differential/engines.mjs';
 import { native } from './native.mjs';
 import { measure } from './wasm.mjs';
 import { workloads } from './workloads.mjs';
+import { analysis_buffer_size } from '../../packages/core/wasm/flowscope_wasm.js';
 
 const { values } = parseArgs({
   options: {
@@ -107,7 +108,7 @@ function check(work, rust, blood) {
     }
     // Estimate the adapter's first allocation outside the timed section.
     const size = Buffer.byteLength(JSON.stringify(request));
-    const capacity = Math.max(65536, size, work.op === 0 ? Math.min(512 * 1024, size * 32) : 0);
+    const capacity = work.op === 0 ? analysis_buffer_size(size, request) : Math.max(65536, size);
     if (Buffer.byteLength(blood[i]) > capacity) shortBuffers++;
     const { fields, status } = compare(a, b);
     if (status === 'different') {

@@ -1,0 +1,59 @@
+namespace flowscope
+
+test "Filtered indexes and statistics accept conjunctions with constant comparison values" {
+    for d in ["mssql", "fabric"] {
+        for head in ["CREATE INDEX ix ON t(k)", "CREATE STATISTICS s ON t(k)"] {
+            for clause in [
+                "(..t.x > -3 AND t.k IN (CONVERT(int,'1'), CAST(2 AS int))) AND z IS NOT NULL",
+                "k IS DISTINCT FROM other_key + 1",
+                "k <> ((3)) AND k IS NOT DISTINCT FROM @p",
+            ] { check_utility("$head WHERE $clause", d)? }
+            for clause in [
+                "k = 1 OR k = 2", "ABS(k) > 1", "k + 1 > 0", "k = @value", "k = other_key",
+                "k = 1 + 2", "k IN (1, @x)", "k NOT IN (1, 2)", "k IN (SELECT k FROM t)",
+                "k IS 1", "k > CAST(CAST(1 AS int) AS int)", "k = 2 AND", "k IS NULL OR",
+            ] {
+                assert (try parse_sql_with_dialect("$head WHERE $clause", d)).is_err()
+            }
+            let open = "(".repeat(60)
+            let close = ")".repeat(60)
+            let nested = "${open}k=1${close}"
+            check_val_error("$head WHERE $nested", d, "recursion limit exceeded")
+        }
+    }
+}
+
+test "T-SQL statistics share sampling and stream options with separate UPDATE syntax" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE STATISTICS s ON db..t (a,b) WHERE y IS NOT NULL AND k IN (1,2) WITH SAMPLE 10 PERCENT, INCREMENTAL=ON, NORECOMPUTE, AUTO_DROP=OFF",
+            "CREATE STATISTICS s ON t(x) WITH STATS_STREAM=0x01, FULLSCAN",
+            "UPDATE STATISTICS dbo.t (a,b) WITH STATS_STREAM=0x1234, ROWCOUNT=1e6, PAGECOUNT=5.2",
+            "UPDATE STATISTICS t WITH RESAMPLE ON PARTITIONS (2, 4 TO 8), COLUMNS",
+            "DROP STATISTICS db.dbo.t.s, other.t2.s",
+        ] { check_utility(sql, d)? }
+        let qualified = parse_sql_with_dialect("UPDATE statistics.t SET x=1", d)?
+        assert qualified.len() == 1 && qualified[0].kind == "UPDATE"
+        for sql in ["UPDATE STATISTICS .t", "UPDATE STATISTICS ..t s WITH FULLSCAN"] {
+            let rows = parse_sql_with_dialect(sql, d)?
+            assert rows.len() == 1 && rows[0].kind == "UNKNOWN"
+        }
+        for sql in [
+            "CREATE STATISTICS dbo.s ON t(k)",
+            "CREATE STATISTICS s ON srv.db.dbo.t(k)",
+            "CREATE STATISTICS s ON t(k ASC)",
+            "CREATE STATISTICS s ON t(k) WITH FULLSCAN, SAMPLE 1 ROWS",
+            "CREATE STATISTICS s ON t(k) WITH RESAMPLE",
+            "CREATE STATISTICS s ON t(k) WITH INDEX",
+            "CREATE STATISTICS s ON t(k) WITH SAMPLE 1.5 PERCENT",
+            "CREATE STATISTICS s ON t(k) WITH STATS_STREAM='0x01'",
+            "UPDATE STATISTICS t WITH RESAMPLE ON PARTITIONS (1+2)",
+            "UPDATE STATISTICS t WITH ROWCOUNT=0x10",
+            "DROP STATISTICS s",
+            "DROP STATISTICS IF EXISTS dbo.t.s",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+    }
+    let sql = "CREATE STATISTICS s ON t(k) WITH PERSIST_SAMPLE_PERCENT=ON"
+    check_utility(sql, "mssql")?
+    assert (try parse_sql_with_dialect(sql, "fabric")).is_err()
+}

@@ -5,100 +5,246 @@ namespace flowscope
 priv struct LintNoqaRange {
     priv first: u64
     priv last: u64
-    priv codes: Set<str> = []
+    priv codes: Set<str>
+    priv directive: u64
+}
+
+@derive(Copy)
+priv struct LintNoqaSwitch {
+    priv first: u64
+    priv disable: bool
+    priv directive: u64
+}
+
+// Line controls take priority over switches. Keep switches in source order
+// per rule so a group can be re-enabled one member at a time.
+priv struct LintNoqa {
+    priv lines: Vec<LintNoqaRange> = []
+    priv switches: Map<str, Vec<LintNoqaSwitch>> = []
+    priv has_disable: bool = false
+    priv warn: bool = false
+    priv diagnostics: Vec<Issue> = []
+}
+
+priv fn lint_noqa_empty(mask: LintNoqa) -> bool {
+    mask.lines.is_empty() && !mask.has_disable
 }
 
 priv enum LintNoqaDirective {
     Suppress(Set<str>),
-    DisableAll,
-    EnableAll,
+    Switch(bool, Set<str>),
+    Unused,
+    Malformed(str),
 }
 
 priv fn lint_noqa_rule_quote(c: u8) -> bool {
     c == '"' || c == '\'' || c == '`' || c == ';'
 }
 
-priv fn lint_noqa_comment(text: str) -> Option<LintNoqaDirective> {
-    let raw = lower(lint_trim(text))
+// Some dialects keep a bare CR inside a line comment. Only its first
+// physical line can contain a directive. Block directives may span lines.
+priv fn lint_noqa_text(text: str) -> view str {
+    if text.starts_with("/*") { return text }
+    text[..lex_line_end(text, 0)]
+}
+
+// Only the last inline marker can end a longer comment. Preserve its
+// original spelling in case the caller wants unused-directive warnings.
+priv fn lint_noqa_body(text: str) -> str {
+    let raw = lint_trim(text)
     let body = if raw.len() >= 4 && raw.starts_with("/*") && raw.ends_with("*/") {
         lint_trim(raw[2..raw.len() - 2])
-    } else if raw.starts_with("--") {
+    } else if raw.starts_with("--") || raw.starts_with("//") {
         lint_trim(raw[2..])
     } else if raw.starts_with("#") {
         lint_trim(raw[1..])
     } else {
         raw.clone()
     }
-    let from: u64 = 0
-    while from < body.len() {
-        let marker = body.find_from("noqa", from) ?? return .None
-        from = marker + 4
-        let prefix_end = lint_trim_end(body[..marker])
-        if prefix_end > 0 && !body[..prefix_end].ends_with("--") { continue }
+    if (try body.rfind("--")).ok() is .Some(at) { return lint_trim(body[at + 2..]) }
+    move body
+}
 
-        let suffix = lint_trim(body[from..])
-        if !suffix.starts_with(":") { return .Some(.Suppress([])) }
-        let list = lint_trim(suffix[1..])
-        if list.is_empty() { return .Some(.Suppress([])) }
-        if list == "disable=all" { return .Some(.DisableAll) }
-        if list == "enable=all" { return .Some(.EnableAll) }
+priv fn lint_noqa_comment(body: str, allowed: Option<Set<str>>) -> LintNoqaDirective {
+    if body.len() == 4 { return .Suppress([]) }
+    if body.byte(4) != ':' {
+        return .Malformed("Malformed 'noqa' section. Expected 'noqa: <rule>[,...]")
+    }
+    let list = lower(lint_trim(body[5..]))
+    if list.is_empty() || list == "all" { return .Suppress([]) }
+    let disable = list.starts_with("disable=")
+    let toggle = disable || list.starts_with("enable=")
+    if toggle {
+        list = lint_trim(list[if disable { 8u64 } else { 7u64 }..])
+    } else if list.contains("=") || (list is "disable" | "enable") {
+        return .Malformed("Malformed 'noqa' section. Expected 'noqa: enable=<rule>[,...] | all' or 'noqa: disable=<rule>[,...] | all")
+    }
 
-        let codes: Set<str> = []
-        for item in list.split(",") {
-            let name = lint_trim(item)
-            let start: u64 = 0
-            let end = name.len()
-            while start < end && lint_noqa_rule_quote(name.byte(start)) { start += 1 }
-            while start < end && lint_noqa_rule_quote(name.byte(end - 1)) { end -= 1 }
-            if canonicalize_rule_code(name[start..end]) is .Some(code) {
-                let _ = codes.insert(code)
-            }
+    let codes: Set<str> = []
+    for item in list.split(",") {
+        let name = lint_trim(item)
+        let start: u64 = 0
+        let end = name.len()
+        while start < end && lint_noqa_rule_quote(name.byte(start)) { start += 1 }
+        while start < end && lint_noqa_rule_quote(name.byte(end - 1)) { end -= 1 }
+        lint_expand_selector(name[start..end], mut codes)
+    }
+    // SQLFluff restricts named selectors, including globs, but treats the
+    // exact 'all' switch like a bare noqa. No matches must not mean 'all'.
+    if list != "all" && allowed is .Some(selected) {
+        let filtered: Set<str> = []
+        for code in codes.items_view() {
+            if selected.contains(code) { filtered.insert(code.clone()) }
         }
-        if codes.is_empty() { return .None }
-        return .Some(.Suppress(codes))
+        codes = move filtered
+    }
+    if codes.is_empty() { return .Unused }
+    if toggle { return .Switch(disable, move codes) }
+    .Suppress(move codes)
+}
+
+// Match the quoted spelling of SQLFluff notices and keep each message on
+// a single output line even for multiline comments.
+priv fn lint_noqa_warning(body: str) -> str {
+    let text = body.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    if text.contains("'") && !text.contains("\"") { return "Unused noqa: \"$text\"" }
+    let quoted = text.replace("'", "\\'")
+    "Unused noqa: '$quoted'"
+}
+
+// Only comment tokens can open a directive. A nonempty exception list
+// takes precedence over disable_noqa even if no selector matches.
+priv fn lint_noqa_ranges(sql: str, tokens: Vec<Token>, config: std.json.Value = .Null) -> LintNoqa {
+    let mask = LintNoqa {}
+    let allowed: Option<Set<str>> = .None
+    if config.get_view("ruleConfigs") is .Some(rules) && rules.get_view("core") is .Some(core) {
+        if core.get_view("disable_noqa_except") is .Some(value) &&
+            value.as_str() is .Some(list) && !list.is_empty() {
+            let selected: Set<str> = []
+            for name in list.split(",") { lint_expand_selector(name, mut selected) }
+            allowed = .Some(move selected)
+        } else if core.get_view("disable_noqa") is .Some(flag) && flag.as_bool() == .Some(true) {
+            return mask
+        }
+        mask.warn = core.get_view("warn_unused_ignores") is .Some(flag) && flag.as_bool() == .Some(true)
+    }
+    let first: u64 = 0
+    let end: u64 = 0
+    for token in tokens {
+        if token.kind != "comment" || !token.upper.contains("NOQA") { continue }
+        let text = lint_noqa_text(token.text)
+        let body = lint_noqa_body(text)
+        if body.len() < 4 || !body.is_char_boundary(4) || !std.text.eq_ignore_ascii_case(body[..4], "noqa") { continue }
+        let span = token.span()
+        if text.len() < token.text.len() { span.end = span.start + text.len() }
+        // Reuse the line for multiple directives. A block comment can
+        // extend the suppression past its opening line.
+        if token.start >= end {
+            first = token.start
+            while first > 0 && !lex_at_line_end(sql, first - 1) { first -= 1 }
+            end = lex_line_end(sql, token.start)
+        }
+        let directive = mask.diagnostics.len()
+        match lint_noqa_comment(body, allowed) {
+            .Switch(disable, codes) => {
+                if disable { mask.has_disable = true }
+                for code in codes.items_view() {
+                    mask.switches.push_entry(code.clone(), LintNoqaSwitch { first, disable, directive })
+                }
+            },
+            .Suppress(codes) => {
+                let last = if span.end <= end { end } else { lex_line_end(sql, span.end - 1) }
+                if last < sql.len() { last = lex_after_newline(sql, last) - 1 }
+                mask.lines.push(LintNoqaRange { first, last, codes, directive })
+            },
+            .Unused => {},
+            .Malformed(message) => {
+                mask.diagnostics.push(Issue {
+                    severity: "error", code: "NOQA_ERROR", message, span: .Some(span)
+                })
+                continue
+            },
+        }
+        if mask.warn {
+            mask.diagnostics.push(Issue {
+                severity: "warning", code: "NOQA", message: lint_noqa_warning(body), span: .Some(span)
+            })
+        }
+    }
+    move mask
+}
+
+priv fn lint_noqa_line(mask: LintNoqa, offset: u64, code: str) -> Option<u64> {
+    let lo = mask.lines.view_of().partition_point { range => range.last < offset }
+    for i in lo..mask.lines.len() {
+        let range = mask.lines[i]
+        if range.first > offset { break }
+        if range.codes.is_empty() || range.codes.contains(code) { return .Some(range.directive) }
     }
     .None
 }
 
-// Only comment tokens can open a directive. Consume them in source order so
-// both ends of the resulting ranges stay sorted, including overlapping lines.
-priv fn lint_noqa_ranges(sql: str, tokens: Vec<Token>) -> Vec<LintNoqaRange> {
-    let ranges: Vec<LintNoqaRange> = []
-    let disabled: Option<u64> = .None
-    for token in tokens {
-        if token.kind != "comment" { continue }
-        let .Some(directive) = lint_noqa_comment(token.text) else { continue }
-        let first = if std.bytes.rfind_byte(sql[..token.start], '\n') is .Some(pos) { pos + 1 } else { 0 }
-        let last = std.bytes.find_byte(sql, token.end - 1, sql.len(), '\n')
-        match move directive {
-            .DisableAll => {
-                if disabled.is_none() { disabled = .Some(first) }
-            },
-            .EnableAll => {
-                if disabled is .Some(start) {
-                    ranges.push(LintNoqaRange { first: start, last })
-                    disabled = .None
-                }
-            },
-            .Suppress(codes) => {
-                if disabled.is_none() { ranges.push(LintNoqaRange { first, last, codes }) }
-            },
-        }
-    }
-    if disabled is .Some(first) { ranges.push(LintNoqaRange { first, last: sql.len() }) }
-    move ranges
+priv struct LintNoqaUsage {
+    priv used: Set<u64> = []
+    priv last: Map<str, u64> = []
 }
 
-priv fn lint_noqa_suppressed(ranges: Vec<LintNoqaRange>, offset: u64, code: str) -> bool {
-    let lo: u64 = 0
-    let hi = ranges.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        if ranges[mid].last < offset { lo = mid + 1 } else { hi = mid }
+// A line mask consumes the finding before any switches can see it. Otherwise
+// only the last preceding disable and the next enable can act on this line.
+priv fn lint_noqa_match(mask: LintNoqa, offset: u64, code: str, mut usage: LintNoqaUsage) -> bool {
+    if lint_noqa_line(mask, offset, code) is .Some(id) {
+        if mask.warn { usage.used.insert(id) }
+        return true
     }
-    for i in lo..ranges.len() {
-        if ranges[i].first > offset { break }
-        if ranges[i].codes.is_empty() || ranges[i].codes.contains(code) { return true }
+    let .Some(switches) = mask.switches.get_view(code) else { return false }
+    let i = switches.view_of().partition_point { toggle => toggle.first <= offset }
+    let ignored = i > 0 && switches[i - 1].disable
+    if mask.warn {
+        if ignored { usage.used.insert(switches[i - 1].directive) }
+        if i < switches.len() && !switches[i].disable { usage.used.insert(switches[i].directive) }
+        if i > (usage.last.lookup(code) ?? 0) { usage.last.insert(code.clone(), i) }
     }
-    false
+    ignored
+}
+
+priv fn lint_noqa_suppressed(mask: LintNoqa, offset: u64, code: str) -> bool {
+    let usage = LintNoqaUsage {}
+    lint_noqa_match(mask, offset, code, mut usage)
+}
+
+// Check selected lint findings only. Parser and templater failures are
+// produced outside this stage and cannot be hidden by source comments.
+priv fn lint_apply_noqa(mask: LintNoqa, spans: Vec<Span>, first_index: u64, source: Option<str>,
+                        mut issues: Vec<Issue>, report_unused: bool = true) {
+    if lint_noqa_empty(mask) && mask.diagnostics.is_empty() { return }
+    let usage = LintNoqaUsage {}
+    issues.retain { issue =>
+        if !issue.code.starts_with("LINT_") { return true }
+        let index = (issue.statement_index ?? first_index) - first_index
+        let offset: Option<u64> = if issue.span is .Some(span) {
+            .Some(span.start)
+        } else if index < spans.len() {
+            .Some(spans[index].start)
+        } else { .None }
+        !(offset is .Some(pos) && lint_noqa_match(mask, pos, issue.code, mut usage))
+    }
+    if mask.diagnostics.is_empty() { return }
+    // An enable that counteracted a disable is also used by later findings.
+    // Each rule's history is visited once, even for many findings per line.
+    for code in usage.last.keys_view() {
+        let .Some(switches) = mask.switches.get_view(code) else { continue }
+        let last = usage.last.lookup(code) ?? 0
+        for i in 1..last {
+            if !switches[i].disable && switches[i - 1].disable { usage.used.insert(switches[i].directive) }
+        }
+    }
+    for i in 0..mask.diagnostics.len() {
+        if usage.used.contains(i) || (!report_unused && mask.diagnostics[i].code == "NOQA") { continue }
+        let diagnostic = mask.diagnostics[i].clone()
+        let at = if diagnostic.span is .Some(span) { span.start } else { 0u64 }
+        let next = spans.view_of().partition_point { span => span.start <= at }
+        diagnostic.statement_index = .Some(first_index + if next > 0 { next - 1 } else { 0 })
+        diagnostic.source_name = source.clone()
+        issues.push(move diagnostic)
+    }
 }

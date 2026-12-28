@@ -1,0 +1,89 @@
+namespace flowscope
+
+test "SQL JSON tables distinguish row paths, nested paths, and typed column paths" {
+    for dialect in ["postgres", "greenplum"] {
+        check_val_accept("SELECT jt.* FROM t CROSS JOIN LATERAL JSON_TABLE(t.doc FORMAT JSON, '$' AS root PASSING 1 AS min COLUMNS (n FOR ORDINALITY, k text, NESTED PATH '$.xs[*]' AS xs COLUMNS (v int PATH '$' DEFAULT 0 ON EMPTY NULL ON ERROR))) jt", dialect)
+        check_val_accept("SELECT * FROM JSON_TABLE(d, '$' COLUMNS (flags boolean EXISTS PATH '$.flags' FALSE ON ERROR, elems json FORMAT JSON PATH '$.xs' WITH CONDITIONAL ARRAY WRAPPER EMPTY ARRAY ON EMPTY)) j", dialect)
+    }
+    for dialect in ["postgres", "greenplum", "trino"] {
+        check_val_error("SELECT * FROM JSON_TABLE(d, '$' COLUMNS (x int NULL ON ERROR ERROR ON ERROR)) j", dialect, "Expected: a valid ON EMPTY or ON ERROR clause")
+        check_val_error("SELECT * FROM JSON_TABLE(d, '$' COLUMNS (NESTED '$.a')) j", dialect, "Expected: COLUMNS")
+        check_val_error("SELECT * FROM JSON_TABLE(d, '$' COLUMNS (x int PATH 42)) j", dialect, "Expected: a string literal")
+        check_val_error("SELECT * FROM JSON_TABLE(d, '$' COLUMNS (x int) NULL ON EMPTY) j", dialect, "Expected: a valid ON EMPTY or ON ERROR clause")
+    }
+    check_val_accept("SELECT * FROM JSON_TABLE(doc, '$' COLUMNS (s text FORMAT JSON ENCODING UTF8 PATH '$.v' WITHOUT WRAPPER OMIT QUOTES, a jsonb EMPTY OBJECT ON ERROR) EMPTY ON ERROR) j", "postgres")
+    check_val_accept("SELECT * FROM JSON_TABLE(doc FORMAT JSON, '$' ERROR ON ERROR NULL ON EMPTY COLUMNS(foo PATH '$.v', data CLOB FORMAT JSON PATH '$.d')) j", "oracle")
+    check_val_accept("SELECT * FROM JSON_TABLE(doc, '$' COLUMNS foo PATH '$.v') j", "oracle")
+    check_val_error("SELECT * FROM JSON_TABLE(doc, '$' COLUMNS (v PATH '$.v')) j", "postgres", "Expected: a JSON column type")
+    check_val_error("SELECT * FROM JSON_TABLE(doc, '$' COLUMNS (v INT)) j", "mariadb", "Expected: PATH")
+    check_val_error("SELECT * FROM JSON_TABLE(doc, '$' COLUMNS (v INT PATH '$' ERROR ON EMPTY NULL ON EMPTY)) j", "mysql", "Expected: a valid ON EMPTY or ON ERROR clause")
+}
+
+test "JSON_TABLE nesting uses the normal query recursion limit" {
+    let sql = "SELECT * FROM JSON_TABLE(d, '$' COLUMNS ("
+    for _ in 0..52 { sql.push("NESTED PATH '$.x' COLUMNS (") }
+    sql.push("x int PATH '$'")
+    for _ in 0..54 { sql.push(")") }
+    check_val_error(sql, "postgres", "recursion limit exceeded")
+}
+
+test "Trino JSON_TABLE distinguishes default join rules from named path plans" {
+    let head = "SELECT jt.* FROM JSON_TABLE(doc, 'lax $' AS root COLUMNS (id bigint, NESTED PATH 'lax $.a' AS a COLUMNS (x int), NESTED 'lax $.b' AS b COLUMNS (y int))"
+    for dialect in ["trino", "presto", "athena", "dune"] {
+        check_val_accept("$head PLAN (root OUTER (a UNION b)) EMPTY ON ERROR) jt", dialect)
+        check_val_accept("$head PLAN (root INNER (a CROSS b)) ERROR ON ERROR) jt", dialect)
+        for plan in ["INNER", "OUTER, CROSS", "UNION, INNER", "CROSS"] {
+            check_val_accept("$head PLAN DEFAULT ($plan)) jt", dialect)
+        }
+        check_val_error("$head PLAN DEFAULT (INNER, OUTER)) jt", dialect, "Expected: UNION")
+        check_val_error("$head PLAN DEFAULT (CROSS, UNION)) jt", dialect, "Expected: OUTER")
+        check_val_error("$head PLAN (root INNER)) jt", dialect, "Expected: a JSON path name")
+        check_val_error("$head PLAN (root OUTER (a CROSS b UNION c))) jt", dialect, "Expected: )")
+        check_val_error("$head PLAN (root OUTER a) EMPTY ON EMPTY) jt", dialect, "Expected: ERROR")
+    }
+    check_val_error("$head PLAN (root OUTER a)) jt", "postgres", "Expected: ), found: PLAN")
+}
+
+test "nested JSON_TABLE path plans respect the shared recursion budget" {
+    let sql = "SELECT * FROM JSON_TABLE(doc, '$' COLUMNS (id int) PLAN ("
+    for _ in 0..55 { sql.push("a INNER (") }
+    sql.push("b")
+    for _ in 0..57 { sql.push(")") }
+    check_val_error(sql, "trino", "recursion limit exceeded")
+}
+
+test "XML namespaces and SQL Server OPENJSON paths are parsed as structured sources" {
+    check_val_accept("SELECT * FROM XMLTABLE(XMLNAMESPACES(DEFAULT 'ns', 'uri' AS x), '/r' PASSING t.xml RETURNING SEQUENCE BY REF COLUMNS id NUMBER PATH '@id') y", "oracle")
+    check_val_error("SELECT * FROM XMLTABLE(XMLNAMESPACES(DEFAULT 'x', DEFAULT 'y'), '/r') y", "oracle", "Duplicate default XML namespace")
+    check_val_accept("SELECT j.id FROM OPENJSON(ISNULL(@doc,'{}'), ISNULL(@path,'$.x')) WITH (id int) j", "mssql")
+    check_val_error("SELECT * FROM OPENJSON(@doc, ) j", "mssql", "Expected: an expression")
+}
+
+test "PostgreSQL XMLTABLE supports lateral inputs and per-column options" {
+    check_val_accept("SELECT xt.* FROM docs d, LATERAL XMLTABLE('/r' PASSING d.data COLUMNS id FOR ORDINALITY, raw xml PATH '.', v int DEFAULT 0 PATH 'v' NOT NULL) xt", "postgres")
+    check_val_accept("SELECT * FROM XMLTABLE(XMLNAMESPACES('u' AS x), '/x:r' PASSING BY REF doc BY VALUE COLUMNS name text NULL PATH 'n')", "postgres")
+    check_val_accept("SELECT * FROM XMLTABLE('/r' PASSING doc COLUMNS name text NOT NULL DEFAULT 'unknown')", "postgres")
+    check_val_error("SELECT * FROM XMLTABLE('/r' COLUMNS id int)", "postgres", "Expected: PASSING")
+    check_val_error("SELECT * FROM LATERAL XMLTABLE('/r' PASSING BY COPY doc COLUMNS id int)", "postgres", "Expected: REF or VALUE")
+    check_val_error("SELECT * FROM XMLTABLE('/r' PASSING doc, other COLUMNS id int)", "postgres", "Expected: COLUMNS")
+    check_val_error("SELECT * FROM XMLTABLE('/r' PASSING doc COLUMNS x int PATH 'a' PATH 'b')", "postgres", "Expected: ), found: PATH")
+    check_val_error("SELECT * FROM XMLTABLE('/r' PASSING doc COLUMNS x int NULL NOT NULL)", "postgres", "Expected: ), found: NOT")
+}
+
+test "Trino JSON_TABLE correlates directly and distinguishes formatted and scalar columns" {
+    check_val_accept("SELECT jt.* FROM t CROSS JOIN JSON_TABLE(t.doc FORMAT JSON, '$' AS root PASSING 1 AS min COLUMNS (n FOR ORDINALITY, k varchar, NESTED PATH '$.xs[*]' AS xs COLUMNS (v int PATH '$' DEFAULT 0 ON EMPTY NULL ON ERROR))) jt", "trino")
+    check_val_accept("SELECT * FROM JSON_TABLE(d, '$' COLUMNS (nested bigint, path int, elems json FORMAT JSON PATH '$.xs' WITH CONDITIONAL ARRAY WRAPPER EMPTY ARRAY ON EMPTY EMPTY OBJECT ON ERROR)) j", "trino")
+    check_val_accept("SELECT * FROM JSON_TABLE(d, '$' COLUMNS (nested FOR ORDINALITY, x varchar FORMAT JSON WITHOUT ARRAY WRAPPER OMIT QUOTES ON SCALAR STRING)) j", "trino")
+    check_val_error("SELECT * FROM t CROSS JOIN LATERAL JSON_TABLE(t.doc, '$' COLUMNS (x int)) jt", "trino", "end of statement, found: JSON_TABLE")
+    check_val_error("SELECT * FROM JSON_TABLE(d, '$' AS select COLUMNS (x int))", "trino", "identifier, found: select")
+    check_val_error("SELECT * FROM JSON_TABLE(d, '$' COLUMNS (x int) PLAN (root OUTER table))", "trino", "a JSON path name")
+    let head = "SELECT * FROM JSON_TABLE(d, '$' COLUMNS"
+    check_val_error("$head (x boolean EXISTS PATH '$.x' FALSE ON ERROR))", "trino", "Expected: ), found: EXISTS")
+    check_val_error("$head (x varchar WITHOUT WRAPPER))", "trino", "Expected: ), found: WITHOUT")
+    check_val_error("$head (x int TRUE ON ERROR))", "trino", "Expected: ), found: TRUE")
+    check_val_error("$head (x int EMPTY ARRAY ON EMPTY))", "trino", "Expected: ), found: EMPTY")
+    check_val_error("$head (x int NULL ON ERROR NULL ON EMPTY))", "trino", "a valid ON EMPTY or ON ERROR clause")
+    check_val_error("$head (x varchar FORMAT JSON WITHOUT CONDITIONAL WRAPPER))", "trino", "an unconditional WITHOUT WRAPPER")
+    check_val_error("$head (x varchar FORMAT JSON DEFAULT 1 ON ERROR))", "trino", "Expected: ), found: DEFAULT")
+    check_val_error("$head (x varchar FORMAT JSON EMPTY ON EMPTY))", "trino", "ARRAY or OBJECT")
+}

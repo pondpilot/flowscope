@@ -1,0 +1,62 @@
+namespace flowscope
+
+test "SQL Server and Fabric share type boundaries across columns, variables and casts" {
+    for dialect in ["mssql", "fabric"] {
+        check_utility("DECLARE @c NATIONAL sys.CHAR VARYING(MAX), @d NATIONAL TEXT, @e [sys].[binary] VARYING(42)", dialect)?
+        check_utility("CREATE TABLE t (x DECIMAL(MAX), y FLOAT(MAX), z sys.[xml](CONTENT dbo.collection), a dbo.[int](8, 2))", dialect)?
+        check_utility("SELECT CAST(x AS NCHARACTER VARYING(50)), CAST(y AS DOUBLE PRECISION(MAX)), CAST(z AS [data].[type](MAX)) FROM t", dialect)?
+        check_utility("CREATE PROC p @rows AS CURSOR VARYING OUTPUT, @max DECIMAL(8,2) AS SELECT 1", dialect)?
+        check_utility("CREATE TABLE history (timestamp NOT NULL PRIMARY KEY, payload INT)", dialect)?
+        check_utility("CREATE TABLE history (x INT, [timestamp] NOT NULL, timestamp BINARY(8))", dialect)?
+        assert (try parse_sql_with_dialect("DECLARE @x TABLE()", dialect)).is_err()
+        for sql in [
+            "CREATE PROC p @b BIT VARYING NULL = NULL OUTPUT AS SELECT 1",
+            "CREATE TABLE t (a CHAR(MAX), b BINARY(MAX), c NCHAR(MAX))",
+        ] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+            let _ = parse_sql_input(sql, dialect, true)?
+        }
+        for decl in [
+            "INT(11)", "[sys].[int](1)", "FLOAT(10, 1)", "TIME(8, 2)", "BINARY(MAX)", "NATIONAL CHAR(MAX)",
+            "NATIONAL VARCHAR(5)", "NATIONAL TEXT VARYING", "NATIONAL other.CHAR", "DOUBLE", "JSON(1)", "TIMESTAMP(3)",
+            "dbo.coord(x)", "schema1.t.c", "dbo..x", "VARCHAR(2147483648)", "XML(dbo.c.x)", "VECTOR(2, 3)",
+            "VECTOR(-1)", "VECTOR(2,)", "SELECT", "CURSOR",
+        ] {
+            assert (try parse_sql_with_dialect("CREATE TABLE t (x $decl)", dialect)).is_err()
+            assert (try parse_sql_with_dialect("SELECT CAST(x AS $decl)", dialect)).is_err()
+        }
+        check_val_error("CREATE PROC p @r CURSOR OUTPUT AS SELECT 1", dialect, "VARYING, found: OUTPUT")
+        check_val_error("CREATE PROC p @r CURSOR VARYING AS SELECT 1", dialect, "OUTPUT, found: AS")
+    }
+}
+
+test "SQL Server vector bases are identifiers and Fabric accepts only a dimension" {
+    for dialect in ["mssql", "fabric"] {
+        check_utility("CREATE TABLE vectors (v VECTOR(256), w VECTOR, x dbo.vector(8,2))", dialect)?
+        check_utility("SELECT CAST(v AS VECTOR(128)) FROM vectors", dialect)?
+    }
+    check_utility("CREATE TABLE embeddings (v VECTOR(256, FLOAT16), w sys.vector(42,[float32]))", "mssql")?
+    check_val_error("CREATE TABLE embeddings (v VECTOR(256, FLOAT16))", "fabric", "Expected: ), found: ,")
+}
+
+test "SQL Server routine defaults recognize DEFAULT and SQLFluff scalar keywords stay lint only" {
+    for d in ["mssql", "fabric"] {
+        check_val_accept("CREATE PROCEDURE dbo.p @p INT=DEFAULT AS SELECT @p", d)
+        check_val_accept("CREATE PROC dbo.p;1 AS SELECT 1", d)
+        check_val_accept("ALTER PROCEDURE dbo.p; 2 @id INT AS SELECT @id", d)
+        for number in ["\n1", "1.0", "/*n*/2", "2147483648", "1;2"] {
+            assert (try parse_sql_with_dialect("CREATE PROC p;${number} AS SELECT 1", d)).is_err()
+        }
+        check_val_accept("CREATE FUNCTION f(@p INT=DEFAULT) RETURNS INT AS BEGIN RETURN @p END", d)
+        for sql in [
+            "CREATE TABLE tbl (a CURSOR, b INT)",
+            "SELECT CAST(x AS TABLE) FROM tbl",
+            "CREATE PROC p @a CURSOR AS SELECT @a",
+            "CREATE FUNCTION f(@a TABLE) RETURNS INT AS BEGIN RETURN 1 END",
+            "CREATE FUNCTION f() RETURNS CURSOR AS BEGIN RETURN 1 END",
+        ] {
+            assert (try parse_sql_with_dialect(sql, d)).is_err()
+            let _ = parse_sql_input(sql, d, true)?
+        }
+    }
+}

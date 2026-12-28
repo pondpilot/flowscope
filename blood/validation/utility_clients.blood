@@ -1,0 +1,254 @@
+namespace flowscope
+
+// These are client directives, never server-side keywords inside a routine.
+// Keep the scope explicit so SELECT ... INTO and PL/SQL names like rem are
+// parsed by their enclosing SQL grammars.
+priv fn val_client_start(t: [Token], i: u64, dialect: str) -> bool {
+    let head = val_at(t, i)
+    if dialect == "oracle" {
+        return lex_sqlplus_command(head) ||
+            (head == "SET" && lex_sqlplus_setting(val_at(t, i + 1)) &&
+             !(val_at(t, i + 1) == "TIME" && val_at(t, i + 2) == "ZONE"))
+    }
+    head == "\\" && dialect_family(dialect) == "postgres" && i + 1 < t.len() &&
+        t[i].end == t[i + 1].start && (val_at(t, i + 1) is "ECHO" | "QECHO" | "WARN" | "X" |
+            "SET" | "UNSET" | "PROMPT")
+}
+
+priv fn val_client_newline(sql: str, left: u64, right: u64) -> bool {
+    left < right && right <= sql.len() && std.bytes.find_byte2(sql, left, right, '\n', '\r') < right
+}
+
+// A query-buffer command submits the preceding SQL in place of a
+// semicolon. Keep these commands out of both the SQL and its lineage.
+priv fn val_psql_buffer(p: ValParser) -> bool {
+    val_matches(p, "\\") && val_in_family(p, "postgres") && p.i + 1 < p.t.len() &&
+        p.t[p.i].end == p.t[p.i + 1].start && (val_next(p) is "G" | "GX" | "GSET" | "GEXEC" | "CROSSTABVIEW")
+}
+
+// Bound the parser before reading optional arguments. A COMMIT on a new
+// line is its own statement even after WHENEVER SQLERROR EXIT. In psql an
+// unquoted backslash introduces the next command and \\ resumes ordinary SQL.
+priv fn val_client_bounds(p: ValParser) -> (u64, u64) {
+    let psql = val_matches(p, "\\")
+    let end = p.i + 1
+    while end < p.t.len() && val_at(p.t, end) != ";" {
+        if psql && val_at(p.t, end) == "\\" { break }
+        if val_client_newline(p.sql, p.t[end - 1].end, p.t[end].start) { break }
+        end += 1
+    }
+    let separator = psql && val_at(p.t, end) == "\\" && val_at(p.t, end + 1) == "\\" &&
+        p.t[end].end == p.t[end + 1].start
+    (end, if separator { end + 2 } else { end })
+}
+
+priv fn val_client_line(mut p: ValParser) fails { ValError } {
+    let (end, resume) = val_client_bounds(p)
+    let line = ValParser { t: p.t[..end], sql: p.sql, dialect: p.dialect, i: p.i }
+    if val_matches(p, "\\") { val_psql_command(mut line)? }
+    else { val_sqlplus_command(mut line)? }
+    if line.i != end { fail val_expected(line, "end of client command") }
+    p.i = resume
+}
+
+// During error recovery a multiline \copy query must stay together.
+// Use the same command grammar as a normal parse to find its last line.
+priv fn val_psql_resume(p: ValParser) -> u64 {
+    if val_psql_buffer(p) || val_client_start(p.t, p.i, p.dialect) { return val_client_bounds(p).1 }
+    if val_next_is(p, "COPY") && p.t[p.i].end == p.t[p.i + 1].start {
+        let command = ValParser { t: p.t, sql: p.sql, dialect: p.dialect, i: p.i }
+        if (try val_statement(mut command)).is_ok() && command.i < p.t.len() &&
+            val_client_newline(p.sql, p.t[command.i - 1].end, p.t[command.i].start) { return command.i }
+    }
+    p.i
+}
+
+priv fn val_psql_variable(mut p: ValParser) fails { ValError } {
+    if !val_kind(p, "word") { fail val_expected(p, "psql variable name") }
+    p.i += 1
+}
+
+priv fn val_psql_command(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    if val_take(mut p, "G") || val_take(mut p, "GX") { val_psql_output(mut p)?; return }
+    if val_take(mut p, "GEXEC") { return }
+    if val_take(mut p, "GSET") {
+        if p.i < p.t.len() { val_psql_variable(mut p)? }
+        return
+    }
+    if val_take(mut p, "CROSSTABVIEW") {
+        // Row and column labels, cell value and horizontal sort column.
+        for _ in 0..4 {
+            if p.i == p.t.len() { break }
+            let _ = val_take(mut p, "-")
+            if val_kind(p, "number") { val_uint(mut p)? }
+            else { val_ident(mut p)? }
+        }
+        return
+    }
+    if val_take(mut p, "X") {
+        if !val_take(mut p, "AUTO") && !val_take(mut p, "ON") { let _ = val_take(mut p, "OFF") }
+        return
+    }
+    if val_take(mut p, "PROMPT") {
+        if val_kind(p, "string") || val_kind(p, "quoted") { p.i += 1 }
+        val_psql_variable(mut p)?
+        return
+    }
+    if val_take(mut p, "UNSET") { val_psql_variable(mut p)?; return }
+    if val_take(mut p, "SET") {
+        if p.i == p.t.len() { return }
+        val_psql_variable(mut p)?
+    } else {
+        // ECHO, QECHO and WARN all take a list of printable arguments.
+        p.i += 1
+    }
+    while p.i < p.t.len() {
+        if val_matches(p, ":") { val_value(mut p)? }
+        else if val_kind(p, "word") || val_kind(p, "string") || val_kind(p, "quoted") ||
+            val_kind(p, "number") || (val_key(p) is "-" | "+" | ".") { p.i += 1 }
+        else { fail val_expected(p, "psql command argument") }
+    }
+}
+
+// \g and \gx take the same optional, space-separated formatting
+// options. The command line has already been bounded by val_client_line.
+priv fn val_psql_output(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "(") {
+        while !val_take(mut p, ")") {
+            if !(val_key(p) is "FORMAT" | "LINESTYLE" | "UNICODE_BORDER_LINESTYLE" | "UNICODE_COLUMN_LINESTYLE" |
+                "UNICODE_HEADER_LINESTYLE" | "BORDER" | "X" | "EXPANDED" | "VERTICAL" | "XHEADER_WIDTH" |
+                "CSV_FIELDSEP" | "NUMERICLOCALE" | "NULL" | "FIELDSEP" | "FIELDSEP_ZERO" | "RECORDSEP" |
+                "RECORDSEP_ZERO" | "T" | "TUPLES_ONLY" | "C" | "TITLE" | "TABLEATTR" | "PAGER" |
+                "PAGER_MIN_LINES" | "FOOTER" | "COLUMNS") { fail val_expected(p, "psql format option") }
+            p.i += 1
+            if val_matches(p, "=") && p.t[p.i - 1].end == p.t[p.i].start {
+                p.i += 1
+                if p.i == p.t.len() || p.t[p.i - 1].end != p.t[p.i].start { fail val_expected(p, "psql option value") }
+                if val_matches(p, ":") { val_value(mut p)? }
+                else if val_kind(p, "word") || val_kind(p, "string") || val_kind(p, "quoted") ||
+                    val_kind(p, "number") { p.i += 1 }
+                else { fail val_expected(p, "psql option value") }
+            }
+            if p.i == p.t.len() { fail val_expected(p, ")") }
+            if !val_matches(p, ")") && p.t[p.i - 1].end == p.t[p.i].start {
+                fail val_expected(p, "space between psql options")
+            }
+        }
+    }
+    if p.i == p.t.len() { return }
+    let pipe = val_take(mut p, "|")
+    if val_matches(p, ":") { val_value(mut p)? }
+    else { val_resource_path(mut p)? }
+    if pipe {
+        while p.i < p.t.len() {
+            if val_matches(p, ":") { val_value(mut p)? }
+            else if !val_take(mut p, "-") { val_resource_path(mut p)? }
+        }
+    }
+}
+
+priv fn val_sqlplus_command(mut p: ValParser) fails { ValError } {
+    match val_key(p) {
+        // The payload is literal text, including tokens that look like SQL.
+        "PROMPT" | "REM" | "REMARK" => p.i = p.t.len(),
+        "WHENEVER" => val_sqlplus_whenever(mut p)?,
+        "SHOW" | "SHO" => val_sqlplus_show(mut p)?,
+        "SET" => val_sqlplus_set(mut p)?,
+        "ACCEPT" | "ACC" => {
+            p.i += 1
+            val_ident(mut p)?
+            if val_key(p) is "NUMBER" | "CHAR" | "DATE" | "BINARY_FLOAT" | "BINARY_DOUBLE" { p.i += 1 }
+            if val_take(mut p, "FORMAT") { val_ddl_quoted(mut p)? }
+            if val_take(mut p, "DEFAULT") { val_value(mut p)? }
+            if val_take(mut p, "PROMPT") { val_ddl_quoted(mut p)? }
+            else { let _ = val_take(mut p, "NOPROMPT") }
+            let _ = val_take(mut p, "HIDE")
+        },
+        _ => fail val_expected(p, "SQL*Plus command"),
+    }
+}
+
+priv fn val_sqlplus_whenever(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    if !val_take(mut p, "OSERROR") { val_need(mut p, "SQLERROR")? }
+    if val_take(mut p, "CONTINUE") {
+        if val_take(mut p, "NONE") { return }
+    } else {
+        val_need(mut p, "EXIT")?
+        if val_kind(p, "number") || val_take(mut p, "+") || val_take(mut p, "-") { val_uint(mut p)? }
+        else if val_take(mut p, ":") { val_ident(mut p)? }
+        else if val_kind(p, "word") && !(val_key(p) is "COMMIT" | "ROLLBACK") { val_name(mut p)? }
+    }
+    if !val_take(mut p, "COMMIT") { let _ = val_take(mut p, "ROLLBACK") }
+}
+
+priv fn val_sqlplus_show(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    if val_take(mut p, "ERRORS") || val_take(mut p, "ERR") {
+        if p.i == p.t.len() { return }
+        if val_take(mut p, "TYPE") || val_take(mut p, "PACKAGE") { let _ = val_take(mut p, "BODY") }
+        else if val_take(mut p, "JAVA") { val_need(mut p, "CLASS")? }
+        else if val_take(mut p, "ANALYTIC") { val_need(mut p, "VIEW")? }
+        else if val_take(mut p, "ATTRIBUTE") { val_need(mut p, "DIMENSION")? }
+        else if val_key(p) is "HIERARCHY" | "FUNCTION" | "PROCEDURE" | "TRIGGER" | "VIEW" | "DIMENSION" {
+            p.i += 1
+        } else { fail val_expected(p, "object type after SHOW ERRORS") }
+        val_name(mut p)?
+    } else if val_take(mut p, "CONNECTION") || val_take(mut p, "CONN") {
+        if !val_take(mut p, "NETS") { val_need(mut p, "NETSERVICENAMES")? }
+        while p.i < p.t.len() { val_name(mut p)? }
+    } else if val_key(p) is "PARAMETER" | "PARAMETERS" | "SPPARAMETER" | "SPPARAMETERS" | "RECYC" | "RECYCLEBIN" {
+        p.i += 1
+        if p.i < p.t.len() { val_name(mut p)? }
+    } else { val_ident(mut p)? }
+}
+
+priv fn val_sqlplus_set(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    while p.i < p.t.len() {
+        if !lex_sqlplus_setting(val_key(p)) { fail val_expected(p, "SQL*Plus setting") }
+        let setting = p.i
+        p.i += 1
+        match val_at(p.t, setting) {
+            "DEFINE" | "DEF" | "ESCAPE" | "ESC" => {
+                if val_take(mut p, "ON") || val_take(mut p, "OFF") { continue }
+                if p.i == p.t.len() { fail val_expected(p, "ON, OFF or a single character") }
+                let ch = unquote(p.t[p.i].text)
+                if ch.len() != 1 || std.text.is_ascii_alpha(ch.byte(0)) || std.text.is_ascii_digit(ch.byte(0)) ||
+                    (ch.byte(0) is '_' | ';' | '/' | ' ' | '\n' | '\r' | '\t') {
+                    fail val_expected(p, "ON, OFF or a single character")
+                }
+                p.i += 1
+            },
+            "FEEDBACK" | "FEED" => {
+                if !val_take(mut p, "ON") && !val_take(mut p, "OFF") && !val_take(mut p, "ONLY") {
+                    val_uint(mut p)?
+                }
+                let _ = val_take(mut p, "SQL_ID")
+            },
+            "FLAGGER" => {
+                if !(val_key(p) is "OFF" | "ENTRY" | "INTERMEDIATE" | "INTERMED" | "FULL") {
+                    fail val_expected(p, "FLAGGER level")
+                }
+                p.i += 1
+            },
+            "LINESIZE" | "LIN" => { if !val_take(mut p, "WINDOW") { val_uint(mut p)? } },
+            "LONG" | "PAGESIZE" | "PAGES" => val_uint(mut p)?,
+            "NULL" | "SUFFIX" | "SUF" => val_ident(mut p)?,
+            "SERVEROUTPUT" | "SERVEROUT" => {
+                if !val_take(mut p, "ON") { val_need(mut p, "OFF")? }
+                if val_take(mut p, "SIZE") && !val_take(mut p, "UNLIMITED") && !val_take(mut p, "UNL") {
+                    val_uint(mut p)?
+                }
+                if val_take(mut p, "FORMAT") || val_take(mut p, "FOR") {
+                    if !(val_key(p) is "WRAPPED" | "WRA" | "WORD_WRAPPED" | "WOR" | "TRUNCATED" | "TRU") {
+                        fail val_expected(p, "SERVEROUTPUT format")
+                    }
+                    p.i += 1
+                }
+            },
+            _ => { if !val_take(mut p, "ON") { val_need(mut p, "OFF")? } },
+        }
+    }
+}

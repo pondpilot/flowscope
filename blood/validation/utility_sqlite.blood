@@ -1,0 +1,54 @@
+namespace flowscope
+
+// SQLite EXPLAIN [QUERY PLAN] prefixes one complete command. In
+// particular, ANALYZE is itself a command here, never a plan option.
+priv fn val_sqlite_utility(mut p: ValParser) fails { ValError } {
+    match val_key(p) {
+        "EXPLAIN" => {
+            p.i += 1
+            if val_take(mut p, "QUERY") { val_need(mut p, "PLAN")? }
+            if val_matches(p, "EXPLAIN") { fail val_expected(p, "a statement after EXPLAIN") }
+            val_statement(mut p)?
+        },
+        "BEGIN" | "ROLLBACK" | "COMMIT" | "END" | "SAVEPOINT" | "RELEASE" => val_sqlite_transaction(mut p)?,
+        "ANALYZE" | "REINDEX" => {
+            p.i += 1
+            if !(val_key(p) is "" | ";") { val_sqlite_name(mut p)? }
+        },
+        "VACUUM" => {
+            p.i += 1
+            if !(val_key(p) is "" | ";" | "INTO") { val_sqlite_ident(mut p)? }
+            if val_take(mut p, "INTO") { val_expr(mut p)? }
+        },
+        "ATTACH" | "DETACH" => {
+            let attach = val_matches(p, "ATTACH")
+            p.i += 1
+            let _ = val_take(mut p, "DATABASE")
+            if attach {
+                val_expr(mut p)?
+                val_need(mut p, "AS")?
+            }
+            if val_key(p) is "" | ";" { fail val_expected(p, "database identifier") }
+            val_expr(mut p)?
+            if attach && val_take(mut p, "KEY") { val_expr(mut p)? }
+        },
+        "PRAGMA" => val_pragma(mut p)?,
+        _ => fail val_expected(p, "an SQL statement"),
+    }
+}
+
+// An optional transaction name requires the TRANSACTION keyword.
+// ROLLBACK may also name a savepoint independently of that name.
+priv fn val_sqlite_transaction(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "SAVEPOINT") { val_sqlite_ident(mut p)?; return }
+    if !val_take(mut p, "RELEASE") {
+        let rollback = val_matches(p, "ROLLBACK")
+        let begin = val_matches(p, "BEGIN")
+        p.i += 1
+        if begin && (val_key(p) is "DEFERRED" | "IMMEDIATE" | "EXCLUSIVE") { p.i += 1 }
+        if val_take(mut p, "TRANSACTION") && val_sqlite_ident_at(p) { p.i += 1 }
+        if !rollback || !val_take(mut p, "TO") { return }
+    }
+    let _ = val_take(mut p, "SAVEPOINT")
+    val_sqlite_ident(mut p)?
+}

@@ -1,0 +1,45 @@
+namespace flowscope
+
+/// Public dialect names shared by the JSON boundary and CLI.
+pub const SQL_DIALECTS: [str; 38] = [
+    "generic", "ansi", "athena", "bigquery", "clickhouse", "databricks", "db2", "doris",
+    "dremio", "drill", "druid", "duckdb", "dune", "exasol", "fabric", "flink", "greenplum",
+    "hive", "impala", "mariadb", "materialize", "mssql", "mysql", "oracle", "postgres", "presto",
+    "redshift", "risingwave", "singlestore", "snowflake", "solr", "soql", "sparksql", "sqlite",
+    "starrocks", "teradata", "trino", "vertica",
+]
+
+pub fn is_dialect(name: str) -> bool {
+    for dialect in SQL_DIALECTS {
+        if name == dialect { return true }
+    }
+    false
+}
+
+// The generated keyword inventory distinguishes a character-set introducer
+// from an ordinary underscore-prefixed column followed by a quoted alias.
+priv fn mysql_charset_introducer(token: Token, dialect: str) -> bool {
+    token.kind == "word" && token.text.starts_with("_") &&
+        (dialect == "mariadb" && token.word("_FILENAME") ||
+            (rf_keyword_mask(RF_CHARSETS, token.upper[1..]) & rf_dialect_bit(dialect)) != 0)
+}
+
+// Oracle uses % to attach a type or cursor attribute to its owner.
+priv fn oracle_attribute_name(key: view str) -> bool {
+    key is "TYPE" | "ROWTYPE" | "FOUND" | "NOTFOUND" | "ISOPEN" | "ROWCOUNT" |
+        "BULK_ROWCOUNT" | "BULK_EXCEPTIONS"
+}
+
+// Use the family for shared syntax only. Keep the original dialect on
+// requests, tokens and parser cursors so dialect-specific rules still apply.
+priv fn dialect_family(dialect: str) -> view str {
+    match dialect {
+        "athena" | "dune" | "presto" => "trino",
+        "doris" | "mariadb" | "singlestore" | "starrocks" => "mysql",
+        "greenplum" | "materialize" | "risingwave" => "postgres",
+        "fabric" => "mssql",
+        "sparksql" => "databricks",
+        "impala" => "hive",
+        _ => dialect,
+    }
+}

@@ -1,0 +1,86 @@
+namespace flowscope
+
+// ALTER DATABASE SET accepts both an ON transition with details and
+// a standalone list to edit the existing settings. OFF takes no list.
+priv fn val_mssql_db_details(mut p: ValParser, key: u64) fails { ValError } {
+    let store = p.t[key].word("QUERY_STORE")
+    let archive = p.t[key].word("REMOTE_DATA_ARCHIVE")
+    let tuning = p.t[key].word("AUTOMATIC_TUNING")
+    if store && val_take(mut p, "CLEAR") {
+        let _ = val_take(mut p, "ALL")
+        return
+    }
+    if val_take(mut p, "=") {
+        if tuning {
+            if !val_take(mut p, "AUTO") && !val_take(mut p, "INHERIT") { val_need(mut p, "CUSTOM")? }
+            return
+        }
+        if val_take(mut p, "OFF") { return }
+        val_need(mut p, "ON")?
+        if !archive && !val_matches(p, "(") { return }
+    } else if p.lint_extensions && !tuning && !archive && !val_matches(p, "(") {
+        val_mssql_ddl_switch(mut p)?
+        return
+    }
+    val_need(mut p, "(")?
+    let seen = Set.new<str>()
+    loop {
+        // ScriptDom allows repeated QUERY_STORE details only.
+        let setting = val_mssql_setting(mut p, mut seen, !store)?
+        if store { val_mssql_query_store_option(mut p, setting)? }
+        else if tuning {
+            if !(p.t[setting].upper is "CREATE_INDEX" | "DROP_INDEX" | "MAINTAIN_INDEX" | "FORCE_LAST_GOOD_PLAN") {
+                p.i = setting
+                fail val_expected(p, "an automatic tuning option")
+            }
+            if !val_take(mut p, "DEFAULT") { val_mssql_ddl_switch(mut p)? }
+        } else if archive {
+            match p.t[setting].upper {
+                "SERVER" => val_mssql_text(mut p)?,
+                "CREDENTIAL" => val_mssql_source_ident(mut p)?,
+                "FEDERATED_SERVICE_ACCOUNT" => val_mssql_ddl_switch(mut p)?,
+                _ => { p.i = setting; fail val_expected(p, "a remote archive option") },
+            }
+        } else if p.t[setting].word("AUTO_CLEANUP") { val_mssql_ddl_switch(mut p)? }
+        else if p.t[setting].word("CHANGE_RETENTION") {
+            val_mssql_integer(mut p)?
+            if !val_take(mut p, "DAYS") && !val_take(mut p, "HOURS") { val_need(mut p, "MINUTES")? }
+        } else { p.i = setting; fail val_expected(p, "a change tracking option") }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_mssql_query_store_option(mut p: ValParser, key: u64) fails { ValError } {
+    match p.t[key].upper {
+        "DESIRED_STATE" | "OPERATION_MODE" => {
+            if !val_take(mut p, "READ_ONLY") { val_need(mut p, "READ_WRITE")? }
+        },
+        "QUERY_CAPTURE_MODE" => {
+            if !val_take(mut p, "AUTO") && !val_take(mut p, "ALL") { val_need(mut p, "NONE")? }
+        },
+        "SIZE_BASED_CLEANUP_MODE" => { if !val_take(mut p, "AUTO") { val_need(mut p, "OFF")? } },
+        "WAIT_STATS_CAPTURE_MODE" => val_mssql_ddl_switch(mut p)?,
+        "DATA_FLUSH_INTERVAL_SECONDS" | "FLUSH_INTERVAL_SECONDS" | "INTERVAL_LENGTH_MINUTES" |
+        "MAX_STORAGE_SIZE_MB" | "MAX_PLANS_PER_QUERY" => val_mssql_integer(mut p)?,
+        "CLEANUP_POLICY" => {
+            val_need(mut p, "(")?
+            val_need(mut p, "STALE_QUERY_THRESHOLD_DAYS")?
+            val_need(mut p, "=")?
+            val_mssql_integer(mut p)?
+            val_need(mut p, ")")?
+        },
+        _ => { p.i = key; fail val_expected(p, "a query store option") },
+    }
+}
+
+priv fn val_mssql_db_partner(mut p: ValParser, witness: bool) fails { ValError } {
+    if val_take(mut p, "OFF") { return }
+    if val_take(mut p, "=") { val_mssql_text(mut p)?; return }
+    if witness { fail val_expected(p, "OFF or a witness server") }
+    if val_take(mut p, "SAFETY") {
+        if !val_take(mut p, "FULL") { val_need(mut p, "OFF")? }
+    } else if val_take(mut p, "TIMEOUT") { val_mssql_integer(mut p)? }
+    else if val_key(p) is "FAILOVER" | "FORCE_SERVICE_ALLOW_DATA_LOSS" | "RESUME" | "SUSPEND" { p.i += 1 }
+    else { fail val_expected(p, "a database mirroring partner option") }
+}

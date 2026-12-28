@@ -1,0 +1,327 @@
+namespace flowscope
+
+/// A writable column, a readable expression and a relation are distinct
+/// positions even if the public clause is the same for all three.
+priv enum WriteSlot {
+    Tables(bool, Vec<str>)
+    Functions(ItemFunctionSite)
+    Columns(Set<str>)
+    ColumnType
+    Using(Set<str>)
+    Words(Vec<str>)
+    Pseudo
+    Expression(WriteScope, Vec<str>)
+}
+
+priv fn items_target_function(t: Vec<Token>, write: CompletionWrite, dialect: str) -> Option<ItemFunctionSite> {
+    if dialect is "databricks" | "snowflake" { return .Some(.ObjectName) }
+    if dialect != "mssql" || !(write.command is .Insert | .Update | .Delete | .Merge) ||
+        t[0].word("BULK") { return .None }
+    // OUTPUT ... INTO changes the current target to an ordinary table,
+    // even when the first INSERT or MERGE targeted a linked server.
+    for i in write.head + 1..write.target {
+        if t[i].depth == 0 && t[i].word("OUTPUT") { return .None }
+    }
+    .Some(.Provider)
+}
+
+priv fn items_write_open(tokens: Vec<Token>, start: u64, end: u64) -> Option<u64> {
+    let i = end
+    while i > start {
+        i -= 1
+        if tokens[i].depth == 0 {
+            if tokens[i].text == "(" { return .Some(i) }
+            break
+        }
+    }
+    .None
+}
+
+/// Only a comma between assignments starts a new target. Commas in the
+/// assigned expression (including subqueries) stay on the right hand side.
+priv fn items_assignment(
+    tokens: Vec<Token>, set: u64, end: u64, open: Option<u64>, parts: Vec<str>, reg: Registry,
+) -> Option<Set<str>> {
+    let lhs = open ?? end
+    if lhs != set + 1 && (tokens[lhs - 1].text != "," || tokens[lhs - 1].depth != 0) { return .None }
+    let start = set + 1
+    let used: Set<str> = []
+    for i in start..tokens.len() {
+        if tokens[i].depth != 0 { continue }
+        if tokens[i].upper is "FROM" | "WHERE" | "RETURNING" | "OUTPUT" { break }
+        // INSERT ... SET and ON DUPLICATE KEY UPDATE assign independently.
+        if tokens[i].word("ON") && val_at(tokens.view_of(), i + 1) == "DUPLICATE" { break }
+        if tokens[i].word("WHEN") && (val_at(tokens.view_of(), i + 1) == "MATCHED" ||
+            (val_at(tokens.view_of(), i + 1) == "NOT" && val_at(tokens.view_of(), i + 2) == "MATCHED")) { break }
+        if tokens[i].text == "," { start = i + 1; continue }
+        if i != start { continue }
+        if tokens[i].text == "(" {
+            let assigned = items_used_columns(tokens, i, end, reg)
+            for name in assigned.items_view() { let _ = used.insert(name.clone()) }
+        } else if i != end {
+            let stop = qualified_end(tokens, i)
+            if stop > i + 1 && !parts.is_empty() && dialect_family(reg.dialect) == "mysql" &&
+                normalize_identifier(reg, unquote(tokens[i].text)) != normalize_identifier(reg, parts[0]) { continue }
+            if stop > i { let _ = used.insert(normalize_identifier(reg, unquote(tokens[stop - 1].text))) }
+        }
+    }
+    .Some(used)
+}
+
+priv fn items_insert_words(dialect: str) -> Vec<str> {
+    let family = dialect_family(dialect)
+    let words: Vec<str> = ["SELECT", "VALUES"]
+    if family is "hive" | "databricks" | "mysql" { words.push("PARTITION") }
+    if family == "mysql" { words.push("SET") }
+    if family == "mssql" { words.push("OUTPUT") }
+    if family == "duckdb" { words.push("BY") }
+    if family is "postgres" | "sqlite" | "duckdb" | "mssql" { words.push("DEFAULT") }
+    words
+}
+
+priv fn items_merge_slot(
+    tokens: Vec<Token>, marker: u64, scope: WriteScope, end: u64, dialect: str,
+) -> WriteSlot {
+    let family = dialect_family(dialect)
+    let prev = tokens[end - 1].upper
+    let key = tokens[marker].upper
+    if key == "MERGE" { return .Words(["USING"]) }
+    if key == "USING" {
+        if dialect == "duckdb" {
+            return .Words(if prev == ")" && tokens[marker + 1].text == "(" { ["ON", "WHEN"] } else { ["ON", "USING"] })
+        }
+        return .Words(["ON"])
+    }
+    if key == "WHEN" {
+        if marker + 1 == end { return .Words(["MATCHED", "NOT"]) }
+        if marker + 2 == end && prev == "NOT" { return .Words(["MATCHED"]) }
+        let by = family is "postgres" | "mssql" | "databricks" | "bigquery" | "duckdb"
+        if prev == "MATCHED" {
+            if scope is .Source && by { return .Words(["THEN", "AND", "BY"]) }
+            return .Words(["THEN", "AND"])
+        }
+        if by && prev == "BY" { return .Words(["SOURCE", "TARGET"]) }
+        if by && (prev is "SOURCE" | "TARGET") && tokens[end - 2].word("BY") {
+            return .Words(["THEN", "AND"])
+        }
+    }
+    if key == "THEN" && marker + 1 == end {
+        let actions: Vec<str> = if scope is .Source { ["INSERT"] } else { ["UPDATE", "DELETE"] }
+        if family == "postgres" { actions.push("DO") }
+        return .Words(actions)
+    }
+    if family == "postgres" && key == "THEN" && prev == "DO" { return .Words(["NOTHING"]) }
+    if key is "UPDATE" | "INSERT" {
+        if key == "INSERT" && family == "postgres" && prev == "DEFAULT" { return .Words(["VALUES"]) }
+        if dialect == "snowflake" && prev == "ALL" { return .Words(["BY"]) }
+        if dialect == "snowflake" && prev == "BY" { return .Words(["NAME"]) }
+        if dialect == "duckdb" && prev == "BY" { return .Words(["NAME", "POSITION"]) }
+        if marker + 1 == end || prev == ")" {
+            let words: Vec<str> = if key == "UPDATE" { ["SET"] } else { ["VALUES"] }
+            if dialect == "snowflake" { words.push("ALL") }
+            if dialect == "duckdb" { words.push("BY") }
+            if dialect == "bigquery" && key == "INSERT" { words.push("ROW") }
+            if family == "postgres" && key == "INSERT" { words.append_move(["DEFAULT", "OVERRIDING"]) }
+            return .Words(words)
+        }
+    }
+    if fmt_after_operand(tokens, marker + 1, end, tokens.len()) {
+        return .Expression(scope, if key == "WHEN" { ["THEN"] } else { ["WHEN"] })
+    }
+    .Expression(scope, [])
+}
+
+/// Follow the outer action up to the prefix. A CASE expression has its own
+/// WHEN and THEN, and function arguments cannot start a new MERGE arm.
+priv fn items_write_slot(
+    tokens: Vec<Token>, write: CompletionWrite, before: u64, parts: Vec<str>, reg: Registry,
+) -> WriteSlot {
+    let family = dialect_family(reg.dialect)
+    let end = before.saturating_sub(parts.len() * 2)
+    if end <= write.head { return .Words([]) }
+    let prev = tokens[end - 1].upper
+    let insert = write.command is .Insert
+    let merge = write.command is .Merge
+    if insert && write.head == 1 && tokens[0].word("BULK") {
+        if end == write.target { return .Tables(false, []) }
+        return .Words(["FROM"])
+    }
+    if end == write.head + 1 && parts.is_empty() {
+        if (insert && family is "bigquery" | "mysql" | "mssql" | "teradata") ||
+            (merge && family is "bigquery" | "mssql" | "generic") {
+            return .Tables(false, ["INTO"])
+        }
+        if insert && family is "hive" | "databricks" | "flink" { return .Words(["INTO", "OVERWRITE"]) }
+        if insert || merge { return .Words(["INTO"]) }
+        if write.command is .Delete {
+            if family is "bigquery" | "mssql" { return .Tables(family == "mssql", ["FROM"]) }
+            return .Words(["FROM"])
+        }
+        if write.command is .Truncate {
+            if family is "mssql" | "oracle" | "bigquery" { return .Words(["TABLE"]) }
+            return .Tables(false, ["TABLE"])
+        }
+    }
+    if insert && prev == "OVERWRITE" && end == write.head + 2 {
+        if family == "snowflake" { return .Words(["INTO"]) }
+        if family == "flink" { return .Tables(false, []) }
+        if family == "databricks" { return .Tables(false, ["TABLE", "DIRECTORY"]) }
+        if reg.dialect is "starrocks" | "doris" { return .Tables(false, ["TABLE"]) }
+        return .Words(["TABLE", "DIRECTORY"])
+    }
+    if prev == "OR" && end == write.head + 2 && family is "sqlite" | "duckdb" {
+        if family == "duckdb" { return .Words(["IGNORE", "REPLACE"]) }
+        return .Words(["IGNORE", "REPLACE", "ROLLBACK", "ABORT", "FAIL"])
+    }
+    if family == "databricks" && (insert || merge) && end == write.head + 3 &&
+        tokens[write.head + 1].word("WITH") && prev == "SCHEMA" { return .Words(["EVOLUTION"]) }
+    if prev == "IF" && write.command is .Alter | .Drop {
+        if end >= 3 && (tokens[end - 2].word("ADD") || tokens[end - 3].word("ADD")) { return .Words(["NOT"]) }
+        return .Words(["EXISTS"])
+    }
+    if write.command is .Alter && prev == "NOT" && tokens[end - 2].word("IF") { return .Words(["EXISTS"]) }
+    if end == write.target { return .Tables(family == "mssql" && write.command is .Update | .Delete, []) }
+    if end < write.target { return .Words([]) }
+    if write.source == .Some(end) { return .Tables(true, []) }
+    let open = items_write_open(tokens, write.target, end)
+    if insert && family == "clickhouse" && tokens[write.target].word("FUNCTION") {
+        if end == write.target + 1 { return .Functions(.Writer) }
+        let p = ValParser { t: tokens.view_of()[..end], i: write.target, sql: "", dialect: reg.dialect }
+        if (try val_click_insert_object(mut p)).is_ok() && val_pair(mut p, "PARTITION", "BY") {
+            if p.i == end || items_value_start(tokens[end - 1]) { return .Functions(.Scalar) }
+        }
+    }
+    if write.command is .Alter | .Drop | .Truncate | .Index {
+        return items_ddl_slot(tokens, write, end, open, reg)
+    }
+    let marker = write.head
+    let conflict: Option<u64> = .None
+    let upsert = false
+    let cases: u64 = 0
+    for i in write.target + 1..end {
+        let t = tokens[i]
+        if t.depth != 0 || t.kind != "word" || tokens[i - 1].text == "." || tokens[i - 1].word("AS") { continue }
+        if t.word("CASE") { cases += 1 }
+        if cases > 0 {
+            if t.word("END") { cases -= 1 }
+            continue
+        }
+        match t.upper {
+            "WHEN" | "THEN" | "INSERT" if merge => marker = i,
+            "UPDATE" if merge || tokens[i - 1].word("KEY") => marker = i,
+            "ON" => {
+                marker = i
+                if insert && i + 1 < end && tokens[i + 1].upper is "CONFLICT" | "DUPLICATE" {
+                    conflict = .Some(i)
+                }
+            },
+            "FROM" if tokens[i - 1].word("DISTINCT") => (),
+            "SET" => { marker = i; upsert = conflict.is_some() },
+            "FROM" | "WHERE" | "RETURNING" | "OUTPUT" | "JOIN" | "USING" => marker = i,
+            "VALUES" if (insert || merge) && !tokens[marker].word("SET") &&
+                !tokens[marker].word("UPDATE") => marker = i,
+            _ => (),
+        }
+    }
+    let key = tokens[marker].upper
+    if open is .Some(i) {
+        if insert && family == "teradata" && marker == write.head &&
+            val_teradata_row(ValParser { t: tokens.view_of(), i, sql: "", dialect: reg.dialect }) {
+            return .Functions(.Scalar)
+        }
+        // A linked-server name or connection argument is never a target
+        // column. The writable list, if present, follows the provider.
+        if family == "mssql" && i == write.target + 1 &&
+            (tokens[write.target].upper is "OPENQUERY" | "OPENROWSET" | "OPENDATASOURCE") {
+            return .Words([])
+        }
+        if insert && tokens[i - 1].word("PARTITION") && family is "hive" | "databricks" {
+            if end == i + 1 || prev == "," { return .Columns(items_used_columns(tokens, i, before, reg)) }
+            return .Expression(.Neither, [])
+        }
+        if (insert && marker == write.head && !(tokens[i - 1].upper is "PARTITION" | "WITH")) ||
+            (merge && key == "INSERT") || (conflict.is_some() && tokens[i - 1].word("CONFLICT")) {
+            return .Columns(items_used_columns(tokens, i, before, reg))
+        }
+        if family == "databricks" && ((insert && key == "USING" && tokens[marker - 1].word("REPLACE")) ||
+            (merge && i > 1 && tokens[i - 2].text == "*" && tokens[i - 1].word("EXCEPT"))) {
+            return .Columns(items_used_columns(tokens, i, before, reg))
+        }
+        if merge && reg.dialect == "duckdb" && tokens[i - 1].word("USING") && write.source != .Some(i) {
+            return .Using(items_used_columns(tokens, i, before, reg))
+        }
+    }
+    if key == "SET" || (conflict.is_some() && key == "UPDATE" && family == "mysql") {
+        if items_assignment(tokens, marker, end, open, parts, reg) is .Some(used) { return .Columns(used) }
+    }
+    if parts.len() == 1 {
+        let alias = upper(parts[0])
+        if key == "OUTPUT" && family == "mssql" &&
+            ((alias == "INSERTED" && !(write.command is .Delete)) ||
+            (alias == "DELETED" && !insert)) { return .Pseudo }
+        if key == "RETURNING" && family == "postgres" {
+            let old = "OLD"
+            let new = "NEW"
+            if marker + 2 < end && tokens[marker + 1].word("WITH") && tokens[marker + 2].text == "(" {
+                for i in marker + 3..end {
+                    if tokens[i].text == ")" { break }
+                    if i + 2 >= end || !tokens[i + 1].word("AS") { continue }
+                    if tokens[i].word("OLD") { old = upper(unquote(tokens[i + 2].text)) }
+                    if tokens[i].word("NEW") { new = upper(unquote(tokens[i + 2].text)) }
+                }
+            }
+            if old == alias || new == alias { return .Pseudo }
+        }
+        if conflict is .Some(i) && (upsert && key is "SET" | "WHERE" || key == "UPDATE") {
+            if family is "postgres" | "duckdb" | "sqlite" && alias == "EXCLUDED" { return .Pseudo }
+            if family == "mysql" && i >= 2 && tokens[i - 2].word("AS") &&
+                upper(unquote(tokens[i - 1].text)) == alias { return .Pseudo }
+        }
+    }
+    if key is "RETURNING" | "OUTPUT" { return .Expression(.Both, []) }
+    if merge { return items_merge_slot(tokens, marker, write.scope, end, reg.dialect) }
+    if marker == write.head {
+        if insert {
+            // OUTPUT ... INTO writes its own optional column list. Resume
+            // the originating statement after this destination.
+            if family == "mssql" && key is "UPDATE" | "DELETE" { return .Words(["FROM", "WHERE"]) }
+            if family == "mssql" && key == "MERGE" { return .Words([]) }
+            if family == "duckdb" && prev == "BY" { return .Words(["NAME", "POSITION"]) }
+            if prev == "DEFAULT" { return .Words(["VALUES"]) }
+            return .Words(items_insert_words(reg.dialect))
+        }
+        if write.command is .Update {
+            if family == "mysql" { return .Words(["SET", "JOIN"]) }
+            return .Words(["SET"])
+        }
+        let words: Vec<str> = ["WHERE"]
+        if family is "postgres" | "duckdb" | "mysql" | "snowflake" | "redshift" { words.push("USING") }
+        if family == "mssql" { words.push("OUTPUT"); words.push("FROM") }
+        return .Words(words)
+    }
+    if insert && key == "ON" {
+        if family == "mysql" {
+            if prev == "ON" { return .Words(["DUPLICATE"]) }
+            if prev == "DUPLICATE" { return .Words(["KEY"]) }
+            if prev == "KEY" { return .Words(["UPDATE"]) }
+        }
+        if family is "postgres" | "duckdb" | "sqlite" {
+            if prev == "ON" { return .Words(["CONFLICT"]) }
+            if prev == "DO" { return .Words(["UPDATE", "NOTHING"]) }
+            if prev == "UPDATE" { return .Words(["SET"]) }
+            if conflict.is_some() && prev == ")" { return .Words(["DO", "WHERE"]) }
+        }
+    }
+    if key == "JOIN" && marker + 1 == end { return .Tables(true, []) }
+    let next: Vec<str> = []
+    if open.is_none() && fmt_after_operand(tokens, marker + 1, end, tokens.len()) {
+        if key == "SET" && family is "postgres" | "duckdb" | "sqlite" | "mssql" { next.push("FROM") }
+        if key is "SET" | "USING" | "FROM" { next.push("WHERE") }
+        if key == "VALUES" && family is "postgres" | "duckdb" | "sqlite" | "mysql" { next.push("ON") }
+        if key is "SET" | "USING" | "FROM" | "VALUES" | "WHERE" {
+            if family is "postgres" | "duckdb" | "sqlite" | "oracle" { next.push("RETURNING") }
+            if key == "SET" && family == "mssql" { next.push("OUTPUT") }
+        }
+    }
+    .Expression(if key == "VALUES" { .Neither } else { .Both }, next)
+}

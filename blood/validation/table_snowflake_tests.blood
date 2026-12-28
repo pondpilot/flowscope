@@ -1,0 +1,134 @@
+namespace flowscope
+
+test "Snowflake RESAMPLE binds to one source after its alias" {
+    for source in ["src", "db.sch.src AS s", "(SELECT ts, id FROM src) s", "TABLE(sensor_rows(1)) AS s",
+        "src AT(TIMESTAMP => current_timestamp()) s"] {
+        for options in ["1", "0.5 PARTITION BY id", "INTERVAL '1 week' PARTITION BY id, site",
+            "INTERVAL '1 yr, 2 months' METADATA_COLUMNS BUCKET_START()",
+            "INTERVAL '2 hours, 3 minutes' PARTITION BY id METADATA_COLUMNS IS_GENERATED() AS inserted, BUCKET_START() bucket"] {
+            check_val_accept("SELECT * FROM $source RESAMPLE(USING ts INCREMENT BY $options) ORDER BY ts", "snowflake")
+        }
+    }
+    let right = "src s RESAMPLE(USING s.ts INCREMENT BY 1 PARTITION BY s.id)"
+    check_val_accept("SELECT s.id FROM dims d LEFT JOIN $right ON d.id=s.id WHERE d.id>0", "snowflake")
+    check_val_accept("SELECT resample.k FROM src resample(k)", "snowflake")
+    check_val_accept("SELECT * FROM src AS resample", "snowflake")
+    let sql = "RESAMPLE(USING s.ts INCREMENT BY 1 PARTITION BY id, s.site METADATA_COLUMNS IS_GENERATED() flag, BUCKET_START())"
+    let tokens = lex(sql, "snowflake")
+    let p = ValParser { t: tokens.view_of(), sql, dialect: "snowflake" }
+    let fields: Vec<Span> = []
+    let metadata: Vec<str> = []
+    val_snow_resample(mut p, { field => fields.push(field) },
+        { function, name => metadata.push("${tokens[function].text}=${tokens[name].text}") })?
+    assert p.i == tokens.len()
+    assert fields.len() == 3 && fields[0].end == fields[0].start + 3
+    assert tokens[fields[1].start].text == "id" && tokens[fields[2].end - 1].text == "site"
+    assert metadata.len() == 2 && metadata[0] == "IS_GENERATED=flag" && metadata[1] == "BUCKET_START=BUCKET_START"
+}
+
+test "Snowflake RESAMPLE rejects nonconstant widths and malformed metadata" {
+    let head = "SELECT * FROM src s RESAMPLE(USING"
+    for field in ["*", "ts + 1", "date_trunc('hour', ts)", "'ts'", "ts, id", "s.*", "(SELECT x FROM t)"] {
+        assert (try parse_sql_with_dialect("$head $field INCREMENT BY 1)", "snowflake")).is_err()
+    }
+    for width in ["", "0", "-1", "1+2", "n", "'1 hour'", "INTERVAL 1 DAY", "INTERVAL ''",
+        "INTERVAL '1 week, 3 days'", "INTERVAL '1 year, 1 week'", "INTERVAL '1 second, '",
+        "INTERVAL '10 milliseconds'", "INTERVAL '0 seconds'", "INTERVAL '1 badunit'"] {
+        assert (try parse_sql_with_dialect("$head ts INCREMENT BY $width)", "snowflake")).is_err()
+    }
+    for tail in ["PARTITION BY", "PARTITION BY a+b", "METADATA_COLUMNS", "METADATA_COLUMNS BUCKET_START(1)",
+        "METADATA_COLUMNS COUNT(*)", "METADATA_COLUMNS IS_GENERATED(), IS_GENERATED() x",
+        "METADATA_COLUMNS BUCKET_START() AS", "METADATA_COLUMNS IS_GENERATED() PARTITION BY id", ") AS s"] {
+        assert (try parse_sql_with_dialect("$head ts INCREMENT BY 1 $tail)", "snowflake")).is_err()
+    }
+    for dialect in ["redshift", "oracle", "postgres", "bigquery"] {
+        assert (try parse_sql_with_dialect("$head ts INCREMENT BY 1)", dialect)).is_err()
+    }
+}
+
+test "Snowflake directed joins can choose scan order only after their predicate" {
+    for clause in ["INNER DIRECTED JOIN b ON a.k=b.k FIRST(b)", "LEFT OUTER DIRECTED JOIN b USING(k) LAST(a)",
+        "INNER DIRECTED JOIN b JOIN c USING(k) USING(id) FIRST(a)", "FULL DIRECTED JOIN b ON a.k=b.k LAST(b)",
+        "CROSS DIRECTED JOIN b FIRST(k)", "NATURAL INNER DIRECTED JOIN b LAST(k)"] {
+        check_val_accept("SELECT a.k FROM a $clause JOIN d ON a.k=d.k", "snowflake")
+    }
+    for clause in ["JOIN b ON a.k=b.k FIRST(b)", "LEFT JOIN b USING(k) LAST(a)",
+        "INNER DIRECTED JOIN b ON a.k=b.k LAST(a,b)", "LEFT DIRECTED JOIN b USING(k) FIRST(b) LAST(a)",
+        "INNER DIRECTED JOIN b ON a.k=b.k FIRST(b.k)", "INNER DIRECTED JOIN b ON a.k=b.k FIRST()",
+        "INNER DIRECTED JOIN b JOIN c USING(k) LAST(c) USING(id)", "CROSS DIRECTED JOIN b x FIRST(b)"] {
+        assert (try parse_sql_with_dialect("SELECT * FROM a $clause", "snowflake")).is_err()
+    }
+}
+
+test "Snowflake ASOF compares one pair of times then groups by equality keys" {
+    let head = "SELECT * FROM trades t ASOF JOIN quotes q MATCH_CONDITION"
+    for op in [">", "<", ">=", "<="] {
+        check_val_accept("$head (t.ts $op quote_time) USING(id)", "snowflake")
+        check_val_accept("$head ((t.ts $op q.ts)) ON (t.id=q.id AND (q.i=t.i AND t.k=q.k))", "snowflake")
+    }
+    for condition in ["t.ts=q.ts", "t.ts<>q.ts", "t.ts>q.ts AND t.k=q.k", "t.ts BETWEEN a AND b", "1>2"] {
+        assert (try parse_sql_with_dialect("$head ($condition)", "snowflake")).is_err()
+    }
+    for suffix in ["ON TRUE", "ON t.x>=q.x", "ON t.id=q.id OR t.k=q.k", "ON (t.id=q.id AND q.a>t.a)", "USING(t.k)"] {
+        assert (try parse_sql_with_dialect("$head (t.ts>q.ts) $suffix", "snowflake")).is_err()
+    }
+    let lateral = "SELECT * FROM t ASOF JOIN LATERAL (SELECT ts FROM src) q MATCH_CONDITION(t.ts>q.ts)"
+    assert (try parse_sql_with_dialect(lateral, "snowflake")).is_err()
+    check_val_accept("SELECT * FROM t1 INNER JOIN t2 USING(t1.col)", "snowflake")
+    let lint = "$head (t.ts=q.ts) ON t.k=q.k"
+    assert !fix_errors(lint_source(lint, "snowflake", fix_config(["LINT_LT_001"]), .None), "PARSE_ERROR")
+}
+
+test "Snowflake semantic view variables accept scalar expressions after the field and filter clauses" {
+    let head = "SELECT * FROM SEMANTIC_VIEW(sales"
+    for fields in ["METRICS t.revenue AS rev", "FACTS t.x DIMENSIONS t.day", "DIMENSIONS t.* METRICS t.y WHERE t.k=target"] {
+        for vars in ["target => 'West', min_amount=2000", "multiplier=1.5, n=ABS(-1)", "k = CASE WHEN ? THEN 1 ELSE 0 END",
+            "min_amount = $$v", "v=TO_NUMBER('42')"] {
+            check_val_accept("$head $fields VARIABLES $vars) sv", "snowflake")
+        }
+    }
+    check_val_accept("$head)", "snowflake")
+    for fields in ["METRICS *", "FACTS x METRICS y", "METRICS x FACTS y", "WHERE x=1", "VARIABLES k=1",
+        "DIMENSIONS x WHERE y=1 METRICS z", "FACTS x AS y", "DIMENSIONS x VARIABLES k =>",
+        "DIMENSIONS x VARIABLES k=(SELECT y FROM src)", "DIMENSIONS x VARIABLES k=coalesce((SELECT y FROM src),0)",
+        "DIMENSIONS x VARIABLES k=1 VARIABLES y=2", "DIMENSIONS x VARIABLES k=1,"] {
+        assert (try parse_sql_with_dialect("$head $fields)", "snowflake")).is_err()
+    }
+}
+
+test "Snowflake sampling validates probabilities, counts and seeds in separate slots" {
+    for form in ["SAMPLE", "TABLESAMPLE"] {
+        for options in ["(100)", "ROW (0)", "BERNOULLI (1000000 ROWS)", "BLOCK (0.01) REPEATABLE (2147483647)",
+            "SYSTEM (1e1) SEED (0)", "SYSTEM (:p) SEED (?)", r"BLOCK ($prob) REPEATABLE ($seed)",
+            r"($size ROWS)", "(:n ROWS)", "(? ROWS)"] {
+            check_val_accept("SELECT * FROM t AS src $form $options", "snowflake")
+        }
+        for options in ["10", "()", "(n)", "(10 ROW)", "(-1)", "(100.01)", "(NULL)", "(1 + 2)", "(BUCKET 1 OUT OF 2)",
+            "(1.5 ROWS)", "(1000001 ROWS)", "SYSTEM (10 ROWS)", "BLOCK (? ROWS)", "ROW (10 ROWS) SEED (99)",
+            "BERNOULLI (5 ROWS) SEED (0)", "SYSTEM (5) SEED (-1)", "SYSTEM (5) SEED (1.1)",
+            "BLOCK (5) REPEATABLE (2147483648)", "BLOCK (5) SEED (k)", "BLOCK (5) SEED (1) SEED (2)"] {
+            assert (try parse_sql_with_dialect("SELECT * FROM t $form $options", "snowflake")).is_err()
+        }
+    }
+    check_val_accept("SELECT * FROM (SELECT * FROM t) s SAMPLE (1 ROWS)", "snowflake")
+    check_val_accept("SELECT * FROM t SAMPLE (3 ROWS) SEED (82)", "snowflake")
+    check_val_accept(r"SELECT * FROM t SAMPLE BERNOULLI ($s) SEED (0)", "snowflake")
+    check_val_accept("SELECT * FROM t PIVOT (SUM(v) FOR k IN (1,2)) p SAMPLE (0.5)", "snowflake")
+    for sql in ["SELECT * FROM (SELECT * FROM t) SAMPLE (1) SEED (99)", "SELECT * FROM t SAMPLE SYSTEM (10 ROWS)",
+        "SELECT * FROM t SAMPLE (1) SAMPLE (2)", "SELECT * FROM t SAMPLE BLOCK (3) SEED (1.5)"] {
+        assert (try parse_sql_with_dialect(sql, "snowflake")).is_err()
+        assert !fix_errors(lint_source(sql, "snowflake", fix_config(["LINT_LT_001"]), .None), "PARSE_ERROR")
+    }
+}
+
+test "Snowflake dynamic pivots keep query ordering and projection checks local" {
+    for values in ["ANY", "ANY ORDER BY k DESC NULLS LAST", "SELECT k FROM labels",
+        "WITH q AS (SELECT key1,key2 FROM labels) SELECT concat(key1,key2) FROM q",
+        "SELECT DISTINCT k FROM labels ORDER BY k", "SELECT row_number() OVER (ORDER BY k) FROM labels"] {
+        check_val_accept("SELECT * FROM src PIVOT (SUM(v) total FOR k IN ($values) DEFAULT ON NULL (0)) p", "snowflake")
+    }
+    for values in ["ANY, 1", "ANY ORDER BY", "SELECT k,v FROM labels", "SELECT k FROM labels ORDER BY k",
+        "WITH q AS (SELECT DISTINCT k FROM t) SELECT k FROM q ORDER BY k"] {
+        assert (try parse_sql_with_dialect("SELECT * FROM src PIVOT (SUM(v) FOR k IN ($values))", "snowflake")).is_err()
+    }
+}

@@ -1,0 +1,228 @@
+namespace flowscope
+
+priv fn val_pg_transition_tables(mut p: ValParser) fails { ValError } {
+    let old = false
+    let new = false
+    loop {
+        if !old && val_take(mut p, "OLD") { old = true }
+        else if !new && val_take(mut p, "NEW") { new = true }
+        else if val_key(p) is "OLD" | "NEW" { fail val_expected(p, "a distinct transition table") }
+        else if !old && !new { fail val_expected(p, "OLD or NEW") }
+        else { break }
+        val_need(mut p, "TABLE")?
+        let _ = val_take(mut p, "AS")
+        val_pg_colid(mut p)?
+    }
+}
+
+// A trigger passes literal arguments to its function. These are neither
+// parameter declarations nor expressions. Event triggers always use ().
+priv fn val_pg_trigger_call(mut p: ValParser, event: bool) fails { ValError } {
+    if p.dialect == "postgres" { val_pg_name(mut p)? }
+    else { val_name(mut p)? }
+    val_need(mut p, "(")?
+    if !event && !val_matches(p, ")") {
+        loop {
+            if val_kind(p, "number") { p.i += 1 }
+            else if val_kind(p, "string") { val_comment_value(mut p)? }
+            else { val_ident(mut p)? }
+            if !val_take(mut p, ",") { break }
+        }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_pg_event_trigger(mut p: ValParser) fails { ValError } {
+    val_ddl_ident(mut p)?
+    val_need(mut p, "ON")?
+    if !(val_key(p) is "DDL_COMMAND_START" | "DDL_COMMAND_END" | "SQL_DROP" | "TABLE_REWRITE" | "LOGIN") {
+        fail val_expected(p, "trigger event")
+    }
+    p.i += 1
+    if val_take(mut p, "WHEN") {
+        loop {
+            val_need(mut p, "TAG")?
+            val_need(mut p, "IN")?
+            val_need(mut p, "(")?
+            val_comment_value(mut p)?
+            while val_take(mut p, ",") { val_comment_value(mut p)? }
+            val_need(mut p, ")")?
+            if !val_take(mut p, "AND") { break }
+        }
+    }
+    val_need(mut p, "EXECUTE")?
+    if !val_take(mut p, "FUNCTION") { val_need(mut p, "PROCEDURE")? }
+    val_pg_trigger_call(mut p, true)?
+}
+
+priv fn val_pg_user_mapping(mut p: ValParser, action: str) fails { ValError } {
+    if action == "CREATE" { val_if_not_exists(mut p) }
+    else if action == "DROP" { let _ = val_pair(mut p, "IF", "EXISTS") }
+    val_need(mut p, "FOR")?
+    val_ident(mut p)?
+    val_need(mut p, "SERVER")?
+    val_ddl_ident(mut p)?
+    if action == "DROP" { return }
+    if action == "ALTER" || val_matches(p, "OPTIONS") {
+        val_need(mut p, "OPTIONS")?
+        val_pg_foreign_options(mut p, action == "ALTER")?
+    }
+}
+
+priv fn val_pg_foreign_wrapper(mut p: ValParser, alter: bool) fails { ValError } {
+    val_ddl_ident(mut p)?
+    if alter && !val_matches(p, "SET") && val_pg_rename_owner(mut p)? { return }
+    let seen = Set.new<str>()
+    let start = p.i
+    while val_key(p) is "NO" | "HANDLER" | "VALIDATOR" {
+        let no = val_take(mut p, "NO")
+        if !(val_key(p) is "HANDLER" | "VALIDATOR") { fail val_expected(p, "HANDLER or VALIDATOR") }
+        if !seen.insert(val_key(p).to_owned()) { fail val_expected(p, "distinct wrapper option") }
+        p.i += 1
+        if !no { val_name(mut p)? }
+    }
+    if val_take(mut p, "OPTIONS") { val_pg_foreign_options(mut p, alter)? }
+    if alter && p.i == start { fail val_expected(p, "foreign data wrapper operation") }
+}
+
+priv fn val_pg_subscription(mut p: ValParser, alter: bool) fails { ValError } {
+    val_ddl_ident(mut p)?
+    if !alter {
+        val_need(mut p, "CONNECTION")?
+        val_comment_value(mut p)?
+        val_need(mut p, "PUBLICATION")?
+        if p.dialect == "postgres" { val_pg_names(mut p, false)? }
+        else { val_ddl_ident_list(mut p)? }
+    } else if val_take(mut p, "ENABLE") || val_take(mut p, "DISABLE") ||
+        (!val_matches(p, "SET") && val_pg_rename_owner(mut p)?) {
+        return
+    } else if val_take(mut p, "CONNECTION") {
+        val_comment_value(mut p)?
+        return
+    } else if val_take(mut p, "SKIP") {
+        val_need(mut p, "(")?
+        val_need(mut p, "LSN")?
+        val_need(mut p, "=")?
+        if !val_take(mut p, "NONE") { val_comment_value(mut p)? }
+        val_need(mut p, ")")?
+        return
+    } else if val_take(mut p, "REFRESH") {
+        val_need(mut p, "PUBLICATION")?
+    } else {
+        if val_take(mut p, "SET") {
+            if val_matches(p, "(") { val_pg_options(mut p)?; return }
+        } else if !val_take(mut p, "ADD") && !val_take(mut p, "DROP") {
+            fail val_expected(p, "subscription operation")
+        }
+        val_need(mut p, "PUBLICATION")?
+        if p.dialect == "postgres" { val_pg_names(mut p, false)? }
+        else { val_ddl_ident_list(mut p)? }
+    }
+    if val_take(mut p, "WITH") { val_pg_options(mut p)? }
+}
+
+priv fn val_pg_create_object(mut p: ValParser) -> bool fails { ValError } {
+    if p.dialect == "risingwave" && (val_key(p) is "SOURCE" | "SINK") { val_risingwave_create(mut p)? }
+    else if val_pair(mut p, "EVENT", "TRIGGER") { val_pg_event_trigger(mut p)? }
+    else if val_pair(mut p, "USER", "MAPPING") { val_pg_user_mapping(mut p, "CREATE")? }
+    else if val_triple(mut p, "FOREIGN", "DATA", "WRAPPER") { val_pg_foreign_wrapper(mut p, false)? }
+    else if val_take(mut p, "SUBSCRIPTION") { val_pg_subscription(mut p, false)? }
+    else { return false }
+    true
+}
+
+priv fn val_pg_drop_object(mut p: ValParser) -> bool fails { ValError } {
+    if p.dialect == "risingwave" && (val_take(mut p, "SOURCE") || val_take(mut p, "SINK")) {
+        if val_take(mut p, "IF") { val_need(mut p, "EXISTS")? }
+        val_name(mut p)?
+        if !val_take(mut p, "CASCADE") { let _ = val_take(mut p, "RESTRICT") }
+        return true
+    }
+    if val_pair(mut p, "USER", "MAPPING") {
+        val_pg_user_mapping(mut p, "DROP")?
+        return true
+    }
+    let list = val_take(mut p, "SERVER") || val_triple(mut p, "FOREIGN", "DATA", "WRAPPER") ||
+        val_pair(mut p, "EVENT", "TRIGGER")
+    if !list && !val_take(mut p, "SUBSCRIPTION") { return false }
+    let _ = val_pair(mut p, "IF", "EXISTS")
+    if list { val_pg_names(mut p, false)? }
+    else { val_ddl_ident(mut p)? }
+    if !val_take(mut p, "CASCADE") { let _ = val_take(mut p, "RESTRICT") }
+    true
+}
+
+priv fn val_pg_alter_object(mut p: ValParser) -> bool fails { ValError } {
+    if val_pair(mut p, "USER", "MAPPING") { val_pg_user_mapping(mut p, "ALTER")? }
+    else if val_triple(mut p, "FOREIGN", "DATA", "WRAPPER") { val_pg_foreign_wrapper(mut p, true)? }
+    else if val_take(mut p, "SUBSCRIPTION") { val_pg_subscription(mut p, true)? }
+    else if val_take(mut p, "SERVER") {
+        val_ddl_ident(mut p)?
+        if !val_matches(p, "SET") && val_pg_rename_owner(mut p)? { return true }
+        let version = val_take(mut p, "VERSION")
+        if version && !val_take(mut p, "NULL") { val_comment_value(mut p)? }
+        if !version || val_matches(p, "OPTIONS") {
+            val_need(mut p, "OPTIONS")?
+            val_pg_foreign_options(mut p, true)?
+        }
+    } else if val_take(mut p, "TRIGGER") {
+        val_ddl_ident(mut p)?
+        val_need(mut p, "ON")?
+        val_ddl_name(mut p)?
+        if val_pair(mut p, "RENAME", "TO") { val_ddl_ident(mut p)? }
+        else if !val_pg_dependency(mut p)? { fail val_expected(p, "RENAME TO or [NO] DEPENDS ON EXTENSION") }
+    } else if val_pair(mut p, "EVENT", "TRIGGER") {
+        val_ddl_ident(mut p)?
+        if val_take(mut p, "ENABLE") {
+            if !val_take(mut p, "REPLICA") { let _ = val_take(mut p, "ALWAYS") }
+        } else if !val_take(mut p, "DISABLE") && (val_matches(p, "SET") || !val_pg_rename_owner(mut p)?) {
+            fail val_expected(p, "event trigger operation")
+        }
+    } else { return false }
+    true
+}
+
+priv fn val_pg_type_action(mut p: ValParser) -> bool fails { ValError } {
+    if val_pg_rename_owner(mut p)? { return true }
+    // ALTER TYPE exposes only the mutable subset of base type properties.
+    if p.dialect == "postgres" && val_take(mut p, "SET") {
+        val_need(mut p, "(")?
+        let seen = Set.new<str>()
+        loop {
+            if !(val_key(p) is "RECEIVE" | "SEND" | "TYPMOD_IN" | "TYPMOD_OUT" | "ANALYZE" |
+                "SUBSCRIPT" | "STORAGE") { fail val_expected(p, "a mutable base type property") }
+            if !seen.insert(val_key(p).to_owned()) { fail val_expected(p, "a distinct base type property") }
+            val_base_type_option(mut p)?
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+        return true
+    }
+    if val_pair(mut p, "RENAME", "ATTRIBUTE") {
+        val_ddl_ident(mut p)?
+        val_need(mut p, "TO")?
+        val_ddl_ident(mut p)?
+        if !val_take(mut p, "CASCADE") { let _ = val_take(mut p, "RESTRICT") }
+        return true
+    }
+    if !(val_key(p) is "ADD" | "DROP" | "ALTER") || !val_next_is(p, "ATTRIBUTE") { return false }
+    loop {
+        let drop = val_take(mut p, "DROP")
+        let alter = !drop && val_take(mut p, "ALTER")
+        if !drop && !alter { val_need(mut p, "ADD")? }
+        val_need(mut p, "ATTRIBUTE")?
+        if drop { let _ = val_pair(mut p, "IF", "EXISTS") }
+        val_ddl_ident(mut p)?
+        if !drop {
+            if alter {
+                let _ = val_pair(mut p, "SET", "DATA")
+                val_need(mut p, "TYPE")?
+            }
+            val_type(mut p)?
+            if val_take(mut p, "COLLATE") { val_ddl_name(mut p)? }
+        }
+        if !val_take(mut p, "CASCADE") { let _ = val_take(mut p, "RESTRICT") }
+        if !val_take(mut p, ",") { break }
+    }
+    true
+}

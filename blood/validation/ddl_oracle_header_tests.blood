@@ -1,0 +1,13 @@
+namespace flowscope
+
+test "PL/SQL local and schema routine signatures stop at the body" {
+    let sql = "pkg.f(id IN employees.id%TYPE, r OUT NOCOPY emp%ROWTYPE, n NUMBER DEFAULT 2) RETURN NUMBER AUTHID DEFINER IS"
+    let tokens = lex(sql, "oracle")
+    let p = ValParser { sql, t: tokens, dialect: "oracle" }
+    assert (try val_oracle_routine_header(mut p, true)).is_ok()
+    assert val_key(p) == "IS"
+    let invalid = "p(bad IN NUMBER%UNKNOWN) AS"
+    let bad = lex(invalid, "oracle")
+    let q = ValParser { sql: invalid, t: bad, dialect: "oracle" }
+    assert (try val_oracle_routine_header(mut q, false)).is_err()
+}

@@ -1,5 +1,21 @@
 namespace flowscope
 
+priv fn expr_mysql_match(mut scan: ExprScan, tokens: Vec<Token>, start: u64, marker: u64,
+                         end: u64, dialect: str, depth: u64) {
+    let grouped = tokens[start + 1].text == "("
+    let first = if grouped { start + 2 } else { start + 1 }
+    let last = if grouped { marker - 1 } else { marker }
+    expr_list(mut scan, tokens, first, last, dialect, depth, "")
+    let term = marker + 2
+    let stop = end - 1
+    if stop >= term + 3 && tokens[stop - 3].word("WITH") && tokens[stop - 1].word("EXPANSION") { stop -= 3 }
+    if stop >= term + 3 && tokens[stop - 1].word("MODE") {
+        if tokens[stop - 3].word("IN") { stop -= 3 }
+        else if stop >= term + 4 && tokens[stop - 4].word("IN") { stop -= 4 }
+    }
+    expr_visit(mut scan, tokens, term, stop, dialect, depth)
+}
+
 // Unit arguments from generated/function_rules.rs. The argument itself may
 // be a nested expression, so skip the entire range before visiting children.
 priv fn expr_skip_arg(name: str, index: u64, dialect: str) -> bool {
@@ -7,13 +23,22 @@ priv fn expr_skip_arg(name: str, index: u64, dialect: str) -> bool {
         "DATEDIFF" => index == 0 && (dialect is "mssql" | "redshift" | "snowflake")
         "DATEADD" => index == 0 && (dialect is "mssql" | "snowflake")
         "DATEPART" => index == 0 && (dialect is "postgres" | "redshift" | "snowflake")
-        "DATETRUNC" => (index == 1 && dialect == "bigquery") ||
-            (index == 0 && (dialect is "databricks" | "duckdb" | "postgres" | "redshift" | "snowflake"))
-        "EXTRACT" => index == 0
+        "DATETRUNC" => index == 0 && (dialect is "databricks" | "duckdb" | "postgres" | "redshift" | "snowflake")
+        // EXTRACT(field FROM value) is handled by expr_special_call.
+        // Spark also accepts extract(expr, expr) as an ordinary routine.
+        "EXTRACT" => index == 0 && !(dialect_family(dialect) is "databricks" | "bigquery")
         "TIMESTAMPADD" => (index == 1 && dialect == "bigquery") || (index == 0 && dialect == "snowflake")
         "TIMESTAMPSUB" => index == 1 && dialect == "bigquery"
         _ => false
     }
+}
+
+// INVOKE takes its lambda first. The list functions take a list, then
+// a lambda and sometimes an initial value. Other arrows extract JSON.
+priv fn expr_duck_lambda_argument(name: str, index: u64) -> bool {
+    if name == "INVOKE" { return index == 0 }
+    index == 1 && (name is "APPLY" | "ARRAYAPPLY" | "ARRAYFILTER" | "ARRAYREDUCE" |
+        "ARRAYTRANSFORM" | "FILTER" | "LISTAPPLY" | "LISTFILTER" | "LISTREDUCE" | "LISTTRANSFORM" | "REDUCE")
 }
 
 // Tuples and IN lists have plain comma-separated items. A function can
@@ -21,14 +46,44 @@ priv fn expr_skip_arg(name: str, index: u64, dialect: str) -> bool {
 priv fn expr_list(mut scan: ExprScan, tokens: Vec<Token>, start: u64, end: u64,
                   dialect: str, depth: u64, name: str) {
     let call = !name.is_empty()
+    let part = if call && start > 0 && scan.rules_dialect == "bigquery" {
+        bigquery_date_argument(tokens.view_of(), start - 1).1
+    } else { 0 }
     let i = start
-    if call && i < end && (tokens[i].upper is "DISTINCT" | "ALL") { i += 1 }
+    if call && i < end && val_call_quantifier(tokens.view_of()[..end], i, dialect) { i += 1 }
     let index: u64 = 0
+    if dialect == "clickhouse" {
+        let arrow = val_click_list_arrow(tokens.view_of()[..end], i)
+        if arrow < end {
+            let stop = infer_separator(tokens, arrow + 1, end, ",", dialect)
+            expr_lambda_body(mut scan, tokens, i, arrow, expr_tuple_end(tokens, arrow + 1, stop, dialect), dialect, depth)
+            i = stop + 1
+            index = 1
+        }
+    }
     while i < end {
+        if call && (dialect_family(dialect) is "postgres" | "redshift") && tokens[i].word("VARIADIC") {
+            i += 1
+            if i + 1 < end && tokens[i].ident() && (tokens[i + 1].text is "=" | "=>" | ":=") { i += 2 }
+        }
         let stop = if call { infer_arg_end(tokens, i, end, dialect) } else { infer_separator(tokens, i, end, ",", dialect) }
-        if !call || scan.pass != .Columns || !expr_skip_arg(name, index, scan.rules_dialect) {
+        if !call || scan.pass != .Columns || !(expr_skip_arg(name, index, scan.rules_dialect) ||
+            index + 1 == part && expr_bigquery_part(tokens, i, stop)) {
             let first = if call { infer_arg_start(tokens, i, stop, dialect) } else { i }
-            expr_visit(mut scan, tokens, first, stop, dialect, depth)
+            let last = if dialect == "mariadb" && (name is "COLUMNGET" | "COLUMNCREATE" | "COLUMNADD") {
+                infer_separator(tokens, first, stop, "AS", dialect)
+            } else if !call && dialect == "sparksql" { expr_spark_field_end(tokens, first, stop) }
+            else if !call || (dialect_family(dialect) is "databricks" | "clickhouse" | "bigquery") {
+                expr_tuple_end(tokens, first, stop, dialect)
+            } else { stop }
+            let lambda = call && ((dialect is "snowflake" | "bigquery") ||
+                dialect == "duckdb" && expr_duck_lambda_argument(name, index))
+            if !(lambda && expr_lambda(mut scan, tokens, first, last, dialect, depth)) {
+                expr_visit(mut scan, tokens, first, last, dialect, depth)
+            }
+        }
+        if call && dialect == "bigquery" && stop < end && tokens[stop].text != "," && scan.pass == .Subqueries {
+            expr_grouped_queries(mut scan, tokens, stop, end, dialect)
         }
         if stop >= end || tokens[stop].text != "," || scan.aggregate.is_some() { return }
         i = stop + 1
@@ -36,8 +91,88 @@ priv fn expr_list(mut scan: ExprScan, tokens: Vec<Token>, start: u64, end: u64,
     }
 }
 
-// A window, FILTER, and WITHIN GROUP affect the formatted expression but do
-// not add sources, nested aggregates or subqueries to the function visitor.
+// An implicit field name and an alias list are hard to distinguish from
+// the tail of an expression. Keep exactly the span consumed by the value.
+priv fn expr_spark_field_end(tokens: Vec<Token>, start: u64, end: u64) -> u64 {
+    if start + 1 >= end || !(tokens[end - 1].ident() || tokens[end - 1].text == ")") { return end }
+    let p = ValParser { t: tokens.view_of()[..end], i: start, sql: "", dialect: "sparksql" }
+    if (try val_spark_named_expr(mut p)).is_ok() { p.i } else { end }
+}
+
+priv fn expr_tuple_end(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
+    if dialect == "clickhouse" && start + 6 < end && tokens[end - 6].word("AS") &&
+        tokens[end - 7].text != "." && val_click_identifier_parameter(tokens.view_of(), end - 5) { return end - 6 }
+    if start + 2 < end && (dialect_family(dialect) is "generic" | "databricks" | "clickhouse" | "redshift" | "bigquery") &&
+        tokens[end - 2].word("AS") && tokens[end - 3].text != "." { end - 2 } else { end }
+}
+
+priv fn expr_lambda(mut scan: ExprScan, tokens: Vec<Token>, start: u64, end: u64, dialect: str, depth: u64) -> bool {
+    if start >= end { return false }
+    let arrow = if dialect == "snowflake" { val_snow_lambda_arrow(tokens.view_of()[..end], start) }
+        else if dialect == "sparksql" { val_spark_lambda_arrow(tokens.view_of()[..end], start) }
+        else if dialect == "bigquery" {
+            let p = ValParser { t: tokens.view_of()[..end], i: start, sql: "", dialect }
+            if (try val_bigquery_lambda_prefix(mut p)).is_ok() && p.i > start { p.i - 1 } else { end }
+        }
+        else { val_identifier_lambda_arrow(tokens.view_of()[..end], start, dialect == "clickhouse") }
+    if arrow == end { return false }
+    expr_lambda_body(mut scan, tokens, start, arrow, end, dialect, depth)
+    true
+}
+
+priv fn expr_lambda_body(mut scan: ExprScan, tokens: Vec<Token>, start: u64, arrow: u64, end: u64,
+                         dialect: str, depth: u64) {
+    let outer = scan.locals.len()
+    let i = if tokens[start].text == "(" { start + 1 } else { start }
+    if dialect == "bigquery" {
+        while i < arrow && tokens[i].text == "(" { i += 1 }
+    }
+    while i < arrow && tokens[i].text != ")" {
+        let name = if dialect == "sparksql" { upper(val_spark_identifier_text(tokens.view_of()[..arrow], i)) }
+            else { upper(unquote(tokens[i].text)) }
+        scan.locals.push(ExprBinding { name: move name, definition: .Lambda })
+        i = infer_separator(tokens, i, arrow, ",", dialect) + 1
+    }
+    expr_visit(mut scan, tokens, arrow + 1, end, dialect, depth)
+    scan.locals.truncate(outer)
+}
+
+// In EXTRACT and CAST ... FORMAT the zone can be a column, a
+// parameter or a complete expression independent of the value.
+priv fn expr_bigquery_zone(mut scan: ExprScan, tokens: Vec<Token>, start: u64, end: u64, depth: u64) {
+    let zone = infer_separator(tokens, start, end, "AT", "bigquery")
+    if zone + 3 < end && tokens[zone + 1].word("TIME") && tokens[zone + 2].word("ZONE") {
+        expr_visit(mut scan, tokens, start, zone, "bigquery", depth)
+        expr_visit(mut scan, tokens, zone + 3, end, "bigquery", depth)
+    } else { expr_visit(mut scan, tokens, start, end, "bigquery", depth) }
+}
+
+// In geography::Point(x, y, 4326).STDistance(z) the type and method
+// names are metadata. Each call contributes its own argument expressions.
+priv fn expr_static_methods(mut scan: ExprScan, tokens: Vec<Token>, op: u64, end: u64, dialect: str, depth: u64) {
+    let open = op + 2
+    while open < end {
+        if tokens[open].text == "." { open += 2; continue }
+        if tokens[open].text != "(" { break }
+        let close = matching_paren(tokens, open)
+        if close >= end { break }
+        expr_list(mut scan, tokens, open + 1, close, dialect, depth, tokens[open - 1].upper)
+        if close + 2 >= end || tokens[close + 1].text != "." { break }
+        open = close + 3
+    }
+}
+
+// FROM FIRST/LAST belongs to a navigation function before its window.
+// MySQL also accepts a source named first or last followed by IGNORE INDEX.
+priv fn expr_navigation_from(t: Vec<Token>, i: u64, end: u64, dialect: str) -> bool {
+    if !(dialect is "mysql" | "oracle" | "snowflake") || i == 0 || i + 2 >= end ||
+        t[i - 1].text != ")" || !t[i].word("FROM") || !(t[i + 1].upper is "FIRST" | "LAST") { return false }
+    if t[i + 2].word("OVER") { return true }
+    (t[i + 2].upper is "IGNORE" | "RESPECT") &&
+        (dialect != "mysql" || i + 4 < end && t[i + 3].word("NULLS") && t[i + 4].word("OVER"))
+}
+
+// A window, FILTER and WITHIN GROUP are separate from the argument list.
 priv fn expr_call_tail(tokens: Vec<Token>, start: u64, end: u64, dialect: str = "") -> bool {
     let i = start
     while i < end {
@@ -46,9 +181,15 @@ priv fn expr_call_tail(tokens: Vec<Token>, start: u64, end: u64, dialect: str = 
             i += skip
             continue
         }
-        if i + 1 >= end { return false }
+        if i + 1 >= end { return dialect == "duckdb" && tokens[i].word("EXPORT_STATE") }
         match tokens[i].upper {
             "WITHIN" if tokens[i + 1].word("GROUP") => i += 2
+            "(" if dialect == "oracle" => ()
+            "KEEP" if dialect == "oracle" => i += 1
+            "FROM" if expr_navigation_from(tokens, i, end, dialect) => {
+                i += 2
+                continue
+            }
             "IGNORE" | "RESPECT" if tokens[i + 1].word("NULLS") => {
                 i += 2
                 continue
@@ -56,7 +197,9 @@ priv fn expr_call_tail(tokens: Vec<Token>, start: u64, end: u64, dialect: str = 
             "FILTER" => i += 1
             "OVER" => {
                 i += 1
-                if tokens[i].ident() { return i + 1 == end }
+                if dialect_family(dialect) == "databricks" && tokens[i].word("IDENTIFIER") &&
+                    i + 1 < end && tokens[i + 1].text == "(" { return matching_paren(tokens, i + 1) == end - 1 }
+                if tokens[i].ident() || (dialect == "sqlite" && tokens[i].kind == "string") { return i + 1 == end }
             }
             _ => return false
         }
@@ -66,23 +209,296 @@ priv fn expr_call_tail(tokens: Vec<Token>, start: u64, end: u64, dialect: str = 
     true
 }
 
+// Only complete query groups own relations inside a clause. Skip the
+// entire body once found, so its own visitor owns any nested SELECTs.
+priv fn expr_grouped_queries(mut scan: ExprScan, tokens: Vec<Token>, start: u64, end: u64, dialect: str) {
+    let i = start
+    while i + 2 < end {
+        if tokens[i].text == "(" && (expr_is_query(tokens, i + 1, end) ||
+            val_scalar_relation(tokens.view_of()[..end], i + 1, dialect)) {
+            let close = matching_paren(tokens, i)
+            if close < end && rel_is_query(tokens, i + 1, close, dialect) {
+                expr_query(mut scan, i + 1, close)
+                i = close + 1
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+// A window measure projects its matching definition. The other measure
+// names and the row pattern do not supply its column value.
+priv fn expr_trino_measure(mut scan: ExprScan, tokens: Vec<Token>, start: u64, end: u64, depth: u64) {
+    if start + 3 >= end || tokens[start + 2].text != "(" { return }
+    let i = start + 3
+    if scan.pass == .Subqueries {
+        expr_grouped_queries(mut scan, tokens, i, end - 1, "trino")
+        return
+    }
+    while i < end && !tokens[i].word("MEASURES") { i = infer_expr_step(tokens, i, end, "trino") }
+    while i + 1 < end {
+        let alias = infer_separator(tokens, i + 1, end, "AS", "trino")
+        if alias + 1 >= end { return }
+        if upper(unquote(tokens[alias + 1].text)) == upper(unquote(tokens[start].text)) {
+            expr_visit(mut scan, tokens, i + 1, alias, "trino", depth)
+            return
+        }
+        i = alias + 2
+        if i >= end || tokens[i].text != "," { return }
+    }
+}
+
+priv fn expr_with_bindings(mut scan: ExprScan, tokens: Vec<Token>, start: u64, end: u64,
+                           dialect: str, depth: u64) {
+    let outer = scan.locals.len()
+    let i = start
+    while i + 1 < end && tokens[i + 1].word("AS") {
+        let stop = infer_separator(tokens, i + 2, end, ",", dialect)
+        if stop == end { break }
+        scan.locals.push(ExprBinding {
+            name: upper(unquote(tokens[i].text))
+            definition: .With(ExprRange { start: i + 2, end: stop })
+        })
+        i = stop + 1
+    }
+    expr_visit(mut scan, tokens, i, end, dialect, depth)
+    scan.locals.truncate(outer)
+}
+
+// XML element and attribute names, passing modes, and serialization
+// targets are metadata. Only visit the value expressions in each clause.
+priv fn expr_xml_arguments(mut scan: ExprScan, tokens: Vec<Token>, name: str, start: u64, end: u64,
+                           dialect: str, depth: u64) {
+    let p = ValParser { t: tokens.view_of()[..end], i: start, sql: "", dialect }
+    if name is "XMLPARSE" | "XMLSERIALIZE" { p.i += 1 }
+    if name == "XMLATTRIBUTES" { val_xml_attributes_options(mut p) }
+    if name is "XMLPI" | "XMLELEMENT" {
+        let .Ok(evaluated) = try val_xml_name(mut p, name == "XMLPI") else { return }
+        if evaluated is .Some(at) { expr_visit(mut scan, tokens, at, p.i, dialect, depth) }
+        if !val_take(mut p, ",") { return }
+    }
+    while p.i < end {
+        let first = p.i
+        if name == "XMLELEMENT" && val_key(p) == "XMLATTRIBUTES" && val_next(p) == "(" {
+            p.i += 1
+            if (try val_xml_fields(mut p, first)).is_err() { return }
+        } else if (try val_expr(mut p)).is_err() { return }
+        expr_visit(mut scan, tokens, first, p.i, dialect, depth)
+        match name {
+            "XMLEXISTS" if dialect == "oracle" => {
+                if first == start {
+                    if !val_take(mut p, "PASSING") { return }
+                    let _ = val_pair(mut p, "BY", "VALUE")
+                } else {
+                    if val_take(mut p, "AS") { p.i += 1 }
+                    if !val_take(mut p, ",") { return }
+                }
+            }
+            "XMLEXISTS" if val_key(p) == "PASSING" => {
+                p.i += 1
+                if (try val_xml_passing_mode(mut p)).is_err() { return }
+            }
+            "XMLROOT" if val_next(p) == "VERSION" => {
+                p.i += 2
+                if val_pair(mut p, "NO", "VALUE") { return }
+            }
+            "XMLELEMENT" | "XMLATTRIBUTES" | "XMLFOREST" => {
+                let .Ok(evaluated) = try val_xml_alias(mut p, name == "XMLELEMENT") else { return }
+                if evaluated is .Some(at) { expr_visit(mut scan, tokens, at, p.i, dialect, depth) }
+                if !val_take(mut p, ",") { return }
+            }
+            _ => return
+        }
+    }
+}
+
+// SQL/JSON mixes value expressions with return types, aliases, wrappers and
+// error handlers. Reuse the expression cursor to distinguish a key named
+// VALUE from the separator, and to keep nested expressions intact.
+priv fn expr_json_arguments(mut scan: ExprScan, tokens: Vec<Token>, name: str, start: u64, end: u64,
+                            dialect: str, depth: u64) {
+    let p = ValParser { t: tokens.view_of()[..end], i: start, sql: "", dialect }
+    let object = name is "JSON_OBJECT" | "JSON_OBJECTAGG"
+    let mssql = dialect_family(dialect) == "mssql"
+    let lookup = name is "JSON_VALUE" | "JSON_QUERY" | "JSON_EXISTS"
+    if name == "JSON_ARRAY" && expr_is_query(tokens, start, end) {
+        expr_query(mut scan, start, end)
+        return
+    }
+    while p.i < end {
+        if !lookup && val_json_constructor_end(p) { break }
+        if object && !mssql && !(val_next(p) is ":" | "VALUE" | "IS" | "," | "") { let _ = val_take(mut p, "KEY") }
+        let first = p.i
+        if (try val_subexpr(mut p, if object && !mssql && dialect != "trino" { 21 } else { 0 })).is_err() { return }
+        expr_visit(mut scan, tokens, first, p.i, dialect, depth)
+        if object && (val_take(mut p, ":") || val_take(mut p, "VALUE") || val_take(mut p, "IS")) {
+            let value = p.i
+            if (try val_expr(mut p)).is_err() { return }
+            expr_visit(mut scan, tokens, value, p.i, dialect, depth)
+        }
+        if (try val_json_format(mut p)).is_err() { return }
+        if lookup && val_take(mut p, "AS") { p.i += 1 }
+        if !val_take(mut p, ",") && !(lookup && val_take(mut p, "PASSING")) { break }
+    }
+    if !lookup { return }
+    while p.i < end {
+        if val_take(mut p, "DEFAULT") {
+            let value = p.i
+            if (try val_expr(mut p)).is_err() { return }
+            expr_visit(mut scan, tokens, value, p.i, dialect, depth)
+        } else { p.i = infer_step(tokens, p.i, end) }
+    }
+}
+
+// ClickHouse accepts an explicit or implicit alias on each operand
+// of these calls. Reuse the grammar so that operand aliases, date units
+// and cast targets are never mistaken for input columns.
+priv fn expr_click_arguments(mut scan: ExprScan, tokens: Vec<Token>, name: str, start: u64, end: u64, depth: u64) {
+    let p = ValParser { t: tokens.view_of()[..end], i: start, sql: "", dialect: "clickhouse" }
+    if val_call_quantifier(p.t, p.i, p.dialect) { p.i += 1 }
+    if (name is "POSITION" | "SUBSTRING") && val_click_list_arrow(p.t, p.i) < end {
+        expr_list(mut scan, tokens, p.i, end, "clickhouse", depth, name)
+        return
+    }
+    match name {
+        "TRIM" if val_key(p) is "LEADING" | "TRAILING" | "BOTH" => p.i += 1,
+        "EXTRACT" if val_next(p) == "FROM" => p.i += 2,
+        "DATEPART" | "DATE_PART" => p.i = infer_separator(tokens, p.i, end, ",", "clickhouse") + 1,
+        "CAST" | "TRY_CAST" | "SUBSTRING" | "POSITION" | "TRIM" | "OVERLAY" | "OVERLAYUTF8" | "EXTRACT" => (),
+        _ if val_interval_unit(p) && val_next(p) == "," => p.i += 2,
+        _ => (),
+    }
+    let first = p.i
+    let stop = match name {
+        "OVERLAY" | "OVERLAYUTF8" => "PLACING",
+        "POSITION" => "IN",
+        _ => "",
+    }
+    while p.i < end {
+        let .Ok(arg) = try val_click_call_arg(mut p, stop) else { return }
+        expr_visit(mut scan, tokens, arg.start, arg.end, "clickhouse", depth)
+        if !(val_key(p) is "," | "FROM" | "FOR" | "IN" | "PLACING") { break }
+        stop = if name == "SUBSTRING" && arg.start == first ||
+            (name is "OVERLAY" | "OVERLAYUTF8") && val_key(p) == "FROM" { "FOR" } else { "" }
+        p.i += 1
+    }
+}
+
 // sqlparser represents these syntactic forms as separate expression variants.
 // Each has its own rules for column extraction and alias visibility.
 priv fn expr_special_call(mut scan: ExprScan, tokens: Vec<Token>, name: str, start: u64, end: u64,
                           dialect: str, depth: u64) -> bool {
     if start >= end { return false }
-    if name == "EXISTS" && (dialect != "databricks" || expr_is_query(tokens, start, end)) {
+    if dialect == "sparksql" && val_spark_ordinary_routine(tokens.view_of(), start - 1, name) { return false }
+    if scan.pass != .Name && (dialect is "mssql" | "fabric") && (name is "PARSE" | "TRY_PARSE") {
+        let as_type = expr_find(tokens, start, end, "AS")
+        if as_type == end { return false }
+        expr_visit(mut scan, tokens, start, as_type, dialect, depth)
+        let culture = expr_find(tokens, as_type + 1, end, "USING")
+        if culture < end { expr_visit(mut scan, tokens, culture + 1, end, dialect, depth) }
+        return true
+    }
+    if dialect == "fabric" && scan.pass != .Name && val_fabric_ai(name) && end >= start + 4 &&
+        tokens[end - 1].word("ERROR") && tokens[end - 2].word("ON") {
+        // Only the final error policy is metadata. An ordinary argument
+        // can itself be named error or contain a nested AI call.
+        let stop = if tokens[end - 4].word("DEFAULT") { end - 4 } else { end - 3 }
+        expr_list(mut scan, tokens, start, stop, dialect, depth, "")
+        return true
+    }
+    if dialect == "clickhouse" && scan.pass != .Name {
+        if name is "SUBSTR" | "SAFE_CAST" { return false }
+        if (name is "CAST" | "TRY_CAST") || val_click_alias_call(name) {
+            expr_click_arguments(mut scan, tokens, name, start, end, depth)
+            return true
+        }
+    }
+    if (scan.pass is .Columns | .Identifiers) && dialect_family(dialect) == "databricks" &&
+        val_spark_datetime_unit(tokens.view_of(), start, end) {
+        expr_list(mut scan, tokens, start + 2, end, dialect, depth, "")
+        return true
+    }
+    if scan.pass != .Name && dialect_family(dialect) == "mssql" && name == "AI_GENERATE_EMBEDDINGS" {
+        let model = expr_find(tokens, start, end, "USE")
+        expr_visit(mut scan, tokens, start, model, dialect, depth)
+        if model + 2 < end {
+            let params = expr_find(tokens, model + 2, end, "PARAMETERS")
+            if params < end { expr_visit(mut scan, tokens, params + 1, end, dialect, depth) }
+        }
+        return true
+    }
+    if ((name is "CURSOR" | "MULTISET") && dialect == "oracle") ||
+        (name == "VIEW" && dialect == "clickhouse" && expr_is_query(tokens, start, end)) ||
+        ((name is "LIST" | "MAP") && dialect == "materialize" && expr_is_query(tokens, start, end)) {
         expr_query(mut scan, start, end)
         return true
     }
-    if name is "CAST" | "TRY_CAST" | "SAFE_CAST" {
-        let stop = expr_find(tokens, start, end, "AS")
+    if scan.pass != .Name && dialect == "oracle" && (name is "TO_NUMBER" | "TO_TIMESTAMP" | "TO_TIMESTAMP_TZ" | "TO_DATE") {
+        let first = infer_separator(tokens, start, end, ",", dialect)
+        let fallback = expr_find(tokens, start, first, "DEFAULT")
+        if fallback < first {
+            expr_visit(mut scan, tokens, start, fallback, dialect, depth)
+            let stop = expr_find(tokens, fallback + 1, first, "ON")
+            expr_visit(mut scan, tokens, fallback + 1, stop, dialect, depth)
+            if first < end { expr_list(mut scan, tokens, first + 1, end, dialect, depth, name) }
+            return true
+        }
+    }
+    if name == "WITH" && dialect == "bigquery" {
+        expr_with_bindings(mut scan, tokens, start, end, dialect, depth)
+        return true
+    }
+    if name == "STRUCT" && dialect == "sparksql" {
+        if tokens[start - 2].kind != "word" || val_spark_struct_call(tokens.view_of(), start - 1) { return false }
+        expr_list(mut scan, tokens, start, end, dialect, depth, "")
+        return true
+    }
+    if name == "STRUCT" && ((dialect_family(dialect) is "bigquery" | "databricks") || dialect == "hive") {
+        let i = start
+        while i < end {
+            let stop = infer_separator(tokens, i, end, ",", dialect)
+            let alias = expr_find(tokens, i, stop, "AS")
+            expr_visit(mut scan, tokens, i, alias, dialect, depth)
+            i = stop + 1
+        }
+        return true
+    }
+    if (name == "EXISTS" && !(dialect_family(dialect) is "databricks" | "hive")) ||
+        ((name == "EXISTS" || name == "UNIQUE" && dialect == "trino") &&
+            (expr_is_query(tokens, start, end) || val_scalar_relation(tokens.view_of()[..end], start, dialect))) {
+        expr_query(mut scan, start, end)
+        return true
+    }
+    if (dialect is "postgres" | "trino") && name == "NORMALIZE" && scan.pass != .Name {
+        let stop = infer_separator(tokens, start, end, ",", dialect)
+        expr_visit(mut scan, tokens, start, stop, dialect, depth)
+        return true
+    }
+    if (name is "CAST" | "TRY_CAST" | "SAFE_CAST") || (name == "TRYCAST" && dialect == "teradata") ||
+        (name == "TREAT" && dialect == "postgres") {
+        let stop = infer_separator(tokens, start, end, "AS", dialect)
         if stop == end { return false }
-        if scan.pass != .Subqueries { expr_visit(mut scan, tokens, start, stop, dialect, depth) }
+        if scan.pass != .Subqueries || dialect != "generic" {
+            expr_visit(mut scan, tokens, start, stop, dialect, depth)
+        }
+        if dialect == "bigquery" {
+            let format = infer_separator(tokens, stop + 1, end, "FORMAT", dialect)
+            if format < end { expr_bigquery_zone(mut scan, tokens, format + 1, end, depth) }
+        }
         return true
     }
     if !infer_special_call(tokens, start, end, name, dialect) { return false }
     match name {
+        "WEIGHT_STRING" => {
+            if scan.pass == .Name { return false }
+            let stop = infer_separator(tokens, start, end, "AS", dialect)
+            expr_visit(mut scan, tokens, start, stop, dialect, depth)
+        }
+        "EXTRACT" if dialect == "bigquery" => {
+            let field_end = fmt_extract_marker(tokens, start, end, dialect)
+            expr_bigquery_zone(mut scan, tokens, field_end + 1, end, depth)
+        }
         "EXTRACT" if scan.pass is .Columns | .Identifiers => {
             let field_end = fmt_extract_marker(tokens, start, end, dialect)
             expr_visit(mut scan, tokens, field_end + 1, end, dialect, depth)
@@ -100,10 +516,15 @@ priv fn expr_special_call(mut scan: ExprScan, tokens: Vec<Token>, name: str, sta
         "SUBSTR" | "SUBSTRING" if scan.pass == .Identifiers => {
             let part = start
             let i = start
+            let pattern = false
             while i < end {
-                if tokens[i].text == "," || ((tokens[i].upper is "FROM" | "FOR") &&
+                let similar = tokens[i].word("SIMILAR") && dialect_family(dialect) == "postgres" &&
+                    i + 1 < end && !tokens[i + 1].word("TO")
+                if tokens[i].text == "," || (((tokens[i].upper is "FROM" | "FOR") || similar ||
+                    (pattern && tokens[i].word("ESCAPE"))) &&
                     fmt_after_operand(tokens, part, i, end) && !fmt_name_part(tokens, i, end)) {
                     expr_visit(mut scan, tokens, part, i, dialect, depth)
+                    pattern = similar
                     part = i + 1
                 }
                 i = infer_step(tokens, i, end)
@@ -115,19 +536,33 @@ priv fn expr_special_call(mut scan: ExprScan, tokens: Vec<Token>, name: str, sta
     true
 }
 
+priv fn expr_set_aggregate(mut scan: ExprScan, name: str, distinct: bool) {
+    scan.aggregate = .Some(AggregationInfo {
+        is_grouping_key: false
+        function: .Some(upper(name))
+        distinct: if distinct { .Some(true) } else { .None }
+    })
+}
+
 priv fn expr_call(mut scan: ExprScan, tokens: Vec<Token>, start: u64, open: u64,
                   end: u64, dialect: str, depth: u64, odbc: bool) -> bool {
-    let args = open + 1
-    let close = matching_paren(tokens, open)
-    if close >= end { return false }
-    if close + 1 < end && tokens[close + 1].text == "(" && (dialect is "generic" | "clickhouse") {
-        // Parametric aggregates have two lists. Only the second is arguments.
-        args = close + 2
-        close = matching_paren(tokens, close + 1)
-    }
+    let (arguments, close) = infer_call_bounds(tokens, open, end, dialect)
+    let args = arguments + 1
     if close >= end || !expr_call_tail(tokens, close + 1, end, dialect) { return false }
     if args + 1 == close && tokens[args].text == "+" { return true }
+    if odbc && (dialect is "mssql" | "fabric") && scan.pass != .Name {
+        if tokens[start].word("CONVERT") {
+            expr_visit(mut scan, tokens, args, expr_find(tokens, args, close, ","), dialect, depth)
+            return true
+        }
+        if tokens[start].word("EXTRACT") && args + 2 < close && tokens[args + 1].word("FROM") {
+            expr_visit(mut scan, tokens, args + 2, close, dialect, depth)
+            return true
+        }
+    }
     if !odbc {
+        if (dialect is "mysql" | "mariadb") && scan.pass != .Name && args < close &&
+            expr_mysql_args(mut scan, tokens, start, open, close, dialect, depth) { return true }
         if open == start + 1 && expr_special_call(mut scan, tokens, tokens[start].upper, args, close, dialect, depth) {
             return true
         }
@@ -135,7 +570,8 @@ priv fn expr_call(mut scan: ExprScan, tokens: Vec<Token>, start: u64, open: u64,
         let part = start
         while part + 1 < open {
             let word = tokens[part].upper
-            if expr_value_keyword(word, dialect) || expr_bare_function(word, dialect) { return true }
+            if (part == start || dialect != "clickhouse") &&
+                (expr_value_keyword(word, dialect) || expr_bare_function(word, dialect)) { return true }
             part += 2
         }
     }
@@ -143,16 +579,54 @@ priv fn expr_call(mut scan: ExprScan, tokens: Vec<Token>, start: u64, open: u64,
     if scan.pass == .Name {
         scan.name = .Some(unicode_lower(name))
     } else if scan.pass == .Aggregate && aggregate_function(name, dialect) {
-        let distinct = args < close && tokens[args].word("DISTINCT")
-        scan.aggregate = .Some(AggregationInfo {
-            is_grouping_key: false
-            function: .Some(upper(name))
-            distinct: if distinct { .Some(true) } else { .None }
-        })
+        expr_set_aggregate(mut scan, name, args < close && tokens[args].word("DISTINCT"))
     } else {
         let head = if !odbc && open == start + 1 { tokens[start].upper } else { "" }
-        if infer_subquery_args(tokens, args, close, head, dialect) { return true }
+        if (dialect == "postgres" || dialect == "oracle" && head != "XMLROOT") &&
+            (head is "XMLPARSE" | "XMLSERIALIZE" | "XMLPI" | "XMLROOT" | "XMLEXISTS" |
+                "XMLELEMENT" | "XMLATTRIBUTES" | "XMLFOREST") && tokens[start].kind == "word" {
+            expr_xml_arguments(mut scan, tokens, head, args, close, dialect, depth)
+            return true
+        }
+        let json = ((head is "JSON_EXISTS" | "JSON_QUERY" | "JSON_VALUE" | "JSON_ARRAY" | "JSON_ARRAYAGG" |
+            "JSON_OBJECT" | "JSON_OBJECTAGG") && (val_sql_json_dialect(dialect) ||
+                (dialect_family(dialect) == "mssql" && head != "JSON_EXISTS"))) ||
+            ((dialect is "postgres" | "trino") && (head is "JSON" | "JSON_SERIALIZE")) ||
+            (head == "JSON_OBJECT" && dialect == "generic" && args < close &&
+                (tokens[args].word("KEY") || (args + 1 < close && (tokens[args + 1].upper is ":" | "VALUE")))) ||
+            (head == "JSON_VALUE" && dialect_family(dialect) == "mysql")
+        if json && !(dialect == "trino" && val_trino_json_routine(tokens.view_of()[..end], open, head)) {
+            expr_json_arguments(mut scan, tokens, head, args, close, dialect, depth)
+            return true
+        }
+        if infer_subquery_args(tokens, args, close, head, dialect) {
+            // The query owns its entire argument list, including SELECT
+            // AS STRUCT, TABLE and parenthesized set operations.
+            if scan.pass == .Subqueries &&
+                (expr_is_query(tokens, args, close) || val_scalar_relation(tokens.view_of()[..close], args, dialect)) &&
+                rel_is_query(tokens, args, close, dialect) {
+                expr_query(mut scan, args, close)
+            }
+            return true
+        }
         expr_list(mut scan, tokens, args, close, dialect, depth, upper(name).replace("_", ""))
+        if scan.pass == .Subqueries && close + 1 < end {
+            // FILTER, WITHIN GROUP and OVER are separate from the
+            // arguments. Generic SQL preserves its window-only boundary.
+            let first = close + 1
+            if dialect == "generic" {
+                while first < end && !tokens[first].word("OVER") { first = infer_step(tokens, first, end) }
+            }
+            expr_grouped_queries(mut scan, tokens, first, end, dialect)
+        }
+        if dialect == "oracle" {
+            let i = close + 1
+            while i < end && tokens[i].text == "(" {
+                let stop = infer_step(tokens, i, end)
+                expr_visit(mut scan, tokens, i + 1, stop - 1, dialect, depth)
+                i = stop
+            }
+        }
     }
     true
 }

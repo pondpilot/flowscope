@@ -1,0 +1,54 @@
+namespace flowscope
+
+test "GoogleSQL indexes parse aliased UNNEST sources and ordered expression keys" {
+    check_utility("CREATE OR REPLACE UNIQUE INDEX IF NOT EXISTS ds.i ON ds.t AS t UNNEST(t.a) AS a WITH OFFSET AS off UNNEST(a.x) AS x (x COLLATE 'und:ci' DESC NULLS LAST OPTIONS(k=1), lower(t.a)) STORING(t.b, off) PARTITION BY dt WITH CONNECTION DEFAULT OPTIONS(k=1)", "bigquery")?
+    check_utility("CREATE INDEX i ON t(ALL COLUMNS WITH COLUMN OPTIONS(a OPTIONS(k=1)))", "bigquery")?
+    check_utility("CREATE INDEX i ON t(AUTO COLUMNS)", "bigquery")?
+    check_utility("DROP INDEX IF EXISTS i ON t", "bigquery")?
+    for sql in [
+        "CREATE INDEX ON t(k)",
+        "CREATE INDEX i ON t(SELECT)",
+        "CREATE INDEX i ON t(a,)",
+        "CREATE INDEX i ON t UNNEST() (k)",
+        "CREATE INDEX i ON t UNNEST(a) WITH OFFSET AS (k)",
+        "CREATE INDEX i ON t(k) USING btree",
+        "CREATE INDEX i ON t(k) WHERE 1",
+        "CREATE INDEX i ON t(k) INCLUDE(a)",
+        "CREATE INDEX i ON t(k) STORING()",
+        "CREATE INDEX i ON t(k) PARTITION BY",
+        "CREATE INDEX i ON t(k) WITH CONNECTION",
+        "DROP INDEX i ON",
+        "DROP INDEX i ON t CASCADE",
+    ] {
+        assert (try parse_sql_input(sql, "bigquery", true)).is_err()
+    }
+}
+
+test "BigQuery index families distinguish column lists, options and storage clauses" {
+    check_utility("CREATE SEARCH INDEX i ON ds.t(a OPTIONS(index_granularity='GLOBAL'), b.select)", "bigquery")?
+    check_utility("CREATE SEARCH INDEX IF NOT EXISTS i ON ds.t(ALL COLUMNS WITH COLUMN OPTIONS (a OPTIONS(data_types=['INT64']), b.c)) OPTIONS(analyzer='NO_OP_ANALYZER')", "bigquery")?
+    check_utility("CREATE AI INDEX i ON t(AUTO COLUMNS)", "bigquery")?
+    check_utility("CREATE AI INDEX IF NOT EXISTS i ON t(name, details.description) WITH CONNECTION DEFAULT OPTIONS(task_type='search')", "bigquery")?
+    check_utility("CREATE OR REPLACE VECTOR INDEX i ON t(v) STORING(id, info.name) PARTITION BY DATE(created) OPTIONS(index_type='IVF')", "bigquery")?
+    check_utility("DROP AI INDEX IF EXISTS i ON ds.t", "bigquery")?
+    check_val_error("CREATE AI INDEX i ON t(AUTO COLUMNS WITH COLUMN OPTIONS(x))", "bigquery", "Expected: ), found: WITH")
+    check_val_error("CREATE SEARCH INDEX i ON t(a,)", "bigquery", "identifier, found: )")
+    check_val_error("CREATE SEARCH INDEX i ON t(ALL COLUMNS EXCEPT (a))", "bigquery", "Expected: ), found: EXCEPT")
+    check_val_error("CREATE SEARCH INDEX i ON t(ALL COLUMNS WITH COLUMN OPTIONS())", "bigquery", "identifier, found: )")
+    check_val_error("CREATE SEARCH INDEX i ON t(a OPTIONS(kind=))", "bigquery", "an expression, found: )")
+    check_val_error("CREATE VECTOR INDEX i ON t(v) STORING() OPTIONS(k=1)", "bigquery", "identifier, found: )")
+    check_val_error("DROP AI INDEX i", "bigquery", "ON, found: EOF")
+}
+
+test "BigQuery ALTER SEARCH INDEX parses comma-separated actions before a final rebuild" {
+    check_utility("ALTER SEARCH INDEX IF EXISTS i ON ds.t ADD COLUMN IF NOT EXISTS a OPTIONS(data_types=['INT64']), ALTER COLUMN IF EXISTS b SET OPTIONS(description='new'), DROP COLUMN IF EXISTS c, SET OPTIONS(analyzer='NO_OP_ANALYZER'), REBUILD", "bigquery")?
+    check_utility("ALTER VECTOR INDEX IF EXISTS i ON ds.t REBUILD", "bigquery")?
+    check_val_error("ALTER VECTOR INDEX i ON t", "bigquery", "REBUILD, found: EOF")
+    check_val_error("ALTER SEARCH INDEX i ADD COLUMN x", "bigquery", "ON, found: ADD")
+    check_val_error("ALTER SEARCH INDEX i ON t ADD x", "bigquery", "COLUMN, found: x")
+    check_val_error("ALTER SEARCH INDEX i ON t ALTER COLUMN x SET", "bigquery", "OPTIONS, found: EOF")
+    check_val_error("ALTER SEARCH INDEX i ON t DROP COLUMN IF EXISTS", "bigquery", "identifier, found: EOF")
+    check_val_error("ALTER SEARCH INDEX i ON t DROP COLUMN x REBUILD", "bigquery", "end of statement, found: REBUILD")
+    check_val_error("ALTER SEARCH INDEX i ON t REBUILD, REBUILD", "bigquery", "end of statement, found: ,")
+    check_val_error("ALTER SEARCH INDEX i ON t ADD COLUMN x,", "bigquery", "SET, found: EOF")
+}

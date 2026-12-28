@@ -1,13 +1,14 @@
 namespace flowscope
 
-priv fn lex_digits(sql: str, start: u64, hex: bool, separators: bool) -> u64 {
+priv fn lex_digits(sql: str, start: u64, radix: u8, separators: bool) -> u64 {
     let i = start
     while i < sql.len() {
         let b = sql.byte(i)
-        if std.text.is_ascii_digit(b) || (hex && std.text.is_ascii_hexdigit(b)) {
+        if std.num.digit_value(b) < radix {
             i += 1
-        } else if separators && b == '_' && i + 1 < sql.len() && std.text.is_ascii_hexdigit(sql.byte(i + 1)) {
-            i += 1
+        } else if separators && i > start && b == '_' && i + 1 < sql.len() &&
+            std.num.digit_value(sql.byte(i + 1)) < radix {
+            i += 2
         } else {
             break
         }
@@ -15,29 +16,223 @@ priv fn lex_digits(sql: str, start: u64, hex: bool, separators: bool) -> u64 {
     i
 }
 
-priv fn lex_numeric(sql: str, start: u64, dialect: str, prev: u8) -> (u64, str) {
-    let n = sql.len()
-    let separators = dialect == "postgres" || dialect == "clickhouse"
-    let prefix = dialect == "mysql" || dialect == "hive"
-    if start + 1 < n && sql.byte(start) == '0' && sql.byte(start + 1) == 'x' {
-        return (lex_digits(sql, start + 2, true, separators), "number")
-    }
-    let i = lex_digits(sql, start, false, separators)
-    if i < n && sql.byte(i) == '.' {
-        if i == start && prefix && prev == 'w' { return (i + 1, "symbol") }
-        i = lex_digits(sql, i + 1, false, separators)
-    }
-    if i < n && std.text.ascii_lower(sql.byte(i)) == 'e' {
-        let exponent = i + 1
-        if exponent < n && (sql.byte(exponent) == '+' || sql.byte(exponent) == '-') { exponent += 1 }
-        if exponent < n && std.text.is_ascii_digit(sql.byte(exponent)) {
-            i = lex_digits(sql, exponent, false, false)
+// SQL Server money literals accept one or more currency symbols and
+// signs. An operator preceding the first currency symbol remains separate.
+priv fn lex_currency(c: std.text.Char) -> bool {
+    c == '$' || (c >= 0xa2 && c <= 0xa5) || (c >= 0x20a0 && c <= 0x20b1) ||
+        (c is 0x09f2 | 0x09f3 | 0x0e3f | 0x17db | 0xfdfc | 0xfe69 | 0xff04 |
+            0xffe0 | 0xffe1 | 0xffe5 | 0xffe6)
+}
+
+priv fn lex_money(sql: str, start: u64) -> (u64, str) {
+    let symbol = start + std.text.decode_char(sql, start).len
+    let i = symbol
+    // An ASCII space is legal before the sign, never between a sign
+    // and its digits. Don't absorb trivia if no money literal follows.
+    if i < sql.len() && sql.byte(i) == ' ' {
+        while i < sql.len() && sql.byte(i) == ' ' { i += 1 }
+        if i < sql.len() && (sql.byte(i) is '+' | '-') { i += 1 }
+        if i >= sql.len() || !std.text.is_ascii_digit(sql.byte(i)) { return (symbol, "symbol") }
+    } else {
+        while i < sql.len() {
+            let ch = std.text.decode_char(sql, i)
+            if !lex_currency(ch.c) && !(ch.c is '+' | '-') { break }
+            i += ch.len
         }
+    }
+    let end = lex_digits(sql, i, 10, false)
+    let integer = end > i
+    if end < sql.len() && sql.byte(end) == '.' {
+        let fraction = lex_digits(sql, end + 1, 10, false)
+        if fraction > end + 1 || integer { end = fraction }
+    }
+    if end > i {
+        if end < sql.len() && std.text.ascii_lower(sql.byte(end)) == 'e' {
+            end = lex_exponent(sql, end, false, true)
+        }
+        return (end, "number")
+    }
+    // Leave special names such as $action and $PARTITION to the caller.
+    if sql.byte(start) == '$' && i == start + 1 && i < sql.len() &&
+        (std.text.is_ascii_alpha(sql.byte(i)) || sql.byte(i) == '_') { return (start, "symbol") }
+    (i, "symbol")
+}
+
+// T-SQL consumes E and its optional sign even without further digits.
+// In the other profiles an incomplete exponent is left to the caller.
+priv fn lex_exponent(sql: str, marker: u64, separators: bool, allow_empty: bool = false) -> u64 {
+    let i = marker + 1
+    if i < sql.len() && (sql.byte(i) is '+' | '-') { i += 1 }
+    let end = lex_digits(sql, i, 10, separators)
+    if end > i || allow_empty { end } else { marker }
+}
+
+priv fn lex_radix_number(sql: str, start: u64, dialect: str, radix: u8, separators: bool, mysql: bool) -> (u64, str) {
+    let first = start + 2
+    if dialect == "postgres" && first < sql.len() && sql.byte(first) == '_' { first += 1 }
+    let end = lex_digits(sql, first, radix, separators)
+    if dialect == "mssql" {
+        // A backslash continues binary data across a physical line.
+        // Preserve the original bytes in a single literal token.
+        while end + 1 < sql.len() && sql.byte(end) == '\\' && lex_at_line_end(sql, end + 1) {
+            end = lex_digits(sql, lex_after_newline(sql, end + 1), radix, false)
+        }
+    }
+    if dialect == "mysql" {
+        let name = lex_word_tail(sql, end, dialect, mysql)
+        if name > end || end == first { return (name, "word") }
+    }
+    if dialect == "bigquery" && end == first { return (end, "symbol") }
+    // SQL Server allows the empty binary literal 0x and an adjacent
+    // projection alias. Leave any non-hexadecimal suffix for the parser.
+    if dialect is "postgres" | "sqlite" {
+        if end == first { return (end, "symbol") }
+        // An invalid digit or separator cannot start an implicit alias.
+        if end < sql.len() {
+            let b = sql.byte(end)
+            if std.text.is_ascii_alnum(b) || b == '_' || b == '$' || b >= 128 {
+                return (end, "symbol")
+            }
+        }
+    }
+    (end, "number")
+}
+
+// ClickHouse accepts digit-leading names. A contiguous word wins over
+// a numeric prefix, but a signed exponent or decimal point cannot occur
+// in an unquoted name. After a dot only integer ordinals are numeric.
+priv fn lex_click_number(sql: str, start: u64, prev: u8) -> (u64, str) {
+    let n = sql.len()
+    let fraction = sql.byte(start) == '.'
+    if fraction && (prev is 'w' | ')' | ']') { return (start + 1, "symbol") }
+    let ordinal = prev == '.' && !fraction
+    let prefix = !ordinal && start + 2 < n && sql.byte(start) == '0'
+    let hex = prefix && std.text.ascii_lower(sql.byte(start + 1)) == 'x' && std.text.is_ascii_hexdigit(sql.byte(start + 2))
+    let binary = prefix && std.text.ascii_lower(sql.byte(start + 1)) == 'b' && (sql.byte(start + 2) is '0' | '1')
+    let radix: u8 = if hex { 16 } else { 10 }
+    let first = if hex || binary { start + 2 } else { start }
+    let end = lex_digits(sql, first, radix, true)
+    let decimal = !ordinal && end < n && sql.byte(end) == '.'
+    if decimal { end = lex_digits(sql, end + 1, radix, true) }
+    let signed = false
+    let marker: u8 = if hex { 'p' } else { 'e' }
+    if !ordinal && end + 1 < n && std.text.ascii_lower(sql.byte(end)) == marker {
+        end += 1
+        signed = sql.byte(end) is '-' | '+'
+        if signed { end += 1 }
+        let digits = lex_digits(sql, end, 10, true)
+        if digits == end && (fraction || signed || end == n ||
+            !(std.text.is_ascii_alnum(sql.byte(end)) || sql.byte(end) == '_')) { return (end, "symbol") }
+        end = digits
+    }
+    if !fraction && end < n && (std.text.is_ascii_alnum(sql.byte(end)) || sql.byte(end) == '_') {
+        while end < n && (std.text.is_ascii_alnum(sql.byte(end)) || sql.byte(end) == '_') { end += 1 }
+        return (end, if decimal || signed { "symbol" } else { "word" })
+    }
+    // 0b2 is an identifier. Once a binary literal starts, any extra
+    // decimal digit, fraction or exponent makes the number malformed.
+    if binary && (sql.byte(start + 1) != 'b' || lex_digits(sql, first, 2, true) != end) { return (end, "symbol") }
+    (end, "number")
+}
+
+priv fn lex_numeric(sql: str, start: u64, dialect: str, prev: u8, profile: str = "") -> (u64, str) {
+    if dialect == "clickhouse" { return lex_click_number(sql, start, prev) }
+    let spark = profile == "sparksql"
+    let mysql = profile is "mysql" | "mariadb"
+    let n = sql.len()
+    let separators = dialect is "postgres" | "duckdb" | "sqlite" | "trino"
+    let prefix = dialect == "mysql" || dialect == "hive"
+    // SQLFluff's ANSI profile accepts digit-leading names containing a
+    // letter. A complete numeric literal takes precedence over a name.
+    if dialect == "ansi" {
+        if sql.byte(start) == '.' && prev == 'w' { return (start + 1, "symbol") }
+        let digits = lex_digits(sql, start, 10, false)
+        if digits < n && digits > start {
+            let end = lex_word_tail(sql, digits, dialect)
+            let marker = std.text.ascii_lower(sql.byte(digits))
+            let exponent = marker == 'e' && lex_exponent(sql, digits, false) >= end
+            let hex = marker == 'x' && digits == start + 1 && sql.byte(start) == '0' &&
+                end > digits + 1 && lex_digits(sql, digits + 1, 16, false) == end
+            if !exponent && !hex {
+                for i in digits..end {
+                    if std.text.is_ascii_alpha(sql.byte(i)) { return (end, "word") }
+                }
+            }
+        }
+    }
+    if start + 1 < n && sql.byte(start) == '0' {
+        let radix: u8 = match sql.byte(start + 1) {
+            // DuckDB reads 0x41 as integer 0 followed by the alias x41.
+            // Only a string cast treats a hexadecimal prefix as a value.
+            'x' if dialect != "duckdb" => 16,
+            'X' if dialect is "postgres" | "mssql" | "sqlite" | "bigquery" => 16,
+            'o' | 'O' if dialect == "postgres" => 8,
+            'b' if dialect is "postgres" | "mysql" => 2,
+            'B' if dialect == "postgres" => 2,
+            _ => 0,
+        }
+        if radix != 0 { return lex_radix_number(sql, start, dialect, radix, separators, mysql) }
+    }
+    let point = lex_digits(sql, start, 10, separators)
+    let i = point
+    let decimal = i < n && sql.byte(i) == '.'
+    if decimal {
+        if ((dialect is "oracle" | "exasol") || profile == "mariadb") && i + 1 < n && sql.byte(i + 1) == '.' {
+            return (i, "number")
+        }
+        // A quoted name doesn't put MySQL into its qualified-name
+        // scanner. A following .123 is a decimal, not a field name.
+        let quoted = mysql && i > 0 && (sql.byte(i - 1) is '`' | '"')
+        if i == start && (prefix || dialect == "databricks" && !spark) && prev == 'w' && !quoted {
+            return (i + 1, "symbol")
+        }
+        i = lex_digits(sql, i + 1, 10, separators)
+    }
+    // A misplaced underscore starts an alias in DuckDB.
+    let strict = separators && dialect != "duckdb"
+    if i < n && std.text.ascii_lower(sql.byte(i)) == 'e' {
+        let end = lex_exponent(sql, i, separators, dialect == "mssql")
+        // Integers can start a name such as 1entry. Once the scanner
+        // has consumed a decimal point the exponent must be complete.
+        if mysql && end == i {
+            return (lex_word_tail(sql, i, dialect, true), if decimal { "symbol" } else { "word" })
+        }
+        if end == i && strict && i + 1 < n && sql.byte(i + 1) == '_' {
+            return (i, "symbol")
+        }
+        i = end
         if prefix && prev == '.' { return (i, "word") }
-    } else if prefix {
-        let end = lex_word_tail(sql, i, dialect)
+    } else if mysql && decimal && i < n && sql.byte(i) != '_' {
+        return (i, "number")
+    } else if prefix && !(decimal && dialect == "mysql" && i < n && sql.byte(i) == '$') {
+        let end = lex_word_tail(sql, i, dialect, mysql)
         if end > i { return (end, "word") }
     }
-    if i < n && sql.byte(i) == 'L' { i += 1 }
+    if strict && i < n && sql.byte(i) == '_' { return (i, "symbol") }
+    // No implicit word alias may touch a SQLite decimal literal. In
+    // particular an incomplete exponent is not an alias named e.
+    if dialect == "sqlite" && i < n && (sql.byte(i) == '$' || lex_word_start(sql, i, dialect)) {
+        return (i, "symbol")
+    }
+    if dialect == "databricks" && i < n {
+        let suffix = std.text.ascii_upper(sql.byte(i))
+        let last = if suffix == 'B' && i + 1 < n && std.text.ascii_upper(sql.byte(i + 1)) == 'D' { i + 2 }
+            else if (suffix is 'F' | 'D') || (suffix is 'L' | 'S' | 'Y') && (!spark || i == point) { i + 1 }
+            else { i }
+        // Spark's lexer prefers a complete number (including its type
+        // suffix) on ties. A longer name such as 123test wins otherwise.
+        if !decimal {
+            let end = lex_word_tail(sql, start, dialect)
+            if end > last { return (end, "word") }
+        }
+        if spark && !decimal || last == n || (!std.text.is_ascii_alnum(sql.byte(last)) && sql.byte(last) != '_') {
+            i = last
+        } else if spark && decimal {
+            // Catalyst refuses a decimal prefix of a longer identifier.
+            // In 1.2foo and f(x).2foo the dot selects the field 2foo.
+            if point == start { return (start + 1, "symbol") }
+            return (point, "number")
+        }
+    } else if !mysql && !(dialect is "bigquery" | "mssql" | "duckdb") && i < n && sql.byte(i) == 'L' { i += 1 }
     (i, "number")
 }

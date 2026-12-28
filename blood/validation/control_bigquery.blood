@@ -1,0 +1,87 @@
+namespace flowscope
+
+@derive(Copy, Eq)
+priv enum ValBigQueryPart { Statement, Query, Expr }
+
+priv fn val_bigquery_script_start(t: [Token]) -> bool {
+    val_at(t, 1) == ":" || match val_at(t, 0) {
+        "BEGIN" => val_bigquery_block(t, 0),
+        "CASE" | "IF" | "FOR" | "LOOP" | "WHILE" | "REPEAT" |
+        "DECLARE" | "SET" | "ASSERT" | "RAISE" => true,
+        _ => false,
+    }
+}
+
+// Replay one validated script to recover disjoint spans in source order.
+// Discard all partial ranges if the visitor's tokens are incomplete.
+priv fn val_bigquery_script_parts(t: [Token], sql: str = "") -> Vec<(Span, ValBigQueryPart)> {
+    if !val_bigquery_script_start(t) { return [] }
+    let p = ValParser { t, sql, dialect: "bigquery", bigquery_parts: .Some([]) }
+    if (try val_statement(mut p)).is_err() { return [] }
+    let _ = val_take(mut p, ";")
+    if p.i != t.len() { return [] }
+    std.mem.take(mut p.bigquery_parts) ?? []
+}
+
+priv fn val_bigquery_part(mut p: ValParser, start: u64, kind: ValBigQueryPart) {
+    if p.bigquery_parts.is_none() { return }
+    if std.mem.take(mut p.bigquery_parts) is .Some(parts) {
+        parts.push((Span { start, end: p.i }, kind))
+        p.bigquery_parts = .Some(move parts)
+    }
+}
+
+priv fn val_script_expr(mut p: ValParser) fails { ValError } {
+    let start = p.i
+    val_expr(mut p)?
+    val_bigquery_part(mut p, start, .Expr)
+}
+
+// BEGIN without a mode opens a block unless it ends the statement.
+// A mode keyword followed by a colon instead labels the first statement.
+priv fn val_bigquery_block(t: [Token], i: u64) -> bool {
+    !(val_at(t, i + 1) is "" | ";" | "TRANSACTION" | "READ" | "ISOLATION") || val_at(t, i + 2) == ":"
+}
+
+priv fn val_bigquery_transaction(mut p: ValParser) fails { ValError } {
+    if val_key(p) is "COMMIT" | "ROLLBACK" {
+        p.i += 1
+        let _ = val_take(mut p, "TRANSACTION")
+        return
+    }
+    if val_take(mut p, "START") { val_need(mut p, "TRANSACTION")? }
+    else {
+        val_need(mut p, "BEGIN")?
+        if val_bigquery_block(p.t, p.i - 1) { val_begin_block(mut p)?; return }
+        let _ = val_take(mut p, "TRANSACTION")
+    }
+    val_transaction_modes(mut p)?
+}
+
+priv fn val_bigquery_identifiers(mut p: ValParser) fails { ValError } {
+    val_bigquery_identifier(mut p)?
+    while val_take(mut p, ",") { val_bigquery_identifier(mut p)? }
+}
+
+priv fn val_bigquery_set(mut p: ValParser) fails { ValError } {
+    if val_matches(p, "TRANSACTION") && !val_next_is(p, "=") {
+        p.i += 1
+        val_transaction_modes(mut p, true)?
+        return
+    }
+    let grouped = val_matches(p, "(")
+    if grouped { val_bigquery_key_columns(mut p)? }
+    else if val_key(p).starts_with("@") { val_bigquery_parameter(mut p)? }
+    else { val_bigquery_identifier(mut p)? }
+    val_need(mut p, "=")?
+    // A group destructures one struct expression. SQLGlot also accepts
+    // a bare CTE query for a single variable. WITH(...) is an expression.
+    let start = p.i
+    if !grouped && val_matches(p, "WITH") && !val_next_is(p, "(") {
+        val_query(mut p, .ReadOnly)?
+        val_bigquery_part(mut p, start, .Query)
+    } else {
+        val_setting_value(mut p)?
+        val_bigquery_part(mut p, start, .Expr)
+    }
+}

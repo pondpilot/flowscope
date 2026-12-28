@@ -111,6 +111,80 @@ test "LT02 checks trailing comments and leaves multiline literal bodies intact" 
     assert indent_run(sql, "generic", config).is_empty()
 }
 
+test "LT02 fallback preserves escaped multiline identifiers and corrects surrounding SQL" {
+    let name = "`a\\` -- noqa: LT02\n   x\n   y` AS label"
+    let sql = "SELECT\n$name\nFROM\nsrc"
+    let fixed = "SELECT\n    $name\nFROM\n    src"
+    for dialect in ["clickhouse", "bigquery"] {
+        let doc = LintInput {
+            sql: sql.clone(), dialect: dialect.clone(), tokens: [], tokenizer_fallback: true,
+            spans: [Span { start: 0, end: sql.len() }],
+        }
+        let issues: Vec<Issue> = []
+        lint_indent(doc, mut issues)
+        assert issues.len() == 1 && indent_fixed(sql, issues) == fixed
+        let .Some(fix) = issues[0].autofix else { assert false }
+        assert fix.edits.len() == 2 && fix.edits[0].span == Span { start: 7, end: 7 }
+        assert fix.edits[1].span.start == sql.find("src")?
+    }
+}
+
+test "LT02 executable comments keep source margins outside multiline literals" {
+    let literal = "/*!50000 '雪\n   unchanged' AS value */"
+    let sql = "SELECT\n$literal\nFROM\nt;"
+    let fixed = "SELECT\n    $literal\nFROM\n    t;"
+    for dialect in ["mysql", "generic"] {
+        let issues = indent_run(sql, dialect, .Null)
+        assert indent_fixed(sql, issues) == fixed && indent_run(fixed, dialect, .Null).is_empty()
+        let .Some(fix) = issues[0].autofix else { assert false }
+        assert fix.edits.len() == 2 && fix.edits[0] == lt_edit(7, 7, "    ")
+        assert fix.edits[1].span.start == sql.find("t;")?
+    }
+}
+
+test "LT02 source dispatch protects escaped identifiers and executable comment literals" {
+    let config = lint_test_selection("LINT_LT_002")?
+    let name = "`a\\` -- noqa: LT02\n   x`"
+    for dialect in ["bigquery", "clickhouse"] {
+        let sql = "SELECT\n$name\nFROM src;"
+        let fixed = "SELECT\n    $name\nFROM src;"
+        let issues = lint_source(sql, dialect, config, .None)
+        assert issues.len() == 1 && lt_fixed(sql, issues) == fixed
+        assert fix_sql(sql, dialect, config, FixOptions {}, .None).sql == fixed
+        assert lint_source(fixed, dialect, config, .None).is_empty()
+    }
+    let value = "/*!50000 '雪\n   unchanged' AS label */"
+    let sql = "SELECT\n$value\nFROM\nsrc;"
+    let fixed = "SELECT\n    $value\nFROM\n    src;"
+    assert fix_sql(sql, "mysql", config, FixOptions {}, .None).sql == fixed
+    assert lint_source(fixed, "mysql", config, .None).is_empty()
+}
+
+test "LT02 recognizes dialect comment lines and leaves division operators in SQL" {
+    for pair in [("clickhouse", "// note"), ("dremio", "// note"), ("snowflake", "// note"),
+        ("ansi", "//// CHANGE name"), ("bigquery", "# note"), ("mariadb", "# note")] {
+        let sql = "SELECT\n    a,\n${pair.1}\n    b\nFROM src;"
+        let fixed = "SELECT\n    a,\n    ${pair.1}\n    b\nFROM src;"
+        indent_check_reflow(sql, fixed, pair.0)
+    }
+    let division = "SELECT\n    a\n    // b\nFROM src;"
+    assert indent_run(division, "duckdb", .Null).is_empty()
+}
+
+test "LT02 uses physical quote boundaries for adjacent escaped identifiers" {
+    let config = lint_test_selection("LINT_LT_002")?
+    for dialect in ["bigquery", "clickhouse"] {
+        for name in [r"`π\\`", "`π\\` -- noqa: LT02\n   inner`"] {
+            let sql = "SELECT\r\n$name,\r\n`next`\r\nFROM t;"
+            let fixed = "SELECT\r\n    $name,\r\n    `next`\r\nFROM t;"
+            let issues = lint_source(sql, dialect, config, .None)
+            assert issues.len() == 2 && lt_fixed(sql, issues) == fixed
+            assert fix_sql(sql, dialect, config, FixOptions {}, .None).sql == fixed
+            assert lint_source(fixed, dialect, config, .None).is_empty()
+        }
+    }
+}
+
 test "LT02 tokenizer fallback checks physical lines without structural edits" {
     let sql = "SELECT\n'open\n   inside"
     let doc = LintInput { sql, dialect: "generic", tokens: [], spans: [] }
@@ -211,9 +285,7 @@ test "LT02 PostgreSQL condition blocks, assignments and keyword breaks match Rus
         let issues = indent_run(pair.0, "postgres", .Null)
         assert indent_fixed(pair.0, issues) == pair.1
         for issue in issues {
-            if issue.autofix is .Some(fix) {
-                assert fix.edits.len() == 1 && issue.span == .Some(fix.edits[0].span)
-            }
+            if issue.autofix.is_some() { indent_check_location(pair.0, "postgres", issue) }
         }
     }
 }

@@ -1,0 +1,263 @@
+namespace flowscope
+
+// LOCKING may lead the statement or a view's query. INSERT can have a
+// target name and column list between its verb and the first SEL.
+priv fn cp_teradata_query_start(t: [Token], at: u64) -> u64 {
+    let p = ValParser { t, i: at, dialect: "teradata", sql: "", lint_extensions: true }
+    if (try val_teradata_locking(mut p)).is_err() { return at }
+    if val_take(mut p, "INSERT") || val_take(mut p, "INS") {
+        val_insert_prefix(mut p)
+        if (try val_name(mut p)).is_err() { return at }
+        if val_key(p) == "(" && val_next(p) != "SEL" && (try val_names(mut p)).is_err() { return at }
+    }
+    p.i
+}
+
+// Give abbreviated queries and REPLACE VIEW their ordinary clause
+// visitors. Edits always use the original spelling and source span.
+// SEL can also be a function, an object name or an alias.
+priv fn cp_teradata_queries(t: [Token]) -> Vec<Token> {
+    let tokens = std.slice.to_vec(t)
+    let start: u64 = 0
+    let head: u64 = 0
+    let query = false
+    let in_from = false
+    let groups: Vec<bool> = []
+    for i in 0..t.len() {
+        let key = t[i].upper
+        if key == ";" { start = i + 1; continue }
+        if i == start {
+            if key == "REPLACE" && (val_at(t, i + 1) is "VIEW" | "RECURSIVE") { tokens[i].upper = "CREATE" }
+            head = cp_teradata_query_start(t, start)
+            query = !tokens[i].word("CREATE")
+            in_from = false
+            groups.clear()
+        }
+        if key == "AS" && !query && t[i].depth == 0 { head = cp_teradata_query_start(t, i + 1) }
+        if key == "(" { groups.push(in_from); in_from = false; continue }
+        if key == ")" { in_from = groups.pop() ?? false; continue }
+        if key == "FROM" { in_from = true }
+        if key is "WHERE" | "GROUP" | "ORDER" | "HAVING" | "QUALIFY" | "ON" { in_from = false }
+        if key == "SELECT" { query = true; in_from = false }
+        if !t[i].word("SEL") { continue }
+        if i != head && i > start {
+            let prev = tokens[i - 1].upper
+            let before = if i >= 2 { t[i - 2].upper } else { "" }
+            let set = (prev is "UNION" | "EXCEPT" | "INTERSECT" | "MINUS") ||
+                (prev is "ALL" | "DISTINCT") && (before is "UNION" | "EXCEPT" | "INTERSECT" | "MINUS")
+            let derived = prev == "(" && (before is "AS" | "FROM" | "JOIN" | "EXISTS" | "IN") ||
+                prev == ")" && t[start].word("WITH") && t[i].depth == 0 && !in_from
+            let operand = query && ((prev is "SELECT" | "DISTINCT" | "ALL" | "(" | ")" | "WHERE" | "BY" |
+                "AND" | "OR" | "HAVING" | "QUALIFY" | "ON") || prev == "," && !in_from)
+            if !set && !derived && !operand { continue }
+            let next = val_at(t, i + 1)
+            if next is "." | ")" | "" | ";" | "," | "FROM" | "AS" { continue }
+            if next == "(" && !derived && !set && !(prev == "(" && val_at(t, cp_group_end(t, i + 1)) == "FROM") {
+                continue
+            }
+            let p = ValParser { t, i, dialect: "teradata", sql: "", lint_extensions: true }
+            if (try val_query(mut p, .ReadOnly)).is_err() { continue }
+        }
+        tokens[i].upper = "SELECT"
+        query = true
+        in_from = false
+    }
+    move tokens
+}
+
+// Attributes attached to a datatype share its style, both in a column
+// definition and a CAST. The name of a character set is not a type.
+priv fn cp_teradata_attributes(t: [Token], start: u64, mut words: Map<u64, CpWord>) -> u64 {
+    let i = start
+    if val_at(t, i) == "CHARACTER" && val_at(t, i + 1) == "SET" && i + 2 < t.len() {
+        cp_mark_words(t[i..i + 2], .Type, mut words)
+        words.insert(t[i + 2].start, .Protected)
+        i += 3
+    }
+    // NOT NULL can immediately follow CHARACTER SET. Only consume NOT
+    // when it belongs to an attribute.
+    let attr = if val_at(t, i) == "NOT" { i + 1 } else { i }
+    if val_at(t, attr) is "CASESPECIFIC" | "CS" | "UPPERCASE" | "UC" {
+        cp_mark_words(t[i..attr + 1], .Type, mut words)
+        i = attr + 1
+    }
+    if (val_at(t, i) is "FORMAT" | "TITLE") && i + 1 < t.len() && t[i + 1].kind == "string" {
+        words.insert(t[i].start, .Type)
+        i += 2
+    }
+    i
+}
+
+// The name before a conversion is a column, including all qualifiers.
+priv fn cp_teradata_target(t: [Token], open: u64, mut words: Map<u64, CpWord>) {
+    let start = open - 1
+    if !t[start].ident() || cp_expression_boundary(t[start].upper) || cp_bare_function(t[start].upper, "teradata") { return }
+    while start >= 2 && t[start - 1].text == "." && t[start - 2].ident() { start -= 2 }
+    cp_mark_words(t[start..open], .Identifier, mut words)
+}
+
+// A parenthesized attribute on an expression is a keyword. A conversion
+// after a literal or completed expression can instead begin with a type.
+// Preserve ordinary calls whose arguments happen to spell type names.
+priv fn cp_teradata_conversion(t: [Token], open: u64, mut words: Map<u64, CpWord>) {
+    let prev = t[open - 1]
+    let key = val_at(t, open + 1)
+    let attr = if key == "NOT" { open + 2 } else { open + 1 }
+    if (val_at(t, attr) is "CASESPECIFIC" | "CS" | "UPPERCASE" | "UC") && val_at(t, attr + 1) == ")" {
+        cp_mark_words(t[open + 1..attr + 1], .Keyword, mut words)
+        cp_teradata_target(t, open, mut words)
+        return
+    }
+    // The datatype grammar is open. A reserved word that cannot be a
+    // standalone argument makes a column followed by (type) a conversion.
+    if open > 1 && val_at(t, open + 2) == ")" && key != "NULL" && cp_reserved_word(key, "teradata") &&
+        prev.ident() && (cp_function(t, open - 1, "teradata") || t[open - 2].text == ".") &&
+        !cp_bare_function(prev.upper, "teradata") {
+        let start = open - 1
+        while start >= 2 && t[start - 1].text == "." && t[start - 2].ident() { start -= 2 }
+        if start > 0 && (t[start - 1].upper is "SELECT" | "DISTINCT" | "ALL" | "," | "(" | "THEN" | "ELSE" | "=") {
+            cp_teradata_target(t, open, mut words)
+            words.insert(t[open + 1].start, .Type)
+            return
+        }
+    }
+    if !val_teradata_postfix(t, open) { return }
+    let p = ValParser { t, sql: "", dialect: "teradata", i: open }
+    if (try val_teradata_conversion(mut p)).is_err() { return }
+    let typed = (prev.kind is "string" | "number") || (prev.text is ")" | "]") ||
+        (prev.word("END") && words.lookup(prev.start) != .Some(CpWord.Function)) ||
+        (cp_time_unit(prev.upper) && open >= 3 && t[open - 3].word("INTERVAL"))
+    if !typed && val_teradata_type(key) {
+        // A case or character attribute forces the conversion grammar.
+        // A simple name followed by (INTEGER) can be a function call.
+        for k in open + 2..p.i {
+            if t[k].depth == t[open].depth + 1 &&
+                ((t[k].upper is "UC" | "UPPERCASE" | "CASESPECIFIC" | "CS") ||
+                    (t[k].word("CHARACTER") && val_at(t, k + 1) == "SET")) {
+                typed = true
+                cp_teradata_target(t, open, mut words)
+                break
+            }
+        }
+    }
+    if !typed && (key is "TIME" | "TIMESTAMP") {
+        // In a call the zone suffix is a sequence of argument names.
+        let sized = val_at(t, open + 2) == "("
+        let zone = if sized { cp_group_end(t, open + 2) } else { open + 2 }
+        if zone + 3 < p.i && (t[zone].upper is "WITH" | "WITHOUT") && t[zone + 1].word("TIME") &&
+            t[zone + 2].word("ZONE") {
+            words.insert(t[open + 1].start, if sized { .Function } else { .ArgumentName })
+            cp_mark_words(t[zone..zone + 3], .ArgumentName, mut words)
+        }
+    }
+    for i in open + 1..p.i {
+        if t[i].depth != t[open].depth + 1 || t[i].kind != "word" { continue }
+        if (t[i].upper is "FORMAT" | "TITLE") && i + 1 < p.i && t[i + 1].kind == "string" {
+            words.insert(t[i].start, .Type)
+        } else if (t[i - 1].text is "(" | ",") && typed && val_teradata_type(t[i].upper) {
+            let _ = cp_declared_type(t, i, "teradata", mut words)
+        } else if t[i - 1].text == "," && (t[i].upper is "UC" | "UPPERCASE" | "CS" | "CASESPECIFIC" | "NOT") {
+            let end = if t[i].word("NOT") { i + 2 } else { i + 1 }
+            cp_mark_words(t[i..end], .Keyword, mut words)
+        }
+    }
+}
+
+priv fn cp_teradata_normalize(t: [Token], at: u64) -> u64 {
+    let i = at + 1
+    if val_at(t, i) == "ON" && (val_at(t, i + 1) is "MEETS" | "OVERLAPS") {
+        i += 2
+        if val_at(t, i) == "OR" && (val_at(t, i + 1) is "MEETS" | "OVERLAPS") { i += 2 }
+    }
+    i
+}
+
+priv fn cp_teradata_head(t: [Token], mut words: Map<u64, CpWord>) {
+    let p = ValParser { t, sql: "", dialect: "teradata" }
+    if (try val_teradata_locking(mut p)).is_err() || p.i >= t.len() { return }
+    if p.i > 0 {
+        cp_mark_words(t[..p.i], .Keyword, mut words)
+        for k in 1..p.i {
+            if (t[k - 1].upper is "LOCK" | "LOCKING") && (t[k].upper is "TABLE" | "VIEW" | "DATABASE") {
+                let _ = cp_object_name(t, k + 1, .Identifier, mut words)
+            }
+        }
+    }
+    let key = val_key(p)
+    if key is "DEL" | "INS" | "UPD" {
+        let query = std.slice.to_vec(t[p.i..])
+        query[0].upper = match key {
+            "DEL" => "DELETE",
+            "INS" => "INSERT",
+            _ => "UPDATE",
+        }
+        words.insert(query[0].start, .Keyword)
+        cp_query_names(query, "teradata", mut words)
+    } else if p.i > 0 { cp_query_names(t[p.i..], "teradata", mut words) }
+}
+
+priv fn cp_teradata_statement(t: [Token], mut words: Map<u64, CpWord>) {
+    if t[0].text == "." {
+        let command = ValParser { t, sql: "", dialect: "teradata" }
+        if (try val_teradata_bteq(mut command)).is_err() { return }
+        cp_mark_words(t[..command.i], .Keyword, mut words)
+        for i in 1..command.i {
+            if t[i].text == "=" && t[i - 1].word("FILE") {
+                // The path in RUN FILE is external, and may be case-sensitive.
+                cp_mark_words(t[i + 1..command.i], .ReadOnlyName, mut words)
+            }
+        }
+        return
+    }
+    cp_teradata_head(t, mut words)
+    let table = false
+    if t[0].word("CREATE") {
+        let p = ValParser { t, i: 1, dialect: "teradata", sql: "" }
+        table = (try val_create_prefix(mut p)).is_ok() && val_key(p) == "TABLE"
+    } else if t[0].word("DELETE") && val_at(t, 1) == "FROM" && t.len() > 3 && t[2].ident() {
+        let alias = cp_path_end(t, 2)
+        if val_at(t, alias) == "ALL" && (val_at(t, alias + 1) is "" | ";") {
+            words.insert(t[alias].start, .TableAlias)
+        }
+    }
+    for i in 1..t.len() {
+        let key = t[i].upper
+        let prev = t[i - 1].upper
+        let next = val_at(t, i + 1)
+        if key == "(" { cp_teradata_conversion(t, i, mut words) }
+        else if (prev is "SELECT" | "," | "DISTINCT" | "ALL") && (next is "+" | "-") && i + 2 < t.len() &&
+            t[i + 2].kind == "number" && !(key is "NOT" | "NULL" | "SELECT") && cp_reserved_word(key, "teradata") {
+            if key == "CASE" {
+                let p = ValParser { t, i, dialect: "teradata", sql: "", lint_extensions: true }
+                if (try val_case(mut p)).is_ok() { continue }
+            }
+            words.insert(t[i].start, .Type)
+        } else if prev == "AS" && (key is "LOCK" | "LOCKING") && t[0].word("CREATE") {
+            cp_teradata_head(t[i..], mut words)
+        } else if table && key == "INDEX" && t[i].depth == 0 {
+            let p = ValParser { t, i: i + 1, dialect: "teradata", sql: "" }
+            if val_key(p) != "(" && val_key(p) != "ALL" && val_ident_at(p) { p.i += 1 }
+            let _ = val_take(mut p, "ALL")
+            let open = p.i
+            if (try val_names(mut p)).is_ok() { cp_mark_words(t[open..p.i], .Identifier, mut words) }
+        } else if key == "NORMALIZE" && (prev is "SELECT" | "SEL" | "DISTINCT" | "ALL") {
+            cp_mark_words(t[i..cp_teradata_normalize(t, i)], .Keyword, mut words)
+        } else if (key is "GE" | "GT" | "LE" | "LT" | "EQ" | "NE") && !cp_expression_boundary(prev) &&
+            !(prev is "." | "(") && !cp_expression_boundary(next) && !(next is "." | ")" | "") {
+            words.insert(t[i].start, .Protected)
+        } else if key == "OVERLAPS" && prev == ")" {
+            let k = i - 1
+            while k > 1 {
+                k -= 1
+                if t[k].text == "(" && t[k].depth == t[i].depth { break }
+                if t[k].depth == t[i].depth + 1 && (t[k - 1].text is "(" | ",") && (t[k + 1].text is ")" | ",") &&
+                    cp_bare_function(t[k].upper, "teradata") { words.insert(t[k].start, .Identifier) }
+            }
+        } else if t[0].word("CREATE") && key == "PARTITION" && next == "BY" && t[i].depth == 0 &&
+            i + 3 < t.len() && t[i + 2].ident() && t[i + 3].text == "(" {
+            // A partitioning level contains an opaque bracketed body.
+            words.insert(t[i + 2].start, .Function)
+            cp_mark_words(t[i + 3..cp_group_end(t, i + 3)], .Protected, mut words)
+        }
+    }
+}

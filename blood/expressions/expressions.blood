@@ -2,8 +2,8 @@ namespace flowscope
 
 priv const EXPR_MAX_DEPTH: u64 = 100
 
-// These visitors have different boundaries in the SQL AST. For example a cast
-// contributes column sources and aggregates, but doesn't trigger a query visit.
+// These visitors have different boundaries in the SQL AST. Generic SQL
+// retains the original subquery traversal boundary at cast expressions.
 @derive(Copy, Eq)
 priv enum ExprPass {
     Columns
@@ -19,6 +19,19 @@ priv struct ExprRange {
     priv end: u64
 }
 
+@derive(Copy)
+priv enum ExprDefinition {
+    With(ExprRange)
+    Iteration(ExprRange)
+    Lambda
+}
+
+priv struct ExprBinding {
+    priv name: str
+    priv definition: ExprDefinition
+    priv visited: bool = false
+}
+
 priv struct ExprScan {
     priv pass: ExprPass
     // Parser fallback may change the grammar while the analyzer continues
@@ -27,6 +40,7 @@ priv struct ExprScan {
     priv refs: Vec<ColumnRef> = []
     priv identifiers: Set<str> = Set.new()
     priv queries: Vec<ExprRange> = []
+    priv locals: Vec<ExprBinding> = []
     priv aggregate: Option<AggregationInfo> = .None
     priv name: Option<str> = .None
     // Number of subqueries visited before the first depth warning.
@@ -40,7 +54,9 @@ priv fn expr_scan(tokens: Vec<Token>, start: u64, end: u64, dialect: str, pass: 
         scan.rules_dialect = if requested_dialect.is_empty() { dialect.clone() } else { requested_dialect.clone() }
     }
     if start < end && end <= tokens.len() && !fmt_select_prefix(tokens, start, end, dialect) {
-        expr_visit(mut scan, tokens, start, end, dialect, 0)
+        let root = dialect == "generic" && tokens[start].word("CONNECT_BY_ROOT") &&
+            val_root_prefix(ValParser { t: tokens.view_of()[..end], i: start, sql: "", dialect })
+        expr_visit(mut scan, tokens, if root { start + 1 } else { start }, end, dialect, 0)
     }
     scan
 }
@@ -82,21 +98,36 @@ pub fn detect_aggregation(tokens: Vec<Token>, start: u64, end: u64, dialect: str
 }
 
 pub fn derive_column_name(tokens: Vec<Token>, start: u64, end: u64, index: u64, dialect: str) -> str {
+    // MySQL and MariaDB expose the original field of a parenthesized
+    // reference. Peel only pairs surrounding a single complete name.
+    if (dialect is "mysql" | "mariadb") && start < end && end <= tokens.len() {
+        let first = start
+        let last = end
+        while first + 2 < last && tokens[first].text == "(" && tokens[last - 1].text == ")" {
+            first += 1
+            last -= 1
+        }
+        if first > start && projection_simple(tokens, first, last, dialect) {
+            return expr_scan(tokens, first, last, dialect, .Name).name ?? "col_$index"
+        }
+    }
     expr_scan(tokens, start, end, dialect, .Name).name ?? "col_$index"
 }
 
 priv fn expr_pseudocolumn(name: str, dialect: str) -> bool {
     match dialect {
         "bigquery" => upper(name) is "_FILE_NAME" | "_PARTITIONDATE" | "_PARTITIONTIME" | "_TABLE_SUFFIX"
-        "oracle" => upper(name) is "LEVEL" | "OBJECT_ID" | "OBJECT_VALUE" | "ROWID" |
-            "ROWNUM" | "SYSDATE" | "SYSTIMESTAMP"
+        "oracle" => upper(name) is "CONNECT_BY_ISCYCLE" | "CONNECT_BY_ISLEAF" | "LEVEL" |
+            "OBJECT_ID" | "OBJECT_VALUE" | "ROWID" | "ROWNUM" | "SYSDATE" | "SYSTIMESTAMP"
         "snowflake" => upper(name) == "LEVEL"
         _ => false
     }
 }
 
 priv fn expr_bare_function(word: str, dialect: str) -> bool {
-    fmt_time_function(word) || ((dialect is "postgres" | "generic") &&
+    fmt_time_function(word) || (dialect == "postgres" && (word is "CURRENT_SCHEMA" | "CURRENT_ROLE" | "SYSTEM_USER")) ||
+        (dialect == "trino" && (word is "CURRENT_USER" | "CURRENT_CATALOG" | "CURRENT_PATH" | "CURRENT_SCHEMA")) ||
+        ((dialect is "postgres" | "generic") &&
         (word is "CURRENT_CATALOG" | "CURRENT_USER" | "SESSION_USER" | "USER"))
 }
 
@@ -106,56 +137,123 @@ priv fn expr_function_name(tokens: Vec<Token>, start: u64, end: u64) -> str {
     name
 }
 
-// sqlparser accepts single-quoted identifiers after a dot. A standalone
-// single-quoted token is still a string literal.
-priv fn expr_name_end(tokens: Vec<Token>, start: u64, end: u64) -> u64 {
-    if start >= end || !tokens[start].ident() { return start }
-    let i = start + 1
+// UESCAPE belongs to one component of a name, including a table qualifier.
+// The source tokens retain the original spelling for display.
+priv fn expr_identifier_end(tokens: Vec<Token>, at: u64, end: u64, dialect: str,
+                            declaration: bool = false) -> u64 {
+    if declaration && dialect == "sparksql" && at < end && tokens[at].word("IDENTIFIER") {
+        let close = val_spark_literal_end(tokens.view_of()[..end], at)
+        if close < end { return close + 1 }
+    }
+    if at + 2 < end && tokens[at + 1].word("UESCAPE") && val_unicode_token(tokens[at], dialect) {
+        let (_, stop) = lex_unicode_marker(tokens.view_of()[..end], at + 2, dialect)
+        if stop > at + 2 { return stop }
+    }
+    at + 1
+}
+
+priv fn expr_identifier_name(tokens: Vec<Token>, at: u64, dialect: str) -> str {
+    if rel_spark_alias(tokens, at, dialect) is .Some(name) { return unquote(name) }
+    if at + 2 < tokens.len() && tokens[at + 1].word("UESCAPE") && val_unicode_token(tokens[at], dialect) {
+        let (marker, _) = lex_unicode_marker(tokens.view_of(), at + 2, dialect)
+        if !marker.is_empty() { return unicode_identifier(tokens[at].text, marker) }
+    }
+    projection_alias_name(tokens[at], dialect)
+}
+
+priv fn expr_mssql_pseudo(token: Token, dialect: str) -> bool {
+    token.text.starts_with("$") && dialect_family(dialect) == "mssql" && val_mssql_pseudocolumn(token.upper)
+}
+
+// The omitted catalog and schema slots belong to the table qualifier.
+// A column still requires a table immediately before it. A function call
+// can instead start with a missing schema as in .f(x) or db..f(x).
+priv fn expr_mssql_path_end(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
+    let p = ValParser { t: tokens.view_of()[..end], i: start, sql: "", dialect }
+    if (try val_mssql_search_column(mut p, true, false)).is_ok() { return p.i }
+    p.i = start
+    if (try val_mssql_target_name(mut p)).is_ok() && val_key(p) == "(" { return p.i }
+    start
+}
+
+// SQLite accepts single-quoted names on either side of a dot. A
+// standalone string is still a literal, even when it matches an alias.
+priv fn expr_name_end(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
+    if start >= end { return start }
+    if expr_mssql_pseudo(tokens[start], dialect) { return start + 1 }
+    if tokens[start].text == "." && dialect_family(dialect) == "mssql" {
+        return expr_mssql_path_end(tokens, start, end, dialect)
+    }
+    if !tokens[start].ident() && !(dialect == "sqlite" && start + 2 < end &&
+        tokens[start + 1].text == "." && fmt_plain_string(tokens[start])) { return start }
+    let i = expr_identifier_end(tokens, start, end, dialect)
     while i + 1 < end && tokens[i].text == "." {
         let field = tokens[i + 1]
+        if expr_mssql_pseudo(field, dialect) { return i + 2 }
+        if field.text == "." && dialect_family(dialect) == "mssql" {
+            return expr_mssql_path_end(tokens, start, end, dialect)
+        }
         if !field.ident() && !(field.kind == "string" && field.text.starts_with("'")) { break }
-        i += 2
+        i = expr_identifier_end(tokens, i + 1, end, dialect)
     }
     i
 }
 
 priv fn expr_value_keyword(word: str, dialect: str) -> bool {
-    word == "NULL" || ((word is "TRUE" | "FALSE") && !(dialect is "oracle" | "mssql"))
+    word == "NULL" || ((word is "TRUE" | "FALSE") && !(dialect is "oracle" | "mssql")) ||
+        (dialect == "clickhouse" && (word is "NAN" | "INF" | "INFINITY"))
 }
 
-priv fn expr_identifier(mut scan: ExprScan, tokens: Vec<Token>, start: u64, end: u64, dialect: str) {
+priv fn expr_identifier(mut scan: ExprScan, tokens: Vec<Token>, start: u64, end: u64, dialect: str,
+                        explicit: bool = false) {
     if scan.pass is .Subqueries | .Aggregate { return }
-    let simple = end == start + 1
     // A qualified name is a column only when every component is an
     // identifier. A final no-parentheses function makes the whole name a
     // function, while a field access on a function is a separate AST node.
     let part = start
+    let table = ""
     while part < end {
         let word = tokens[part].upper
-        if expr_value_keyword(word, dialect) { return }
-        if expr_bare_function(word, dialect) {
+        if word == "." && dialect_family(dialect) == "mssql" && end >= start + 3 {
+            if scan.pass == .Columns { table = rel_table_name(tokens, start, end - 2, dialect) }
+            part = end - 1
+            break
+        }
+        // A keyword accepted after a dot can be a field name,
+        // including CURRENT_DATE, TRUE and ClickHouse's NAN.
+        let special = !explicit && (part == start || !(dialect is "postgres" | "sqlite" | "clickhouse"))
+        if special && expr_value_keyword(word, dialect) { return }
+        if special && expr_bare_function(word, dialect) {
             if scan.pass == .Name && part + 1 == end {
                 scan.name = .Some(unicode_lower(expr_function_name(tokens, start, end)))
             }
             return
         }
-        part += 2
+        let next = expr_identifier_end(tokens, part, end, dialect)
+        if next == end { break }
+        if scan.pass == .Columns {
+            if part > start { table.push(".") }
+            // Oracle "t@site" is a local name. Preserve the delimiters
+            // so it cannot bind to a remote table t at database link site.
+            if dialect == "oracle" && tokens[part].kind == "quoted" { table.push(tokens[part].text) }
+            else { table.push(expr_identifier_name(tokens, part, dialect)) }
+        }
+        part = next + 1
     }
-    let column = projection_alias_name(tokens[end - 1], dialect)
+    let simple = part == start
+    let column = expr_identifier_name(tokens, part, dialect)
     if scan.pass == .Name {
         scan.name = .Some(column)
+    } else if expr_mssql_pseudo(tokens[part], dialect) {
+        if !simple && scan.pass == .Columns {
+            scan.refs.push(ColumnRef { table: .Some(table), column, pseudocolumn: true })
+        }
     } else if scan.pass == .Identifiers {
         if simple { let _ = scan.identifiers.insert(column) }
     } else if simple {
-        if !expr_pseudocolumn(column, scan.rules_dialect) { scan.refs.push(ColumnRef { column }) }
+        let quoted = scan.rules_dialect == "oracle" && tokens[part].kind == "quoted"
+        if explicit || quoted || !expr_pseudocolumn(column, scan.rules_dialect) { scan.refs.push(ColumnRef { column }) }
     } else {
-        let table = ""
-        let i = start
-        while i < end - 1 {
-            if i > start { table.push(".") }
-            table.push(projection_alias_name(tokens[i], dialect))
-            i += 2
-        }
         scan.refs.push(ColumnRef { table: .Some(table), column })
     }
 }
@@ -168,19 +266,149 @@ priv fn expr_query(mut scan: ExprScan, start: u64, end: u64) {
     if scan.pass == .Subqueries { scan.queries.push(ExprRange { start, end }) }
 }
 
+// The names of comprehension variables and WITH bindings are local to
+// their expression. A BigQuery binding can depend on earlier bindings.
+// Visit each referenced expression once, avoiding unused declarations and
+// repeated expansion when the same local occurs in several branches.
+priv fn expr_local(mut scan: ExprScan, tokens: Vec<Token>, start: u64, dialect: str, depth: u64) -> bool {
+    let name = upper(unquote(tokens[start].text))
+    let i = scan.locals.len()
+    while i > 0 {
+        i -= 1
+        if scan.locals[i].name != name { continue }
+        match scan.locals[i].definition {
+            .With(value) => {
+                if start < value.end { continue }
+                if !scan.locals[i].visited {
+                    scan.locals[i].visited = true
+                    expr_visit(mut scan, tokens, value.start, value.end, dialect, depth + 1)
+                }
+            },
+            // In [x FOR x IN x] the input x is an outer column.
+            .Iteration(input) => {
+                if start >= input.start && start < input.end { continue }
+            },
+            .Lambda => (),
+        }
+        return true
+    }
+    false
+}
+
 priv fn expr_visit(mut scan: ExprScan, tokens: Vec<Token>, start: u64, end: u64, dialect: str, depth: u64) {
     if start >= end || scan.aggregate.is_some() || (scan.pass == .Name && depth > 0) { return }
     if depth > EXPR_MAX_DEPTH {
         if scan.limited_after.is_none() { scan.limited_after = .Some(scan.queries.len()) }
         return
     }
-    let name_end = expr_name_end(tokens, start, end)
+    if dialect == "clickhouse" {
+        let value = expr_tuple_end(tokens, start, end, dialect)
+        if value < end {
+            expr_visit(mut scan, tokens, start, value, dialect, depth + 1)
+            return
+        }
+    }
+    if dialect == "db2" && val_db2_register_end(tokens.view_of()[..end], start) == end {
+        if scan.pass == .Name {
+            let name = ""
+            for i in start..end {
+                if i != start { name.push("_") }
+                name.push(lower(tokens[i].text))
+            }
+            scan.name = .Some(move name)
+        }
+        return
+    }
+    if start + 1 == end && val_hive_substitution(tokens[start], dialect) { return }
+    if dialect is "mysql" | "mariadb" {
+        // Only the value of a user-variable assignment is a SQL
+        // expression. A quoted column such as `@value` keeps its field.
+        if tokens[start].text.starts_with("@") {
+            let p = ValParser { t: tokens.view_of()[..end], i: start, sql: "", dialect }
+            let system = tokens[start].text.starts_with("@@")
+            let variable = if system { try val_mysql_system_variable(mut p) } else { try val_mysql_user_variable(mut p, true) }
+            if variable.is_ok() {
+                if p.i == end && scan.pass != .Name { return }
+                if !system && val_take(mut p, ":=") {
+                    expr_visit(mut scan, tokens, p.i, end, dialect, depth + 1)
+                    return
+                }
+            }
+        }
+        if dialect == "mariadb" && expr_mariadb_column(tokens, start, end) {
+            expr_visit(mut scan, tokens, start + 1, end, dialect, depth)
+            return
+        }
+        if dialect == "mariadb" && expr_mariadb_unary(tokens, start, end) {
+            expr_visit(mut scan, tokens, start + 1, end, dialect, depth + 1)
+            return
+        }
+    }
+    if dialect == "trino" && (tokens[start].upper is "FINAL" | "RUNNING") &&
+        val_trino_processing_mode(tokens.view_of()[..end], start) {
+        expr_visit(mut scan, tokens, start + 1, end, dialect, depth)
+        return
+    }
+    // Only an unqualified IDENTIFIER call can name a field. Keep
+    // qualified UDFs and computed expressions on the function path.
+    if start + 3 < end && tokens[start].word("IDENTIFIER") && dialect_family(dialect) == "databricks" &&
+        val_spark_literal_end(tokens.view_of()[..end], start) == end - 1 {
+        let parts = val_spark_literal_parts(tokens.view_of(), start + 1, end - 1, dialect)
+        if !parts.is_empty() {
+            expr_identifier(mut scan, parts, 0, parts.len(), dialect, true)
+            return
+        }
+    }
+    let name_end = expr_name_end(tokens, start, end, dialect)
     if name_end == end {
-        expr_identifier(mut scan, tokens, start, end, dialect)
+        // Parameters, local variables and system values are supplied
+        // externally. Quoted names like [@value] still read a column.
+        if tokens[start].text.starts_with("@") &&
+            (dialect == "bigquery" || dialect_family(dialect) == "mssql") { return }
+        if !scan.locals.is_empty() && expr_local(mut scan, tokens, start, dialect, depth) { return }
+        let qualified = (dialect is "mysql" | "mariadb") && start + 1 < end
+        expr_identifier(mut scan, tokens, start, end, dialect, qualified)
         return
     }
     if end == start + 1 { return }
     let next = depth + 1
+    // DuckDB permits an expression as an interval magnitude, with
+    // an optional unit outside its parentheses. Visit only the value.
+    if dialect == "duckdb" && tokens[start].word("INTERVAL") && tokens[start + 1].text == "(" {
+        let close = matching_paren(tokens, start + 1)
+        if close + 1 == end || close + 2 == end && val_duck_interval_unit(tokens[end - 1].upper) {
+            expr_visit(mut scan, tokens, start + 2, close, dialect, next)
+            return
+        }
+    }
+    if dialect == "duckdb" && tokens[start].word("LAMBDA") {
+        let body = infer_lambda_body(tokens, start, end)
+        if body > start && body < end {
+            expr_lambda_body(mut scan, tokens, start + 1, body - 1, end, dialect, next)
+            return
+        }
+    }
+    if ((dialect is "trino" | "clickhouse") || dialect_family(dialect) == "databricks") &&
+        expr_lambda(mut scan, tokens, start, end, dialect, next) { return }
+    // PostgreSQL rewrites COLLATION FOR (expression) to the built-in
+    // pg_collation_for call. Neither word belongs to its argument.
+    if dialect == "postgres" && tokens[start].word("COLLATION") && tokens[start + 1].word("FOR") &&
+        start + 3 < end && tokens[start + 2].text == "(" && matching_paren(tokens, start + 2) == end - 1 {
+        if scan.pass == .Name { scan.name = .Some("pg_collation_for") }
+        else { expr_visit(mut scan, tokens, start + 3, end - 1, dialect, next) }
+        return
+    }
+    if dialect == "teradata" && tokens[end - 1].text == ")" &&
+        expr_teradata_conversion(mut scan, tokens, start, end, next) { return }
+    if ((dialect is "duckdb" | "clickhouse" | "bigquery" | "materialize" | "flink" | "starrocks") &&
+        (tokens[start].upper is "[" | "ARRAY" | "LIST" | "STRUCT" | "MAP" | "MULTISET")) ||
+        (dialect == "trino" && tokens[start].text == "[") ||
+        (tokens[start].word("ARRAY") && tokens[start + 1].text == "[" &&
+            (dialect_family(dialect) is "postgres" | "trino")) ||
+        (tokens[start].text == "{" && start + 2 < end && tokens[start + 2].text == ":") ||
+        (dialect == "generic" && tokens[start].word("MAP") && tokens[start + 1].text == "{") {
+        if expr_collection(mut scan, tokens, start, end, dialect, next) { return }
+    }
     let binary = infer_binary_value(tokens, start, end, dialect)
     if binary > start {
         if scan.pass != .Subqueries { expr_visit(mut scan, tokens, binary, end, dialect, next) }
@@ -193,17 +421,45 @@ priv fn expr_visit(mut scan: ExprScan, tokens: Vec<Token>, start: u64, end: u64,
         return
     }
     if tokens[start].text == "(" && matching_paren(tokens, start) == end - 1 {
-        if expr_is_query(tokens, start + 1, end - 1) {
+        if val_scalar_relation(tokens.view_of()[..end - 1], start + 1, dialect) ||
+            (expr_is_query(tokens, start + 1, end - 1) &&
+            !(dialect == "bigquery" && start + 2 < end && tokens[start + 1].word("WITH") && tokens[start + 2].text == "(")) {
             expr_query(mut scan, start + 1, end - 1)
         } else if infer_separator(tokens, start + 1, end - 1, ",", dialect) == end - 1 {
-            expr_visit(mut scan, tokens, start + 1, end - 1, dialect, next)
-        } else if scan.pass is .Columns | .Identifiers {
+            let stop = expr_tuple_end(tokens, start + 1, end - 1, dialect)
+            expr_visit(mut scan, tokens, start + 1, stop, dialect, next)
+        } else if (scan.pass is .Columns | .Identifiers) || scan.pass == .Subqueries && dialect != "generic" {
             expr_list(mut scan, tokens, start + 1, end - 1, dialect, next, "")
         }
         return
     }
-    if tokens[start].word("CASE") && tokens[end - 1].word("END") && infer_step(tokens, start, end) == end {
+    if dialect_family(dialect) == "postgres" && tokens[start].text == "(" &&
+        tokens[end - 1].text == "*" && end >= start + 4 && tokens[end - 2].text == "." &&
+        matching_paren(tokens, start) == end - 3 {
+        expr_visit(mut scan, tokens, start + 1, end - 3, dialect, next)
+        return
+    }
+    if dialect == "clickhouse" && tokens[start].word("CASE") && tokens[end - 1].word("END") {
+        // A binary chain may begin and end with different CASE groups.
+        // Visit only after confirming that this group spans the range.
+        let p = ValParser { t: tokens.view_of()[..end], i: start, sql: "", dialect }
+        let parts: Vec<Span> = []
+        if (try val_click_case(mut p, { part => parts.push(part) })).is_ok() && p.i == end {
+            for part in parts { expr_visit(mut scan, tokens, part.start, part.end, dialect, next) }
+            return
+        }
+    }
+    if ((tokens[start].word("CASE") && tokens[end - 1].word("END")) ||
+        (dialect == "exasol" && tokens[start].word("IF") && tokens[end - 1].word("ENDIF"))) &&
+        infer_expr_step(tokens, start, end, dialect) == end {
         expr_case(mut scan, tokens, start + 1, end - 1, dialect, next)
+        return
+    }
+    if (dialect is "mysql" | "mariadb") && scan.pass != .Name && tokens[start].text == "{" &&
+        tokens[end - 1].text == "}" && infer_step(tokens, start, end) == end {
+        // Only the introducer belongs to the escape. Its operand can use
+        // the full expression grammar, including casts and subqueries.
+        expr_visit(mut scan, tokens, start + 2, end - 1, dialect, next)
         return
     }
     if tokens[start].text == "{" && tokens[start + 1].word("FN") && tokens[end - 1].text == "}" &&
@@ -216,6 +472,19 @@ priv fn expr_visit(mut scan: ExprScan, tokens: Vec<Token>, start: u64, end: u64,
         }
         return
     }
+    if tokens[start].word("MATCH") && tokens[end - 1].text == ")" {
+        // A graph pattern names node and edge aliases, not source columns.
+        // An ordinary scalar MATCH(x) still visits its argument.
+        if (dialect is "mssql" | "fabric") && start + 2 < end && tokens[start + 1].text == "(" {
+            let p = ValParser { t: tokens.view_of()[..end], sql: "", dialect, i: start + 2 }
+            if (try val_mssql_graph_pattern(mut p)).is_ok() && p.i == end { return }
+        }
+        let marker = mysql_match_against(tokens.view_of()[..end], start, dialect)
+        if marker > start && matching_paren(tokens, marker + 1) == end - 1 {
+            expr_mysql_match(mut scan, tokens, start, marker, end, dialect, next)
+            return
+        }
+    }
     let negation = tokens[start].word("NOT") && name_end == start + 1 && fmt_not_prefix(tokens, start, end, dialect)
     if name_end > start && name_end < end && tokens[name_end].text == "(" && !negation &&
         expr_call(mut scan, tokens, start, name_end, end, dialect, next, false) {
@@ -223,12 +492,79 @@ priv fn expr_visit(mut scan: ExprScan, tokens: Vec<Token>, start: u64, end: u64,
     }
     if scan.pass == .Name { return }
     let op = infer_root(tokens, start, end, dialect)
-    if op > start && op < end {
+    if (op == start || op == end) && val_mssql_static_call(tokens.view_of()[..end], start, dialect) {
+        expr_static_methods(mut scan, tokens, start, end, dialect, next)
+    } else if op > start && op < end {
         expr_operator(mut scan, tokens, start, op, end, dialect, next)
-    } else if (op == start && !(tokens[start].text == "@" && dialect == "redshift")) || negation {
-        expr_visit(mut scan, tokens, start + 1, end, dialect, next)
+    } else if (op == start && !(dialect == "redshift" &&
+        val_redshift_at_parameter(tokens.view_of()[..end], start))) || negation {
+        // PostgreSQL OPERATOR(schema.symbol) is one prefix. The
+        // namespace belongs to the operator, never to the operand.
+        let rhs = if tokens[start].word("OPERATOR") { infer_rhs_start(tokens, start, end, dialect) }
+            else { start + 1 }
+        expr_visit(mut scan, tokens, rhs, end, dialect, next)
     } else if tokens[end - 1].text == "!" {
         expr_visit(mut scan, tokens, start, end - 1, dialect, next)
+    } else if op == end && dialect == "db2" && val_db2_duration(tokens[end - 1].upper) {
+        expr_visit(mut scan, tokens, start, end - 1, dialect, next)
+    } else if op == end && dialect == "trino" && name_end == start + 1 && tokens[name_end].word("OVER") {
+        expr_trino_measure(mut scan, tokens, start, end, next)
+    } else if op == end && (dialect is "trino" | "clickhouse" | "sparksql" | "bigquery" | "duckdb") &&
+        expr_subscripts(mut scan, tokens, start, end, dialect, next) {
+        return
+    } else if op == end && dialect == "sparksql" && start + 2 < end {
+        // A field selected from a computed row reads the constructor.
+        // Its name may be a single literal IDENTIFIER clause.
+        let field = end - 1
+        if tokens[field].text == ")" {
+            while field > start && val_spark_string(tokens[field - 1]) { field -= 1 }
+            if field < start + 3 || tokens[field - 1].text != "(" || !tokens[field - 2].word("IDENTIFIER") { return }
+            field -= 2
+        }
+        if field > start + 1 && tokens[field - 1].text == "." && tokens[field].ident() {
+            expr_visit(mut scan, tokens, start, field - 1, dialect, next)
+        }
+    } else if op == end && (dialect is "oracle" | "trino") && tokens[start].text == "(" {
+        let close = matching_paren(tokens, start)
+        if (dialect == "trino" && close + 1 < end && infer_interval_field(tokens[close + 1].upper)) ||
+            (close + 2 < end && (tokens[close + 1].upper is "DAY" | "YEAR") &&
+                (tokens[close + 2].upper is "(" | "TO")) {
+            expr_visit(mut scan, tokens, start + 1, close, dialect, next)
+        }
+    } else if op == end && (dialect is "clickhouse" | "generic") {
+        // Tuple ordinals and ClickHouse JSON selectors are fields of
+        // the preceding value, never independent column references.
+        let base = if name_end > start { name_end } else { infer_step(tokens, start, end) }
+        if base < end && tokens[base].text == "(" { base = infer_step(tokens, base, end) }
+        let field = base
+        let constructor = base == start + 1 && (tokens[start].upper is "MAP" | "ARRAY")
+        let multiple = false
+        while field < end && tokens[field].text == "[" {
+            let stop = infer_step(tokens, field, end)
+            if dialect == "generic" && !(field == base && tokens[start].word("ARRAY")) &&
+                infer_separator(tokens, field + 1, stop - 1, ",", dialect) < stop - 1 { multiple = true }
+            field = stop
+        }
+        if multiple && field == end {
+            // A compound index reads its base and all dimensions. A MAP
+            // constructor instead supplies separate key and value arrays.
+            if !constructor { expr_visit(mut scan, tokens, start, base, dialect, next) }
+            while base < end {
+                let stop = infer_step(tokens, base, end)
+                expr_list(mut scan, tokens, base + 1, stop - 1, dialect, next, "")
+                base = stop
+            }
+        } else if field < end && (val_tuple_ordinal(tokens.view_of(), field, dialect) ||
+            (dialect == "clickhouse" && field + 1 < end && tokens[field].text == "." &&
+                ((tokens[field + 1].kind is "number" | "string") ||
+                    (tokens[field + 1].text is "^" | ":" | "@" | "@@" | "{" | "+" | "-" | "(")))) {
+            expr_visit(mut scan, tokens, start, base, dialect, next)
+            if dialect == "clickhouse" && field + 1 < end && (tokens[field + 1].text is "+" | "-" | "(") {
+                let value = field + 1
+                while value < end && (tokens[value].text is "+" | "-") { value += 1 }
+                expr_visit(mut scan, tokens, value, end, dialect, next)
+            }
+        }
     } else if scan.pass == .Identifiers && (dialect is "redshift" | "snowflake") {
         // PartiQL bracket access forms JsonAccess, which exposes its value
         // for alias checks. Ordinary array subscripts expose no identifiers.
@@ -239,15 +575,188 @@ priv fn expr_visit(mut scan: ExprScan, tokens: Vec<Token>, start: u64, end: u64,
     }
 }
 
+// A subscript reads the input and each computed index. A wildcard
+// and fields selected from the result are not independent column sources.
+// In BigQuery an expression can also start a chain without a subscript.
+priv fn expr_subscripts(mut scan: ExprScan, tokens: Vec<Token>, start: u64, end: u64,
+                        dialect: str, depth: u64) -> bool {
+    let first = if tokens[start].word("ARRAY") && tokens[start + 1].text == "[" { start + 1 } else { start }
+    let at = infer_step(tokens, first, end)
+    while at < end && tokens[at].text != "[" {
+        if (dialect is "bigquery" | "duckdb") && at + 1 < end && tokens[at].text == "." &&
+            (tokens[at + 1].text == "(" || tokens[at - 1].text == ")" || tokens[at - 1].kind == "string" ||
+                dialect == "duckdb" && (tokens[at - 1].text is "}" | "!")) {
+            break
+        }
+        at = infer_expr_step(tokens, at, end, dialect)
+    }
+    if at == end { return false }
+    // In INT[2] '[1,2]'[i] the first brackets declare the type.
+    // A lone INT[i] still reads both the column and its index.
+    let base = at
+    if dialect == "duckdb" && tokens[at].text == "[" && tokens[start].ident() {
+        let p = ValParser { t: tokens.view_of()[..end], i: at, sql: "", dialect }
+        if val_duck_prefix_candidate(p, start) && (val_duck_dimensions(mut p) ?? false) &&
+            (try val_duck_string(mut p)).is_ok() { at = p.i }
+    }
+    if at == base { expr_visit(mut scan, tokens, start, base, dialect, depth) }
+    while at < end && scan.aggregate.is_none() {
+        let stop = infer_step(tokens, at, end)
+        if dialect == "bigquery" && tokens[at].text == "." && at + 1 < end {
+            // The receiver was visited once. The path in .(lib.fn)
+            // supplies no columns, but its following arguments can.
+            let open = infer_step(tokens, at + 1, end)
+            if open < end && tokens[open].text == "(" {
+                let grouped = tokens[at + 1].text == "("
+                let name = if grouped { open - 2 } else { at + 1 }
+                stop = infer_step(tokens, open, end)
+                if scan.pass == .Aggregate {
+                    let key = if grouped { expr_function_name(tokens, at + 2, open - 1) } else { tokens[name].text.clone() }
+                    if aggregate_function(key, dialect) {
+                        expr_set_aggregate(mut scan, key, open + 2 < stop && tokens[open + 1].word("DISTINCT"))
+                        return true
+                    }
+                }
+                expr_list(mut scan, tokens, open + 1, stop - 1, dialect, depth, tokens[name].upper)
+            } else { stop = open }
+        } else if dialect == "bigquery" && tokens[at].word("OVER") && scan.pass == .Subqueries {
+            expr_grouped_queries(mut scan, tokens, at + 1, end, dialect)
+            return true
+        } else if tokens[at].text == "[" && at + 2 < stop && tokens[at + 1].text != "*" {
+            let last = expr_tuple_end(tokens, at + 1, stop - 1, dialect)
+            let first = at + 1
+            if dialect == "duckdb" {
+                // Slice bounds and stride are expressions, while :: in
+                // a bound belongs to the cast and is a single token.
+                while first < last {
+                    let colon = infer_separator(tokens, first, last, ":", dialect)
+                    if colon == last { break }
+                    expr_visit(mut scan, tokens, first, colon, dialect, depth)
+                    first = colon + 1
+                }
+            }
+            expr_visit(mut scan, tokens, first, last, dialect, depth)
+        } else if tokens[at].text == "(" && at >= 2 && tokens[at - 2].text == "." {
+            expr_list(mut scan, tokens, at + 1, stop - 1, dialect, depth, tokens[at - 1].upper)
+        }
+        at = stop
+    }
+    true
+}
+
+priv fn expr_collection(mut scan: ExprScan, tokens: Vec<Token>, start: u64, end: u64,
+                       dialect: str, depth: u64) -> bool {
+    let open = start
+    // A dictionary uses static field labels. MAP keys and values are
+    // both expressions and can each supply independent column sources.
+    let object = tokens[start].text == "{"
+    if object || tokens[start].word("MAP") && ((dialect == "materialize" && tokens[start + 1].text == "[") ||
+        ((dialect is "duckdb" | "starrocks" | "generic") && tokens[start + 1].text == "{")) {
+        let brace = if object { start } else { start + 1 }
+        let stop = infer_step(tokens, brace, end)
+        if dialect == "duckdb" && stop < end { return false }
+        if dialect == "clickhouse" && brace + 4 < stop && tokens[brace + 1].kind == "word" &&
+            tokens[brace + 2].text == ":" && tokens[brace + 3].ident() &&
+            (tokens[brace + 4].text is "(" | "}") { return stop == end }
+        let tail = stop
+        while tail < end && tokens[tail].text == "[" { tail = infer_step(tokens, tail, end) }
+        if tail < end { return false }
+        let i = brace + 1
+        let separator = if dialect == "materialize" { "=>" } else { ":" }
+        while i < stop - 1 {
+            let comma = infer_separator(tokens, i, stop - 1, ",", dialect)
+            let mid = infer_separator(tokens, i, comma, separator, dialect)
+            if !object { expr_visit(mut scan, tokens, i, mid, dialect, depth) }
+            if mid < comma { expr_visit(mut scan, tokens, mid + 1, comma, dialect, depth) }
+            i = comma + 1
+        }
+        return true
+    }
+    if tokens[start].word("ARRAY") || (dialect == "materialize" && tokens[start].word("LIST")) ||
+        (dialect == "flink" && (tokens[start].upper is "MULTISET" | "MAP")) {
+        open += 1
+    }
+    if dialect == "bigquery" && tokens[start + 1].text == "<" {
+        open = fmt_type_end(tokens, start, end, dialect)
+        if open < end && tokens[start].word("STRUCT") && tokens[open].text == "(" &&
+            matching_paren(tokens, open) == end - 1 {
+            expr_list(mut scan, tokens, open + 1, end - 1, dialect, depth, "")
+            return true
+        }
+    }
+    if open >= end || tokens[open].text != "[" || tokens[end - 1].text != "]" ||
+        infer_step(tokens, open, end) != end { return false }
+    let body = open + 1
+    let stop = end - 1
+    if dialect == "duckdb" {
+        let marker = infer_separator(tokens, body, stop, "FOR", dialect)
+        if marker < stop {
+            let source = infer_separator(tokens, marker + 1, stop, "IN", dialect)
+            if source == stop { return true }
+            let guard = infer_separator(tokens, source + 1, stop, "IF", dialect)
+            let outer = scan.locals.len()
+            let input = ExprRange { start: source + 1, end: guard }
+            for i in marker + 1..source {
+                if tokens[i].ident() {
+                    scan.locals.push(ExprBinding {
+                        name: upper(unquote(tokens[i].text)), definition: .Iteration(input)
+                    })
+                }
+            }
+            expr_visit(mut scan, tokens, body, marker, dialect, depth)
+            expr_visit(mut scan, tokens, input.start, input.end, dialect, depth)
+            if guard < stop { expr_visit(mut scan, tokens, guard + 1, stop, dialect, depth) }
+            scan.locals.truncate(outer)
+            return true
+        }
+    }
+    expr_list(mut scan, tokens, body, stop, dialect, depth, "")
+    true
+}
+
+// Parenthesized conversion attributes bind to the preceding operand.
+// Only NAMED supplies an output name. TITLE is a display heading.
+priv fn expr_teradata_conversion(mut scan: ExprScan, tokens: Vec<Token>, start: u64, end: u64, depth: u64) -> bool {
+    let i = start
+    let first = end
+    let alias = end
+    while i < end {
+        let stop = infer_step(tokens, i, end)
+        if i > start && val_teradata_postfix(tokens.view_of()[..end], i) {
+            if first == end { first = i }
+            let j = i + 1
+            while j + 1 < stop {
+                if tokens[j].word("NAMED") { alias = j + 1 }
+                j = infer_step(tokens, j, stop)
+            }
+        } else {
+            first = end
+            alias = end
+        }
+        i = stop
+    }
+    if first == end { return false }
+    if scan.pass == .Name && alias < end {
+        scan.name = .Some(projection_alias_name(tokens[alias], "teradata"))
+    } else { expr_visit(mut scan, tokens, start, first, "teradata", depth) }
+    true
+}
+
 priv fn expr_case(mut scan: ExprScan, tokens: Vec<Token>, start: u64, end: u64, dialect: str, depth: u64) {
     let part = start
     let i = start
     while i < end {
-        if fmt_case_marker(tokens, start, part, i, end) {
-            expr_visit(mut scan, tokens, part, i, dialect, depth)
+        if fmt_case_marker(tokens, start, part, i, end, dialect) {
+            if dialect == "trino" && part > start && tokens[part - 1].word("WHEN") &&
+                val_trino_predicate(ValParser { t: tokens.view_of()[..i], i: part, sql: "", dialect }) {
+                // The CASE operand was already visited. Pass an empty
+                // left range for the predicate in this WHEN clause.
+                let op = if tokens[part].word("NOT") { part + 1 } else { part }
+                expr_operator(mut scan, tokens, part, op, i, dialect, depth)
+            } else { expr_visit(mut scan, tokens, part, i, dialect, depth) }
             part = i + 1
         }
-        i = infer_step(tokens, i, end)
+        i = infer_expr_step(tokens, i, end, dialect)
     }
     expr_visit(mut scan, tokens, part, end, dialect, depth)
 }

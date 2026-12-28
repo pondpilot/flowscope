@@ -1,0 +1,215 @@
+namespace flowscope
+
+// Connector options use literal or unquoted words. RESET takes keys only.
+priv fn val_flink_options(mut p: ValParser, reset: bool = false) fails { ValError } {
+    val_need(mut p, "(")?
+    loop {
+        if !reset && val_kind(p, "word") { p.i += 1 }
+        else { val_comment_value(mut p)? }
+        if !reset {
+            if !val_take(mut p, "==") { val_need(mut p, "=")? }
+            if val_kind(p, "word") { p.i += 1 }
+            else { val_comment_value(mut p)? }
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_flink_function(mut p: ValParser, alter: bool) fails { ValError } {
+    val_need(mut p, "AS")?
+    if val_kind(p, "string") { val_comment_value(mut p)? }
+    else { val_name(mut p)? }
+    if val_take(mut p, "LANGUAGE") {
+        if (val_key(p) is "JAVA" | "SCALA" | "PYTHON") || (alter && val_matches(p, "SQL")) { p.i += 1 }
+        else { fail val_expected(p, "function language") }
+    }
+    if alter { return }
+    if val_take(mut p, "USING") {
+        loop {
+            if !val_take(mut p, "JAR") { val_need(mut p, "ARTIFACT")? }
+            val_comment_value(mut p)?
+            if !val_take(mut p, ",") { break }
+        }
+    }
+    if val_take(mut p, "WITH") { val_flink_options(mut p)? }
+}
+
+priv fn val_flink_create(mut p: ValParser, temporary: bool) -> bool fails { ValError } {
+    if temporary && val_take(mut p, "SYSTEM") && !(val_key(p) is "FUNCTION" | "CONNECTION") {
+        fail val_expected(p, "FUNCTION or CONNECTION")
+    }
+    if !temporary && val_has_pair(p, "MATERIALIZED", "TABLE") {
+        p.i += 2
+        val_create_table(mut p)?
+        return true
+    }
+    let kind = val_key(p).to_owned()
+    if !(kind is "CATALOG" | "DATABASE" | "MODEL" | "CONNECTION" | "FUNCTION") { return false }
+    if temporary && (kind is "CATALOG" | "DATABASE") { fail val_expected(p, "temporary object") }
+    p.i += 1
+    val_if_not_exists(mut p)
+    if kind == "CATALOG" { val_ident(mut p)? } else { val_name(mut p)? }
+    if kind == "FUNCTION" {
+        val_flink_function(mut p, false)?
+        return true
+    }
+    if kind == "MODEL" {
+        if val_take(mut p, "INPUT") { val_flink_columns(mut p, false, true)? }
+        if val_take(mut p, "OUTPUT") { val_flink_columns(mut p, false, true)? }
+    }
+    if val_take(mut p, "COMMENT") { val_comment_value(mut p)? }
+    if kind == "CONNECTION" || val_matches(p, "WITH") {
+        val_need(mut p, "WITH")?
+        val_flink_options(mut p)?
+    }
+    if kind == "MODEL" && val_take(mut p, "AS") { val_query(mut p)? }
+    true
+}
+
+priv fn val_flink_drop(mut p: ValParser) -> bool fails { ValError } {
+    let temporary = val_take(mut p, "TEMPORARY") || val_take(mut p, "TEMP")
+    if temporary && val_take(mut p, "SYSTEM") && !(val_key(p) is "FUNCTION" | "CONNECTION") {
+        fail val_expected(p, "FUNCTION or CONNECTION")
+    }
+    let kind = val_key(p).to_owned()
+    if !temporary && val_pair(mut p, "MATERIALIZED", "TABLE") {
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        val_name(mut p)?
+        return true
+    }
+    if (kind is "FUNCTION" | "CONNECTION" | "MODEL" | "VIEW" | "TABLE") || (!temporary && kind == "CATALOG") {
+        p.i += 1
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        if kind == "CATALOG" { val_ident(mut p)? } else { val_name(mut p)? }
+        return true
+    }
+    if temporary { fail val_expected(p, "temporary object") }
+    false
+}
+
+priv fn val_flink_element(mut p: ValParser, alter: bool) fails { ValError } {
+    if val_take(mut p, "WATERMARK") {
+        val_need(mut p, "FOR")?
+        val_name(mut p)?
+        val_need(mut p, "AS")?
+        val_expr(mut p)?
+        return
+    }
+    if val_key(p) is "CONSTRAINT" | "PRIMARY" {
+        if val_take(mut p, "CONSTRAINT") { val_ident(mut p)? }
+        val_need(mut p, "PRIMARY")?
+        val_need(mut p, "KEY")?
+        val_names(mut p)?
+        val_need(mut p, "NOT")?
+        val_need(mut p, "ENFORCED")?
+        return
+    }
+    val_ident(mut p)?
+    if val_take(mut p, "AS") { val_expr(mut p)? }
+    else {
+        val_type(mut p)?
+        if val_take(mut p, "METADATA") {
+            if val_take(mut p, "FROM") { val_comment_value(mut p)? }
+            let _ = val_take(mut p, "VIRTUAL")
+        } else { val_column_options(mut p)? }
+    }
+    if val_take(mut p, "COMMENT") { val_comment_value(mut p)? }
+    if alter { val_column_position(mut p)? }
+}
+
+priv fn val_flink_columns(mut p: ValParser, alter: bool, model: bool = false) fails { ValError } {
+    val_need(mut p, "(")?
+    loop {
+        if model { val_column(mut p)? }
+        else { val_flink_element(mut p, alter)? }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_flink_distribution(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "BY") {
+        if !val_take(mut p, "HASH") { let _ = val_take(mut p, "RANGE") }
+        val_names(mut p)?
+        if !val_matches(p, "INTO") { return }
+    }
+    val_need(mut p, "INTO")?
+    val_uint(mut p)?
+    if !val_take(mut p, "BUCKETS") { val_need(mut p, "BUCKET")? }
+}
+
+priv fn val_flink_like(mut p: ValParser) fails { ValError } {
+    val_name(mut p)?
+    if !val_take(mut p, "(") { return }
+    loop {
+        let overwrite = val_take(mut p, "OVERWRITING")
+        if !overwrite && !val_take(mut p, "INCLUDING") { val_need(mut p, "EXCLUDING")? }
+        if (val_key(p) is "GENERATED" | "OPTIONS" | "WATERMARKS") ||
+            (!overwrite && (val_key(p) is "ALL" | "CONSTRAINTS" | "DISTRIBUTION" | "METADATA" | "PARTITIONS")) {
+            p.i += 1
+        } else { fail val_expected(p, "LIKE feature") }
+        if val_take(mut p, ")") { break }
+        let _ = val_take(mut p, ",")
+    }
+}
+
+priv fn val_flink_interval(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "INTERVAL")?
+    if !val_take(mut p, "-") { let _ = val_take(mut p, "+") }
+    val_comment_value(mut p)?
+    if !val_interval_unit(p) { fail val_expected(p, "interval unit") }
+    val_date_field(mut p)?
+    if val_take(mut p, "TO") { val_date_field(mut p)? }
+}
+
+priv fn val_flink_refresh_option(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "REFRESH_MODE") {
+        val_need(mut p, "=")?
+        if !val_take(mut p, "FULL") { val_need(mut p, "CONTINUOUS")? }
+    } else if val_take(mut p, "FRESHNESS") {
+        val_need(mut p, "=")?
+        val_flink_interval(mut p)?
+    } else {
+        val_need(mut p, "START_MODE")?
+        val_need(mut p, "=")?
+        if val_take(mut p, "FROM_BEGINNING") || val_take(mut p, "RESUME_OR_FROM_BEGINNING") { return }
+        if val_take(mut p, "FROM_NOW") || val_take(mut p, "RESUME_OR_FROM_NOW") {
+            if !val_take(mut p, "(") { return }
+            val_flink_interval(mut p)?
+        } else {
+            if !val_take(mut p, "FROM_TIMESTAMP") { val_need(mut p, "RESUME_OR_FROM_TIMESTAMP")? }
+            val_need(mut p, "(")?
+            val_expr(mut p)?
+        }
+        val_need(mut p, ")")?
+    }
+}
+
+// Leave the query untouched for both statement classification and validation.
+priv fn val_flink_table(mut p: ValParser, materialized: bool) -> bool fails { ValError } {
+    let columns = val_matches(p, "(")
+    let aliases = val_ctas_columns(p)
+    if aliases { val_names(mut p)? }
+    else if columns { val_flink_columns(mut p, false)? }
+    if val_take(mut p, "COMMENT") { val_comment_value(mut p)? }
+    let partitioned = val_pair(mut p, "PARTITIONED", "BY")
+    if partitioned { val_names(mut p)? }
+    if val_take(mut p, "DISTRIBUTED") { val_flink_distribution(mut p)? }
+    if !partitioned && val_pair(mut p, "PARTITIONED", "BY") { val_names(mut p)? }
+    let options = val_take(mut p, "WITH")
+    if options { val_flink_options(mut p)? }
+    if materialized {
+        if val_matches(p, "START_MODE") { val_flink_refresh_option(mut p)? }
+        if val_matches(p, "FRESHNESS") { val_flink_refresh_option(mut p)? }
+        if val_matches(p, "REFRESH_MODE") { val_flink_refresh_option(mut p)? }
+    } else if !aliases && val_take(mut p, "LIKE") {
+        val_flink_like(mut p)?
+        return false
+    }
+    if materialized || aliases || (!columns && !options) {
+        val_need(mut p, "AS")?
+        return true
+    }
+    val_take(mut p, "AS")
+}

@@ -4,74 +4,313 @@ namespace flowscope
 // statement can have no lineage model, whereas an unknown verb is a parse error.
 priv fn val_statement(mut p: ValParser) fails { ValError } {
     val_enter(mut p)?
+    val_statement_body(mut p)?
+    // PARALLEL WITH combines complete statements at the same level. A
+    // long chain must not consume the nesting budget of the next operand.
+    if p.dialect == "clickhouse" {
+        while val_pair(mut p, "PARALLEL", "WITH") { val_statement_body(mut p)? }
+    }
+    if p.dialect == "snowflake" && val_matches(p, "->>") { val_snow_result_chain(mut p)? }
+    p.level -= 1
+}
+
+priv fn val_statement_body(mut p: ValParser) fails { ValError } {
+    if p.dialect == "sparksql" && val_spark_script_label(p) {
+        val_spark_labeled_statement(mut p)?
+        return
+    }
+    if p.dialect == "bigquery" && val_bigquery_hint(mut p)? {
+        // A statement hint can prefix a transaction or assignment.
+        // Declarations, labels and control structures are script syntax.
+        if val_next_is(p, ":") || (val_key(p) is "RETURN" | "LEAVE" | "ITERATE" | "BREAK" | "CONTINUE") ||
+            !(val_key(p) is "SET" | "ASSERT") && val_bigquery_script_start(p.t[p.i..]) {
+            fail val_expected(p, "an SQL statement after a hint")
+        }
+    }
     match val_key(p) {
-        "SELECT" | "WITH" | "VALUES" | "FROM" | "(" => val_query(mut p)?,
+        _ if val_in_family(p, "mssql") && val_mssql_label(p.t, p.i) => p.i += 2,
+        _ if p.dialect == "bigquery" && val_next_is(p, ":") => val_script_label(mut p)?,
+        _ if (p.dialect is "mysql" | "mariadb") && val_next_is(p, ":") &&
+            (val_at(p.t, p.i + 2) is "BEGIN" | "WHILE" | "LOOP" | "REPEAT" | "FOR") => val_script_label(mut p)?,
+        "PRINT" | "EXEC" | "PREPARE" | "DEALLOCATE" | "USE" | "RESET" | "SAVEPOINT" | "RELEASE"
+            if p.dialect == "bigquery" => fail val_expected(p, "an SQL statement"),
+        head if val_query_statement(head, p.dialect) => {
+            if p.dialect is "clickhouse" | "mysql" | "mariadb" | "mssql" | "fabric" | "snowflake" {
+                val_query(mut p, .Statement)?
+            }
+            else { val_query(mut p)? }
+        },
+        "VALUE" if (p.dialect is "clickhouse" | "bigquery" | "mysql" | "mariadb" | "oracle") && p.lint_extensions =>
+            val_query(mut p, .Statement)?,
+        "(" if val_sqlite_grouped_query(p) => val_query(mut p)?,
+        "SUMMARIZE" if p.dialect == "duckdb" => val_summarize(mut p)?,
+        "REPLACE" if val_replace_ddl(p.dialect, val_next(p)) => {
+            if val_next_is(p, "TEMPORARY") && val_at(p.t, p.i + 2) != "TABLE" {
+                p.i += 2
+                fail val_expected(p, "TABLE")
+            }
+            val_create(mut p)?
+        },
+        "LOAD" if (p.dialect is "doris" | "starrocks") && val_next_is(p, "LABEL") => val_olap_load(mut p)?,
+        "PAUSE" | "RESUME" | "STOP" if (p.dialect is "doris" | "starrocks") && val_next_is(p, "ROUTINE") => {
+            p.i += 2
+            val_need(mut p, "LOAD")?
+            val_need(mut p, "FOR")?
+            val_name(mut p)?
+        },
+        "COMPUTE" | "INVALIDATE" if p.dialect == "impala" => val_impala_metadata(mut p)?,
+        "COLLECT" if p.dialect == "teradata" => val_teradata_stats(mut p)?,
+        "DATABASE" if p.dialect == "teradata" => { p.i += 1; val_ident(mut p)? },
+        "." if p.dialect == "teradata" => val_teradata_bteq(mut p)?,
+        "LOCK" | "LOCKING" if p.dialect == "teradata" => {
+            val_teradata_locking(mut p)?
+            if !val_query_statement(val_key(p), p.dialect) && !(val_key(p) is "INSERT" | "UPDATE" |
+                "DELETE" | "MERGE" | "INS" | "UPD" | "DEL") { fail val_expected(p, "query or DML statement") }
+            val_statement(mut p)?
+        },
+        "BULK" if val_in_family(p, "mssql") => val_mssql_bulk_insert(mut p)?,
+        "BACKUP" | "RESTORE" if val_in_family(p, "mssql") => val_mssql_backup(mut p)?,
+        "BACKUP" | "RESTORE" if p.dialect == "clickhouse" => val_click_backup(mut p)?,
+        "BACKUP" if p.dialect == "mariadb" => val_mariadb_backup(mut p)?,
+        "UPDATE" if val_mssql_update_statistics(p.t, p.i, p.dialect) => val_mssql_statistics(mut p)?,
+        "CHECKPOINT" | "DBCC" | "ENABLE" | "DISABLE" | "LINENO" | "RECONFIGURE" if
+            val_in_family(p, "mssql") => val_mssql_maintenance(mut p)?,
+        "END" if val_in_family(p, "mssql") && val_next_is(p, "CONVERSATION") =>
+            val_mssql_end_conversation(mut p)?,
+        "BEGIN" if val_in_family(p, "mssql") && val_next_is(p, "DIALOG") =>
+            val_mssql_begin_dialog(mut p)?,
+        "BEGIN" if val_in_family(p, "mssql") && val_next_is(p, "CONVERSATION") =>
+            val_mssql_conversation_timer(mut p)?,
+        "MOVE" if val_in_family(p, "mssql") => {
+            p.i += 1
+            val_need(mut p, "CONVERSATION")?
+            val_mssql_command_value(mut p)?
+            val_need(mut p, "TO")?
+            val_mssql_command_value(mut p)?
+        },
+        "SEND" if val_in_family(p, "mssql") => val_mssql_send(mut p)?,
+        "RECEIVE" | "GET" if val_in_family(p, "mssql") => { let _ = val_mssql_queue(mut p)? },
+        "READTEXT" | "WRITETEXT" | "UPDATETEXT" if val_in_family(p, "mssql") => {
+            let _ = val_mssql_text_command(mut p)?
+        },
+        "DEL" if p.dialect == "teradata" => { p.i += 1; val_delete(mut p)? },
+        "INS" if p.dialect == "teradata" => { p.i += 1; val_insert(mut p)? },
+        "UPD" if p.dialect == "teradata" => { p.i += 1; val_update(mut p)? },
+        "BEGIN" if p.dialect == "flink" && val_next_is(p, "STATEMENT") => {
+            p.i += 1
+            val_flink_statement_set(mut p, true)?
+        },
+        "EXECUTE" | "COMPILE" if p.dialect == "flink" => val_flink_plan(mut p)?,
+        "LOAD" | "UNLOAD" | "ADD" | "REMOVE" | "STOP" | "RESET" | "SET" if p.dialect == "flink" =>
+            val_flink_session(mut p)?,
+        "SHOW" | "DESCRIBE" | "DESC" | "CONSTRAINT" | "MSCK" | "REPAIR" | "REORG" | "UNDROP" |
+        "FSCK" | "SYNC" if val_in_family(p, "databricks") => val_spark_utility(mut p)?,
+        "SHOW" if p.dialect == "flink" => val_flink_show(mut p)?,
+        "DESCRIBE" | "DESC" | "EXPLAIN" if p.dialect == "flink" => val_flink_explain(mut p)?,
+        "UPDATE" if val_duck_update_extensions(p.t, p.i, p.dialect) => val_duck_extension_list(mut p)?,
         "INSERT" | "REPLACE" | "UPDATE" | "DELETE" | "MERGE" => val_dml(mut p)?,
         "CREATE" => val_create(mut p)?,
+        "DEFINE" if p.dialect == "snowflake" && val_snow_define(p) => val_create(mut p)?,
+        "UNDROP" if p.dialect == "snowflake" => val_snow_undrop(mut p)?,
+        "UNDROP" if p.dialect == "bigquery" => {
+            p.i += 1
+            val_need(mut p, "SCHEMA")?
+            val_if_not_exists(mut p)
+            val_bigquery_path(mut p)?
+            val_table_version(mut p)?
+            if val_take(mut p, "OPTIONS") { val_sql_options(mut p)? }
+        },
         "ALTER" => val_alter(mut p)?,
+        "DROP" if val_in_family(p, "mysql") && val_next_is(p, "PREPARE") => {
+            p.i += 2
+            val_prepared_name(mut p)?
+        },
+        "ADD" | "DROP" if val_in_family(p, "mssql") && (val_next(p) is "COUNTER" | "SIGNATURE") =>
+            val_mssql_signature(mut p)?,
         "DROP" => val_drop(mut p)?,
+        // SQLite shares the query, DML and DDL entry points above. Its
+        // remaining statement heads form a small, closed command grammar.
+        _ if p.dialect == "sqlite" => val_sqlite_utility(mut p)?,
+        "SUBSCRIBE" if p.dialect == "materialize" => val_subscribe(mut p)?,
         "COPY" | "UNLOAD" => val_copy(mut p)?,
+        "\\" if val_in_family(p, "postgres") && val_next_is(p, "COPY") &&
+            p.t[p.i].end == p.t[p.i + 1].start => {
+            p.i += 1
+            val_copy(mut p, true)?
+        },
         "EXPLAIN" | "DESCRIBE" | "DESC" => val_explain(mut p)?,
+        "USING" if p.dialect == "athena" && val_next_is(p, "EXTERNAL") => val_athena_functions(mut p)?,
+        "BEGIN" | "DECLARE" if p.dialect == "oracle" => val_oracle_block(mut p)?,
+        "EXCEPTION" if p.dialect == "snowflake" && p.level == 1 => {
+            p.i += 1
+            val_exception_handlers(mut p, true)?
+        },
+        "NULL" if p.dialect == "oracle" => p.i += 1,
+        "FUNCTION" | "PROCEDURE" if p.dialect == "oracle" => val_oracle_local_routine(mut p)?,
+        "FORALL" if p.dialect == "oracle" => val_oracle_forall(mut p)?,
+        "BEGIN" | "SAVE" | "COMMIT" | "ROLLBACK" if val_in_family(p, "mssql") =>
+            val_mssql_transaction(mut p)?,
+        "CHANGE" if p.dialect is "mysql" | "mariadb" => val_mysql_change(mut p)?,
+        "START" | "STOP" if val_in_family(p, "mysql") &&
+            ((val_next(p) is "REPLICA" | "SLAVE" | "GROUP_REPLICATION") ||
+                p.dialect == "mariadb" && val_next_is(p, "ALL")) => val_mysql_replication(mut p)?,
+        "XA" if p.dialect is "mysql" | "mariadb" => val_mysql_xa(mut p)?,
+        "ABORT" if dialect_family(p.dialect) is "postgres" | "redshift" | "duckdb" => val_transaction(mut p)?,
+        "PREPARE" if val_prepare_transaction(p.t, p.i, p.dialect) => { p.i += 2; val_comment_value(mut p)? },
+        "END" if val_in_family(p, "mssql") || val_script_dialect(p.dialect) => fail val_expected(p, "an SQL statement"),
         "BEGIN" | "START" | "SAVEPOINT" | "RELEASE" | "COMMIT" | "ROLLBACK" | "END" =>
             val_transaction(mut p)?,
+        "SET" if p.dialect == "mariadb" && val_next_is(p, "STATEMENT") &&
+            !(val_at(p.t, p.i + 2) is "=" | ":=" | ".") => {
+            val_mariadb_statement_prefix(mut p)?
+            val_statement(mut p)?
+        },
         "SET" => val_set(mut p)?,
+        "DECLARE" if p.dialect == "db2" && val_next_is(p, "GLOBAL") => val_db2_temporary_table(mut p)?,
         "DECLARE" => val_declare(mut p)?,
+        "LET" if p.dialect == "snowflake" => {
+            p.i += 1
+            val_snowflake_declaration(mut p, true)?
+        },
         "LS" | "LIST" | "REMOVE" | "RM" if p.dialect == "snowflake" => {
             p.i += 1
             val_stage(mut p)?
             if val_take(mut p, "PATTERN") {
                 val_need(mut p, "=")?
-                val_literal_string(mut p)?
+                val_snow_string_parameter(mut p)?
             }
         },
+        "PUT" | "GET" if p.dialect == "snowflake" => val_snow_transfer(mut p)?,
         "USE" => val_use(mut p)?,
+        "GRANT" | "REVOKE" if p.dialect == "clickhouse" => val_click_grant(mut p)?,
         "GRANT" | "REVOKE" | "DENY" => val_grant(mut p)?,
-        "COMMENT" if p.dialect == "generic" || p.dialect == "postgres" ||
-            p.dialect == "oracle" || p.dialect == "snowflake" => val_comment(mut p)?,
+        "COMMENT" if dialect_family(p.dialect) is "postgres" | "generic" | "trino" | "snowflake" |
+            "oracle" | "teradata" | "databricks" | "db2" | "vertica" | "exasol" | "duckdb" => val_comment(mut p)?,
+        "SECURITY" if val_in_family(p, "postgres") => val_pg_security_label(mut p)?,
+        "REASSIGN" if val_in_family(p, "postgres") => {
+            p.i += 1
+            val_need(mut p, "OWNED")?
+            val_need(mut p, "BY")?
+            val_ddl_ident_list(mut p)?
+            val_need(mut p, "TO")?
+            val_ident(mut p)?
+        },
+        "SHOW" if p.dialect == "clickhouse" => val_click_show(mut p)?,
+        "EXISTS" if p.dialect == "clickhouse" => {
+            p.i += 1
+            val_click_properties(mut p)?
+            val_click_output(mut p)?
+        },
+        "CHECK" if p.dialect == "clickhouse" => val_click_check(mut p)?,
         "SHOW" => val_show(mut p)?,
         "RAISE" | "RETURN" => val_return_or_raise(mut p)?,
         "RAISERROR" => val_raiserror(mut p)?,
-        "ANALYZE" => val_analyze(mut p)?,
-        "VACUUM" => val_vacuum(mut p)?,
-        "TRUNCATE" => {
+        "ANALYZE" | "ANALYSE" | "VACUUM" | "REINDEX" | "LOCK" if val_in_family(p, "postgres") =>
+            val_pg_maintenance(mut p)?,
+        "CLUSTER" if val_in_family(p, "postgres") => val_pg_cluster(mut p)?,
+        "LOCK" if p.dialect == "redshift" => {
             p.i += 1
             let _ = val_take(mut p, "TABLE")
-            let _ = val_pair(mut p, "IF", "EXISTS")
-            loop {
-                let _ = val_take(mut p, "ONLY")
-                val_name(mut p)?
-                let _ = val_take(mut p, "*")
-                if !val_take(mut p, ",") { break }
-                if p.dialect == "duckdb" && val_list_end(p) { break }
-            }
-            if val_take(mut p, "PARTITION") {
-                val_need(mut p, "(")?
-                val_expr_list(mut p)?
-                val_need(mut p, ")")?
-            }
-            if p.dialect == "generic" || p.dialect == "postgres" {
-                if !val_pair(mut p, "RESTART", "IDENTITY") { let _ = val_pair(mut p, "CONTINUE", "IDENTITY") }
-                if !val_take(mut p, "CASCADE") { let _ = val_take(mut p, "RESTRICT") }
-            }
-            if val_pair(mut p, "ON", "CLUSTER") { val_ident(mut p)? }
+            val_ddl_name_list(mut p)?
+        },
+        "REFRESH" if val_in_family(p, "postgres") || p.dialect == "redshift" ||
+            val_in_family(p, "trino") => val_refresh_view(mut p)?,
+        "REFRESH" if val_in_family(p, "databricks") || p.dialect == "impala" =>
+            val_spark_refresh(mut p)?,
+        "REFRESH" if p.dialect is "starrocks" | "doris" => val_olap_refresh(mut p)?,
+        "ANALYZE" => val_analyze(mut p)?,
+        "ANALYSE" if p.dialect is "redshift" | "duckdb" => val_analyze(mut p)?,
+        "VACUUM" => val_vacuum(mut p)?,
+        "TRUNCATE" => val_truncate(mut p)?,
+        "SYSTEM" if p.dialect == "clickhouse" => val_click_system(mut p)?,
+        "EXCHANGE" | "RENAME" if p.dialect == "clickhouse" => val_click_rename(mut p)?,
+        "UNDROP" if p.dialect == "clickhouse" => val_click_undrop(mut p)?,
+        "PRELOAD" | "RECOMPRESS" if p.dialect == "exasol" => val_exasol_storage(mut p)?,
+        "ADD" if val_in_family(p, "mssql") => val_mssql_sensitivity(mut p)?,
+        "SS" if p.dialect == "teradata" => {
+            p.i += 1
+            val_need(mut p, "DATABASE")?
+            val_name(mut p)?
+        },
+        "ADD" | "LIST" if dialect_family(p.dialect) is "databricks" | "hive" => val_spark_resource(mut p)?,
+        "CLEAR" | "REMOVE" | "CONVERT" | "GENERATE" if val_in_family(p, "databricks") =>
+            val_spark_command(mut p)?,
+        "APPLY" if p.dialect == "databricks" => {
+            p.i += 1
+            val_need(mut p, "CHANGES")?
+            val_need(mut p, "INTO")?
+            val_spark_identifier(mut p)?
+            val_spark_cdc(mut p)?
+        },
+        "UNSET" if p.dialect == "snowflake" => {
+            p.i += 1
+            if val_matches(p, "(") { val_names(mut p)? } else { val_ident(mut p)? }
+        },
+        "UNSET" if p.dialect == "databricks" && val_next_is(p, "TAG") => {
+            p.i += 2
+            val_spark_tag(mut p, true)?
         },
         "CALL" => {
             p.i += 1
+            if p.dialect is "mysql" | "mariadb" { val_mysql_call(mut p)?; return }
+            if p.dialect == "bigquery" {
+                val_bigquery_path(mut p)?
+                val_bigquery_arguments(mut p)?
+                return
+            }
             val_name(mut p)?
-            if val_key(p) == "(" { val_arguments(mut p)? }
+            if val_matches(p, "(") { val_arguments(mut p)? }
+            if p.dialect == "snowflake" && val_take(mut p, "INTO") {
+                if !val_matches(p, ":") { fail val_expected(p, "bind variable") }
+                val_value(mut p)?
+            }
         },
+        "KILL" | "SETUSER" | "SHUTDOWN" | "GOTO" | "REVERT" | "WAITFOR" if val_in_family(p, "mssql") =>
+            val_mssql_command(mut p)?,
         "KILL" => val_kill(mut p)?,
+        "SHUTDOWN" if p.dialect is "mysql" | "mariadb" => {
+            p.i += 1
+            if p.dialect == "mariadb" && val_take(mut p, "WAIT") {
+                val_need(mut p, "FOR")?
+                val_need(mut p, "ALL")?
+                if !val_take(mut p, "SLAVES") { val_need(mut p, "REPLICAS")? }
+            }
+        },
+        "HANDLER" if p.dialect is "mysql" | "mariadb" => val_mysql_handler(mut p)?,
+        "CACHE" if p.dialect is "mysql" | "mariadb" => val_mysql_index_cache(mut p)?,
+        "LOAD" if (p.dialect is "mysql" | "mariadb") && val_next_is(p, "INDEX") => val_mysql_index_cache(mut p)?,
         "FLUSH" => val_flush(mut p)?,
+        "HELP" if val_in_family(p, "mysql") => { p.i += 1; val_ident(mut p)? },
+        "PURGE" if val_in_family(p, "mysql") => val_mysql_purge(mut p)?,
+        "INSTALL" | "UNINSTALL" if val_in_family(p, "mysql") => val_mysql_install(mut p)?,
+        "CHECK" | "CHECKSUM" | "REPAIR" | "OPTIMIZE" if val_in_family(p, "mysql") =>
+            val_mysql_maintenance(mut p)?,
         "PRAGMA" => val_pragma(mut p)?,
         "ASSERT" | "PRINT" => {
-            let assertion = val_key(p) == "ASSERT"
+            let assertion = val_matches(p, "ASSERT")
             p.i += 1
-            val_expr(mut p)?
-            if assertion && val_take(mut p, "AS") { val_expr(mut p)? }
+            if !assertion && val_in_family(p, "mssql") { val_mssql_command_value(mut p)? }
+            else { val_script_expr(mut p)? }
+            if assertion && val_take(mut p, "AS") {
+                if p.dialect == "bigquery" { val_bigquery_text(mut p)? } else { val_expr(mut p)? }
+            }
         },
         "PREPARE" => {
             p.i += 1
-            val_ident(mut p)?
+            val_prepared_name(mut p)?
+            if val_in_family(p, "trino") && val_take(mut p, "FROM") {
+                if !(val_key(p) is "SELECT" | "WITH" | "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "UNLOAD" | "EXPLAIN") {
+                    fail val_expected(p, "preparable statement")
+                }
+                val_statement(mut p)?
+                return
+            }
+            if val_in_family(p, "mysql") {
+                val_need(mut p, "FROM")?
+                if p.dialect is "mysql" | "mariadb" { val_mysql_prepared_source(mut p)? }
+                else { val_ident(mut p)? }
+                return
+            }
             if val_take(mut p, "(") {
                 val_type(mut p)?
                 while val_take(mut p, ",") {
@@ -81,50 +320,172 @@ priv fn val_statement(mut p: ValParser) fails { ValError } {
                 val_need(mut p, ")")?
             }
             val_need(mut p, "AS")?
-            val_statement(mut p)?
+            if p.dialect == "duckdb" { val_duck_prepare(mut p)? }
+            else if p.dialect == "postgres" && !val_pg_preparable(val_key(p)) {
+                fail val_expected(p, "preparable statement")
+            }
+            else { val_statement(mut p)? }
+        },
+        "RENAME" if val_in_family(p, "mysql") && val_next_is(p, "USER") => {
+            p.i += 2
+            loop {
+                val_mysql_principal(mut p)?
+                val_need(mut p, "TO")?
+                val_mysql_principal(mut p)?
+                if !val_take(mut p, ",") { break }
+            }
         },
         "RENAME" => {
             p.i += 1
-            if !val_take(mut p, "TABLE") { fail val_expected(p, "KEYWORD `TABLE` after RENAME") }
+            let object = val_in_family(p, "mssql") && val_take(mut p, "OBJECT")
+            if p.dialect == "exasol" {
+                if val_key(p) is "TABLE" | "VIEW" | "SCHEMA" | "FUNCTION" | "SCRIPT" { p.i += 1 }
+            } else if !object && !val_take(mut p, "TABLE") { fail val_expected(p, "KEYWORD `TABLE` after RENAME") }
             loop {
                 val_name(mut p)?
                 val_need(mut p, "TO")?
                 val_name(mut p)?
-                if !val_take(mut p, ",") { break }
+                if object || p.dialect == "exasol" || !val_take(mut p, ",") { break }
                 if p.dialect == "duckdb" && val_list_end(p) { break }
             }
         },
-        "IF" | "WHILE" | "CASE" => val_conditional(mut p)?,
-        "LISTEN" | "UNLISTEN" | "NOTIFY" if p.dialect == "postgres" => val_channel(mut p)?,
-        "INSTALL" if p.dialect == "generic" || p.dialect == "duckdb" => {
+        "IF" | "WHILE" if val_in_family(p, "mssql") => val_mssql_conditional(mut p)?,
+        "SIGNAL" | "RESIGNAL" if val_in_family(p, "mysql") => val_mysql_signal(mut p)?,
+        "SIGNAL" if p.dialect == "databricks" => val_spark_signal(mut p)?,
+        "RESIGNAL" if p.dialect == "databricks" => p.i += 1,
+        "GET" if p.dialect == "databricks" => val_spark_diagnostics(mut p)?,
+        "DO" if p.dialect == "mysql" => { p.i += 1; val_projection(mut p)? },
+        "DO" if val_in_family(p, "mysql") => { p.i += 1; val_expr_list(mut p)? },
+        "DO" if val_in_family(p, "postgres") => val_pg_do(mut p)?,
+        "GET" if val_in_family(p, "mysql") => val_mysql_diagnostics(mut p)?,
+        "BREAK" | "CONTINUE" if val_in_family(p, "mssql") => p.i += 1,
+        "THROW" if val_in_family(p, "mssql") => val_mssql_throw(mut p)?,
+        "WHILE" | "LOOP" if val_script_dialect(p.dialect) => val_script_loop(mut p)?,
+        "REPEAT" if val_script_dialect(p.dialect) && p.dialect != "oracle" => val_script_loop(mut p)?,
+        "FOR" if p.dialect == "mariadb" ||
+            (dialect_family(p.dialect) is "bigquery" | "oracle" | "snowflake" | "databricks") =>
+            val_script_loop(mut p)?,
+        "EXIT" | "CONTINUE" if p.dialect == "oracle" => {
+            p.i += 1
+            if val_ident_at(p) && !val_matches(p, "WHEN") { val_ident(mut p)? }
+            if val_take(mut p, "WHEN") { val_expr(mut p)? }
+        },
+        "LEAVE" | "ITERATE" if p.dialect == "sparksql" => val_spark_jump(mut p)?,
+        "LEAVE" | "ITERATE" if p.dialect is "mysql" | "mariadb" => {
+            p.i += 1
+            val_mysql_loop_label(mut p)?
+        },
+        "LEAVE" | "ITERATE" if dialect_family(p.dialect) is "mysql" | "databricks" => {
             p.i += 1
             val_ident(mut p)?
         },
-        "DETACH" if p.dialect == "generic" || p.dialect == "duckdb" => {
+        "LEAVE" | "BREAK" | "ITERATE" | "CONTINUE" if p.dialect is "bigquery" | "snowflake" => {
+            p.i += 1
+            if p.dialect == "bigquery" {
+                if val_bigquery_identifier_at(p) { p.i += 1 }
+            } else if val_ident_at(p) { val_ident(mut p)? }
+        },
+        "IF" | "WHILE" | "CASE" => val_conditional(mut p)?,
+        "LISTEN" | "UNLISTEN" | "NOTIFY" if val_in_family(p, "postgres") => val_channel(mut p)?,
+        "INSTALL" if p.dialect == "generic" || p.dialect == "duckdb" => {
+            p.i += 1
+            if p.dialect == "duckdb" {
+                if val_take(mut p, "AND") { val_need(mut p, "LOAD")? }
+                val_duck_command_name(mut p, true)?
+                if val_take(mut p, "FROM") { val_duck_provider(mut p)? }
+                if val_take(mut p, "VERSION") { val_duck_command_name(mut p, true)? }
+            } else { val_ident(mut p)? }
+        },
+        "FORCE" if p.dialect == "duckdb" && (val_next(p) is "CHECKPOINT" | "INSTALL") => {
+            p.i += 1
+            val_statement(mut p)?
+        },
+        "CHECKPOINT" if val_in_family(p, "postgres") || p.dialect == "duckdb" => {
+            p.i += 1
+            if p.dialect == "duckdb" && val_ident_at(p) { val_duck_command_name(mut p)? }
+        },
+        "DETACH" if p.dialect == "clickhouse" => { p.i += 1; val_click_detach_or_truncate(mut p, true)? },
+        "DETACH" if p.dialect is "generic" | "duckdb" => {
             p.i += 1
             let _ = val_take(mut p, "DATABASE")
             let _ = val_pair(mut p, "IF", "EXISTS")
-            val_ident(mut p)?
+            if p.dialect == "duckdb" { val_duck_command_name(mut p)? } else { val_ident(mut p)? }
         },
+        "REGISTER" | "DESTROY" if p.dialect == "duckdb" => {
+            let register = val_matches(p, "REGISTER")
+            p.i += 1
+            if register { val_duck_resource(mut p, true)? }
+            else {
+                val_need(mut p, "EXTERNAL")?
+                val_need(mut p, "RESOURCE")?
+                val_duck_command_name(mut p)?
+            }
+        },
+        "CONNECT" if p.dialect == "duckdb" => {
+            p.i += 1
+            if val_take(mut p, "TO") { val_duck_resource_source(mut p, false)? }
+            else if val_kind(p, "string") { val_duck_string(mut p)?; val_duck_resource_options(mut p)? }
+            else if !(val_key(p) is "" | ";") { val_duck_command_name(mut p)? }
+        },
+        "DISCONNECT" if p.dialect == "duckdb" => p.i += 1,
+        "ATTACH" if p.dialect == "snowflake" && val_next_is(p, "DATA") => val_snow_attach_metric(mut p)?,
+        "ATTACH" | "DETACH" if p.dialect == "redshift" && (val_next(p) is "RLS" | "MASKING") =>
+            val_redshift_policy_binding(mut p)?,
+        "ATTACH" if p.dialect == "clickhouse" => val_clickhouse_attach(mut p)?,
         "ATTACH" => val_attach(mut p)?,
         "OPTIMIZE" if p.dialect == "generic" || p.dialect == "clickhouse" => val_optimize(mut p)?,
-        "LOCK" if p.dialect == "mysql" && val_next(p) == "TABLES" => val_lock_tables(mut p)?,
-        "UNLOCK" if p.dialect == "mysql" && val_next(p) == "TABLES" => p.i += 2,
-        "EXEC" | "EXECUTE" => val_execute(mut p)?,
-        "CLOSE" | "OPEN" => {
-            p.i += 1
-            val_ident(mut p)?
+        "OPTIMIZE" if p.dialect == "databricks" => val_spark_optimize(mut p)?,
+        "RESTORE" if val_in_family(p, "databricks") => val_spark_restore(mut p)?,
+        "LOCK" if val_in_family(p, "mysql") && val_next_is(p, "INSTANCE") => {
+            p.i += 2
+            val_need(mut p, "FOR")?
+            val_need(mut p, "BACKUP")?
         },
+        "LOCK" if val_in_family(p, "mysql") && (val_next(p) is "TABLE" | "TABLES") => val_lock_tables(mut p)?,
+        "UNLOCK" if val_in_family(p, "mysql") && (val_next(p) is "TABLE" | "TABLES" | "INSTANCE") => p.i += 2,
+        "EXECUTE" if p.dialect == "exasol" && val_next_is(p, "SCRIPT") => {
+            p.i += 2
+            val_name(mut p)?
+            if val_matches(p, "(") { val_arguments(mut p)? }
+            if val_take(mut p, "WITH") { val_need(mut p, "OUTPUT")? }
+        },
+        "EXEC" if p.dialect == "postgres" => fail val_expected(p, "an SQL statement"),
+        "EXEC" | "EXECUTE" => val_execute(mut p)?,
+        "OPEN" if p.dialect == "exasol" && val_next_is(p, "SCHEMA") => { p.i += 2; val_ident(mut p)? },
+        "OPEN" | "CLOSE" if val_in_family(p, "mssql") &&
+            (((val_next(p) is "SYMMETRIC" | "MASTER") && val_at(p.t, p.i + 2) == "KEY") ||
+             (val_next_is(p, "ALL") && val_at(p.t, p.i + 2) == "SYMMETRIC")) => val_mssql_key_command(mut p)?,
+        "OPEN" | "CLOSE" | "DEALLOCATE" if val_in_family(p, "mssql") => {
+            p.i += 1
+            val_mssql_cursor_id(mut p)?
+        },
+        "OPEN" if p.dialect == "oracle" => val_oracle_open(mut p)?,
+        "CLOSE" | "OPEN" | "FETCH" if p.dialect == "sparksql" => val_spark_cursor(mut p)?,
+        "CLOSE" | "OPEN" if p.dialect is "mysql" | "mariadb" => {
+            let open_cursor = val_matches(p, "OPEN")
+            p.i += 1
+            val_mysql_label(mut p)?
+            if open_cursor && p.dialect == "mariadb" { val_mysql_call_arguments(mut p, false)? }
+        },
+        "CLOSE" | "OPEN" => { p.i += 1; val_ident(mut p)? },
+        "FETCH" if p.dialect == "materialize" => val_materialize_fetch(mut p)?,
+        "FETCH" if val_in_family(p, "databricks") => {
+            p.i += 1
+            let _ = val_take(mut p, "NEXT")
+            let _ = val_take(mut p, "FROM")
+            val_ident(mut p)?
+            val_need(mut p, "INTO")?
+            val_ddl_name_list(mut p)?
+        },
+        "FETCH" | "MOVE" if val_in_family(p, "postgres") => val_pg_fetch(mut p)?,
         "FETCH" => val_fetch_cursor(mut p)?,
         "DEALLOCATE" => {
             p.i += 1
-            let _ = val_take(mut p, "PREPARE")
-            val_ident(mut p)?
+            if p.dialect is "mysql" | "mariadb" { val_need(mut p, "PREPARE")? }
+            else if p.dialect != "postgres" || !(val_next(p) is "" | ";") { let _ = val_take(mut p, "PREPARE") }
+            if p.dialect != "postgres" || !val_take(mut p, "ALL") { val_prepared_name(mut p)? }
         },
-        "RESET" => {
-            p.i += 1
-            if !val_take(mut p, "ALL") { val_name(mut p)? }
-        },
+        "RESET" => val_reset(mut p)?,
         "DISCARD" => {
             p.i += 1
             if !(val_key(p) is "ALL" | "PLANS" | "SEQUENCES" | "TEMP" | "TEMPORARY") {
@@ -138,46 +499,62 @@ priv fn val_statement(mut p: ValParser) fails { ValError } {
             p.i += 1
             val_need(mut p, "TABLE")?
             let _ = val_pair(mut p, "IF", "EXISTS")
-            val_name(mut p)?
+            if val_in_family(p, "databricks") { val_spark_relation_name(mut p)? }
+            else { val_name(mut p)? }
         },
         "MSCK" => val_msck(mut p)?,
+        "IMPORT" | "EXPORT" if p.dialect == "duckdb" => val_duck_database_transfer(mut p)?,
+        "IMPORT" if val_in_family(p, "postgres") => val_pg_import_schema(mut p)?,
+        "IMPORT" if val_in_family(p, "mysql") => {
+            p.i += 1
+            val_need(mut p, "TABLE")?
+            val_need(mut p, "FROM")?
+            val_ddl_quoted(mut p)?
+            while val_take(mut p, ",") { val_ddl_quoted(mut p)? }
+        },
+        "IMPORT" if p.dialect == "exasol" => val_exasol_import(mut p)?,
+        "EXPORT" if p.dialect == "exasol" => {
+            p.i += 1
+            if val_take(mut p, "(") { val_derived(mut p)? }
+            else {
+                val_name(mut p)?
+                if val_matches(p, "(") { val_names(mut p)? }
+            }
+            val_need(mut p, "INTO")?
+            val_exasol_transfer(mut p, true)?
+        },
         "EXPORT" => val_export_data(mut p)?,
+        _ if val_in_family(p, "mssql") && val_mssql_implicit_exec(p) => val_mssql_execute(mut p)?,
+        _ if val_next_is(p, ":") && (val_in_family(p, "mysql") || p.dialect == "databricks") =>
+            val_script_label(mut p)?,
+        _ if p.dialect == "snowflake" && val_next_is(p, ":=") => {
+            val_ident(mut p)?
+            p.i += 1
+            val_snowflake_initializer(mut p)?
+        },
+        _ if p.dialect == "oracle" && (val_matches(p, ":") || ((val_kind(p, "word") || val_kind(p, "quoted")) &&
+            ((val_next(p) is ":=" | "." | "(") || (p.level > 1 && val_next_is(p, ";"))))) =>
+            val_oracle_call_or_assignment(mut p)?,
         _ => fail val_expected(p, "an SQL statement"),
     }
-    p.level -= 1
 }
 
-priv fn val_explain(mut p: ValParser) fails { ValError } {
-    let explain = val_key(p) == "EXPLAIN"
-    p.i += 1
-    // DESC and DESCRIBE may take a parenthesized query here. Only EXPLAIN
-    // treats these parentheses as a list of utility options.
-    if explain && (p.dialect is "postgres" | "generic" | "duckdb") && val_take(mut p, "(") {
-        loop {
-            val_ident(mut p)?
-            if val_key(p) != "," && val_key(p) != ")" { val_expr(mut p)? }
-            if !val_take(mut p, ",") || (p.dialect == "duckdb" && val_list_end(p)) { break }
-        }
-        val_need(mut p, ")")?
-    } else if !val_pair(mut p, "QUERY", "PLAN") && !val_take(mut p, "ESTIMATE") {
-        let _ = val_take(mut p, "ANALYZE")
-        let _ = val_take(mut p, "VERBOSE")
-        if val_take(mut p, "FORMAT") {
-            let _ = val_take(mut p, "=")
-            if !(val_key(p) is "TEXT" | "GRAPHVIZ" | "JSON" | "TREE") { fail val_expected(p, "fileformat") }
-            p.i += 1
-        }
+priv fn val_query_statement(head: str, dialect: str) -> bool {
+    if dialect == "sqlite" { return head is "SELECT" | "WITH" | "VALUES" }
+    match head {
+        "SELECT" | "WITH" | "VALUES" | "FROM" | "(" => true,
+        "PIVOT" | "UNPIVOT" | "PIVOT_WIDER" | "PIVOT_LONGER" => dialect == "duckdb",
+        "SEL" => dialect == "teradata",
+        "MAP" | "REDUCE" => dialect == "sparksql",
+        "TABLE" => dialect_family(dialect) is "generic" | "postgres" | "mysql" | "trino" | "duckdb" | "redshift" |
+            "databricks" | "bigquery",
+        _ => false,
     }
-    let start = p.i
-    let level = p.level
-    if (try val_statement(mut p)) is .Err(e) {
-        if e.text == "recursion limit exceeded" { fail e }
-        p.i = start
-        p.level = level
-        if !val_take(mut p, "EXTENDED") { let _ = val_take(mut p, "FORMATTED") }
-        if p.dialect == "snowflake" || p.dialect == "clickhouse" { let _ = val_take(mut p, "TABLE") }
-        val_name(mut p)?
-    } else if p.t[start].word("EXPLAIN") || p.t[start].word("DESC") || p.t[start].word("DESCRIBE") {
-        fail ValError { text: "Explain must be root of the plan" }
-    }
+}
+
+priv fn val_summarize(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "SUMMARIZE")?
+    if val_take(mut p, "TABLE") { val_name(mut p)? }
+    else if val_query_statement(val_key(p), p.dialect) { val_query(mut p)? }
+    else { val_name(mut p)? }
 }

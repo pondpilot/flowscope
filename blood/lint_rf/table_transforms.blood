@@ -1,0 +1,126 @@
+namespace flowscope
+
+// PIVOT XML and UNPIVOT INCLUDE/EXCLUDE NULLS place a modifier
+// between the transform keyword and its argument list.
+priv fn al_rf_transform_open(t: Vec<Token>, at: u64, end: u64, dialect: str) -> u64 {
+    let open = at + 1
+    if t[at].word("PIVOT") && dialect == "oracle" && open < end && t[open].word("XML") { return open + 1 }
+    if t[at].word("UNPIVOT") && open + 1 < end && (t[open].upper is "INCLUDE" | "EXCLUDE") &&
+        t[open + 1].word("NULLS") { return open + 2 }
+    open
+}
+
+// A transformed source retains its input table in the SELECT analysis.
+// Its output alias is a declaration in its own right. In T-SQL this
+// alias is also a valid reference target for the transformed columns.
+priv fn rf_transform(
+    doc: LintInput, at: u64, end: u64, nested: bool, dml: bool,
+    rules: RfOptions, mut block: RfBlock, mut out: RfFindings
+) -> u64 {
+    let t = doc.tokens
+    let unpivot = t[at].word("UNPIVOT")
+    let pivot = t[at].word("PIVOT")
+    let open = al_rf_transform_open(t, at, end, rules.dialect)
+    if open >= end || t[open].text != "(" { return at }
+    let close = rf_close(t, open, end)
+    let generic = rules.dialect == "generic"
+    if generic {
+        // The generic visitor sees the pivot aggregate and key, but not
+        // the values list or the SELECTs embedded in that list.
+        if pivot { block.scope.skip_style = true }
+        if !unpivot {
+            let stop = if pivot { rf_next_keyword(t, open + 1, close, t[open].depth + 1, "IN") } else { close }
+            rf_add(mut block, open + 1, stop, .TableArg)
+            let fallback = rf_next_keyword(t, stop + 1, close, t[open].depth + 1, "DEFAULT")
+            rf_add(mut block, fallback + 1, close, .TableArg)
+        }
+    } else if !pivot && !unpivot {
+        rf_match_columns(doc, open, close, rules, mut block, mut out)
+    }
+    if pivot || unpivot { rf_pivot_columns(t, open, close, unpivot, rules, mut block, mut out) }
+    let i = std.num.min(close + 1, end)
+    if !nested {
+        if generic { block.scope.prefix = "" } else { block.scope.transformed = true }
+        block.table_suffix = .None
+    }
+    if i < end && t[i].word("AS") { i += 1 }
+    if i < end && t[i].ident() && !rf_table_boundary(t[i]) {
+        if generic || dialect_family(rules.dialect) == "mssql" {
+            rf_register_name(mut block.scope.sources, t, i, i + 1, rules.dialect)
+        }
+        if generic && !nested {
+            block.scope.prefix = t[i].text.clone()
+            block.scope.prefix_token = .Some(i)
+        }
+        if (!dml || !generic) && (block.scope.names is .All | .Select | .Declarations) {
+            rf_candidate(t[i], .TableAlias, rules, mut out)
+        }
+        i += 1
+        if !generic && block.scope.names != .None { i = rf_name_list(t, i, end, rules, mut out) }
+    }
+    i
+}
+
+// Pivot arguments and value aliases describe the transformation. They
+// are identifiers, not references in the enclosing SELECT's projection.
+priv fn rf_pivot_columns(
+    t: Vec<Token>, open: u64, close: u64, unpivot: bool, rules: RfOptions, mut block: RfBlock, mut out: RfFindings
+) {
+    let depth = t[open].depth + 1
+    let key = rf_next_keyword(t, open + 1, close, depth, "FOR")
+    let list = rf_next_keyword(t, key + 1, close, depth, "IN")
+    if unpivot && (rules.dialect is "generic" | "bigquery" | "redshift" | "snowflake" | "duckdb") {
+        for j in open + 1..list {
+            if t[j].ident() && !t[j].word("FOR") && (rules.dialect == "generic" || t[j].depth == depth) {
+                let _ = block.scope.values.insert(rf_key(t[j], rules.dialect))
+            }
+        }
+    }
+    if rules.dialect == "generic" { return }
+    rf_add(mut block, open + 1, key, .Expressions)
+    rf_add(mut block, key + 1, list, .Expressions)
+    if list + 1 >= close { return }
+    let values = list + 1
+    let stop = if t[values].text == "(" { rf_close(t, values, close) } else { close }
+    let first = if t[values].text == "(" { values + 1 } else { values }
+    if rf_query_at(t, first, stop, rules.dialect) {
+        rf_add(mut block, first, stop, .Derived)
+    } else {
+        rf_add(mut block, first, stop, .Expressions)
+        // SQL Server lists output identifiers directly in PIVOT IN.
+        if !unpivot && dialect_family(rules.dialect) == "mssql" {
+            for i in first..stop {
+                if t[i].ident() { let _ = block.scope.values.insert(rf_key(t[i], rules.dialect)) }
+            }
+        }
+    }
+    // Aliases on either the aggregates or the values. A nested CAST
+    // keeps the AS that belongs to its own type declaration.
+    for i in open + 1..stop {
+        if t[i - 1].word("AS") && (t[i].depth == depth || i >= first && t[i].depth == depth + 1) &&
+            (t[i].ident() || rules.dialect == "snowflake" && t[i].kind == "string") {
+            rf_candidate(t[i], .ColumnAlias, rules, mut out)
+        }
+    }
+    let fallback = rf_next_keyword(t, stop + 1, close, depth, "DEFAULT")
+    if fallback + 3 < close && t[fallback + 3].text == "(" {
+        rf_add(mut block, fallback + 4, rf_close(t, fallback + 3, close), .Expressions)
+    }
+}
+
+// LATERAL VIEW binds generated columns without contributing a second
+// relation to the query's qualification checks.
+priv fn rf_lateral_view(
+    doc: LintInput, at: u64, end: u64, rules: RfOptions, mut block: RfBlock, mut out: RfFindings
+) {
+    let t = doc.tokens
+    let p = ValParser { t: t.view_of()[..end], sql: doc.sql, dialect: rules.dialect, i: at + 2 }
+    let _ = val_take(mut p, "OUTER")
+    let first = p.i
+    if (try val_expr(mut p)).is_err() { return }
+    rf_add(mut block, first, p.i, .Expressions)
+    for i in p.i..end {
+        if !t[i].ident() || t[i].word("AS") && !(rules.dialect == "databricks" && i == p.i) { continue }
+        rf_candidate(t[i], .Other, rules, mut out)
+    }
+}

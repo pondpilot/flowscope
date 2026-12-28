@@ -1,0 +1,115 @@
+namespace flowscope
+
+test "PostgreSQL COPY rows stay opaque across lexer, editor, parser and extractor" {
+    let header = "CoPy public.books (\r\n  id, title\r\n) FROM /* source */ stdin\r\nWITH (FORMAT text, DELIMITER ';')"
+    let body = ";  \r\n1\tO'Reilly; 🌱\r\n2\t/* -- ( \"  \r\n3\tzero \\. inside\r\n4\tSELECT * FROM hidden;\r\n\\."
+    let query = "SELECT * FROM visible"
+    let sql = "SELECT 0;\r\n$header$body \t\r\n$query;"
+    for dialect in ["postgres", "greenplum"] {
+        let executable: Vec<Span> = []
+        for tokens in [lex(sql, dialect), lex_document(sql, dialect, mut executable),
+            lex_with_comments(sql, dialect), lex_primary(sql, dialect)] {
+            assert !lex_failed(tokens, dialect)
+            let rows = tokens.filter { t => t.kind == "copy_data" }
+            assert rows.len() == 1 && rows[0].text == body && rows[0].depth == 0
+            for t in tokens { assert sql[t.start..t.end] == t.text }
+        }
+        lex_assert_split(sql, dialect, ["SELECT 0", "$header$body", query.clone()])
+        let rows = parse_sql_with_dialect(sql, dialect)?
+        assert rows.len() == 3 && rows[1].kind == "COPY" && rows[2].kind == "SELECT"
+        assert rows[1].span == statement_spans(sql, dialect)[1]
+        assert extract_tables(rows) == ["public.books", "visible"]
+        let issues: Vec<Issue> = []
+        let (parsed, recovered) = parse_document(sql, dialect, .Some("data.sql"), mut issues)
+        assert !recovered && issues.is_empty() && parsed.len() == 3
+        assert parsed[1].span == rows[1].span && parsed[2].span == rows[2].span
+    }
+}
+
+test "COPY stream markers respect CSV quoting, escapes and empty or adjacent streams" {
+    let one = "COPY t FROM stdin WITH (FORMAT csv);\n1,\"line \"\"one\"\"\n\\.\nline two\"\n\\."
+    let two = "COPY u FROM stdin WITH CSV QUOTE AS '|' ESCAPE AS '\\';\n2,|a\\|b\n\\.\nc|\n\\."
+    let three = "COPY v FROM stdin;\n\\."
+    let sql = "$one\n$two; $three\nSELECT 4"
+    lex_assert_split(sql, "postgres", [one.clone(), two.clone(), three.clone(), "SELECT 4"])
+    let rows = parse_sql_with_dialect(sql, "postgres")?
+    assert rows.len() == 4 && rows[3].kind == "SELECT"
+    assert extract_tables(rows) == ["t", "u", "v"]
+    assert parse_sql_with_dialect("\\set var 1\n$one\nSELECT :var", "postgres")?.len() == 3
+    assert parse_sql_with_dialect("\\echo 'start' \\\\ $one\nSELECT 1", "postgres")?.len() == 3
+    assert parse_sql_with_dialect("COPY a FROM stdin;\nCOPY b FROM stdin;\n$three", "postgres")?.len() == 3
+    assert parse_sql_with_dialect("COPY a FROM stdin;\nSELECT 1; $three", "postgres")?.len() == 3
+}
+
+test "COPY data respects escaped quote bytes and ignores CSV in unrelated option values" {
+    for quote in [r"E'\x7c'", r"E'\174'", r"U&'\007C'"] {
+        let data = "COPY t FROM STDIN WITH (FORMAT 'csv', QUOTE $quote);\n|line one\n\\.\nline two|\n\\."
+        let sql = "$data\nSELECT 9"
+        lex_assert_split(sql, "postgres", [data.clone(), "SELECT 9"])
+        assert parse_sql_with_dialect(sql, "postgres")?.len() == 2
+    }
+    let text = "COPY t FROM STDIN (NULL 'csv');\n1\t\"text\n\\."
+    let raw = "COPY books FROM stdout;\nCOPY books FROM stdin was not executed\n2\tO'Reilly\n\\."
+    let sql = "$text\n$raw\nSELECT 9"
+    lex_assert_split(sql, "postgres", [text.clone(), raw.clone(), "SELECT 9"])
+    assert parse_sql_with_dialect(sql, "postgres")?.len() == 3
+}
+
+test "COPY row lookahead bounds work for repeated apparent SQL comments" {
+    let data = "COPY t FROM STDIN;\n"
+    for _ in 0..10000 { data.push("COPY /* nested\n") }
+    data.push("\\.")
+    let sql = "$data\nSELECT 2"
+    lex_assert_split(sql, "postgres", [data.clone(), "SELECT 2"])
+    assert parse_sql_with_dialect(sql, "postgres")?.len() == 2
+}
+
+test "COPY data boundaries require the header, a newline and a complete marker" {
+    for sql in [
+        "SELECT copy FROM stdin;\n1\tbad\n\\.",
+        "COPY (SELECT * FROM stdin) TO STDOUT;\n1\tbad\n\\.",
+        "COPY t FROM 'stdin';\n1\tbad\n\\.",
+        "COPY t FROM stdin;\n1\tO'Reilly\n",
+        "COPY t FROM stdin;\n1\tvalue \\. inside\n",
+        "COPY t FROM stdin;\n1\tvalue\n \\.",
+        "COPY t FROM stdin;\n1\tvalue\n\\ .",
+        "COPY t FROM stdin;\n1\tvalue\n\\\\.",
+        "COPY t FROM stdin;\n1\tvalue\n\\.suffix",
+        "COPY t FROM stdin WITH CSV;\n1,\"unclosed\n\\.",
+    ] {
+        assert !lex(sql, "postgres").any { t => t.kind == "copy_data" }
+        assert (try parse_sql_with_dialect(sql, "postgres")).is_err()
+    }
+    assert !lex("COPY t FROM stdin;\n1\tvalue\n\\.", "generic").any { t => t.kind == "copy_data" }
+    check_val_error("COPY t FROM stdin WITH (bad);\n1\tO'Reilly\n\\.", "postgres", "option, found: bad")
+    check_val_error("COPY t FROM stdin WHERE;\n1\tprivate\n\\.", "postgres", "expression, found: ;")
+    check_val_error("COPY t FROM stdin;\nSELECT * FROM", "postgres", "identifier, found: EOF")
+    assert parse_sql_with_dialect("COPY t FROM stdin;\nSELECT 1", "postgres")?.len() == 2
+    assert parse_sql_with_dialect("COPY t FROM stdin;\nCOPY u FROM stdin;\nSELECT 1", "postgres")?.len() == 3
+}
+
+test "COPY payload bytes survive LT01, safe fixes and token formatting" {
+    let data = ";\r\n1\t  text  \t\r\n2\t-- text;\r\n3\tO'Reilly  \r\n4\t/* \t\r\n\\."
+    let sql = "COPY  books FROM stdin$data\r\nSELECT  1+2;\r\n"
+    let expected = "COPY books FROM stdin$data\r\nSELECT 1 + 2;\r\n"
+    let issues = lt_test_rule(sql, "postgres", .Null, "LINT_LT_001")
+    assert lt_fixed(sql, issues) == expected
+    let config = fix_config(["LINT_LT_001"])
+    let result = fix_sql(sql, "postgres", config, FixOptions {})
+    assert result.changed && result.sql == expected
+    assert !fix_sql(result.sql, "postgres", config, FixOptions {}).changed
+    let formatted = fmt_test(sql, "postgres")
+    assert formatted.contains("$data\nSELECT")
+    assert parse_sql_with_dialect(formatted, "postgres")?.len() == 2
+}
+
+test "an invalid COPY header preserves valid neighbors and reports one error for the stream" {
+    let bad = "COPY t FROM stdin WITH (INVALID);\n1\tO'Reilly; SELECT 3;\n\\."
+    let sql = "SELECT 1;\n$bad\nSELECT 2;"
+    let issues: Vec<Issue> = []
+    let (parsed, recovered) = parse_document(sql, "postgres", .Some("dump.sql"), mut issues)
+    assert recovered && issues.len() == 1 && issues[0].source_name == .Some("dump.sql")
+    let .Some(span) = issues[0].span else { assert false }
+    assert sql[span.start..span.end] == bad
+    assert parsed.len() == 2 && sql[parsed[1].span.start..parsed[1].span.end] == "SELECT 2"
+}

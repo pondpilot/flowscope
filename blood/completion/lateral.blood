@@ -90,7 +90,7 @@ priv fn completion_operand_end(
     tokens: Vec<Token>, start: u64, stop: u64, dialect: str, depth: u64 = 0,
 ) -> Option<u64> {
     if depth > 50 || start >= stop { return .None }
-    if infer_supports_lambdas(dialect) && infer_lambda(tokens, start, stop) { return .None }
+    if infer_supports_lambdas(dialect) && infer_lambda(tokens, start, stop, dialect) { return .None }
     let root = infer_root(tokens, start, stop, dialect)
     if root < stop && (tokens[root].upper is "RLIKE" | "REGEXP") { return .None }
     let end: Option<u64> = .None

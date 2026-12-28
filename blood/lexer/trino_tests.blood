@@ -1,0 +1,42 @@
+namespace flowscope
+
+test "Trino distinguishes numeric separators from digit-leading names" {
+    for raw in ["0X_FF", "0b101_001", "0o777", "1_000.5_5", ".40", "1.2e-03"] {
+        let t = lex("SELECT $raw", "trino")
+        assert t.len() == 2 && t[1].kind == "number" && t[1].text == raw
+        check_val_accept("SELECT $raw", "trino")
+    }
+    let t = lex("SELECT 1.2x, 1e+1y", "trino")
+    assert t.len() == 6 && t[1].text == "1.2" && t[2].text == "x"
+    assert t[4].text == "1e+1" && t[5].text == "y"
+    for raw in ["1x", "2L", "1e_3", "1__2", "0x_", "0b102", "0o78", "1_2e3"] {
+        assert lex_invalid(lex("SELECT $raw", "trino"), "trino") ==
+            .Some((7, "Identifiers must not start with a digit"))
+    }
+    check_val_accept("SELECT 1_2e3", "sqlite")
+}
+
+test "Trino integer literal range depends on a prefix sign and the radix" {
+    for raw in ["9_223_372_036_854_775_807", "-9223372036854775808", "- 0x8000000000000000",
+        "0x7fff_ffff_ffff_ffff", "9223372036854775808.0", "9223372036854775808e0"] {
+        check_val_accept("SELECT $raw", "trino")
+    }
+    for raw in ["9223372036854775808", "-9223372036854775809", "1-9223372036854775808",
+        "+0x8000000000000000", "0XFFFFFFFFFFFFFFFF", "18446744073709551616"] {
+        check_val_error("SELECT $raw", "trino", "Invalid numeric literal")
+    }
+    check_val_accept("SELECT 9223372036854775808", "postgres")
+}
+
+test "Trino names use ASCII or nonempty double quotes and parameters are anonymous" {
+    check_val_accept("SELECT ?, _x1, \"niño\", \"客户\" FROM t", "trino")
+    check_val_accept("SELECT 1 -- comment\rFROM t", "trino")
+    assert extract_tables(parse_sql_with_dialect("SELECT 1 -- comment\rFROM t", "trino")?) == ["t"]
+    for name in ["\"\"", "`x`", "ñ", "aБ", "t.客户", r"x$y"] {
+        assert (try parse_sql_with_dialect("SELECT $name", "trino")).is_err()
+    }
+    for param in ["?1", ":name", "@name", r"$0"] {
+        check_val_error("SELECT $param", "trino", "an expression or anonymous parameter")
+    }
+    check_val_accept("SELECT ?1, :name, @name, `x`", "sqlite")
+}

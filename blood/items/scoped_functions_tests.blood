@@ -1,0 +1,78 @@
+namespace flowscope
+
+test "date parts follow each function argument and dialect" {
+    for (dialect, sql, part) in [
+        ("mssql", "SELECT DATEADD(mi|nute, 1, t)", "MINUTE"),
+        ("mssql", "SELECT DATETRUNC(iso|_week, d)", "ISO_WEEK"),
+        ("fabric", "SELECT DATEPART(tzo|, d)", "TZOFFSET"),
+        ("snowflake", "SELECT DATE_PART(week_i|, t)", "WEEK_ISO"),
+        ("snowflake", "SELECT EXTRACT(dayofweek_i| FROM d)", "DAYOFWEEK_ISO"),
+        ("redshift", "SELECT DATE_PART(dayof|, t)", "DAYOFWEEK"),
+        ("redshift", "SELECT EXTRACT(epo| FROM t)", "EPOCH"),
+        ("mysql", "SELECT TIMESTAMPDIFF(mic|, a, b)", "MICROSECOND"),
+        ("mariadb", "SELECT EXTRACT(day_mi| FROM end_time)", "DAY_MINUTE"),
+        ("databricks", "SELECT DATE_ADD(mil|, COALESCE(n, 1), d)", "MILLISECOND"),
+        ("sparksql", "SELECT TIMESTAMPADD(mil|", "MILLISECOND"),
+    ] {
+        let result = items_test_request(dialect, sql)
+        assert items_test_top(result, part)
+        assert result.items[0].kind == "keyword" && result.items[0].insert_text == part
+    }
+    for (dialect, sql, hidden) in [
+        ("mssql", "SELECT dbo.DATEADD(minu|, 1, d)", "MINUTE"),
+        ("mssql", "SELECT DATE_BUCKET(micro|, 5, d)", "MICROSECOND"),
+        ("mssql", "SELECT DATEPART(year, tzo|)", "TZOFFSET"),
+        ("mssql", "SELECT DATETRUNC(nano|, t)", "NANOSECOND"),
+        ("redshift", "SELECT DATEDIFF(epo|, d, t)", "EPOCH"),
+        ("snowflake", "SELECT TIMEADD(week_i|, 2, d)", "WEEK_ISO"),
+        ("mysql", "SELECT TIMESTAMPADD(day_mi|, 1, t)", "DAY_MINUTE"),
+        ("sparksql", "SELECT DATEDIFF(mil|, COALESCE(a, b)), other FROM t", "MILLISECOND"),
+        ("sparksql", "SELECT foo.TIMESTAMPADD(mil|, 1, d)", "MILLISECOND"),
+    ] {
+        let result = items_test_request(dialect, sql)
+        assert !result.items.any { x => x.label == hidden && x.kind == "keyword" }
+    }
+}
+
+test "inline functions in Trino are visible after their declarations and shadow built-ins" {
+    let first = "WITH FUNCTION doubleup(x BIGINT) RETURNS BIGINT RETURN x * 2"
+    for sql in [
+        "$first SELECT doub|leup(21)",
+        "$first, FUNCTION nextfn(y BIGINT) RETURNS BIGINT RETURN doub|leup(y) + 1 SELECT nextfn(3)",
+        "$first WITH q AS (SELECT doub|leup(1)) SELECT * FROM q",
+        "$first SELECT (SELECT doub|leup(42))",
+        "WITH SESSION query_max_execution_time = '2h' $first SELECT doub|leup(21)",
+    ] {
+        let result = items_test_request("trino", sql)
+        assert items_test_top(result, "doubleup")
+        assert result.items[0].kind == "function" && result.items[0].insert_text == "doubleup"
+    }
+    let shadow = items_test_request("trino", "WITH FUNCTION abs(x BIGINT) RETURNS BIGINT RETURN x SELECT ab|s(1)")
+    assert shadow.items.len() == 1 && shadow.items[0].label == "abs"
+    let quoted = items_test_request("trino", "WITH FUNCTION \"new name\"() RETURNS BIGINT RETURN 1 SELECT ne|")
+    assert quoted.items[0].label == "new name" && quoted.items[0].insert_text == "\"new name\"("
+    for sql in [
+        "$first SELECT * FROM doub|", "$first SELECT 1; SELECT doub|",
+        "WITH FUNCTION doubleup(x BIGINT) RETURNS BIGINT RETURN doub|leup(x) SELECT 1",
+        "WITH FUNCTION a() RETURNS BIGINT RETURN doub|leup(1), FUNCTION doubleup(x BIGINT) RETURNS BIGINT RETURN x SELECT 1",
+        "WITH function(doubleup) AS (SELECT 1) SELECT doub| FROM function",
+    ] {
+        let result = items_test_request("trino", sql)
+        assert !result.items.any { x => x.kind == "function" && x.label == "doubleup" }
+    }
+}
+
+test "PostgreSQL MERGE_ACTION belongs to the RETURNING list of MERGE" {
+    let merge = "MERGE INTO t USING s ON t.id=s.id WHEN MATCHED THEN DELETE RETURNING"
+    for sql in ["$merge merge_ac|tion()", "WITH m AS ($merge merge_ac|tion() AS action) SELECT * FROM m"] {
+        let result = items_test_request("postgres", sql)
+        assert items_test_top(result, "MERGE_ACTION") && result.items[0].insert_text == "MERGE_ACTION"
+    }
+    for sql in [
+        "SELECT merge_ac|", "INSERT INTO t VALUES(1) RETURNING merge_ac|",
+        "MERGE INTO t USING s ON merge_ac|", "$merge (SELECT merge_ac|)",
+        "WITH m AS ($merge 1) SELECT merge_ac| FROM m",
+    ] {
+        assert !items_test_top(items_test_request("postgres", sql), "MERGE_ACTION")
+    }
+}

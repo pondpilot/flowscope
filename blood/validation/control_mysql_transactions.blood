@@ -1,0 +1,127 @@
+namespace flowscope
+
+// START accepts snapshots and access modes. SET TRANSACTION instead
+// combines one isolation level and one access mode, in either order.
+priv fn val_mysql_modes(mut p: ValParser, setting: bool) fails { ValError } {
+    let access: u64 = 0
+    let isolation = false
+    if !setting && (val_key(p) is "" | ";") { return }
+    loop {
+        if setting && !isolation && val_pair(mut p, "ISOLATION", "LEVEL") {
+            isolation = true
+            if !val_pair(mut p, "READ", "UNCOMMITTED") && !val_pair(mut p, "READ", "COMMITTED") &&
+                !val_pair(mut p, "REPEATABLE", "READ") { val_need(mut p, "SERIALIZABLE")? }
+        } else if val_take(mut p, "READ") {
+            if access != 0 && (setting || val_at(p.t, access) != val_key(p)) {
+                fail val_expected(p, "a single transaction access mode")
+            }
+            access = p.i
+            if !val_take(mut p, "ONLY") { val_need(mut p, "WRITE")? }
+        } else if setting || !val_triple(mut p, "WITH", "CONSISTENT", "SNAPSHOT") {
+            fail val_expected(p, "transaction mode")
+        }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_mysql_transaction(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "BEGIN") {
+        if !val_take(mut p, "WORK") && !(val_key(p) is "" | ";") {
+            if p.dialect == "mariadb" && val_take(mut p, "NOT") { val_need(mut p, "ATOMIC")? }
+            val_begin_block(mut p)?
+        }
+        return
+    }
+    if val_take(mut p, "START") {
+        val_need(mut p, "TRANSACTION")?
+        val_mysql_modes(mut p, false)?
+        return
+    }
+    if val_take(mut p, "RELEASE") || val_matches(p, "SAVEPOINT") {
+        val_need(mut p, "SAVEPOINT")?
+        val_mysql_identifier(mut p)?
+        return
+    }
+    let rollback = val_matches(p, "ROLLBACK")
+    p.i += 1
+    let _ = val_take(mut p, "WORK")
+    if rollback && val_take(mut p, "TO") {
+        // In MariaDB SAVEPOINT can itself name the savepoint.
+        if !(p.dialect == "mariadb" && (val_next(p) is ";" | "")) { let _ = val_take(mut p, "SAVEPOINT") }
+        val_mysql_identifier(mut p)?
+        return
+    }
+    let chain = false
+    if val_take(mut p, "AND") {
+        chain = !val_take(mut p, "NO")
+        val_need(mut p, "CHAIN")?
+    }
+    if val_take(mut p, "NO") { val_need(mut p, "RELEASE")? }
+    else if !chain { let _ = val_take(mut p, "RELEASE") }
+}
+
+priv fn val_mysql_xid_part(mut p: ValParser) fails { ValError } {
+    // The global ID and branch qualifier each have their own 64-byte
+    // budget. Count the decoded bytes, including for hex and bit strings.
+    let hex = val_mysql_hex_literal(p)
+    if hex || val_kind(p, "string") && val_key(p).starts_with("B'") ||
+        val_kind(p, "number") && p.t[p.i].text.starts_with("0b") {
+        let overhead: u64 = if val_kind(p, "string") { 3 } else { 2 }
+        let limit: u64 = if hex { 128 } else { 512 }
+        if !hex && lex_digits(p.t[p.i].text, 2, 2, false) != p.t[p.i].text.len() + 2 - overhead {
+            fail val_expected(p, "bit string")
+        }
+        if val_key(p).len() > limit + overhead { fail val_expected(p, "an XA identifier of at most 64 bytes") }
+        p.i += 1
+    } else {
+        let at = p.i
+        if !val_plain_literal(p) { fail val_expected(p, "string literal") }
+        p.i += 1
+        if p.t[at].text.len() > 66 && (p.t[at].text.len() > 130 || val_display_literal(p.t[at], "mysql").len() > 66) {
+            p.i = at
+            fail val_expected(p, "an XA identifier of at most 64 bytes")
+        }
+    }
+}
+
+priv fn val_mysql_xa_format(mut p: ValParser) fails { ValError } {
+    let at = p.i
+    let limit: u64 = if p.dialect == "mariadb" { 2147483647 } else { 9223372036854775807 }
+    if val_mysql_ulong(mut p, "XA format identifier")? > limit {
+        p.i = at
+        fail val_expected(p, "XA format identifier within range")
+    }
+}
+
+priv fn val_mysql_xa(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    if val_take(mut p, "RECOVER") {
+        if p.dialect == "mysql" && val_take(mut p, "CONVERT") { val_need(mut p, "XID")? }
+        if p.dialect == "mariadb" && val_take(mut p, "FORMAT") {
+            val_need(mut p, "=")?
+            if val_matches(p, "SQL") || !val_ident_at(p) { fail val_expected(p, "'SQL' or 'RAW'") }
+            let format = unquote(p.t[p.i].text)
+            if !std.text.eq_ignore_ascii_case(format, "SQL") && !std.text.eq_ignore_ascii_case(format, "RAW") {
+                fail val_expected(p, "'SQL' or 'RAW'")
+            }
+            p.i += 1
+        }
+        return
+    }
+    let action = p.i
+    if !(val_key(p) is "START" | "BEGIN" | "END" | "PREPARE" | "COMMIT" | "ROLLBACK") {
+        fail val_expected(p, "XA transaction action")
+    }
+    p.i += 1
+    val_mysql_xid_part(mut p)?
+    if val_take(mut p, ",") {
+        val_mysql_xid_part(mut p)?
+        if val_take(mut p, ",") { val_mysql_xa_format(mut p)? }
+    }
+    match val_at(p.t, action) {
+        "START" | "BEGIN" => { if !val_take(mut p, "JOIN") { let _ = val_take(mut p, "RESUME") } },
+        "END" => { if val_take(mut p, "SUSPEND") && val_take(mut p, "FOR") { val_need(mut p, "MIGRATE")? } },
+        "COMMIT" => { if val_take(mut p, "ONE") { val_need(mut p, "PHASE")? } },
+        _ => (),
+    }
+}

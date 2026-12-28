@@ -19,83 +19,95 @@ priv struct LintRule {
     priv kind: LintRuleKind
     priv source: LintSource = .Rendered
     priv fallback: bool = false
+    priv aliases: str = ""
+    priv core: bool = false
 }
 
+// Legacy aliases and core membership follow SQLFluff 4.6.1.
 // One registry for name resolution in both directions, scheduling and provenance.
 // Statement rules marked fallback can inspect the SQL when no statement parsed.
-priv const LINT_RULES: [LintRule; 72] = [
-    LintRule { code: "LINT_AL_001", name: "aliasing.table", kind: .SemanticHeuristic },
-    LintRule { code: "LINT_AL_002", name: "aliasing.column", kind: .SemanticHeuristic },
-    LintRule { code: "LINT_AL_003", name: "aliasing.expression", kind: .Ast },
-    LintRule { code: "LINT_AL_004", name: "aliasing.unique.table", kind: .Ast },
-    LintRule { code: "LINT_AL_005", name: "aliasing.unused", kind: .Ast },
-    LintRule { code: "LINT_AL_006", name: "aliasing.length", kind: .Ast },
-    LintRule { code: "LINT_AL_007", name: "aliasing.forbid", kind: .Ast, fallback: true },
-    LintRule { code: "LINT_AL_008", name: "aliasing.unique.column", kind: .Ast, fallback: true },
-    LintRule { code: "LINT_AL_009", name: "aliasing.self_alias.column", kind: .Ast },
-    LintRule { code: "LINT_AM_001", name: "ambiguous.distinct", kind: .Ast },
-    LintRule { code: "LINT_AM_002", name: "ambiguous.union", kind: .Ast },
-    LintRule { code: "LINT_AM_003", name: "ambiguous.order_by", kind: .Ast },
-    LintRule { code: "LINT_AM_004", name: "ambiguous.column_count", kind: .Ast, fallback: true },
-    LintRule { code: "LINT_AM_005", name: "ambiguous.join", kind: .Ast },
-    LintRule { code: "LINT_AM_006", name: "ambiguous.column_references", kind: .Ast },
-    LintRule { code: "LINT_AM_007", name: "ambiguous.set_columns", kind: .Ast },
+priv const LINT_RULES: [LintRule; 81] = [
+    LintRule { code: "LINT_AL_001", name: "aliasing.table", aliases: "L011", kind: .SemanticHeuristic },
+    LintRule { code: "LINT_AL_002", name: "aliasing.column", aliases: "L012", core: true, kind: .SemanticHeuristic },
+    LintRule { code: "LINT_AL_003", name: "aliasing.expression", aliases: "L013", core: true, kind: .Ast },
+    LintRule { code: "LINT_AL_004", name: "aliasing.unique.table", aliases: "L020", core: true, kind: .Ast },
+    LintRule { code: "LINT_AL_005", name: "aliasing.unused", aliases: "L025", core: true, kind: .Ast },
+    LintRule { code: "LINT_AL_006", name: "aliasing.length", aliases: "L066", core: true, kind: .Ast },
+    LintRule { code: "LINT_AL_007", name: "aliasing.forbid", aliases: "L031", kind: .Ast, fallback: true },
+    LintRule { code: "LINT_AL_008", name: "aliasing.unique.column", core: true, kind: .Ast, fallback: true },
+    LintRule { code: "LINT_AL_009", name: "aliasing.self_alias.column", core: true, kind: .Ast },
+    LintRule { code: "LINT_AL_010", name: "aliasing.required", core: true, kind: .Ast },
+    LintRule { code: "LINT_AM_001", name: "ambiguous.distinct", aliases: "L021", core: true, kind: .Ast },
+    LintRule { code: "LINT_AM_002", name: "ambiguous.union", aliases: "L033", core: true, kind: .Ast },
+    LintRule { code: "LINT_AM_003", name: "ambiguous.order_by", aliases: "L037", kind: .Ast },
+    LintRule { code: "LINT_AM_004", name: "ambiguous.column_count", aliases: "L044", kind: .Ast, fallback: true },
+    LintRule { code: "LINT_AM_005", name: "ambiguous.join", aliases: "L051", kind: .Ast },
+    LintRule { code: "LINT_AM_006", name: "ambiguous.column_references", aliases: "L054", core: true, kind: .Ast },
+    LintRule { code: "LINT_AM_007", name: "ambiguous.set_columns", aliases: "L068", kind: .Ast },
     LintRule { code: "LINT_AM_008", name: "ambiguous.join_condition", kind: .Ast },
     LintRule { code: "LINT_AM_009", name: "ambiguous.order_by_limit", kind: .SemanticHeuristic },
-    LintRule { code: "LINT_CP_001", name: "capitalisation.keywords", kind: .Lexical, source: .MaskedDocument, fallback: true },
-    LintRule { code: "LINT_CP_002", name: "capitalisation.identifiers", kind: .Lexical, fallback: true },
-    LintRule { code: "LINT_CP_003", name: "capitalisation.functions", kind: .Lexical, source: .OriginalDocument, fallback: true },
-    LintRule { code: "LINT_CP_004", name: "capitalisation.literals", kind: .Lexical, source: .MaskedDocument, fallback: true },
-    LintRule { code: "LINT_CP_005", name: "capitalisation.types", kind: .Lexical, source: .MaskedDocument, fallback: true },
-    LintRule { code: "LINT_CV_001", name: "convention.not_equal", kind: .SemanticHeuristic, fallback: true },
-    LintRule { code: "LINT_CV_002", name: "convention.coalesce", kind: .Ast },
-    LintRule { code: "LINT_CV_003", name: "convention.select_trailing_comma", kind: .SemanticHeuristic },
-    LintRule { code: "LINT_CV_004", name: "convention.count_rows", kind: .Ast },
-    LintRule { code: "LINT_CV_005", name: "convention.is_null", kind: .Ast },
-    LintRule { code: "LINT_CV_006", name: "convention.terminator", kind: .SemanticHeuristic },
-    LintRule { code: "LINT_CV_007", name: "convention.statement_brackets", kind: .SemanticHeuristic },
-    LintRule { code: "LINT_CV_008", name: "convention.left_join", kind: .Ast },
-    LintRule { code: "LINT_CV_009", name: "convention.blocked_words", kind: .SemanticHeuristic },
-    LintRule { code: "LINT_CV_010", name: "convention.quoted_literals", kind: .SemanticHeuristic, source: .Mapped },
-    LintRule { code: "LINT_CV_011", name: "convention.casting_style", kind: .SemanticHeuristic },
+    LintRule { code: "LINT_BQ_001", name: "bigquery.forbid_with_expressions", kind: .Ast },
+    LintRule { code: "LINT_CP_001", name: "capitalisation.keywords", aliases: "L010", core: true, kind: .Lexical, source: .MaskedDocument, fallback: true },
+    LintRule { code: "LINT_CP_002", name: "capitalisation.identifiers", aliases: "L014", core: true, kind: .Lexical, fallback: true },
+    LintRule { code: "LINT_CP_003", name: "capitalisation.functions", aliases: "L030", core: true, kind: .Lexical, source: .OriginalDocument, fallback: true },
+    LintRule { code: "LINT_CP_004", name: "capitalisation.literals", aliases: "L040", core: true, kind: .Lexical, source: .MaskedDocument, fallback: true },
+    LintRule { code: "LINT_CP_005", name: "capitalisation.types", aliases: "L063", core: true, kind: .Lexical, source: .MaskedDocument, fallback: true },
+    LintRule { code: "LINT_CV_001", name: "convention.not_equal", aliases: "L061", kind: .SemanticHeuristic, fallback: true },
+    LintRule { code: "LINT_CV_002", name: "convention.coalesce", aliases: "L060", kind: .Ast },
+    LintRule { code: "LINT_CV_003", name: "convention.select_trailing_comma", aliases: "L038", core: true, kind: .SemanticHeuristic },
+    LintRule { code: "LINT_CV_004", name: "convention.count_rows", aliases: "L047", core: true, kind: .Ast },
+    LintRule { code: "LINT_CV_005", name: "convention.is_null", aliases: "L049", core: true, kind: .Ast },
+    LintRule { code: "LINT_CV_006", name: "convention.terminator", aliases: "L052", kind: .SemanticHeuristic, fallback: true },
+    LintRule { code: "LINT_CV_007", name: "convention.statement_brackets", aliases: "L053", kind: .SemanticHeuristic },
+    LintRule { code: "LINT_CV_008", name: "convention.left_join", aliases: "L055", kind: .Ast },
+    LintRule { code: "LINT_CV_009", name: "convention.blocked_words", aliases: "L062", kind: .SemanticHeuristic },
+    LintRule { code: "LINT_CV_010", name: "convention.quoted_literals", aliases: "L064", kind: .SemanticHeuristic },
+    LintRule { code: "LINT_CV_011", name: "convention.casting_style", aliases: "L067", kind: .SemanticHeuristic },
     LintRule { code: "LINT_CV_012", name: "convention.join_condition", kind: .Ast },
-    LintRule { code: "LINT_JJ_001", name: "jinja.padding", kind: .Lexical, source: .OriginalDocument },
-    LintRule { code: "LINT_LT_001", name: "layout.spacing", kind: .Lexical, source: .TrailingWhitespace, fallback: true },
-    LintRule { code: "LINT_LT_002", name: "layout.indent", kind: .Lexical, source: .Mapped, fallback: true },
-    LintRule { code: "LINT_LT_003", name: "layout.operators", kind: .Lexical, fallback: true },
-    LintRule { code: "LINT_LT_004", name: "layout.commas", kind: .Lexical, source: .Mapped },
-    LintRule { code: "LINT_LT_005", name: "layout.long_lines", kind: .Lexical, source: .Mapped, fallback: true },
-    LintRule { code: "LINT_LT_006", name: "layout.functions", kind: .Lexical },
-    LintRule { code: "LINT_LT_007", name: "layout.cte_bracket", kind: .Lexical, source: .Mapped },
-    LintRule { code: "LINT_LT_008", name: "layout.cte_newline", kind: .Lexical },
-    LintRule { code: "LINT_LT_009", name: "layout.select_targets", kind: .Lexical },
-    LintRule { code: "LINT_LT_010", name: "layout.select_modifiers", kind: .Lexical },
-    LintRule { code: "LINT_LT_011", name: "layout.set_operators", kind: .Lexical },
-    LintRule { code: "LINT_LT_012", name: "layout.end_of_file", kind: .Document, source: .Whole, fallback: true },
-    LintRule { code: "LINT_LT_013", name: "layout.start_of_file", kind: .Document, source: .Whole },
+    LintRule { code: "LINT_CV_013", name: "convention.last_select_star", kind: .Document },
+    LintRule { code: "LINT_JJ_001", name: "jinja.padding", aliases: "L046", core: true, kind: .Lexical, source: .OriginalDocument },
+    LintRule { code: "LINT_LT_001", name: "layout.spacing", aliases: "L001,L005,L006,L008,L023,L024,L039,L048,L071", core: true, kind: .Lexical, source: .TrailingWhitespace, fallback: true },
+    LintRule { code: "LINT_LT_002", name: "layout.indent", aliases: "L002,L003,L004", core: true, kind: .Lexical, source: .Mapped, fallback: true },
+    LintRule { code: "LINT_LT_003", name: "layout.operators", aliases: "L007", kind: .Lexical, fallback: true },
+    LintRule { code: "LINT_LT_004", name: "layout.commas", aliases: "L019", kind: .Lexical, source: .Mapped },
+    LintRule { code: "LINT_LT_005", name: "layout.long_lines", aliases: "L016", core: true, kind: .Lexical, source: .Mapped, fallback: true },
+    LintRule { code: "LINT_LT_006", name: "layout.functions", aliases: "L017", core: true, kind: .Lexical },
+    LintRule { code: "LINT_LT_007", name: "layout.cte_bracket", aliases: "L018", core: true, kind: .Lexical, source: .Mapped },
+    LintRule { code: "LINT_LT_008", name: "layout.cte_newline", aliases: "L022", core: true, kind: .Lexical },
+    LintRule { code: "LINT_LT_009", name: "layout.select_targets", aliases: "L036", kind: .Lexical },
+    LintRule { code: "LINT_LT_010", name: "layout.select_modifiers", aliases: "L041", core: true, kind: .Lexical },
+    LintRule { code: "LINT_LT_011", name: "layout.set_operators", aliases: "L065", core: true, kind: .Lexical },
+    LintRule { code: "LINT_LT_012", name: "layout.end_of_file", aliases: "L009,layout.end-of-file", core: true, kind: .Document, source: .Whole, fallback: true },
+    LintRule { code: "LINT_LT_013", name: "layout.start_of_file", aliases: "L050", kind: .Document, source: .Whole },
     LintRule { code: "LINT_LT_014", name: "layout.keyword_newline", kind: .Lexical },
-    LintRule { code: "LINT_LT_015", name: "layout.newlines", kind: .Document },
-    LintRule { code: "LINT_RF_001", name: "references.from", kind: .Ast },
-    LintRule { code: "LINT_RF_002", name: "references.qualification", kind: .Ast },
-    LintRule { code: "LINT_RF_003", name: "references.consistent", kind: .Ast },
-    LintRule { code: "LINT_RF_004", name: "references.keywords", kind: .SemanticHeuristic },
-    LintRule { code: "LINT_RF_005", name: "references.special_chars", kind: .SemanticHeuristic },
-    LintRule { code: "LINT_RF_006", name: "references.quoting", kind: .SemanticHeuristic, fallback: true },
-    LintRule { code: "LINT_ST_001", name: "structure.else_null", kind: .Ast },
-    LintRule { code: "LINT_ST_002", name: "structure.simple_case", kind: .Ast, fallback: true },
-    LintRule { code: "LINT_ST_003", name: "structure.unused_cte", kind: .Ast },
-    LintRule { code: "LINT_ST_004", name: "structure.nested_case", kind: .Ast, source: .Mapped, fallback: true },
-    LintRule { code: "LINT_ST_005", name: "structure.subquery", kind: .Ast },
-    LintRule { code: "LINT_ST_006", name: "structure.column_order", kind: .Ast },
-    LintRule { code: "LINT_ST_007", name: "structure.using", kind: .Ast },
-    LintRule { code: "LINT_ST_008", name: "structure.distinct", kind: .Ast },
+    LintRule { code: "LINT_LT_015", name: "layout.newlines", kind: .Document, source: .Mapped, fallback: true },
+    LintRule { code: "LINT_OR_001", name: "oracle.empty_batch", kind: .Lexical, fallback: true },
+    LintRule { code: "LINT_PG_001", name: "postgres.excessive_locks", kind: .Ast },
+    LintRule { code: "LINT_PG_002", name: "postgres.not_valid_foreign_key", kind: .Ast },
+    LintRule { code: "LINT_RF_001", name: "references.from", aliases: "L026", core: true, kind: .Ast },
+    LintRule { code: "LINT_RF_002", name: "references.qualification", aliases: "L027", kind: .Ast },
+    LintRule { code: "LINT_RF_003", name: "references.consistent", aliases: "L028", kind: .Ast },
+    LintRule { code: "LINT_RF_004", name: "references.keywords", aliases: "L029", kind: .SemanticHeuristic },
+    LintRule { code: "LINT_RF_005", name: "references.special_chars", aliases: "L057", kind: .SemanticHeuristic },
+    LintRule { code: "LINT_RF_006", name: "references.quoting", aliases: "L059", kind: .SemanticHeuristic, fallback: true },
+    LintRule { code: "LINT_RF_007", name: "references.window_alias", kind: .Ast },
+    LintRule { code: "LINT_ST_001", name: "structure.else_null", aliases: "L035", kind: .Ast },
+    LintRule { code: "LINT_ST_002", name: "structure.simple_case", aliases: "L043", kind: .Ast, fallback: true },
+    LintRule { code: "LINT_ST_003", name: "structure.unused_cte", aliases: "L045", core: true, kind: .Ast },
+    LintRule { code: "LINT_ST_004", name: "structure.nested_case", aliases: "L058", kind: .Ast, source: .Mapped, fallback: true },
+    LintRule { code: "LINT_ST_005", name: "structure.subquery", aliases: "L042", kind: .Ast },
+    LintRule { code: "LINT_ST_006", name: "structure.column_order", aliases: "L034", kind: .Ast },
+    LintRule { code: "LINT_ST_007", name: "structure.using", aliases: "L032", kind: .Ast },
+    LintRule { code: "LINT_ST_008", name: "structure.distinct", aliases: "L015", core: true, kind: .Ast },
     LintRule { code: "LINT_ST_009", name: "structure.join_condition_order", kind: .Ast },
     LintRule { code: "LINT_ST_010", name: "structure.constant_expression", kind: .Ast },
     LintRule { code: "LINT_ST_011", name: "structure.unused_join", kind: .Ast },
     LintRule { code: "LINT_ST_012", name: "structure.consecutive_semicolons", kind: .Document },
-    LintRule { code: "LINT_TQ_001", name: "tsql.sp_prefix", kind: .Lexical, fallback: true },
+    LintRule { code: "LINT_TQ_001", name: "tsql.sp_prefix", aliases: "L056", kind: .Lexical, fallback: true },
     LintRule { code: "LINT_TQ_002", name: "tsql.procedure_begin_end", kind: .Lexical, fallback: true },
-    LintRule { code: "LINT_TQ_003", name: "tsql.empty_batch", kind: .Lexical },
+    LintRule { code: "LINT_TQ_003", name: "tsql.empty_batch", kind: .Lexical, fallback: true },
+    LintRule { code: "LINT_TQ_004", name: "tsql.prefer_as_alias", kind: .Ast },
+    LintRule { code: "LINT_TQ_005", name: "tsql.if_while_begin_end", kind: .Ast },
 ]
 
 priv fn lint_trim_end(text: str) -> u64 {
@@ -128,6 +140,15 @@ pub fn canonicalize_rule_code(reference: str) -> Option<str> {
         "CONVENTION.STAR_COUNT" => "LINT_CV_004",
         "CONVENTION.JOIN" => "LINT_CV_012",
         "JJ.PADDING" | "JJ.JJ01" => "LINT_JJ_001",
+        _ if key == "LAYOUT.END-OF-FILE" || (key.len() == 4 && key.byte(0) == 'L' && std.text.is_ascii_digit(key.byte(1))) => {
+            for rule in LINT_RULES {
+                if rule.aliases.is_empty() { continue }
+                for alias in rule.aliases.split(",") {
+                    if std.text.eq_ignore_ascii_case(alias, key) { return .Some(rule.code.clone()) }
+                }
+            }
+            return .None
+        },
         _ if key.contains(".") => {
             for rule in LINT_RULES {
                 if std.text.eq_ignore_ascii_case(rule.name, key) { return .Some(rule.code.clone()) }
@@ -163,6 +184,10 @@ priv fn sqlfluff_name_for_code(code: str) -> Option<str> {
         if rule.code == canonical { return .Some(rule.name.clone()) }
     }
     .None
+}
+
+priv fn lint_opted_in(doc: LintInput, code: str, key: str = "force_enable") -> bool {
+    (lint_options(doc, code).get(key) ?? .Null).as_bool() ?? false
 }
 
 /// Resolve a rule reference or a named SQLFluff section such as core or indentation.

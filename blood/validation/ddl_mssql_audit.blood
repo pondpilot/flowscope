@@ -1,0 +1,149 @@
+namespace flowscope
+
+// SERVER AUDIT SPECIFICATION and DATABASE AUDIT SPECIFICATION share
+// headers and state. Only database specifications allow object actions.
+priv fn val_mssql_audit(mut p: ValParser, verb: view str) -> bool fails { ValError } {
+    let db = val_triple(mut p, "DATABASE", "AUDIT", "SPECIFICATION")
+    if !db && !val_pair(mut p, "SERVER", "AUDIT") { return false }
+    let spec = db || val_take(mut p, "SPECIFICATION")
+    val_mssql_source_ident(mut p)?
+    if verb == "DROP" { return true }
+    let alter = verb == "ALTER"
+    if spec { val_mssql_audit_spec(mut p, db, alter)? }
+    else if alter && val_pair(mut p, "MODIFY", "NAME") {
+        val_need(mut p, "=")?
+        val_mssql_source_ident(mut p)?
+    } else if !alter || !val_pair(mut p, "REMOVE", "WHERE") {
+        let start = p.i
+        if !alter || val_matches(p, "TO") { val_mssql_audit_target(mut p, alter)? }
+        if val_take(mut p, "WITH") { val_mssql_audit_options(mut p, alter)? }
+        if val_take(mut p, "WHERE") { val_mssql_event_filter(mut p, true)? }
+        if start == p.i { fail val_expected(p, "an audit action") }
+    }
+    true
+}
+
+priv fn val_mssql_audit_spec(mut p: ValParser, db: bool, alter: bool) fails { ValError } {
+    if !alter || val_matches(p, "FOR") {
+        val_need(mut p, "FOR")?
+        val_need(mut p, "SERVER")?
+        val_need(mut p, "AUDIT")?
+        val_mssql_source_ident(mut p)?
+    }
+    if val_matches(p, "ADD") || alter && val_matches(p, "DROP") {
+        loop {
+            if !alter || !val_take(mut p, "DROP") { val_need(mut p, "ADD")? }
+            val_need(mut p, "(")?
+            let mask: u64 = if db { 8 } else { 4 }
+            if val_kind(p, "word") && (rf_keyword_mask(MSSQL_EVENTS, val_key(p)) & mask) != 0 { p.i += 1 }
+            else if db { val_mssql_audit_actions(mut p)? }
+            else { fail val_expected(p, "a server audit action group") }
+            val_need(mut p, ")")?
+            if !val_take(mut p, ",") { break }
+        }
+    }
+    if val_take(mut p, "WITH") {
+        val_need(mut p, "(")?
+        val_need(mut p, "STATE")?
+        val_need(mut p, "=")?
+        val_mssql_ddl_switch(mut p)?
+        val_need(mut p, ")")?
+    }
+}
+
+priv fn val_mssql_audit_actions(mut p: ValParser) fails { ValError } {
+    loop {
+        if !(val_key(p) is "SELECT" | "UPDATE" | "INSERT" | "DELETE" | "EXECUTE" | "RECEIVE" | "REFERENCES") {
+            fail val_expected(p, "a database audit action or group")
+        }
+        p.i += 1
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, "ON")?
+    let _ = val_mssql_securable_class(mut p)
+    val_grant_name(mut p)?
+    val_need(mut p, "BY")?
+    loop {
+        if !val_take(mut p, "PUBLIC") && !val_take(mut p, "NULL") { val_mssql_source_ident(mut p)? }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_mssql_audit_target(mut p: ValParser, alter: bool) fails { ValError } {
+    val_need(mut p, "TO")?
+    if val_key(p) is "APPLICATION_LOG" | "SECURITY_LOG" | "EXTERNAL_MONITOR" { p.i += 1; return }
+    let url = val_take(mut p, "URL")
+    if !url { val_need(mut p, "FILE")? }
+    val_need(mut p, "(")?
+    let path = false
+    let first = true
+    loop {
+        let key = val_mssql_option_key(mut p)?
+        match p.t[key].upper {
+            "FILEPATH" | "PATH" => {
+                path = path || p.t[key].word(val_choice(url, "PATH", "FILEPATH"))
+                val_mssql_text(mut p)?
+            },
+            "RETENTION_DAYS" if url => val_mssql_integer(mut p)?,
+            "MAX_FILES" if !url => val_mssql_integer(mut p)?,
+            "MAX_ROLLOVER_FILES" if !url => {
+                if !val_take(mut p, "UNLIMITED") { val_mssql_integer(mut p)? }
+            },
+            "RESERVE_DISK_SPACE" if !url => val_mssql_ddl_switch(mut p)?,
+            "MAXSIZE" if !url => {
+                if !val_take(mut p, "UNLIMITED") {
+                    val_mssql_integer(mut p)?
+                    if !(val_key(p) is "MB" | "GB" | "TB") { fail val_expected(p, "MB, GB or TB") }
+                    p.i += 1
+                }
+            },
+            _ => { p.i = key; fail val_expected(p, "an audit target option") },
+        }
+        if url && !first || !val_take(mut p, ",") { break }
+        first = false
+    }
+    if !alter && !path { fail val_expected(p, val_choice(url, "PATH", "FILEPATH")) }
+    val_need(mut p, ")")?
+}
+
+priv fn val_mssql_audit_options(mut p: ValParser, alter: bool) fails { ValError } {
+    val_need(mut p, "(")?
+    loop {
+        let key = val_mssql_option_key(mut p)?
+        match p.t[key].upper {
+            "QUEUE_DELAY" => val_mssql_integer(mut p)?,
+            "ON_FAILURE" => {
+                if !(val_key(p) is "CONTINUE" | "SHUTDOWN" | "FAIL_OPERATION") {
+                    fail val_expected(p, "CONTINUE, SHUTDOWN or FAIL_OPERATION")
+                }
+                p.i += 1
+            },
+            "STATE" if alter => val_mssql_ddl_switch(mut p)?,
+            "OPERATOR_AUDIT" => val_mssql_ddl_switch(mut p)?,
+            "AUDIT_GUID" if !alter => {
+                let start = p.i
+                val_mssql_text(mut p)?
+                if !val_mssql_audit_guid(p.t[start].text) { p.i = start; fail val_expected(p, "a GUID") }
+            },
+            _ => { p.i = key; fail val_expected(p, "an audit option") },
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+// ScriptDom checks for an 8-4-4-4-12 hex sequence inside the literal,
+// including braced forms. Compare bytes without slicing UTF-8 text.
+priv fn val_mssql_audit_guid(raw: view str) -> bool {
+    if raw.len() < 36 { return false }
+    for start in 0..(raw.len() - 35) {
+        if raw.byte(start + 8) != '-' { continue }
+        let matches = for i in 0..36 {
+            let c = raw.byte(start + i)
+            let valid = if i is 8 | 13 | 18 | 23 { c == '-' } else { std.text.is_ascii_hexdigit(c) }
+            if !valid { break false }
+        } else { true }
+        if matches { return true }
+    }
+    false
+}

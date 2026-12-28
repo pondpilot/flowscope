@@ -1,0 +1,240 @@
+namespace flowscope
+
+// Databricks SHARE permits unconstrained partitions and column comments.
+// Spark SQL metadata lookups instead require fully bound partition keys.
+priv fn val_spark_partition_spec(mut p: ValParser) fails { ValError } {
+    if p.dialect == "sparksql" {
+        if val_take(mut p, "PARTITION") { let _ = val_spark_partitions(mut p, false)? }
+        return
+    }
+    if !val_take(mut p, "PARTITION") { val_partition_columns(mut p)?; return }
+    val_need(mut p, "(")?
+    loop {
+        val_name(mut p)?
+        if val_take(mut p, "=") { val_spark_partition_value(mut p)? }
+        else { let _ = val_take_value(mut p) }
+        if val_take(mut p, "COMMENT") { val_ddl_quoted(mut p)? }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_databricks_policy_target(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "ON")?
+    if val_take(mut p, "METASTORE") { return }
+    if !(val_key(p) is "TABLE" | "SCHEMA" | "CATALOG") {
+        fail val_expected(p, "TABLE, SCHEMA, CATALOG or METASTORE")
+    }
+    p.i += 1
+    val_spark_identifier(mut p)?
+}
+
+priv fn val_databricks_describe(mut p: ValParser) -> bool fails { ValError } {
+    match val_key(p) {
+        "CATALOG" | "PROCEDURE" => { p.i += 1; let _ = val_take(mut p, "EXTENDED") },
+        "CONNECTION" | "CREDENTIAL" | "PROVIDER" | "RECIPIENT" | "SHARE" | "VOLUME" => p.i += 1,
+        "STORAGE" | "SERVICE" if val_next_is(p, "CREDENTIAL") => p.i += 2,
+        "EXTERNAL" if val_next_is(p, "LOCATION") => p.i += 2,
+        "POLICY" => {
+            p.i += 1
+            val_spark_identifier(mut p)?
+            val_databricks_policy_target(mut p)?
+            return true
+        },
+        _ => return false,
+    }
+    val_spark_identifier(mut p)?
+    true
+}
+
+priv fn val_spark_describe(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    let spark = p.dialect == "sparksql"
+    let extended = false
+    if spark && (val_next(p) is "" | ";") && (val_key(p) is "TABLE" | "QUERY" | "FUNCTION" |
+        "SCHEMA" | "DATABASE" | "NAMESPACE" | "PROCEDURE" | "EXTENDED" | "FORMATTED") {
+        p.i += 1
+        return
+    }
+    // HISTORY and DETAIL are unreserved. As standalone or qualified names
+    // they refer to tables, so only take a modifier before another object.
+    if !val_next_is(p, ".") {
+        if (val_key(p) is "HISTORY" | "DETAIL") && !(val_next(p) is ";" | "") {
+            let history = val_matches(p, "HISTORY")
+            p.i += 1
+            val_delta_target(mut p)?
+            if history && val_take(mut p, "LIMIT") { val_uint(mut p)? }
+            return
+        }
+        if (val_key(p) is "DATABASE" | "SCHEMA" | "NAMESPACE" | "FUNCTION") ||
+            spark && val_matches(p, "PROCEDURE") {
+            let function = val_matches(p, "FUNCTION")
+            let procedure = val_matches(p, "PROCEDURE")
+            p.i += 1
+            if !procedure && !(spark && (val_next(p) is "" | ";")) { let _ = val_take(mut p, "EXTENDED") }
+            if function && val_spark_unsigned_shift(p.t, p.i, p.dialect) {
+                p.i += 2
+                return
+            }
+            if function && (val_kind(p, "string") || (val_key(p) is "=" | "==" | "<>" | "!=" | "<" |
+                ">" | "<=" | ">=" | "<=>" | "+" | "-" | "*" | "/" | "%" | "~" | "&" | "|" | "||" |
+                "^" | "<<" | ">>" | ">>>" | "!")) {
+                p.i += 1
+                return
+            }
+            val_spark_identifier(mut p)?
+            return
+        }
+        if p.dialect == "databricks" && val_databricks_describe(mut p)? { return }
+        // TABLE introduces a description target unless QUERY explicitly
+        // selected the query form (which can itself start with TABLE).
+        let query_column = spark && val_matches(p, "QUERY") &&
+            (val_at(p.t, p.i + 2) is "" | ";") && p.i + 1 < p.t.len() && p.t[p.i + 1].ident()
+        if !query_column && (val_take(mut p, "QUERY") ||
+            !val_matches(p, "TABLE") && val_query_statement(val_key(p), p.dialect)) {
+            val_query(mut p, .ReadOnly)?
+            return
+        }
+        let _ = val_take(mut p, "TABLE")
+        extended = val_take(mut p, "EXTENDED") || val_take(mut p, "FORMATTED")
+    }
+    val_spark_identifier(mut p)?
+    let partition = val_matches(p, "PARTITION")
+    val_spark_partition_spec(mut p)?
+    let column = val_ident_at(p) && !val_matches(p, "AS")
+    if column {
+        if spark && partition { fail val_expected(p, "end of partition description") }
+        val_spark_name_part(mut p)?
+        while val_take(mut p, ".") { val_spark_name_part(mut p)? }
+    }
+    if (!spark || extended && !column) && val_take(mut p, "AS") { val_need(mut p, "JSON")? }
+}
+
+priv fn val_spark_show_scope(mut p: ValParser, fixed: bool = false) fails { ValError } {
+    if !val_take(mut p, "FROM") && !val_take(mut p, "IN") { return }
+    if fixed && p.dialect == "sparksql" { val_spark_static_name(mut p)? }
+    else { val_spark_identifier(mut p)? }
+}
+
+priv fn val_spark_show_pattern(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "LIKE") || val_kind(p, "string") || val_kind(p, "quoted") { val_ddl_quoted(mut p)? }
+}
+
+priv fn val_databricks_show_grants(mut p: ValParser) fails { ValError } {
+    if val_pair(mut p, "GRANTS", "TO") {
+        val_need(mut p, "RECIPIENT")?
+        val_spark_identifier(mut p)?
+        return
+    }
+    p.i += 1
+    if !val_matches(p, "ON") { val_databricks_principal(mut p)? }
+    val_need(mut p, "ON")?
+    // ON CATALOG without a name refers to the current catalog.
+    if val_matches(p, "CATALOG") && (val_next(p) is ";" | "") { p.i += 1; return }
+    if val_pair(mut p, "CLEAN", "ROOM") || val_pair(mut p, "EXTERNAL", "LOCATION") ||
+        val_pair(mut p, "EXTERNAL", "METADATA") || val_pair(mut p, "STORAGE", "CREDENTIAL") ||
+        val_pair(mut p, "SERVICE", "CREDENTIAL") || val_take(mut p, "CREDENTIAL") {
+        val_spark_identifier(mut p)?
+    } else { val_grant_objects(mut p)? }
+}
+
+priv fn val_databricks_show(mut p: ValParser) -> bool fails { ValError } {
+    match val_key(p) {
+        "CONNECTIONS" | "SERVERS" | "CREDENTIALS" => p.i += 1,
+        "STORAGE" | "SERVICE" if val_next_is(p, "CREDENTIALS") => p.i += 2,
+        "EXTERNAL" if val_next_is(p, "LOCATIONS") => p.i += 2,
+        "VOLUMES" => {
+            p.i += 1
+            val_spark_show_scope(mut p)?
+            val_spark_show_pattern(mut p)?
+        },
+        "PROVIDERS" | "RECIPIENTS" | "USERS" => { p.i += 1; val_spark_show_pattern(mut p)? },
+        "GROUPS" => {
+            p.i += 1
+            if val_take(mut p, "WITH") {
+                if !val_take(mut p, "USER") { val_need(mut p, "GROUP")? }
+                val_databricks_principal(mut p)?
+            }
+            val_spark_show_pattern(mut p)?
+        },
+        "EFFECTIVE" | "POLICIES" => {
+            let _ = val_take(mut p, "EFFECTIVE")
+            val_need(mut p, "POLICIES")?
+            val_databricks_policy_target(mut p)?
+        },
+        "SHARES" => {
+            p.i += 1
+            if val_take(mut p, "IN") { val_need(mut p, "PROVIDER")?; val_spark_identifier(mut p)? }
+            val_spark_show_pattern(mut p)?
+        },
+        "ALL" if val_next_is(p, "IN") => {
+            p.i += 2
+            val_need(mut p, "SHARE")?
+            val_spark_identifier(mut p)?
+        },
+        "GRANT" | "GRANTS" => val_databricks_show_grants(mut p)?,
+        _ => return false,
+    }
+    true
+}
+
+priv fn val_spark_show(mut p: ValParser) fails { ValError } {
+    let start = p.i
+    p.i += 1
+    let databricks = p.dialect == "databricks"
+    if databricks && val_databricks_show(mut p)? { return }
+    if (val_key(p) is "SYSTEM" | "USER" | "ALL") && val_next_is(p, "FUNCTIONS") { p.i += 1 }
+    if val_take(mut p, "FUNCTIONS") {
+        let scoped = val_key(p) is "FROM" | "IN"
+        val_spark_show_scope(mut p)?
+        let pattern = val_take(mut p, "LIKE")
+        if !databricks && !scoped && (val_kind(p, "word") || val_kind(p, "quoted")) {
+            val_spark_static_name(mut p)?
+        } else if pattern || val_kind(p, "string") { val_ddl_quoted(mut p)? }
+        else if databricks && val_ident_at(p) { val_name(mut p)? }
+    } else if val_take(mut p, "PROCEDURES") {
+        val_spark_show_scope(mut p)?
+    } else if val_take(mut p, "CURRENT") {
+        if !(val_key(p) is "NAMESPACE" | "SCHEMA" | "DATABASE") { fail val_expected(p, "namespace type") }
+        p.i += 1
+    } else if val_take(mut p, "CATALOGS") || val_take(mut p, "COLLATIONS") {
+        val_spark_show_pattern(mut p)?
+    } else if val_take(mut p, "PARTITIONS") {
+        val_spark_identifier(mut p)?
+        val_spark_partition_spec(mut p)?
+        if val_take(mut p, "AS") { val_need(mut p, "JSON")? }
+    } else if val_pair(mut p, "TABLE", "EXTENDED") {
+        val_spark_show_scope(mut p)?
+        val_need(mut p, "LIKE")?
+        val_ddl_quoted(mut p)?
+        if val_take(mut p, "AS") { val_need(mut p, "JSON")? }
+        else { val_spark_partition_spec(mut p)? }
+    } else if val_pair(mut p, "CREATE", "TABLE") {
+        val_spark_identifier(mut p)?
+        if val_take(mut p, "AS") { val_need(mut p, "SERDE")? }
+    } else if val_take(mut p, "TBLPROPERTIES") {
+        val_spark_identifier(mut p)?
+        if val_take(mut p, "(") {
+            if val_kind(p, "string") { val_ddl_quoted(mut p)? }
+            else { val_spark_identifier(mut p)? }
+            val_need(mut p, ")")?
+        }
+    } else if val_take(mut p, "COLUMNS") {
+        if !val_take(mut p, "FROM") { val_need(mut p, "IN")? }
+        val_spark_identifier(mut p)?
+        val_spark_show_scope(mut p, true)?
+    } else if databricks && val_pair(mut p, "TABLES", "DROPPED") {
+        val_spark_show_scope(mut p)?
+        if val_take(mut p, "LIMIT") { val_uint(mut p)? }
+    } else if val_key(p) is "TABLES" | "VIEWS" | "DATABASES" | "SCHEMAS" | "NAMESPACES" {
+        let tables = val_matches(p, "TABLES")
+        let fixed = val_key(p) is "DATABASES" | "SCHEMAS" | "NAMESPACES"
+        p.i += 1
+        val_spark_show_scope(mut p, fixed)?
+        val_spark_show_pattern(mut p)?
+        if tables && val_take(mut p, "AS") { val_need(mut p, "JSON")? }
+    } else {
+        p.i = start
+        val_show(mut p)?
+    }
+}

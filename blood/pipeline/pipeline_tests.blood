@@ -1,6 +1,6 @@
 namespace flowscope
 
-test "text searches retain quoted alias anchors and comment-like PostgreSQL operators" {
+test "text searches retain quoted alias anchors and respect comments after PostgreSQL operators" {
     let alias = analyze_at(AnalyzeRequest {
         sql: "SELECT ') AS m' AS result FROM (SELECT id FROM t) AS m", dialect: "postgres"
     }, 0)
@@ -8,26 +8,36 @@ test "text searches retain quoted alias anchors and comment-like PostgreSQL oper
     assert nested.len() == 1 && nested[0].span == .Some(Span { start: 13, end: 14 })
     for op in ["<--", "</*"] {
         let query = analyze_at(AnalyzeRequest { sql: "SELECT a $op b AS col FROM tbl", dialect: "postgres" }, 0)
+        assert query.summary.has_errors && query.summary.table_count == 0
+    }
+    for op in ["<-- note\n", "</* note */"] {
+        let sql = "SELECT a $op b AS col FROM tbl"
+        let query = analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: "postgres" }, 0)
         let tables = query.nodes.filter { n => n.node_type == "table" }
-        assert tables.len() == 1 && tables[0].name_spans.is_empty()
+        let start = sql.find("tbl")?
+        assert !query.summary.has_errors && tables.len() == 1
+        assert tables[0].name_spans == [Span { start, end: start + 3 }]
     }
 }
 
-test "recovered T-SQL shares one diagnostic slice and resets its occurrence cursors" {
+test "T-SQL temporary tables leave following statements with independent diagnostic ranges" {
     let request = AnalyzeRequest {
         sql: "CREATE TABLE #t(i INT); CREATE TABLE X(i INT);\nSELECT i from X"
         dialect: "mssql"
     }
     let work = prepare_workload(request, AnalysisOptions {})
     assert work.statements.len() == 3
-    assert work.statements[0].diagnostic_sql == request.sql
-    assert work.statements[1].reuse_source && work.statements[1].diagnostic_sql.is_empty()
-    assert work.statements[2].reuse_source && work.statements[2].diagnostic_sql.is_empty()
+    assert work.statements[0].diagnostic_sql == "CREATE TABLE #t(i INT)"
+    assert !work.statements[1].reuse_source && work.statements[1].diagnostic_sql.is_empty()
+    assert !work.statements[2].reuse_source && work.statements[2].diagnostic_sql.is_empty()
+    assert work.statements[0].meta.span == .Some(Span { start: 0, end: 22 })
+    assert work.statements[1].meta.span == .Some(Span { start: 24, end: 45 })
+    assert work.statements[2].meta.span == .Some(Span { start: 47, end: 62 })
     let result = analyze_at(request, 0)
     let tables = result.nodes.filter { n => n.node_type == "table" }
     assert tables.len() == 2
     assert tables[0].name_spans.is_empty()
-    assert tables[1].name_spans == [Span { start: 61, end: 62 }]
+    assert tables[1].name_spans == [Span { start: 37, end: 38 }, Span { start: 61, end: 62 }]
 }
 
 test "PostgreSQL retries change expression grammar only within the parsed document" {
@@ -145,26 +155,40 @@ test "wire encoding handles non-BMP text and retains structured errors" {
     assert response == r#"{"tables":["foo"]}"#
 }
 
-test "strict procedure grouping falls back when no candidate has a final terminator" {
+test "SQL Server procedure grouping recovers only when the body is incomplete" {
     let result = analyze_at(AnalyzeRequest {
         dialect: "mssql", sql: "CREATE PROCEDURE p AS SELECT 1; SELECT 2;"
     }, 0)
     assert result.statements.len() == 1
-    assert result.statements[0].statement_type == "SELECT"
-    assert result.statements[0].span == .Some(Span { start: 32, end: 40 })
-    assert result.issues.len() == 2
-    assert result.issues[0].severity == "warning" && result.issues[0].code == "PARSE_ERROR"
-    assert result.issues[0].message.ends_with("failed to merge ranges to match statement count")
-    assert result.issues[1].message.ends_with("Expected: ;, found: EOF")
-    assert result.issues[1].span == .Some(Span { start: 0, end: 30 })
+    assert result.statements[0].statement_type == "CREATE_PROCEDURE"
+    assert result.statements[0].span == .Some(Span { start: 0, end: 40 })
+    assert result.issues.is_empty()
+    let invalid = analyze_at(AnalyzeRequest {
+        dialect: "mssql", sql: "CREATE PROCEDURE p AS SELECT * FROM; SELECT 2;"
+    }, 0)
+    assert invalid.statements.len() == 1 && invalid.statements[0].statement_type == "SELECT"
+    assert invalid.statements[0].span == .Some(Span { start: 37, end: 45 })
+    assert invalid.issues.len() == 1 && invalid.issues[0].code == "PARSE_ERROR"
+    assert invalid.issues[0].message.ends_with("Expected: identifier, found: EOF")
+    assert invalid.issues[0].span == .Some(Span { start: 0, end: 35 })
 }
 
 test "a failed split range is a single unit of recovery" {
     let sql = "SELECT {#foo#}; SELECT 2;"
-    let result = analyze_at(AnalyzeRequest { dialect: "generic", sql: sql.clone() }, 0)
-    assert result.statements.is_empty() && result.issues.len() == 1
+    let result = analyze_at(AnalyzeRequest { dialect: "generic", sql }, 0)
+    assert result.statements.len() == 1 && result.issues.len() == 1
+    assert result.statements[0].span == .Some(Span { start: 16, end: 24 })
     assert result.issues[0].code == "PARSE_ERROR"
-    assert result.issues[0].span == .Some(Span { start: 0, end: sql.len() })
+    assert result.issues[0].span == .Some(Span { start: 0, end: 14 })
+    // A semicolon in an executable comment is visible only to the parser.
+    // The invalid second statement invalidates that entire editor slice.
+    let embedded = analyze_at(AnalyzeRequest {
+        dialect: "generic", sql: "SELECT 1 /*! ; SELECT * FROM */; SELECT 2;"
+    }, 0)
+    assert embedded.statements.len() == 1 && embedded.issues.len() == 1
+    assert embedded.statements[0].span == .Some(Span { start: 33, end: 41 })
+    assert embedded.issues[0].code == "PARSE_ERROR"
+    assert embedded.issues[0].span == .Some(Span { start: 0, end: 31 })
 }
 
 test "fallback recovers statements after carriage returns in comments" {
@@ -193,27 +217,44 @@ test "a trailing DuckDB WITH comma preserves the source and the projected column
     assert result.edges.filter { e => e.edge_type == "data_flow" }.len() == 3
 }
 
-test "recovered statements locate projection commas relative to each parse slice" {
-    let request = AnalyzeRequest {
-        dialect: "bigquery", sql: "SELECT 1; SELECT a, FROM t"
-        options: .Some(AnalysisOptions { lint: .Some(std.json.Value.parse("{}")?) })
+test "projection commas retain absolute source ranges with or without parse recovery" {
+    for suffix in ["", "; SELECT * FROM"] {
+        let result = analyze_at(AnalyzeRequest {
+            dialect: "bigquery", sql: "SELECT 1; SELECT a, FROM t$suffix"
+            options: .Some(AnalysisOptions { lint: .Some(std.json.Value.parse("{}")?) })
+        }, 0)
+        assert result.issues.any { i => i.code == "PARSE_ERROR" } == !suffix.is_empty()
+        let warnings = result.issues.filter { i => i.code == "LINT_CV_003" }
+        assert warnings.len() == 1 && warnings[0].statement_index == .Some(1)
+        assert warnings[0].span == .Some(Span { start: 18, end: 19 })
+        let fix = warnings[0].autofix ?? IssueAutofix { applicability: "" }
+        assert fix.edits.len() == 1 && fix.edits[0].span == Span { start: 18, end: 19 }
+        assert fix.edits[0].replacement == ""
     }
-    let whole = analyze_at(request, 0)
-    assert whole.issues.filter { i => i.code == "LINT_CV_003" }.is_empty()
-    request.sql.push("; SELECT * FROM")
-    let recovered = analyze_at(request, 0)
-    let warnings = recovered.issues.filter { i => i.code == "LINT_CV_003" }
-    assert warnings.len() == 1 && warnings[0].statement_index == .Some(1)
-    assert warnings[0].span == .Some(Span { start: 18, end: 19 })
-    let fix = warnings[0].autofix ?? IssueAutofix { applicability: "" }
-    assert fix.edits.len() == 1 && fix.edits[0].span == Span { start: 18, end: 19 }
-    assert fix.edits[0].replacement == ""
+}
+
+test "Postgres nested arrays leave the following query and its lint spans independent" {
+    let sql = "SELECT ARRAY[[1, 2]]; SELECT count (a.x) AS y, FROM a LEFT JOIN b ON b.id = a.id; CREATE TABLE sink (i int);"
+    let result = analyze_at(AnalyzeRequest {
+        dialect: "postgres", sql
+        options: .Some(AnalysisOptions { lint: .Some(std.json.Value.parse("{}")?) })
+    }, 0)
+    assert result.statements.len() == 3
+    assert result.statements[0].span == .Some(Span { start: 0, end: 20 })
+    assert result.statements[1].span == .Some(Span { start: 22, end: 80 })
+    assert result.statements[2].span == .Some(Span { start: 82, end: 107 })
+    for code in ["LINT_LT_006", "LINT_CV_003", "LINT_ST_009", "LINT_ST_011"] {
+        let findings = result.issues.filter { issue => issue.code == code }
+        assert findings.len() == 1 && findings[0].statement_index == .Some(1)
+        let span = findings[0].span ?? Span { start: 0, end: 0 }
+        assert span.start >= 22 && span.end <= 80
+    }
 }
 
 test "semantic lint rules visit each query once when recovery shares its source range" {
-    let sql = "SELECT ARRAY[[1, 2]]; SELECT count (a.x) AS y, FROM a LEFT JOIN b ON b.id = a.id; CREATE TABLE sink (i int);"
+    let sql = "SELECT 1 /*! ; SELECT count (a.x) AS y, FROM a LEFT JOIN b ON b.id = a.id; CREATE TABLE sink (i int) */"
     let result = analyze_at(AnalyzeRequest {
-        dialect: "postgres", sql: sql.clone()
+        dialect: "generic", sql: sql.clone()
         options: .Some(AnalysisOptions { lint: .Some(std.json.Value.parse("{}")?) })
     }, 0)
     assert result.statements.len() == 3

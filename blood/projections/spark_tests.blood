@@ -1,0 +1,142 @@
+namespace flowscope
+
+test "Spark explicit and implicit projection lists separate generated positions and lateral aliases" {
+    for decl in ["AS (idx,v)", "(idx,v)", "AS (IDENTIFIER('idx'),IDENTIFIER('v'))"] {
+        let sql = "SELECT posexplode(array(a)) $decl, v + 1 AS later, b FROM src"
+        assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == ["src"]
+        let ctx = rel_alias_context("sparksql")
+        let cols = query_test_sql(mut ctx, sql)
+        assert cols.map { col => col.name.clone() } == ["idx", "v", "later", "b"]
+        assert cols[0].data_type == .Some("INTEGER") && cols[1].data_type == .Some("INTEGER")
+        assert ctx.issues.is_empty()
+        assert query_source_flow(ctx, "src", "a", "v") && query_source_flow(ctx, "src", "a", "later")
+        assert !query_source_flow(ctx, "src", "a", "idx") && !query_source_flow(ctx, "src", "v", "later")
+        assert query_source_flow(ctx, "src", "b", "b")
+        assert !(ctx.nodes.any { n => n.qualified_name == .Some("src.v") || n.qualified_name == .Some("src.idx") })
+    }
+    let ctx = rel_alias_context("sparksql")
+    let _ = query_test_sql(mut ctx, "SELECT posexplode(array(a)) AS (i,b), b AS also FROM src")
+    assert query_source_flow(ctx, "src", "a", "b") && query_source_flow(ctx, "src", "b", "also")
+    assert !query_source_flow(ctx, "src", "a", "also")
+}
+
+test "Spark constructed maps, structs and STACK bind generator outputs by position" {
+    for expr in [
+        "explode(map(a,b)) AS (k,v)",
+        "explode_outer(map_from_arrays(array(a),array(b))) (k,v)",
+        "posexplode(map(a,b)) AS (i,k,v)",
+        "inline(array(named_struct('id',a,'text',b))) AS (k,v)",
+        "inline_outer(array(struct(a AS id,b AS txt))) (k,v)",
+        "stack(2,a,b,a+1,upper(b)) AS (k,v)",
+        "stack(2,a,b,a) AS (k,v)",
+    ] {
+        let sql = "SELECT $expr FROM src"
+        assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == ["src"]
+        let ctx = rel_alias_context("sparksql")
+        let cols = query_test_sql(mut ctx, sql)
+        assert ctx.issues.is_empty()
+        assert cols.len() == (if expr.starts_with("posexplode") { 3 } else { 2 })
+        assert query_source_flow(ctx, "src", "a", "k") && !query_source_flow(ctx, "src", "a", "v")
+        assert query_source_flow(ctx, "src", "b", "v") && !query_source_flow(ctx, "src", "b", "k")
+        assert !query_source_flow(ctx, "src", "a", "i") && !query_source_flow(ctx, "src", "b", "i")
+    }
+}
+
+test "Spark singleton, JSON and opaque generators retain their inputs without claiming output ordering" {
+    let one = rel_alias_context("sparksql")
+    let cols = query_test_sql(mut one, "SELECT explode(array(b)) AS (IDENTIFIER('`Odd.Name`')) FROM src")
+    assert cols.len() == 1 && cols[0].name == "odd.name" && cols[0].data_type == .Some("TEXT")
+    assert query_source_flow(one, "src", "b", "odd.name")
+    let json = rel_alias_context("sparksql")
+    let cols = query_test_sql(mut json, "SELECT json_tuple(b,'left','right') AS (x,y) FROM src")
+    assert cols.len() == 2 && cols[0].data_type == .Some("TEXT") && cols[1].data_type == .Some("TEXT")
+    for name in ["x","y"] { assert query_source_flow(json, "src", "b", name) }
+    let opaque = rel_alias_context("sparksql")
+    let cols = query_test_sql(mut opaque, "SELECT my_generator(a,b) AS (x,y) FROM src")
+    assert cols.len() == 2 && opaque.issues.is_empty()
+    assert opaque.edges.filter { e => e.edge_type == "derivation" && e.approximate == .Some(true) }.len() == 4
+    let scalar = rel_alias_context("sparksql")
+    let fields = query_test_sql(mut scalar, "SELECT f(a,b) FROM src")
+    assert fields.len() == 1 && query_source_flow(scalar, "src", "a", "f") && query_source_flow(scalar, "src", "b", "f")
+}
+
+test "Spark generator projections retain fields across derived stars, sets, scalar inputs and pipe stages" {
+    let sql = "SELECT posexplode(array(a)) AS (i,v), b AS final_col FROM src"
+    let combined = "SELECT n, x, y FROM other UNION ALL $sql"
+    let outer = "SELECT q.* FROM ($combined) q"
+    assert extract_tables(parse_sql_with_dialect(outer, "sparksql")?) == ["other", "src"]
+    let ctx = query_test_context("sparksql")
+    let cols = query_test_sql(mut ctx, outer)
+    assert cols.map { c => c.name.clone() } == ["n","x","y"]
+    let q = ctx.nodes.filter { n => n.node_type == "cte" && n.label == "q" }
+    assert q.len() == 1
+    for (original, name) in [("a","x"),("b","y")] {
+        let src = column_id(.Some(node_id("table","src")), original)
+        let projected = column_id(.Some(q[0].id.clone()), name)
+        assert ctx.edge_ids.contains(edge_id(src, projected))
+        assert ctx.edge_ids.contains(edge_id(projected, column_id(ctx.sink, name)))
+    }
+    for statement in ["$sql |> SELECT v", "FROM src |> SELECT posexplode(array(a)) AS (i,v) |> SELECT v",
+        "SELECT posexplode(array(a)) AS (i,v) FROM src |> DROP i"] {
+        assert extract_tables(parse_sql_with_dialect(statement, "sparksql")?) == ["src"]
+        let pipe = rel_alias_context("sparksql")
+        let outputs = query_test_sql(mut pipe, statement)
+        assert outputs.len() == 1 && outputs[0].name == "v"
+        assert query_source_flow(pipe, "src", "a", "v") && !query_source_flow(pipe, "src", "v", "v")
+    }
+    let nested = query_test_context("sparksql")
+    let cols = query_test_sql(mut nested, "SELECT posexplode((SELECT array(min(a)) FROM src)) AS (i,v)")
+    let derived = nested.nodes.filter { n => n.node_type == "cte" }
+    assert derived.len() == 1 && cols.len() == 2
+    let source = column_id(.Some(derived[0].id.clone()), "array")
+    assert nested.edge_ids.contains(edge_id(source, cols[1].node_id))
+    assert !nested.edge_ids.contains(edge_id(source, cols[0].node_id))
+}
+
+test "Spark editor expands complete projection lists without reading the declaration as a source" {
+    for decl in ["AS (idx,element)", "(idx,element)", "AS (IDENTIFIER('idx'),IDENTIFIER('element'))"] {
+        let query = "SELECT posexplode(array(a)) $decl FROM src"
+        for sql in ["SELECT q.| FROM ($query) q", "WITH q AS ($query) SELECT q.| FROM q"] {
+            let actual = items_scoped_names("sparksql", sql)
+            assert actual.len() == 2 && actual.contains("idx") && actual.contains("element")
+        }
+        for sql in ["$query ORDER BY elem|", "SELECT posexplode(array(a)) $decl, elem| FROM src"] {
+            let names = items_scoped_names("sparksql", sql)
+            assert names.contains("element") && !names.contains("(")
+        }
+        let before = items_scoped_names("sparksql", "SELECT elem|, posexplode(array(a)) $decl FROM src")
+        assert !before.contains("element")
+    }
+    let prefix = "WITH q AS (SELECT explode(array(a)) AS (IDENTIFIER('`item.東``京`')) FROM src) SELECT q."
+    let result = items_test_request("sparksql", "${prefix}it|em FROM q")
+    assert result.token is .Some(t) && t.span == Span { start: prefix.len(), end: prefix.len() + 4 }
+    assert result.items.len() == 1 && result.items[0].insert_text == "`item.東``京`"
+    for dialect in ["databricks", "postgres", "mysql"] {
+        let t = lex("posexplode(array(a)) (idx,element)", dialect)
+        assert projection_item(t, 0, t.len(), dialect).aliases.is_none()
+    }
+}
+
+test "Spark top-level IDENTIFIER field alias and nested call have different input columns" {
+    let sql = "SELECT IDENTIFIER('s').f(x) FROM src"
+    let t = lex(sql, "sparksql")
+    let item = projection_item(t, 1, t.len() - 2, "sparksql")
+    assert item.aliases.is_some() && t[item.end].text == "("
+    let ctx = query_test_context("sparksql")
+    let cols = query_test_sql(mut ctx, sql)
+    assert cols.len() == 1 && cols[0].name == "x" && query_source_flow(ctx, "src", "s", "x")
+    assert !query_source_flow(ctx, "src", "x", "x")
+    let nested = query_test_context("sparksql")
+    let _ = query_test_sql(mut nested, "SELECT f(IDENTIFIER('s').f(x)) AS y FROM src")
+    assert query_source_flow(nested, "src", "x", "y") && !query_source_flow(nested, "src", "s", "y")
+    assert items_scoped_names("sparksql", "SELECT q.| FROM ($sql) q") == ["x"]
+}
+
+test "Spark projection alias lists keep subsequent wildcard exclusions on the right item" {
+    let query = "SELECT posexplode(array(id)) AS (idx,v), u.* EXCEPT (email) FROM users u"
+    let cols = items_scoped_names("sparksql", "SELECT q.| FROM ($query) q")
+    assert cols.len() == 3 && cols.contains("idx") && cols.contains("v") && cols.contains("id")
+    let t = lex("explode(array(1,2,3))", "sparksql")
+    assert projection_spark_expression(t, 0, t.len(), 1) is .Some(expression) && expression.contains("array")
+    assert projection_spark_expression(t, 0, t.len(), MAX_SOURCE_BYTES) == .Some("explode")
+}

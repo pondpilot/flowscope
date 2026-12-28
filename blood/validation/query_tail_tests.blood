@@ -1,0 +1,259 @@
+namespace flowscope
+
+test "ClickHouse fractional TOP, collation and fill staleness are independent options" {
+    check_val_accept("SELECT TOP 0.1 * FROM numbers(100)", "clickhouse")
+    check_val_accept("SELECT s FROM collate_test ORDER BY s ASC COLLATE 'en'", "clickhouse")
+    check_val_accept("SELECT k FROM t ORDER BY k WITH FILL FROM 0 TO 100 STEP 1 STALENESS 5", "clickhouse")
+    check_val_error("SELECT TOP 1.5 * FROM t", "clickhouse", "a TOP fraction between 0 and 1")
+    check_val_error("SELECT k FROM t ORDER BY k DESC COLLATE en", "clickhouse", "Expected: a string literal")
+    check_val_error("SELECT k FROM t ORDER BY k STALENESS 1", "clickhouse", "end of statement, found: STALENESS")
+    check_val_error("SELECT k FROM t ORDER BY k WITH FILL STALENESS", "clickhouse", "Expected: an expression")
+}
+
+test "ClickHouse range limits require conditions and cannot use ordinary paging modifiers" {
+    for clause in [
+        "LIMIT 3 AFTER n >= 3",
+        "LIMIT AFTER n >= 2 UNTIL n >= 6",
+        "LIMIT 2 AFTER n IN (2, 6) ALL UNTIL n = 7",
+        "LIMIT UNTIL n > 5",
+        "LIMIT 2 BY k LIMIT 3 AFTER k >= 1",
+    ] { check_val_accept("SELECT n FROM t ORDER BY n $clause", "clickhouse") }
+    for clause in ["LIMIT 2 OFFSET 1 AFTER n > 0", "LIMIT 0.5 UNTIL n > 0", "LIMIT -3 AFTER n > 0"] {
+        check_val_error("SELECT n FROM t $clause", "clickhouse", "a range limit with an unsigned row count")
+    }
+    check_val_error("SELECT n FROM t LIMIT AFTER UNTIL n>5", "clickhouse", "a range condition")
+    check_val_error("SELECT n FROM t LIMIT AFTER n>1 WITH TIES", "clickhouse", "end of statement, found: WITH")
+    check_val_error("SELECT n FROM t LIMIT 1 AFTER n>0", "postgres", "end of statement, found: AFTER")
+}
+
+test "T-SQL paging distinguishes TOP, OFFSET row counts and cursor statements" {
+    check_val_accept("SELECT x FROM t ORDER BY x OFFSET @skip ROWS FETCH NEXT @take ROWS ONLY", "mssql")
+    check_val_accept("SELECT 0 AS x UNION ALL SELECT TOP 2 x FROM t ORDER BY x OFFSET 1 ROW FETCH FIRST 2 ROWS ONLY", "mssql")
+    check_val_error("SELECT TOP 2 x FROM t ORDER BY x OFFSET 0 ROWS FETCH FIRST 1 ROWS ONLY", "mssql", "Expected: ORDER BY without TOP")
+    check_val_error("SELECT x FROM t ORDER BY x OFFSET ROWS FETCH NEXT 1 ROW ONLY", "mssql", "Expected: a row count")
+    check_val_error("SELECT x FROM t ORDER BY x OFFSET 0 ROWS FETCH NEXT ONLY", "mssql", "Expected: a row count")
+    check_val_error("SELECT x FROM t ORDER BY x OFFSET 0 ROWS FETCH NEXT 1 ROW", "fabric", "Expected: ONLY")
+    check_val_error("SELECT x FROM t ORDER BY x OFFSET 0 FETCH NEXT 1 ROW ONLY", "mssql", "Expected: ROWS")
+}
+
+test "locking clauses keep comma-separated OF targets and dialect-specific strengths" {
+    check_val_accept("SELECT * FROM a JOIN b USING (x) FOR NO KEY UPDATE OF a,b NOWAIT FOR KEY SHARE OF c", "postgres")
+    check_val_accept("SELECT id FROM t FOR UPDATE OF a,b", "mssql")
+    check_val_accept("SELECT id FROM t FOR READ ONLY", "fabric")
+    check_val_accept("SELECT * FROM t FOR UPDATE OF t.x,t.y WAIT 5", "oracle")
+    check_val_accept("SELECT * FROM t LIMIT 10,5 LOCK IN SHARE MODE NOWAIT", "mariadb")
+    check_val_accept("SELECT * FROM t LIMIT 2 FOR UPDATE WAIT 10", "mariadb")
+    check_val_accept("SELECT * FROM t OPTION (HASH JOIN, MERGE UNION, MAXDOP 2)", "mssql")
+    check_val_error("SELECT * FROM t FOR KEY UPDATE", "postgres", "Expected: SHARE")
+    check_val_error("SELECT * FROM t FOR UPDATE OF t.x, NOWAIT", "oracle", "Expected: a lock target")
+    check_val_error("SELECT * FROM t FOR UPDATE WAIT 10", "mysql", "end of statement, found: WAIT")
+    check_val_error("SELECT * FROM t LOCK IN SHARE", "mysql", "Expected: MODE")
+}
+
+test "Oracle restrictions apply to complete queries and cursor ordering is unique" {
+    check_val_accept("SELECT * FROM emp FOR UPDATE OF salary ORDER BY employee_id", "oracle")
+    check_val_accept("SELECT * FROM emp ORDER BY employee_id FOR UPDATE OF salary", "oracle")
+    check_val_accept("SELECT * FROM t WITH READ ONLY CONSTRAINT c", "oracle")
+    check_val_accept("SELECT * FROM a UNION ALL SELECT * FROM b WITH CHECK OPTION", "oracle")
+    check_val_accept("CREATE VIEW v AS SELECT * FROM t WITH CHECK OPTION CONSTRAINT chk", "oracle")
+    check_val_error("SELECT * FROM t WITH READ", "oracle", "Expected: ONLY")
+    check_val_error("SELECT * FROM t WITH GRANT OPTION", "oracle", "end of statement, found: WITH")
+    check_val_error("SELECT * FROM t WITH CHECK OPTION CONSTRAINT", "oracle", "Expected: identifier")
+    check_val_error("CREATE VIEW v AS SELECT x FROM s WITH READ ONLY WITH CHECK OPTION", "oracle", "Expected: a single query restriction")
+    check_val_error("SELECT * FROM t FOR UPDATE OF ORDER BY id", "oracle", "Expected: a lock target")
+    check_val_error("SELECT * FROM t ORDER BY x FOR UPDATE ORDER BY y", "oracle", "end of statement, found: ORDER")
+    check_val_error("SELECT * FROM t WITH READ ONLY", "postgres", "end of statement, found: WITH")
+}
+
+test "DB2 FETCH expressions and isolation levels are distinct clauses" {
+    check_val_accept("SELECT * FROM x OFFSET @skip FETCH NEXT @take ROWS ONLY", "generic")
+    check_val_error("SELECT * FROM x FETCH FIRST @ take ROWS ONLY", "generic", "Expected: placeholder")
+    check_val_accept("SELECT id FROM t OFFSET 1 + 2 ROWS FETCH FIRST (3 + 4) ROWS ONLY FOR FETCH ONLY WITH UR", "db2")
+    check_val_accept("SELECT id FROM t LIMIT 1, 2 FOR READ ONLY WITH RR USE AND KEEP SHARE LOCKS", "db2")
+    check_val_error("SELECT id FROM t FOR READ WITH UR", "db2", "Expected: ONLY")
+    check_val_error("SELECT id FROM t FOR READ ONLY WITH CS USE AND KEEP SHARE LOCKS", "db2", "end of statement, found: USE")
+    check_val_error("SELECT id FROM t WITH DATA", "db2", "end of statement, found: WITH")
+    check_val_error("SELECT id FROM t WITH INVALID", "db2", "Expected: UR, CS, RS or RR")
+    for tail in ["DATA", "NO DATA", "CHECK OPTION", "LOCAL CHECK OPTION", "CASCADED CHECK OPTION", "ROW MOVEMENT"] {
+        let sql = "SELECT * FROM src WITH $tail"
+        let tokens = lex(sql, "db2")
+        let p = ValParser { t: tokens.view_of(), sql, dialect: "db2" }
+        val_query(mut p)?
+        assert val_key(p) == "WITH"
+    }
+}
+
+test "ClickHouse per-group limits are separate from the result limit" {
+    check_val_accept("SELECT * FROM t ORDER BY id LIMIT 2 OFFSET 1 BY id, name LIMIT 10 OFFSET 3", "clickhouse")
+    check_val_accept("SELECT * FROM t LIMIT 1,2 BY (id, name) LIMIT 100 WITH TIES", "clickhouse")
+    check_val_accept("SELECT 1 FORMAT CSV SETTINGS format_csv_delimiter = ','", "clickhouse")
+    check_val_accept("SELECT * FROM (SELECT 1) FINAL JOIN t USING k", "clickhouse")
+    check_val_error("SELECT * FROM t LIMIT 2 BY k LIMIT 3 BY n", "clickhouse", "end of statement, found: BY")
+    check_val_error("SELECT * FROM t LIMIT 2 LIMIT 3", "clickhouse", "end of statement, found: LIMIT")
+}
+
+test "output file options belong to the correct SELECT clause" {
+    check_val_accept("SELECT * FROM t INTO OUTFILE 'out.csv' FORMAT CSV", "clickhouse")
+    check_val_accept("SELECT 1 SETTINGS max_threads = 1 INTO OUTFILE 'out' COMPRESSION 'gzip' LEVEL 1", "clickhouse")
+    check_val_accept("SELECT * INTO OUTFILE 'a' FIELDS TERMINATED BY ',' OPTIONALLY ENCLOSED BY 'x' LINES STARTING BY '>' FROM t", "mysql")
+    check_val_accept("SELECT * INTO DUMPFILE 'out' FROM t", "mariadb")
+    check_val_error("SELECT * INTO OUTFILE 'a' FIELDS OPTIONALLY FROM t", "mysql", "Expected: ENCLOSED")
+    check_val_error("SELECT * FROM t INTO OUTFILE FORMAT CSV", "clickhouse", "Expected: a string literal")
+}
+
+test "DuckDB sample sizes and percentages leave ordinary modulo untouched" {
+    check_val_accept("SELECT * FROM t TABLESAMPLE reservoir(20%) JOIN u ON t.id=u.id USING SAMPLE 5 ROWS", "duckdb")
+    check_val_accept("FROM t USING SAMPLE 10% SELECT x ORDER BY x", "duckdb")
+    check_val_accept("FROM t SELECT x ORDER BY x USING SAMPLE 10 PERCENT (system, 377)", "duckdb")
+    check_val_accept("SELECT * FROM t USING SAMPLE reservoir(50 ROWS) REPEATABLE(82) UNION ALL SELECT * FROM u USING SAMPLE 2%", "duckdb")
+    check_val_accept("SELECT * FROM t TABLESAMPLE (1 ROWS) REPEATABLE (2)", "duckdb")
+    check_val_accept("SELECT * FROM t LIMIT (25)% OFFSET 2", "duckdb")
+    check_val_accept("SELECT * FROM t LIMIT 2 * 5%", "duckdb")
+    check_val_accept("SELECT * FROM t LIMIT 50 PERCENT", "duckdb")
+    check_val_accept("SELECT * FROM t LIMIT 10 % 3", "duckdb")
+    check_val_accept("SELECT * FROM t USING SAMPLE system(10 ROWS)", "duckdb")
+    check_val_accept("SELECT * FROM t USING SAMPLE 10 ROWS (system, 2)", "duckdb")
+    check_val_error("SELECT * FROM t USING SAMPLE bernoulli(10 ROWS)", "duckdb", "Expected: a percentage sample")
+    check_val_error("SELECT * FROM t USING SAMPLE 10% (unknown)", "duckdb", "Expected: a compatible sample method")
+    check_val_error("SELECT * FROM t LIMIT 10 + %", "duckdb", "Expected: an expression")
+    check_val_error("SELECT * FROM t LIMIT 25%", "postgres", "Expected: an expression")
+}
+
+test "generic percentage counts keep arithmetic and sampling delimiters" {
+    check_val_accept("SELECT * FROM range(1000) LIMIT 1 / 10% OFFSET 5", "generic")
+    check_val_accept("SELECT * FROM t TABLESAMPLE RESERVOIR (20%)", "generic")
+    check_val_accept("SELECT * FROM t LIMIT 100 % 30", "generic")
+    check_val_error("SELECT * FROM t TABLESAMPLE RESERVOIR ()", "generic", "Expected: a value")
+    check_val_error("SELECT * FROM t LIMIT 5 + % OFFSET 1", "generic", "Expected: an expression")
+}
+
+test "Vertica per-partition limits and time series have separate window requirements" {
+    check_val_accept("SELECT * FROM store LIMIT 2 OVER (PARTITION BY region ORDER BY employee_count ASC)", "vertica")
+    check_val_accept("SELECT symbol, ts_first_value(bid) FROM quotes TIMESERIES slice AS '5 seconds' OVER (PARTITION BY symbol ORDER BY ts)", "vertica")
+    check_val_accept("SELECT mapkeys(data) OVER (PARTITION BY k) AS (key_name) FROM docs", "vertica")
+    check_val_error("SELECT * FROM t LIMIT 2 OVER (ORDER BY n)", "vertica", "Expected: PARTITION")
+    check_val_error("SELECT * FROM t TIMESERIES k AS '5 seconds' OVER (PARTITION BY symbol)", "vertica", "Expected: ORDER")
+    check_val_error("SELECT * FROM t LIMIT 2 OVER (PARTITION BY n)", "postgres", "end of statement, found: OVER")
+}
+
+test "PostgreSQL paging and locking apply to the complete ordered result" {
+    for sql in [
+        "SELECT * FROM jobs FOR NO KEY UPDATE OF jobs SKIP LOCKED LIMIT 4",
+        "SELECT * FROM jobs FOR UPDATE OFFSET 1 LIMIT 4",
+        "SELECT * FROM jobs ORDER BY id FETCH FIRST (1+2) ROWS ONLY OFFSET 1",
+        "SELECT * FROM jobs ORDER BY id FOR SHARE FETCH NEXT ROW WITH TIES",
+        "SELECT * FROM jobs ORDER BY id OFFSET 2 ROWS FETCH NEXT 3 ROWS WITH TIES FOR KEY SHARE",
+        "SELECT * FROM jobs FETCH 1 ROW",
+        "SELECT * FROM jobs FOR READ ONLY",
+        "SELECT array_agg(id ORDER BY id USING *<) FROM jobs",
+    ] { check_val_accept(sql, "postgres") }
+    check_val_error("SELECT * FROM t FETCH FIRST 1 ROW WITH TIES", "postgres", "ORDER BY before WITH TIES")
+    check_val_error("SELECT * FROM t ORDER BY x FETCH NEXT 1 ROW WITH TIES FOR UPDATE SKIP LOCKED", "postgres", "cannot be used with SKIP LOCKED")
+    check_val_error("SELECT * FROM t ORDER BY x FOR UPDATE SKIP LOCKED FETCH NEXT 1 ROW WITH TIES", "postgres", "cannot be used with SKIP LOCKED")
+    check_val_error("SELECT * FROM t FETCH FIRST 2 ONLY", "postgres", "Expected: ROWS")
+    check_val_error("SELECT * FROM t FETCH FIRST 2 ROWS", "postgres", "Expected: ONLY")
+    check_val_error("SELECT * FROM t LIMIT 2 FETCH FIRST 1 ROW ONLY", "postgres", "end of statement, found: FETCH")
+    check_val_error("SELECT * FROM t FOR UPDATE LIMIT 1 FOR SHARE", "postgres", "end of statement, found: FOR")
+    check_val_error("SELECT * FROM t ORDER BY x USING * <", "postgres", "end of statement, found: <")
+}
+
+test "Trino paging accepts integer tokens and parameters in OFFSET then LIMIT or FETCH" {
+    check_val_accept("SELECT k FROM t OFFSET 1_000 ROWS LIMIT 0xFE", "trino")
+    check_val_accept("SELECT k FROM t OFFSET ? LIMIT ALL", "trino")
+    check_val_accept("SELECT k FROM t ORDER BY k OFFSET 1 FETCH NEXT ? ROWS WITH TIES", "trino")
+    check_val_accept("SELECT k FROM t FETCH FIRST ROW ONLY", "trino")
+    check_val_error("SELECT k FROM t LIMIT 1 OFFSET 2", "trino", "end of statement, found: OFFSET")
+    check_val_error("SELECT k FROM t OFFSET 1 + 2", "trino", "end of statement, found: +")
+    check_val_error("SELECT k FROM t LIMIT 1.5", "trino", "an integer row count or ?")
+    check_val_error("SELECT k FROM t LIMIT -1", "trino", "an integer row count or ?")
+    check_val_error("SELECT k FROM t LIMIT 9223372036854775808", "trino", "Invalid numeric literal")
+    check_val_error("SELECT k FROM t FETCH FIRST 1 ONLY", "trino", "ROWS, found: ONLY")
+    check_val_error("SELECT k FROM t FETCH FIRST 1 ROWS", "trino", "WITH, found: EOF")
+    check_val_error("TABLE t OFFSET 1 FETCH 2 ROWS ONLY", "trino", "NEXT, found: 2")
+}
+
+test "SQLite LIMIT accepts both offset spellings and ends the query" {
+    check_val_accept("SELECT x FROM t ORDER BY x ASC NULLS LAST LIMIT -1 OFFSET ?", "sqlite")
+    check_val_accept("SELECT * FROM t LIMIT :skip, :take", "sqlite")
+    check_val_accept("SELECT * FROM t LIMIT (SELECT 1) OFFSET 1+1", "sqlite")
+    check_val_error("SELECT * FROM t LIMIT ALL", "sqlite", "row count, found: ALL")
+    check_val_error("SELECT * FROM t LIMIT 1 OFFSET", "sqlite", "an expression, found: EOF")
+    check_val_error("SELECT * FROM t LIMIT 1,2 OFFSET 3", "sqlite", "end of statement, found: OFFSET")
+    check_val_error("SELECT * FROM t LIMIT 1 OFFSET 2 ROWS", "sqlite", "end of statement, found: ROWS")
+    check_val_error("SELECT * FROM t ORDER BY x OFFSET 2", "sqlite", "end of statement, found: OFFSET")
+    check_val_error("SELECT * FROM t ORDER BY x FETCH FIRST 2 ROWS ONLY", "sqlite", "end of statement, found: FETCH")
+    check_val_error("SELECT * FROM t WHERE x FOR UPDATE", "sqlite", "end of statement, found: FOR")
+}
+
+test "ClickHouse output options follow the complete set or pipeline" {
+    for sql in [
+        "SELECT 1 SETTINGS a=1 UNION ALL SELECT 2 SETTINGS b=2 FORMAT JSON SETTINGS c=3",
+        "(SELECT 1) UNION ALL (SELECT 2) SETTINGS a=1 FORMAT JSON",
+        "SELECT k FROM src |> SELECT k SETTINGS x FORMAT JSON",
+        "SELECT 1 INTO OUTFILE 'out' TRUNCATE AND STDOUT COMPRESSION 'zstd' LEVEL -1 FORMAT CSV",
+        "SELECT * FROM (SELECT k FROM src SETTINGS a=1) AS q FORMAT TSV",
+        "SELECT 1, format('hello'), Settings['key'], format, settings AS s FROM src",
+    ] { check_val_accept(sql, "clickhouse") }
+    for sql in [
+        "SELECT 1 FORMAT TSV UNION ALL SELECT 2", "SELECT 1 FORMAT TSV |> SELECT *",
+        "SELECT * FROM (SELECT 1 FORMAT TSV)", "SELECT * FROM (SELECT 1 INTO OUTFILE 'x')",
+        "SELECT 1 FORMAT CSV FORMAT TSV", "SELECT 1 FORMAT 'CSV'",
+        "SELECT 1 INTO OUTFILE 'x' AND", "SELECT 1 INTO OUTFILE 'x' COMPRESSION 'gzip' LEVEL -",
+        "SELECT 1 SETTINGS a=1 SETTINGS b=2 SETTINGS c=3",
+    ] { assert (try parse_sql_with_dialect(sql, "clickhouse")).is_err() }
+}
+
+test "ClickHouse settings accept flags without binding them as column references" {
+    for sql in [
+        "SELECT k FROM src SETTINGS enable_analyzer, max_threads=2, log_queries",
+        "SELECT k FROM src SETTINGS log_queries FORMAT JSON SETTINGS enable_analyzer",
+        "FROM src |> SELECT k SETTINGS log_queries, enable_analyzer",
+    ] {
+        let result = analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: "clickhouse" }, 0)
+        assert !result.summary.has_errors && result.summary.table_count == 1
+        assert result.nodes.any { n => n.qualified_name == .Some("src.k") }
+        assert !result.nodes.any { n => n.label is "log_queries" | "enable_analyzer" | "max_threads" | "true" }
+    }
+    check_val_accept("SELECT 1 SETTINGS a.b=DEFAULT, x={val:UInt64}, m=map('a','b'), flag", "clickhouse")
+    check_val_accept("SELECT * FROM s3('p', SETTINGS enabled, limit=1)", "clickhouse")
+    check_val_error("SELECT 1 SETTINGS param_n", "clickhouse", "Expected: =")
+    check_val_error("SELECT 1 SETTINGS x,", "clickhouse", "a setting name")
+    check_val_error("SELECT 1 SETTINGS x=(SELECT 1)", "clickhouse", "a setting value")
+    check_val_error("SELECT 1 SETTINGS x=f(1)", "clickhouse", "a setting value")
+    check_val_error("SELECT 1 SETTINGS x=1+2", "clickhouse", "end of statement, found: +")
+    check_val_error("SELECT * FROM t SETTINGS x", "generic", "Expected: =")
+}
+
+test "ClickHouse derived EXPLAIN accepts only query bodies" {
+    for sql in [
+        "SELECT * FROM (EXPLAIN SELECT 1)",
+        "SELECT * FROM (EXPLAIN PLAN actions=1 SELECT x FROM src) e FORMAT JSON",
+        "SELECT * FROM (EXPLAIN CURRENT TRANSACTION)",
+        "SELECT * FROM (EXPLAIN AST SELECT 1 SETTINGS k)",
+        "SELECT 1 UNION ALL (EXPLAIN SYNTAX SELECT 2)",
+        "WITH t AS (EXPLAIN QUERY TREE SELECT x FROM src) SELECT * FROM t",
+        "SELECT 2 IN (EXPLAIN SELECT 1)", "SELECT (explain) FROM explain",
+    ] { check_val_accept(sql, "clickhouse") }
+    for sql in [
+        "SELECT * FROM (EXPLAIN PLAN)", "SELECT * FROM (EXPLAIN AST DROP TABLE t)",
+        "SELECT * FROM (EXPLAIN PLAN SELECT 1 FORMAT JSON)", "SELECT 1 UNION ALL EXPLAIN SELECT 2",
+        "SELECT * FROM (EXPLAIN AST INSERT INTO t SELECT 1)", "SELECT EXISTS (EXPLAIN SELECT 1)",
+    ] { assert (try parse_sql_with_dialect(sql, "clickhouse")).is_err() }
+    check_val_error("SELECT * FROM (EXPLAIN PLAN SELECT 1)", "postgres", "joined table")
+}
+
+test "ClickHouse output can follow a grouped query but ordering belongs inside" {
+    check_val_accept("(SELECT n FROM t ORDER BY n LIMIT 1) FORMAT CSV", "clickhouse")
+    check_val_accept("SELECT 1 UNION ALL (SELECT n FROM t LIMIT 1) SETTINGS max_threads=1", "clickhouse")
+    check_val_accept("SELECT 1 AS parallel FROM t AS parallel", "clickhouse")
+    for sql in ["(SELECT 1) ORDER BY 1", "(SELECT 1) LIMIT 1", "EXPLAIN (SELECT 1) ORDER BY 1",
+        "SELECT 1 UNION ALL (SELECT 2) OFFSET 1", "SELECT 1 parallel", "SELECT * FROM t parallel"] {
+        assert (try parse_sql_with_dialect(sql, "clickhouse")).is_err()
+    }
+    for sql in ["1 PARALLEL WITH SELECT 2", "x FROM t PARALLEL WITH SELECT 2"] {
+        let t = lex(sql, "clickhouse")
+        let p = ValParser { t: t.view_of(), sql, dialect: "clickhouse" }
+        val_select(mut p, false)?
+        assert val_key(p) == "PARALLEL"
+    }
+}

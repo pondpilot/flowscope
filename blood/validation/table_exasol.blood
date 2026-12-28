@@ -1,0 +1,180 @@
+namespace flowscope
+
+// IMPORT can be a statement or the body of a derived table. The
+// parenthesized INTO form declares the columns of the imported relation.
+priv fn val_exasol_import(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "IMPORT")?
+    if val_take(mut p, "INTO") {
+        if val_take(mut p, "(") {
+            loop {
+                if val_take(mut p, "LIKE") { val_name(mut p)? }
+                else {
+                    val_ident(mut p)?
+                    val_type(mut p)?
+                }
+                if !val_take(mut p, ",") { break }
+            }
+            val_need(mut p, ")")?
+        } else {
+            val_name(mut p)?
+            if val_matches(p, "(") { val_names(mut p)? }
+        }
+    }
+    val_need(mut p, "FROM")?
+    val_exasol_transfer(mut p, false)?
+}
+
+// The caller owns IMPORT ... FROM or EXPORT ... INTO. The connection,
+// transfer format and error handling stop at the query's closing delimiter.
+priv fn val_exasol_transfer(mut p: ValParser, exporting: bool) fails { ValError } {
+    if val_take(mut p, "SCRIPT") {
+        val_name(mut p)?
+        if val_matches(p, "AT") { val_exasol_connection(mut p)? }
+        if val_take(mut p, "WITH") {
+            loop {
+                val_ident(mut p)?
+                val_need(mut p, "=")?
+                val_value(mut p)?
+                if !val_next_is(p, "=") { break }
+            }
+        }
+        return
+    }
+    if val_key(p) is "LOCAL" | "CSV" | "FBV" {
+        val_exasol_files(mut p, exporting)?
+    } else {
+        if val_take(mut p, "JDBC") {
+            val_need(mut p, "DRIVER")?
+            val_need(mut p, "=")?
+            val_query_string(mut p)?
+        } else if !val_take(mut p, "EXA") && !val_take(mut p, "ORA") {
+            fail val_expected(p, "a database, file format or script")
+        }
+        val_exasol_connection(mut p)?
+        if val_take(mut p, "TABLE") {
+            val_name(mut p)?
+            if val_matches(p, "(") { val_names(mut p)? }
+            if exporting {
+                if !val_take(mut p, "REPLACE") { let _ = val_take(mut p, "TRUNCATE") }
+                if val_pair(mut p, "CREATED", "BY") { val_query_string(mut p)? }
+            }
+        } else {
+            val_need(mut p, "STATEMENT")?
+            val_query_string(mut p)?
+            while val_take(mut p, "STATEMENT") { val_query_string(mut p)? }
+        }
+    }
+    if !exporting && val_take(mut p, "ERRORS") {
+        val_need(mut p, "INTO")?
+        if val_key(p) is "CSV" | "LOCAL" {
+            let local = val_take(mut p, "LOCAL")
+            if local { let _ = val_take(mut p, "SECURE") }
+            val_need(mut p, "CSV")?
+            if !local { val_exasol_connection(mut p)? }
+            val_need(mut p, "FILE")?
+            val_query_string(mut p)?
+        } else { val_name(mut p)? }
+        if val_take(mut p, "(") {
+            val_expr(mut p)?
+            val_need(mut p, ")")?
+        }
+        if !val_take(mut p, "REPLACE") { let _ = val_take(mut p, "TRUNCATE") }
+    }
+    if val_take(mut p, "REJECT") {
+        val_need(mut p, "LIMIT")?
+        if !val_take(mut p, "UNLIMITED") { val_uint(mut p)? }
+        let _ = val_take(mut p, "ERRORS")
+    }
+}
+
+priv fn val_exasol_connection(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "AT")?
+    if val_key(p) is "USER" | "TABLE" | "FILE" | "STATEMENT" { fail val_expected(p, "a connection") }
+    val_ident(mut p)?
+    if val_take(mut p, "USER") {
+        val_query_string(mut p)?
+        val_need(mut p, "IDENTIFIED")?
+        val_need(mut p, "BY")?
+        val_query_string(mut p)?
+    }
+}
+
+priv fn val_exasol_files(mut p: ValParser, exporting: bool) fails { ValError } {
+    let local = val_take(mut p, "LOCAL")
+    if local { let _ = val_take(mut p, "SECURE") }
+    let csv = val_take(mut p, "CSV")
+    if !csv { val_need(mut p, "FBV")? }
+    loop {
+        if !local { val_exasol_connection(mut p)? }
+        val_need(mut p, "FILE")?
+        val_query_string(mut p)?
+        while val_take(mut p, "FILE") { val_query_string(mut p)? }
+        if local || !val_matches(p, "AT") { break }
+    }
+    if val_take(mut p, "(") {
+        loop {
+            if csv {
+                val_uint(mut p)?
+                if val_take(mut p, "..") { val_uint(mut p)? }
+                if val_take(mut p, "FORMAT") {
+                    val_need(mut p, "=")?
+                    val_query_string(mut p)?
+                }
+                if exporting && val_take(mut p, "DELIMIT") { val_exasol_delimit(mut p)? }
+            } else { val_exasol_fixed_column(mut p, exporting)? }
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+    }
+    let seen = Set.new<str>()
+    loop {
+        let key = p.i
+        if val_take(mut p, "ENCODING") || val_take(mut p, "NULL") || exporting && val_take(mut p, "BOOLEAN") ||
+            val_pair(mut p, "ROW", "SEPARATOR") || val_pair(mut p, "COLUMN", "SEPARATOR") ||
+            val_pair(mut p, "COLUMN", "DELIMITER") {
+            val_need(mut p, "=")?
+            val_query_string(mut p)?
+        } else if !exporting && (val_take(mut p, "SKIP") || val_pair(mut p, "ROW", "SIZE")) {
+            val_need(mut p, "=")?
+            val_uint(mut p)?
+        } else if !exporting && (val_key(p) is "TRIM" | "LTRIM" | "RTRIM") {
+            p.i += 1
+        } else if exporting && (val_key(p) is "REPLACE" | "TRUNCATE") {
+            p.i += 1
+        } else if exporting && val_take(mut p, "DELIMIT") {
+            val_exasol_delimit(mut p)?
+        } else if exporting && val_pair(mut p, "WITH", "COLUMN") {
+            val_need(mut p, "NAMES")?
+        } else { break }
+        let option = p.t[key].upper.clone()
+        if option == "ROW" || option == "COLUMN" { option.push(p.t[key + 1].upper) }
+        if option == "LTRIM" || option == "RTRIM" { option = "TRIM" }
+        if option == "TRUNCATE" { option = "REPLACE" }
+        if !seen.insert(move option) { fail val_error(p, "Duplicate file option") }
+    }
+}
+
+priv fn val_exasol_delimit(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "=")?
+    if !(val_key(p) is "ALWAYS" | "NEVER" | "AUTO") { fail val_expected(p, "a delimiter mode") }
+    p.i += 1
+}
+
+priv fn val_exasol_fixed_column(mut p: ValParser, exporting: bool) fails { ValError } {
+    let seen = Set.new<str>()
+    loop {
+        let key = p.i
+        if val_take(mut p, "SIZE") || !exporting && val_take(mut p, "START") {
+            val_need(mut p, "=")?
+            val_uint(mut p)?
+        } else if val_take(mut p, "FORMAT") || val_take(mut p, "PADDING") {
+            val_need(mut p, "=")?
+            val_query_string(mut p)?
+        } else if val_take(mut p, "ALIGN") {
+            val_need(mut p, "=")?
+            if !val_take(mut p, "LEFT") { val_need(mut p, "RIGHT")? }
+        } else { break }
+        if !seen.insert(p.t[key].upper.clone()) { fail val_error(p, "Duplicate fixed-width option") }
+    }
+    if !seen.contains("SIZE") { fail val_expected(p, "a column SIZE") }
+}

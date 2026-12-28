@@ -1,0 +1,120 @@
+namespace flowscope
+
+priv struct RelSparkGroup {
+    priv start: u64
+    priv end: u64
+    priv extensions: Vec<Span> = []
+}
+
+// A new group alias hides its inputs' names but retains their visible
+// fields. In particular (t x(a,b)) y exposes y.a and y.b, while an outer
+// list on y replaces the inner labels by position.
+priv fn rel_spark_grouped(mut ctx: Context, t: Vec<Token>, first: u64, end: u64,
+                          alias: u64, target: Option<str>, depth: u64) {
+    push_scope(mut ctx)
+    rel_visit_from(mut ctx, t, first, end, target, depth)
+    let last = ctx.scopes.len() - 1
+    let instances = column_instances(ctx.scopes[last])
+    let relation = if instances.len() == 1 {
+        let source = ctx.scopes[last].relations[instances[0]].clone()
+        source.alias = rel_alias_name(t, .Some(alias), "sparksql")
+        source
+    } else {
+        let group = rel_derived_owner(mut ctx, t, first, .Some(alias))
+        let checkpoint = ctx.query_columns.len()
+        for i in instances {
+            let id = ctx.scopes[last].relations[i].id.clone()
+            column_flow(mut ctx, id, group.id, .None, false)
+        }
+        query_implicit_star(mut ctx, t, .Some(group.id.clone()))
+        group.columns = ctx.query_columns.slice(checkpoint, ctx.query_columns.len())
+        ctx.query_columns.truncate(checkpoint)
+        group
+    }
+    let labels = rel_table_columns(t, .Some(alias), t.len(), "sparksql")
+    if !labels.is_empty() { relation.exposed = .Some(rel_exposed_fields(mut ctx, relation, labels)) }
+    let dynamic = ctx.scopes[last].has_dynamic_source
+    pop_scope(mut ctx)
+    if dynamic && !ctx.scopes.is_empty() {
+        ctx.scopes[ctx.scopes.len() - 1].has_dynamic_source = true
+        rel_subquery_alias(mut ctx, t, .Some(alias))
+        return
+    }
+    let derived = relation.kind == "cte"
+    rel_register(mut ctx, move relation, derived)
+}
+
+// A transformation applies to the entire join on its left, up to
+// the preceding top-level comma. Parse the primary and join tail before
+// each extension so aliases, ON expressions and VALUES rows stay intact.
+priv fn rel_spark_groups(t: Vec<Token>, start: u64, end: u64) -> Vec<RelSparkGroup> {
+    if start >= end || end > t.len() { return [] }
+    let has_extension = for i in start + 1..end {
+        if t[i].depth == t[start].depth && (t[i].upper is "PIVOT" | "UNPIVOT" ||
+            t[i].word("BIN") && i + 1 < end && t[i + 1].word("BY")) { break true }
+    } else { false }
+    if !has_extension { return [] }
+    let p = ValParser { t: t.view_of()[..end], i: start, sql: "", dialect: "sparksql" }
+    let groups: Vec<RelSparkGroup> = []
+    let found = false
+    loop {
+        let group = RelSparkGroup { start: p.i, end }
+        if (try val_factor(mut p, true)).is_err() { return [] }
+        loop {
+            if (try val_join_tail(mut p, { _, _ => () })).is_err() { return [] }
+            if !val_spark_relation_extension(p) { break }
+            let at = p.i
+            if (try val_spark_extension(mut p)).is_err() { return [] }
+            group.extensions.push(Span { start: at, end: p.i })
+            found = true
+        }
+        group.end = p.i
+        groups.push(move group)
+        if !val_take(mut p, ",") { break }
+    }
+    if found && p.i == end { move groups } else { [] }
+}
+
+priv fn rel_spark_visit(mut ctx: Context, t: Vec<Token>, groups: Vec<RelSparkGroup>, target: Option<str>, nesting: u64) {
+    for group in groups {
+        let stop = if group.extensions.is_empty() { group.end } else { group.extensions[0].start }
+        if !group.extensions.is_empty() { push_scope(mut ctx) }
+        let inputs = rel_from_items(t, group.start, stop, "sparksql")
+        rel_visit_items(mut ctx, t, inputs, stop, target, nesting)
+        for i in 0..group.extensions.len() {
+            let extension = group.extensions[i]
+            let more = i + 1 < group.extensions.len()
+            rel_spark_apply(mut ctx, t, extension, more)
+            let next = if more { group.extensions[i + 1].start } else { group.end }
+            if extension.end < next {
+                // The current result already supplies the first factor.
+                let joins = rel_from_items(t, extension.end - 1, next, "sparksql")
+                rel_visit_items(mut ctx, t, joins.slice(1, joins.len()), next, target, nesting)
+            }
+        }
+    }
+}
+
+// Projection and pipe stages share the same result layout. Each step
+// consumes the previous input scope and leaves only the new row visible.
+priv fn rel_spark_apply(mut ctx: Context, t: Vec<Token>, span: Span, fresh: bool) {
+    let ranges: Vec<Relation> = []
+    let relation = if t[span.start].word("BIN") {
+        rel_spark_bin(mut ctx, t, span, mut ranges)
+    } else { rel_pivot_output(mut ctx, t, span.start, span.end) }
+    rel_spark_finish(mut ctx, move relation, move ranges, fresh)
+}
+
+priv fn rel_spark_finish(mut ctx: Context, move relation: Relation, move ranges: Vec<Relation>, fresh: bool) {
+    pop_scope(mut ctx)
+    if fresh {
+        push_scope(mut ctx)
+        ctx.scopes[ctx.scopes.len() - 1].scalar_inputs = .Some(Map.new())
+    }
+    let derived = relation.alias.is_some()
+    rel_register(mut ctx, move relation, derived)
+    if !ranges.is_empty() && !ctx.scopes.is_empty() {
+        let depth = ctx.scopes.len() - 1
+        ctx.scopes[depth].qualified_inputs.append_move(move ranges)
+    }
+}

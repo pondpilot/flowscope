@@ -4,13 +4,21 @@ namespace flowscope
 // table or scalar expression starts a fresh projection at its own depth.
 @derive(Copy, Eq)
 priv enum CpClause {
-    Skip, Query, Ctes, Projection, Into, Tables, JoinOn, Expression, Assignment, Nested, Columns
+    Skip, Query, Ctes, Projection, Into, Tables, Rows, JoinOn, Lateral, Expression, Assignment, Nested, Columns
 }
 
-priv fn cp_in_parens(tokens: [Token], i: u64, clause: CpClause, roles: Vec<CpRole>, dialect: str) -> CpClause {
+priv fn cp_in_parens(tokens: [Token], i: u64, clause: CpClause, roles: Vec<CpRole>) -> CpClause {
     if i == 0 { return .Query }
     let prev = tokens[i - 1]
     if roles[i - 1] == .TableAlias { return .Columns }
+    if clause == .JoinOn && prev.word("USING") { return .Columns }
+    if roles[i - 1] == .CteName {
+        // A CTE body can omit AS. A column list instead has a separator
+        // or its closing parenthesis after the first name.
+        if (val_at(tokens, i + 1) is "SELECT" | "WITH" | "VALUES" | "FROM" | "(") &&
+            !(val_at(tokens, i + 2) is "," | ")") { return .Query }
+        return .Columns
+    }
     match clause {
         .Query | .Ctes => .Query,
         .Tables => {
@@ -23,54 +31,29 @@ priv fn cp_in_parens(tokens: [Token], i: u64, clause: CpClause, roles: Vec<CpRol
             if prev.word("FROM") || prev.word("JOIN") || prev.text == "," || prev.text == "(" {
                 .Tables
             } else {
-                // Table-valued function arguments are not visited by the
-                // select identifier collector.
-                .Skip
+                .Nested
             }
         },
-        .Projection | .JoinOn | .Expression | .Assignment | .Nested => match prev.upper {
-            "ON" if i > 1 && tokens[i - 2].word("DISTINCT") => .Skip,
-            "CONVERT" | "TRY_CONVERT" if cp_convert_expression(tokens, i, dialect) => .Skip,
-            "OVER" | "FILTER" | "WITHIN" | "GROUP" | "USING" | "EXCEPT" | "EXTRACT" | "SUBSTRING" |
-            "SUBSTR" | "CEIL" | "FLOOR" | "OVERLAY" | "POSITION" | "TRIM" | "CUBE" | "ROLLUP" |
-            "ANY" | "SOME" | "SETS" | "INTERVAL" => .Skip,
-            _ => .Nested,
-        },
+        .Projection | .Rows | .JoinOn | .Lateral | .Expression | .Assignment | .Nested => .Nested,
         _ => .Skip,
     }
 }
 
-// The expression visitor descends directly derived queries only. The table
-// visitor still finds relation names and aliases inside joins and pivots.
-priv fn cp_wrapped_table(tokens: [Token], open: u64, close: u64) -> bool {
-    if open + 1 >= close { return false }
-    match tokens[open + 1].upper {
-        "SELECT" | "FROM" | "WITH" | "VALUES" | "INSERT" | "MERGE" | "UPDATE" | "DELETE" | "(" => (),
-        _ => return true,
-    }
-    let i = close + 1
-    if i < tokens.len() && tokens[i].word("AS") { i += 1 }
-    for _ in 0..2 {
-        if i >= tokens.len() || !tokens[i].ident() { break }
-        match tokens[i].upper {
-            "PIVOT" | "UNPIVOT" | "MATCH_RECOGNIZE" => return true,
-            _ => i += 1,
-        }
-    }
-    false
-}
-
-// Only declared columns and the query contribute identifier candidates to
-// CREATE TABLE. Reuse the DDL layout so partition expressions, tags, storage
-// options and nested type parameters cannot masquerade as column aliases.
+// Object names and references determine the file-wide identifier style.
+// Reuse the DDL layout so only declared columns become column aliases.
 priv fn cp_create_query(source: [Token], dialect: str, mut roles: Vec<CpRole>) -> (u64, u64) {
     let p = ValParser { t: source, dialect, sql: "", i: 1 }
     if (try val_create_prefix(mut p)).is_err() { return (0, 0) }
+    let foreign = dialect == "postgres" && p.i > 1 && source[p.i - 1].word("FOREIGN")
     let view_target = val_take(mut p, "VIEW")
     if !view_target && !val_take(mut p, "TABLE") { return (0, 0) }
     val_if_not_exists(mut p)
     let tokens = std.slice.to_vec(source)
     let name_end = ddl_name_end(tokens, p.i, dialect)
+    for i in p.i..name_end {
+        if tokens[i].word("IDENTIFIER") && i + 1 < name_end && tokens[i + 1].text == "(" { break }
+        if tokens[i].ident() { roles[i] = .Name }
+    }
     if view_target {
         let start = ddl_query_start(tokens, name_end, dialect)
         let end = tokens.len()
@@ -90,8 +73,33 @@ priv fn cp_create_query(source: [Token], dialect: str, mut roles: Vec<CpRole>) -
     for (i, _) in ddl_items(tokens, open, dialect) {
         match tokens[i].upper {
             "CONSTRAINT" | "PRIMARY" | "FOREIGN" | "UNIQUE" | "CHECK" => (),
-            "INDEX" | "KEY" | "FULLTEXT" | "SPATIAL" if dialect is "mysql" | "generic" => (),
-            _ => roles[i] = .ColumnAlias,
+            "INDEX" | "KEY" | "FULLTEXT" | "SPATIAL" if dialect is "mysql" | "mariadb" | "generic" => (),
+            // Flink has separate column grammars for metadata and computed
+            // expressions. The declaration visitor identifies regular columns.
+            _ => roles[i] = if foreign || dialect == "flink" || !cp_column_alias(source, open, i, dialect) {
+                .Name
+            } else { .ColumnAlias },
+        }
+    }
+    for i in name_end..start {
+        if tokens[i].word("REFERENCES") && i + 1 < start && tokens[i + 1].ident() {
+            let after = cp_path_end(source, i + 1)
+            for j in i + 1..after {
+                if tokens[j].ident() { roles[j] = .Name }
+            }
+            if after < start && tokens[after].text == "(" {
+                for (column, _) in ddl_items(tokens, after, dialect) {
+                    if tokens[column].ident() { roles[column] = .Reference }
+                }
+            }
+        }
+        if dialect == "snowflake" && tokens[i].word("TAG") && i + 1 < start && tokens[i + 1].text == "(" {
+            for (first, last) in ddl_items(tokens, i + 1, dialect) {
+                for j in first..last {
+                    if tokens[j].text == "=" { break }
+                    if tokens[j].ident() { roles[j] = .Name }
+                }
+            }
         }
     }
     (start, end)
@@ -103,6 +111,29 @@ priv fn cp_table_role(tokens: [Token], i: u64) -> CpRole {
         "FROM" | "JOIN" | "STRAIGHT_JOIN" | "APPLY" | "LATERAL" | "ONLY" | "(" | "," => .Name,
         _ => .TableAlias,
     }
+}
+
+// A sample method or row count belongs to the FROM clause. An unreserved
+// SAMPLE followed by a list of column names can instead be a table alias.
+priv fn cp_sample(t: [Token], i: u64, dialect: str, mut words: Map<u64, CpWord>) -> bool {
+    let next = val_at(t, i + 1)
+    if next == "(" {
+        // Hive alone tokenizes a size like 100M as a byte length here.
+        if i + 2 < t.len() && t[i + 2].ident() && !cp_reserved_word(t[i].upper, dialect) &&
+            !(dialect_family(dialect) == "hive" && t[i].word("TABLESAMPLE") &&
+                std.text.is_ascii_digit(t[i + 2].text.byte(0))) {
+            let p = ValParser { t, i: i + 1, dialect, sql: "", lint_extensions: true }
+            if (try val_alias_columns(mut p)).is_ok() {
+                words.insert(t[i].start, .TableAlias)
+                cp_mark_words(t[i + 1..p.i], .Identifier, mut words)
+                return true
+            }
+        }
+    } else if (next is "SYSTEM" | "BERNOULLI" | "RESERVOIR" | "BLOCK" | "ROW") && val_at(t, i + 2) == "(" {
+        words.insert(t[i + 1].start, .Keyword)
+    } else if i + 1 == t.len() || t[i + 1].kind != "number" { return false }
+    words.insert(t[i].start, .Keyword)
+    true
 }
 
 // Hints, sampling expressions and pivot value lists are part of a table
@@ -128,32 +159,83 @@ priv fn cp_table_modifier_end(tokens: [Token], start: u64) -> u64 {
     start
 }
 
+// SQLFluff accepts TOP with parentheses in T-SQL and Teradata. Elsewhere
+// a parenthesized TOP is a call, even beside a numeric TOP clause.
+priv fn cp_top_modifier(mut p: ValParser) -> bool {
+    if (p.dialect is "snowflake" | "redshift") && p.i + 1 < p.t.len() && p.t[p.i + 1].kind == "number" {
+        // PERCENT after this row count can name the first column.
+        p.i += 2
+        return true
+    }
+    let allowed = match p.dialect {
+        "teradata" => p.i > 0 && (p.t[p.i - 1].upper is "SELECT" | "SEL"),
+        "redshift" => val_next(p) == "%",
+        _ => (p.dialect == "generic" || dialect_family(p.dialect) == "mssql") && val_select_top(p),
+    }
+    allowed && (try val_top(mut p)).is_ok()
+}
+
+priv fn cp_distinct_on(dialect: str) -> bool {
+    (dialect is "generic" | "duckdb" | "clickhouse" | "redshift") || dialect_family(dialect) == "postgres"
+}
+
+// MINUS in a SELECT without a matching set production can instead
+// finish a projection or table factor as an ordinary alias.
+priv fn cp_minus_operator(t: [Token], at: u64, dialect: str) -> bool {
+    if at == 0 || (t[at - 1].upper is "SELECT" | "WHERE" | "FROM" | "JOIN" | "AS" | "(" | ",") { return false }
+    // DuckDB's lint grammar also admits MINUS before a FROM-first query.
+    let p = ValParser { t, sql: "", dialect, i: at, lint_extensions: dialect == "duckdb" }
+    if (val_set_operator(mut p) ?? .None).is_none() { return false }
+    (val_key(p) is "SELECT" | "WITH" | "VALUES" | "(" | "TABLE") ||
+        dialect == "duckdb" && val_key(p) == "FROM"
+}
+
 // TOP, DISTINCT ON and dialect-specific modifiers precede the first item.
 // Its leading identifier cannot be an implicit alias of the modifier.
 priv fn cp_projection_start(tokens: [Token], start: u64, dialect: str) -> u64 {
+    if dialect is "mysql" | "mariadb" | "doris" | "starrocks" { return cp_mysql_modifiers(tokens, start) }
     let p = ValParser { t: tokens, sql: "", dialect, i: start }
     loop {
         let at = p.i
         match val_key(p) {
-            "HIGH_PRIORITY" | "SQL_SMALL_RESULT" | "SQL_BIG_RESULT" | "SQL_BUFFER_RESULT" |
-            "SQL_NO_CACHE" | "SQL_CALC_FOUND_ROWS" | "STRAIGHT_JOIN" | "DISTINCTROW"
-                if dialect == "mysql" => p.i += 1,
             "AS" if dialect == "bigquery" && (val_next(p) is "STRUCT" | "VALUE") => p.i += 2,
-            "TOP" => if (try val_top(mut p)).is_err() { return at },
-            "ALL" | "DISTINCT" => if (try val_distinct(mut p)).is_err() { return at },
+            "TOP" => if !cp_top_modifier(mut p) { return at },
+            "DISTINCT" if val_next(p) == "ON" && !cp_distinct_on(dialect) => return at + 1,
+            // The optional quantifier parser leaves the cursor in place
+            // when ALL or DISTINCT belongs to the expression.
+            "ALL" | "DISTINCT" => if (try val_distinct(mut p)).is_err() || p.i == at { return at },
+            "NORMALIZE" if dialect == "teradata" => return cp_teradata_normalize(tokens, at),
             _ => return at,
         }
     }
 }
 
-// In SQL Server a top-level equality in the projection names its output.
-// Equalities nested in another operator and quantified comparisons do not.
-priv fn cp_assignment_alias(tokens: [Token], i: u64) -> bool {
+// In a T-SQL select item the right side of a leading assignment may be
+// a predicate. A trailing alias belongs to the whole comparison instead.
+priv fn cp_assignment_alias(tokens: [Token], i: u64, context: Map<u64, CpWord>) -> bool {
     if i + 2 >= tokens.len() || tokens[i + 1].text != "=" || (tokens[i + 2].upper is "ANY" | "ALL" | "SOME") {
         return false
     }
-    let p = ValParser { t: tokens, sql: "", dialect: "mssql", i }
-    (val_expr_root(mut p, 0) ?? tokens.len()) == i + 1
+    let rhs = i + 2
+    let name = if val_at(tokens, rhs + 1) == "." { rhs + 2 } else { rhs }
+    // The select-item grammar also permits user-defined literal types
+    // with expression arguments which the ordinary scalar grammar lacks.
+    if name < tokens.len() && (tokens[name].kind == "quoted" || context.lookup(tokens[name].start) == .Some(CpWord.Type)) {
+        let value = if val_at(tokens, name + 1) == "(" { cp_group_end(tokens, name + 1) } else { name + 1 }
+        if value < tokens.len() && cp_alias_end(tokens, value, "mssql") && ((tokens[value].kind is "number" | "string") ||
+            (tokens[value].upper is "TRUE" | "FALSE" | "NULL") || cp_literal_parameter(tokens, value, "mssql")) { return true }
+    }
+    let p = ValParser { t: tokens, sql: "", dialect: "mssql", i: rhs }
+    if (try val_expr(mut p)).is_err() || p.i <= rhs || !cp_alias_end(tokens, p.i - 1, "mssql") { return false }
+    // The scalar parser also accepts character sets and literal types
+    // at the end of a longer expression. In a T-SQL comparison the
+    // trailing quoted string instead names the entire result.
+    if p.i > rhs + 1 && (tokens[p.i - 1].kind is "string" | "quoted") {
+        let prev = tokens[p.i - 2]
+        if prev.text.starts_with("_") || val_literal_type(prev.upper) &&
+            !cp_date_constructor(prev.upper, tokens[p.i - 1], "mssql") { return false }
+    }
+    true
 }
 
 priv fn cp_modifier_end(tokens: [Token], i: u64, clause: CpClause) -> u64 {
@@ -172,23 +254,13 @@ priv fn cp_modifier_end(tokens: [Token], i: u64, clause: CpClause) -> u64 {
     }
 }
 
-priv fn cp_dml(word: str) -> bool {
-    match word {
-        "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "REPLACE" => true,
-        _ => false,
-    }
+// A WINDOW clause starts with a named definition. A call named
+// window or an unreserved alias leaves the projection open.
+priv fn cp_window_clause(tokens: [Token], i: u64) -> bool {
+    val_at(tokens, i + 2) == "AS" && tokens[i + 1].ident()
 }
 
-// The expression visitor sees assignment values inside a WITH query. The
-// separate target collector runs only for a top-level DML statement.
-priv fn cp_assignment_value(tokens: [Token], start: u64) -> u64 {
-    if start >= tokens.len() { return start }
-    let end = if tokens[start].text == "(" { cp_group_end(tokens, start) } else { cp_path_end(tokens, start) }
-    if end < tokens.len() && tokens[end].text == "=" { end + 1 } else { start }
-}
-
-// Only expression-bearing clauses contribute references. In particular,
-// INSERT targets and MERGE table aliases are outside the select visitor.
+// DML targets are collected independently from the expression clauses.
 priv fn cp_next_clause(tokens: [Token], i: u64, clause: CpClause, dialect: str, command: u64) -> Option<CpClause> {
     let first = tokens[command]
     let dml = first.depth == tokens[i].depth && cp_dml(first.upper)
@@ -197,9 +269,13 @@ priv fn cp_next_clause(tokens: [Token], i: u64, clause: CpClause, dialect: str, 
         "GROUP" if i > 0 && tokens[i - 1].word("WITHIN") => .Some(clause),
         "WITH" if i + 1 < tokens.len() && tokens[i + 1].word("FILL") => .Some(.Skip),
         "FORMAT" | "SETTINGS" if dialect == "clickhouse" => .Some(.Skip),
+        "PREWHERE" if dialect == "clickhouse" && (clause is .Tables | .JoinOn) => .Some(.Expression),
+        "FOR" if i >= 2 && tokens[i - 1].word("VALUE") && tokens[i - 2].word("NEXT") => .Some(clause),
         "FOR" if clause is .Tables | .Expression | .JoinOn | .Projection => .Some(.Skip),
         "INTO" if clause == .Projection => .Some(.Into),
         "VALUES" if clause is .Projection | .Expression | .Assignment => .None,
+        "RETURNING" if dml => .Some(.Projection),
+        "RETURNING" if dialect == "oracle" => .None,
         "WHERE" | "HAVING" | "QUALIFY" | "GROUP" | "ORDER" | "RETURNING" | "VALUES" => .Some(.Expression),
         "ON" | "OUTPUT" if merge => .Some(.Expression),
         "AND" if merge && clause == .Skip => .Some(.Expression),
@@ -207,13 +283,21 @@ priv fn cp_next_clause(tokens: [Token], i: u64, clause: CpClause, dialect: str, 
         "ON" if (first.word("UPDATE") || first.word("DELETE")) && clause == .Skip => .Some(.Expression),
         "SET" if dml => .Some(.Assignment),
         "MATCHED" | "UPDATE" | "INSERT" | "DELETE" if merge => .Some(.Skip),
+        "FROM" if dml && dialect != "teradata" && (first.upper is "UPDATE" | "DELETE") => .Some(.Tables),
         "FROM" | "USING" if dml => .Some(.Skip),
+        "CLUSTER" | "DISTRIBUTE" | "SORT" if (dialect_family(dialect) is "hive" | "databricks") &&
+            val_at(tokens, i + 1) == "BY" => .Some(.Expression),
+        "CONNECT" if (dialect is "snowflake" | "oracle" | "exasol") && val_at(tokens, i + 1) == "BY" => .Some(.Expression),
+        "START" if (dialect is "snowflake" | "oracle" | "exasol") && val_at(tokens, i + 1) == "WITH" => .Some(.Expression),
         "CLUSTER" | "DISTRIBUTE" | "SORT" | "CONNECT" if i + 1 < tokens.len() &&
             tokens[i + 1].word("BY") => .Some(.Skip),
         "START" if i + 1 < tokens.len() && tokens[i + 1].word("WITH") => .Some(.Skip),
         "VIEW" if i > 0 && tokens[i - 1].word("LATERAL") => .Some(.Skip),
-        "UNION" | "INTERSECT" | "EXCEPT" | "MINUS" => .Some(.Query),
-        "LIMIT" | "OFFSET" | "WINDOW" | "FETCH" | "INTO" => .Some(.Skip),
+        "UNION" | "INTERSECT" | "EXCEPT" => .Some(.Query),
+        "MINUS" if cp_minus_operator(tokens, i, dialect) => .Some(.Query),
+        "LIMIT" | "OFFSET" | "FETCH" if clause is .Tables | .JoinOn | .Projection | .Expression => .Some(.Expression),
+        "WINDOW" if cp_window_clause(tokens, i) => .Some(.Skip),
+        "LIMIT" | "OFFSET" | "FETCH" | "INTO" => .Some(.Skip),
         _ => .None,
     }
 }

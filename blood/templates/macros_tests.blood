@@ -1,0 +1,87 @@
+namespace flowscope
+
+test "Jinja macro definitions bind local variables and accept named, positional and default arguments" {
+    let jinja = r#"{"mode":"jinja","context":{"name":"outer"}}"#
+    let header = "{% macro column(name, alias=name) %}{{ name }} AS {{ alias }}{% endmacro %}"
+    let sql = "$header SELECT {{ column('a') }}, {{ column(alias='c', name='b') }}, {{ name }}"
+    assert tmpl_test_render(sql, jinja)? == " SELECT a AS a, b AS c, outer"
+    let aliased = "$header{% set make = column %}{{ make(*['cust'], **{'alias':'id'}) }}"
+    assert tmpl_test_render(aliased, jinja)? == "cust AS id"
+    let nested = "$header{% macro two() %}{{ column('a') }}, {{ column('b') }}{% endmacro %}{{ two() }}"
+    assert tmpl_test_render(nested, jinja)? == "a AS a, b AS b"
+    let skipped = "{% if false %}$header{% endif %}{{ column is defined }}"
+    assert tmpl_test_render(skipped, jinja)? == "false"
+}
+
+test "Jinja macro argument errors and recursive expansion stay bounded" {
+    let jinja = r#"{"mode":"jinja"}"#
+    let recursive = "{% macro digits(n) %}{{ n }}{% if n > 0 %}{{ digits(n-1) }}{% endif %}{% endmacro %}"
+    assert tmpl_test_render("$recursive{{ digits(3) }}", jinja)? == "3210"
+    assert tmpl_test_error("$recursive{{ digits(5000) }}", "jinja")?.contains("recursion limit exceeded")
+    assert tmpl_test_error("$recursive{{ digits(2,n=4) }}", "jinja")?.contains("multiple values for macro argument n")
+    assert tmpl_test_error("$recursive{{ digits(x=2) }}", "jinja")?.contains("unexpected macro argument")
+    assert tmpl_test_error("$recursive{{ digits() }}", "jinja")?.contains("undefined variable")
+    assert tmpl_test_error("{% macro m(a,a) %}{% endmacro %}", "jinja")?.contains("duplicate macro parameter")
+    assert tmpl_test_error("{% macro m(a=2,b) %}{% endmacro %}", "jinja")?.contains("required parameter follows default")
+}
+
+test "configured Jinja macros cannot emit unrelated text or shift source offsets" {
+    let config = std.json.Value.parse(r#"{"mode":"jinja"}"#)?
+    let lint = std.json.Value.parse(r#"{"ruleConfigs":{"templater":{"jinja":{"macros":{
+        "one":"{% macro select_col(c) %}SELECT {{ c }}{% endmacro %}",
+        "two":"{% macro my_query() %}{{ select_col('city') }}{% endmacro %}"
+    }}}}}"#)?
+    let sql = "{{ my_query() }} FROM cities"
+    let issues: Vec<Issue> = []
+    let map = TemplateSourceMap { track: true }
+    assert tmpl_render(sql, config, mut issues, mut map, .Some(lint)) == "SELECT city FROM cities"
+    assert issues.is_empty()
+    assert map.literals.len() == 1
+    let literal = map.literals[0]
+    assert literal.rendered.start == "SELECT city".len()
+    assert sql[literal.source_start..] == " FROM cities"
+    let bad = std.json.Value.parse(r#"{"ruleConfigs":{"templater":{"jinja":{"macros":{"one":"SELECT 0"}}}}}"#)?
+    assert tmpl_render(sql, config, mut issues, mut map, .Some(bad)).is_empty()
+    assert issues.len() == 1 && issues[0].message.contains("expected a macro declaration")
+}
+
+test "Jinja macro lookup skips the caller's private variables and still sees its declaring scope" {
+    let jinja = r#"{"mode":"jinja","context":{"n":"outer"}}"#
+    let header = "{% macro current() %}{{ n }}{% endmacro %}"
+    let outer = "{% macro pair(n) %}{% macro local() %}{{ n }}{% endmacro %}{{ current() }}:{{ local() }}{% endmacro %}"
+    assert tmpl_test_render("$header$outer{{ pair('inner') }}", jinja)? == "outer:inner"
+    let query = "{% macro index() %}{{ loop.index if loop is defined else 'none' }}{% endmacro %}"
+    assert tmpl_test_render("$query{% for i in range(2) %}{{ index() }}{% endfor %}", jinja)? == "nonenone"
+}
+
+test "disabled lint ignores configured macros during ordinary Jinja analysis" {
+    let disabled = std.json.Value.parse(r#"{"enabled":false,
+        "ruleConfigs":{"templater":{"jinja":{"macros":{"invalid":"SELECT 0"}}}}}"#)?
+    let request = AnalyzeRequest {
+        sql: "SELECT {{ 1 }}", dialect: "ansi", template_config: .Some(tmpl_mode_config("jinja"))
+        options: .Some(AnalysisOptions { lint: .Some(disabled) })
+    }
+    let result = analyze_at(request, 0)
+    assert result.issues.is_empty()
+    assert result.statements.len() == 1 && result.statements[0].resolved_sql == .Some("SELECT 1")
+}
+
+test "Jinja lint context selects the configured branch unless overridden by the host" {
+    let sql = "{% if enabled %}SELECT COUNT(1) AS a{% else %}SELECT COUNT(1) AS b{% endif %}"
+    let off = "{% if enabled %}SELECT COUNT(1) AS a{% else %}SELECT COUNT(*) AS b{% endif %}"
+    let on = "{% if enabled %}SELECT COUNT(*) AS a{% else %}SELECT COUNT(1) AS b{% endif %}"
+    let config = std.json.Value.parse(r#"{"enabledRules":["CV04"],"ruleConfigs":{
+        "templater":{"jinja":{"context":{"enabled":false,"col":"id","tbl":"events"}}}
+    }}"#)?
+    assert fix_sql(sql, "ansi", config, FixOptions {}).sql == off
+    assert fix_sql(sql, "ansi", config, FixOptions {}, .Some(tmpl_mode_config("jinja"))).sql == off
+    let host = std.json.Value.parse(r#"{"mode":"jinja","context":{"enabled":true,"tbl":"orders"}}"#)?
+    assert fix_sql(sql, "ansi", config, FixOptions {}, .Some(host.clone())).sql == on
+    let request = AnalyzeRequest {
+        sql: "SELECT {{ col }} FROM {{ tbl }}", dialect: "ansi", template_config: .Some(host)
+        options: .Some(AnalysisOptions { lint: .Some(config) })
+    }
+    let result = analyze_at(request, 0)
+    assert result.issues.is_empty()
+    assert result.statements.len() == 1 && result.statements[0].resolved_sql == .Some("SELECT id FROM orders")
+}

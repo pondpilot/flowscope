@@ -1,0 +1,130 @@
+namespace flowscope
+
+test "ST06 preserves the positions exposed by a wildcard, TABLE or a bare FROM" {
+    let config = fix_config(["LINT_ST_006"])
+    let targets = "SELECT 10-x AS k, x"
+    let body = "$targets FROM t"
+    let cte = "WITH q AS ($body)"
+    for (dialect, sql) in [
+        ("postgres", "$cte SELECT s.* FROM q AS s ORDER BY 1"),
+        ("postgres", "$cte SELECT * FROM (TABLE q) r ORDER BY 1"),
+        ("postgres", "$cte, r AS (TABLE q) SELECT * FROM r ORDER BY 1"),
+        ("postgres", "$cte, r(a,b) AS (SELECT * FROM q) SELECT a FROM r"),
+        ("postgres", "$cte SELECT * FROM q AS s(a,b)"),
+        ("postgres", "$cte SELECT a,b FROM s WHERE (a,b) IN (SELECT * FROM q)"),
+        ("postgres", "$cte INSERT INTO dst SELECT * FROM q"),
+        ("postgres", "$cte INSERT INTO dst WITH s AS (SELECT * FROM q) SELECT * FROM s"),
+        ("postgres", "$cte, d AS (INSERT INTO dst SELECT * FROM q RETURNING *) SELECT 1"),
+        ("postgres", "$cte INSERT INTO dst (k,x) TABLE q"),
+        ("postgres", "$cte TABLE q UNION ALL TABLE r"),
+        ("postgres", "$cte ((TABLE q)) UNION ALL SELECT a,b FROM u"),
+        ("postgres", "SELECT q.* FROM (($body)) q ORDER BY 1"),
+        ("postgres", "SELECT a FROM (SELECT * FROM ($body) q) n(a,b)"),
+        ("duckdb", "$cte FROM q ORDER BY 1"),
+        ("duckdb", "$cte (FROM q) UNION ALL SELECT a,b FROM u"),
+        ("duckdb", "$cte INSERT INTO dst FROM q SELECT *"),
+        ("duckdb", "$cte FROM q SELECT * ORDER BY ALL"),
+        ("duckdb", "$cte SELECT abs(COLUMNS(*)) FROM q ORDER BY 1"),
+        ("duckdb", "$cte SELECT CAST(COLUMNS(*) AS INT) FROM q ORDER BY 1"),
+        ("duckdb", "$cte SELECT COLUMNS(*) + 1 FROM q ORDER BY 1"),
+        ("duckdb", "SELECT * FROM ($body) q ORDER BY 1"),
+        ("duckdb", "($body) ORDER BY 1"),
+        ("mssql", "SELECT * FROM ($body) AS q(a,b)"),
+        ("mysql", "$body INTO @x, @y"),
+        ("mysql", "$body LIMIT 1 INTO @x, @y"),
+        ("mysql", "($body) INTO @x, @y"),
+        ("mysql", "$cte SELECT * FROM q INTO @x, @y"),
+        ("mariadb", "$body LOCK IN SHARE MODE INTO @x, @y"),
+        ("mariadb", "$cte SELECT * FROM q INTO @x, @y FOR UPDATE"),
+        ("clickhouse", "$body INTO OUTFILE 'targets.csv' FORMAT CSV"),
+    ] {
+        let start = sql.find(targets)?
+        let found = lint_test_findings(sql, dialect, "LINT_ST_006")?
+        assert found.len() == 1 && found[0].span == .Some(Span { start, end: start + targets.len() })
+        assert found[0].autofix.is_none()
+        for unsafe in [false, true] {
+            assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: unsafe }).changed
+        }
+    }
+}
+
+test "ST06 stops at named targets and resolves qualified wildcards in their own scope" {
+    let config = fix_config(["LINT_ST_006"])
+    let body = "SELECT 10-x AS k, x FROM t"
+    let cte = "WITH q AS ($body)"
+    for (dialect, sql) in [
+        ("postgres", "$cte SELECT x,k FROM q ORDER BY 1"),
+        ("postgres", "$cte SELECT count(*) FROM q ORDER BY 1"),
+        ("postgres", "$cte SELECT * FROM db.q ORDER BY 1"),
+        ("postgres", "$cte SELECT r.* FROM q, r ORDER BY 1"),
+        ("postgres", "$cte SELECT * FROM q WHERE EXISTS (SELECT n FROM s ORDER BY 1)"),
+        ("postgres", "$cte SELECT * FROM (WITH q AS (SELECT a,b FROM s) SELECT * FROM q) r ORDER BY 1"),
+        ("postgres", "$cte INSERT INTO dst SELECT k,x FROM (SELECT * FROM q) s"),
+        ("postgres", "$cte TABLE q ORDER BY x"),
+        ("postgres", "SELECT x FROM ($body) q ORDER BY 1"),
+        ("duckdb", "$cte INSERT INTO dst BY NAME SELECT * FROM q"),
+        ("duckdb", "$cte INSERT INTO dst BY NAME FROM q SELECT *"),
+        ("duckdb", "$cte SELECT (SELECT COLUMNS(*) FROM u) FROM q ORDER BY 1"),
+    ] {
+        let fixed = fix_sql(sql, dialect, config, FixOptions {})
+        assert fixed.sql == sql.replace("10-x AS k, x", "x, 10-x AS k")
+        assert !fix_sql(fixed.sql, dialect, config, FixOptions {}).changed
+    }
+    let join = "SELECT q.* FROM ($body) q, (SELECT 10-y AS f, y FROM u) r ORDER BY 1"
+    let hits = lint_test_findings(join, "postgres", "LINT_ST_006")?
+    assert hits.len() == 2 && hits[0].autofix.is_none() && hits[1].autofix.is_some()
+    let fixed = fix_sql(join, "postgres", config, FixOptions {})
+    assert fixed.sql == join.replace("10-y AS f, y", "y, 10-y AS f")
+    assert !fix_sql(fixed.sql, "postgres", config, FixOptions {}).changed
+}
+
+test "ST06 follows set operands across parentheses and sees wildcards in containing SELECTs" {
+    let source = "SELECT 10-x AS k, x FROM t"
+    let cte = "WITH q AS ($source)"
+    let rhs = "SELECT k,x FROM u"
+    for sql in [
+        "(($source)) UNION ALL $rhs",
+        "$rhs UNION ALL ((($source)))",
+        "$cte ((SELECT * FROM q)) UNION ALL $rhs",
+        "$cte SELECT * FROM (SELECT k,x FROM q UNION ALL $rhs) s",
+        "$cte SELECT k,x FROM (SELECT k,x FROM q UNION ALL SELECT * FROM u) s",
+        "$cte SELECT * FROM (TABLE q UNION ALL TABLE u) s",
+    ] {
+        assert lint_test_findings(sql, "postgres", "LINT_ST_006")?.is_empty()
+        assert !fix_sql(sql, "postgres", fix_config(["LINT_ST_006"]), FixOptions { include_unsafe: true }).changed
+    }
+    for sql in [
+        "$cte (SELECT k,x FROM q) UNION ALL SELECT * FROM u",
+        "$cte SELECT k,x FROM (SELECT k,x FROM q UNION ALL $rhs) s",
+        "$cte SELECT * FROM q WHERE EXISTS (SELECT k,x FROM u UNION ALL SELECT k,x FROM v)",
+    ] {
+        let hits = lint_test_findings(sql, "postgres", "LINT_ST_006")?
+        assert hits.len() == 1 && hits[0].autofix.is_some()
+    }
+}
+
+test "ST06 preserves query results compared as rows and assigned inside INSERT" {
+    let config = fix_config(["LINT_ST_006"])
+    let sub = "SELECT 10-x AS k, x FROM t"
+    for predicate in [
+        "(a,b) IN ($sub)", "(a,b) NOT IN ($sub)", "(a,b) <> (($sub))",
+        "(a,b) < ALL ($sub)", "(a,b) = ANY ($sub)", "($sub) = (a,b)",
+        "($sub) IN ((1,2),(3,4))", "(a,b) IS NOT DISTINCT FROM ($sub)",
+    ] {
+        let sql = "SELECT a,b FROM s WHERE $predicate"
+        let hits = lint_test_findings(sql, "postgres", "LINT_ST_006")?
+        assert hits.len() == 1 && hits[0].autofix.is_none()
+        assert !fix_sql(sql, "postgres", config, FixOptions { include_unsafe: true }).changed
+    }
+    let exists = "SELECT a,b FROM s WHERE EXISTS ($sub)"
+    assert fix_sql(exists, "postgres", config, FixOptions {}).sql == exists.replace("10-x AS k, x", "x, 10-x AS k")
+    for sql in [
+        "EXPLAIN ANALYZE INSERT INTO dst $sub",
+        "WITH d AS (INSERT INTO dst $sub RETURNING *) SELECT * FROM d",
+        "WITH d AS (INSERT INTO dst WITH q AS ($sub) SELECT * FROM q RETURNING *) SELECT * FROM d",
+    ] {
+        assert lint_test_findings(sql, "postgres", "LINT_ST_006")?.is_empty()
+        assert !fix_sql(sql, "postgres", config, FixOptions { include_unsafe: true }).changed
+    }
+    assert lint_test_findings("WITH q(a,b) AS ($sub) SELECT * FROM q", "mssql", "LINT_ST_006")?.is_empty()
+}

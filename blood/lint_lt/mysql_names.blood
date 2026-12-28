@@ -1,0 +1,52 @@
+namespace flowscope
+
+priv fn lt_mysql_name(t: [Token], i: u64, dialect: str, ddl: bool, query: bool) -> Option<str> {
+    let token = t[i]
+    let word = token.upper
+    let text = token.text
+    let head = t[0].upper
+    let prev = if i > 0 { t[i - 1].upper } else { "" }
+    let next = val_at(t, i + 1)
+    if token.kind == "string" {
+        if text.len() >= 3 && text.byte(1) == '\'' && (text.byte(0) is 'x' | 'X' | 'b' | 'B') {
+            return .Some("numeric literal")
+        }
+        if query && i > 0 && (prev == "AS" || (!lt_operand_position(t, i) &&
+            (t[i - 1].ident() || t[i - 1].kind == "number" || prev == ")") &&
+            !lt_temporal_type(prev) && !(prev is "BINARY" | "INTERVAL" | "LIKE" | "REGEXP" | "RLIKE" | "ESCAPE") &&
+            !mysql_charset_introducer(t[i - 1], dialect))) { return .Some("quoted identifier") }
+        return .None
+    }
+    let parameter = next == "=" && prev != "."
+    if ddl && token.depth == 0 && word == "ALGORITHM" && prev == "KEY" && parameter {
+        return .Some("'$text' keyword")
+    }
+    // The partition grammar accepts a bare KEY column list and a
+    // single bracketed SUBPARTITION key. Other bracketed lists use
+    // the table-option grammar, where the option name is a parameter.
+    if ddl && token.depth == 0 && word == "KEY" && prev == "BY" && next == "(" && i >= 2 &&
+        (t[i - 2].word("PARTITION") || (t[i - 2].word("SUBPARTITION") && val_at(t, i + 3) == ",")) {
+        return .Some("parameter")
+    }
+    if ddl && token.depth == 0 && token.ident() && word != "SET" && (val_at(t, 1) is "TABLE" | "TEMPORARY") &&
+        (parameter || prev == "=") { return .Some("parameter") }
+    if token.kind != "word" { return .None }
+    if text.starts_with("@@") || (i >= 2 && prev == "." && t[i - 2].text.starts_with("@@")) {
+        return .Some("system variable")
+    }
+    if text.starts_with("@") || (head == "SET" && parameter) { return .Some("variable") }
+    if i + 1 < t.len() && t[i + 1].kind == "string" && mysql_charset_introducer(token, dialect) {
+        return .Some("character set introducer")
+    }
+    if (prev == ":" && (word is "BEGIN" | "LOOP" | "REPEAT" | "WHILE")) ||
+        (head == "LOAD" && (word is "LINES" | "FIELDS" | "COLUMNS" | "TERMINATED" | "STARTING")) ||
+        (head == "START" && val_at(t, 1) == "GROUP_REPLICATION" && parameter &&
+            (word is "USER" | "PASSWORD" | "DEFAULT_AUTH")) ||
+        (word == "DEFINER" && parameter && (ddl || prev == "CREATE" || prev == "REPLACE")) ||
+        (prev == "=" && i >= 2 && t[i - 2].word("DEFINER") && (word is "CURRENT_USER" | "CURRENT_ROLE")) ||
+        (head == "EXPLAIN" && !query && (word == "FORMAT" ||
+            (i >= 2 && t[i - 2].word("FORMAT") && (word is "JSON" | "TREE" | "TRADITIONAL")))) {
+        return .Some("'$text' keyword")
+    }
+    .None
+}

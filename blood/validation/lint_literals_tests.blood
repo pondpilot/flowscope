@@ -1,0 +1,69 @@
+namespace flowscope
+
+test "standalone lint reads SQLFluff typed constants without widening native expressions" {
+    let config = fix_config(["LINT_CV_004"])
+    for (dialect, sql) in [
+        ("ansi", "SELECT customtype 1"),
+        ("ansi", "SELECT ns.money(8,2) 1"),
+        ("postgres", "SELECT * FROM t WHERE t.x < mytype 3"),
+        ("sqlite", "SELECT customtype 1"),
+        ("clickhouse", "SELECT customtype 1"),
+        ("redshift", "SELECT s.customtype 1"),
+        ("trino", "SELECT INTEGER 2"),
+        ("sparksql", "SELECT STRING 1"),
+        ("mssql", "SELECT mytype 1"),
+    ] {
+        assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        assert !fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+    }
+    let sql = "SELECT COUNT(1) FROM t WHERE x > mytype 3"
+    assert fix_sql(sql, "ansi", config, FixOptions {}).sql == "SELECT COUNT(*) FROM t WHERE x > mytype 3"
+    let ordered = "SELECT JSON_ARRAYAGG(salary NULL ON NULL) WITHIN GROUP (ORDER BY salary DESC) FROM employees"
+    assert !fix_errors(lint_source(ordered, "mssql", config, .None), "PARSE_ERROR")
+}
+
+test "BigQuery distinguishes lint datatype literals, quoted labels and GoogleSQL call aliases" {
+    for sql in [
+        r#"SELECT INT64 "134.0", STRUCT "x" FROM t"#,
+        r#"SELECT GEOGRAPHY R"x", ARRAY BR"""x""" AS a FROM t"#,
+        "SELECT INT64 'a' 'label', x AS B'alias' FROM t",
+        "SELECT ARRAY<INT64> @arg FROM t",
+        "SELECT RANGE + 2, ARRAY -2, STRUCT - 1 FROM t",
+        r#"SELECT f(DATE "2024-12-15" AS d), INT64 "x" + 1 FROM t"#,
+    ] { check_query_lint_only(sql, "bigquery") }
+    let config = fix_config(["LINT_LT_001"])
+    for sql in [
+        r#"SELECT f(INT64 "x" AS v) FROM t"#,
+        r#"SELECT f(a + STRING(8) "x" AS v) FROM t"#,
+        r#"SELECT t.field "x" FROM t"#, r#"SELECT x AS R"bad" FROM t"#,
+        r#"SELECT INT64 "x" "label" FROM t"#, r#"SELECT INT64 "x"b"y" FROM t"#,
+        "SELECT ARRAY AS B'alias' FROM t", "SELECT STRUCT<q INT64 @arg FROM t",
+        "SELECT RANGE -x FROM t", "SELECT ARRAY + FROM t",
+    ] { assert fix_errors(lint_source(sql, "bigquery", config, .None), "PARSE_ERROR") }
+    let t = lex("ARRAY<STRUCT<x INT64>> @arg", "bigquery")
+    assert val_lint_typed_end(t.view_of(), 0, "bigquery") == t.len()
+    let quoted = lex("INT64 `label`", "bigquery")
+    assert val_lint_typed_end(quoted.view_of(), 0, "bigquery") == 0
+}
+
+test "typed constants leave operators, aliases and clause boundaries intact" {
+    for (dialect, sql) in [
+        ("ansi", "SELECT FROM 1"), ("ansi", "SELECT x.y.z 1"), ("ansi", "SELECT t .name 1"),
+        ("ansi", "SELECT customtype(x) 1"), ("ansi", "SELECT customtype(1,) 2"),
+        ("ansi", "SELECT customtype 1 2"), ("redshift", "SELECT s.typ(5) 1"),
+        ("sqlite", "SELECT customtype 1 2"), ("snowflake", "SELECT customtype 1"),
+        ("sparksql", "SELECT TIMESTAMP '2023-02-29 12:00:00'"),
+    ] {
+        assert fix_errors(lint_source(sql, dialect, fix_config(["LINT_LT_001"]), .None), "PARSE_ERROR")
+    }
+    for sql in ["x -1", "v + 2", "x AS flag", "a.b.c 1", "t .x 2", "x ?", "x(1.2) 3", "x(1,2,3) 4",
+        "x(1,) 2", "AS FALSE", "WHERE 1", "NOT NULL", "NULL 1", "TRUE 1", "COUNT(*) 1",
+        "x NULL ON NULL", "x TRUE ON ERROR", "x NULL ON EMPTY"] {
+        let t = lex(sql, "ansi")
+        assert val_lint_typed_end(t.view_of(), 0, "ansi") == 0
+    }
+    for sql in ["customtype NULL", "x TRUE", "s.x FALSE", "x(1) 'abc'", "s.\"My Type\" 1"] {
+        let t = lex(sql, "ansi")
+        assert val_lint_typed_end(t.view_of(), 0, "ansi") == t.len()
+    }
+}

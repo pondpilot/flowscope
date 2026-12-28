@@ -15,8 +15,35 @@ priv fn fmt_type_name(word: str, dialect: str) -> str {
         "INTERVAL" | "JSON" | "JSONB" | "REGCLASS" | "TEXT" | "TINYTEXT" |
         "MEDIUMTEXT" | "LONGTEXT" | "STRING" | "BYTEA" | "BIT" | "VARBIT" | "ARRAY" |
         "ENUM" | "ENUM8" | "ENUM16" | "SET" | "TRIGGER" | "TABLE" => word.clone()
-        "TSVECTOR" | "TSQUERY" if dialect is "generic" | "postgres" => word.clone()
-        "STRUCT" if dialect is "generic" | "duckdb" | "bigquery" => "STRUCT"
+        "TSVECTOR" | "TSQUERY" if dialect_family(dialect) is "generic" | "postgres" => word.clone()
+        "TIMESTAMP_LTZ" if dialect_family(dialect) == "databricks" => word.clone()
+        "INET" | "CIDR" | "MACADDR" | "MACADDR8" | "NAME" if dialect_family(dialect) == "postgres" => word.clone()
+        "STRUCT" if (dialect_family(dialect) is "generic" | "duckdb" | "bigquery" | "databricks" | "hive") ||
+            (dialect is "athena" | "doris" | "starrocks" | "risingwave" | "dremio") => "STRUCT"
+        "TIME_NS" | "BITSTRING" | "ROW" | "TUPLE" | "VARIANT" | "NATIONAL" if dialect == "duckdb" => word.clone()
+        _ if val_duck_timestamp(word, dialect) || val_pg_range_type(word, dialect) => word.clone()
+        "RANGE" if dialect == "bigquery" => "RANGE"
+        "ROW" if dialect_family(dialect) is "trino" | "hive" | "flink" | "dremio" => "ROW"
+        "STRUCTURED" if dialect == "flink" => "STRUCTURED"
+        "UNIONTYPE" if dialect_family(dialect) == "hive" || dialect == "athena" => "UNIONTYPE"
+        "OBJECT" | "IPADDRESS" if dialect == "snowflake" => word.clone()
+        "NCHAR" if dialect == "snowflake" => word.clone()
+        "NCHAR" | "NATIONAL" | "XML" if dialect_family(dialect) == "mssql" => word.clone()
+        "XML" if dialect == "postgres" => "XML"
+        "VARYING" if dialect == "sqlite" => word.clone()
+        "LONG" if dialect is "exasol" | "vertica" => "LONG"
+        "AGGREGATEFUNCTION" if dialect == "clickhouse" => "AggregateFunction"
+        "NATIONAL" | "NCHAR" | "INT1" if dialect == "clickhouse" => word.clone()
+        "INT512" if dialect == "clickhouse" => "Int512"
+        "UINT512" if dialect == "clickhouse" => "UInt512"
+        "DATETIME32" if dialect == "clickhouse" => "DateTime32"
+        "DYNAMIC" if dialect == "clickhouse" => "Dynamic"
+        "REF" if val_ref_type(dialect) => "REF"
+        "SIMPLEAGGREGATEFUNCTION" if dialect == "clickhouse" => "SimpleAggregateFunction"
+        "MAP" if (dialect_family(dialect) is "duckdb" | "hive" | "databricks" | "trino" | "snowflake" | "flink") ||
+            (dialect is "doris" | "starrocks" | "materialize" | "risingwave" | "dremio") => "MAP"
+        "RECORD" if dialect == "singlestore" => "RECORD"
+        "LIST" if dialect is "materialize" | "dremio" => "LIST"
         "UNION" if dialect is "generic" | "duckdb" => "UNION"
         "INT16" | "INT32" | "INT128" | "INT256" => "Int${word[3..word.len()]}"
         "UINT8" | "UINT16" | "UINT32" | "UINT64" | "UINT128" | "UINT256" => "UInt${word[4..word.len()]}"
@@ -38,22 +65,23 @@ priv fn fmt_type_suffix(word: str) -> bool {
         "WITH" | "WITHOUT" | "ZONE" | "CHARACTERS" | "OCTETS" | "MAX" | "TYPE"
 }
 
-// An unconsumed word after a postfix cast is an implicit alias. Only
-// MySQL's integer family permits an explicit SIGNED modifier.
+// An unconsumed word after a postfix cast is an implicit alias.
 priv fn fmt_numeric_suffix(head: str, suffix: str, dialect: str) -> bool {
+    if dialect == "clickhouse" && val_click_integer_type(head) { return suffix is "UNSIGNED" | "SIGNED" }
     let integer = head is "TINYINT" | "SMALLINT" | "MEDIUMINT" | "INT" | "INTEGER" | "BIGINT"
     if suffix == "SIGNED" { return integer && (dialect is "generic" | "mysql") }
     suffix == "UNSIGNED" && (integer || (head is "INT2" | "INT4" | "INT8" | "DEC" | "DECIMAL" |
         "FLOAT" | "DOUBLE" | "REAL"))
 }
 
-// A custom type cannot introduce a literal, but an array whose element
-// has a custom type can. ANY by itself remains an ordinary identifier.
+// Arrays with custom element types have type syntax. Leave PostgreSQL
+// scalar modifiers to ordinary expression formatting, e.g. u(1 + 2) 'v'.
 priv fn fmt_literal_type(tokens: Vec<Token>, start: u64, stop: u64, dialect: str) -> bool {
     if start >= stop { return false }
     if stop == start + 1 && val_geometric(tokens[start], dialect) { return true }
     let head = tokens[start].upper
     let next = if start + 1 < stop { tokens[start + 1].upper } else { "" }
+    if head == "REF" || (dialect == "generic" && head == "TEXT" && next == "(") { return false }
     if head == "ARRAY" {
         return dialect == "snowflake" || next == "<" || (dialect == "clickhouse" && next == "(")
     }
@@ -68,9 +96,13 @@ priv fn fmt_literal_type(tokens: Vec<Token>, start: u64, stop: u64, dialect: str
 priv fn fmt_angle_end(tokens: Vec<Token>, start: u64, open: u64, limit: u64, dialect: str) -> u64 {
     if tokens[start].word("ARRAY") {
         if dialect is "snowflake" | "clickhouse" { return open }
-    } else if tokens[start].word("STRUCT") {
-        let literal = dialect == "databricks" && (start == 0 || tokens[start - 1].text != "::")
-        if !literal && !(dialect is "generic" | "bigquery") { return open }
+    } else if val_angle_type(tokens[start].upper) {
+        if fmt_type_name(tokens[start].upper, dialect).is_empty() ||
+            (tokens[start].word("STRUCT") && dialect == "duckdb") ||
+            (tokens[start].word("LIST") && dialect != "dremio") ||
+            (tokens[start].word("MAP") && (dialect is "clickhouse" | "snowflake" | "duckdb")) {
+            return open
+        }
     } else { return open }
     let depth: u64 = 1
     for i in open + 1..limit {
@@ -79,7 +111,7 @@ priv fn fmt_angle_end(tokens: Vec<Token>, start: u64, open: u64, limit: u64, dia
         if t.depth > tokens[open].depth { continue }
         match t.upper {
             "<" => { depth += 1 }
-            "," if depth == 1 && tokens[start].word("ARRAY") => break
+            "," if depth == 1 && (tokens[start].upper is "ARRAY" | "LIST") => break
             // sqlparser can share >> between two types. A spare > or a
             // PostgreSQL custom operator such as >>> is not a type ending.
             ">" | ">>" => {
@@ -109,16 +141,33 @@ pub fn fmt_type_end(tokens: Vec<Token>, start: u64, end: u64, dialect: str = "ge
     let i = start + 1
     while i + 1 < limit && tokens[i].text == "." &&
         (tokens[i + 1].ident() || tokens[i + 1].kind == "string") { i += 2 }
+    if dialect == "clickhouse" && i == start + 1 {
+        i = val_click_type_words(tokens.view_of()[..limit], start)
+    }
+    if head == "NATIONAL" && (dialect_family(dialect) is "mssql" | "duckdb") && i < limit &&
+        (tokens[i].upper is "CHAR" | "CHARACTER") { i += 1 }
     if i < limit {
         let next = tokens[i].upper
         if (head == "DOUBLE" && next == "PRECISION") ||
-            ((head is "BIT" | "CHAR" | "CHARACTER") && next == "VARYING") ||
+            (next == "VARYING" && ((head is "BIT" | "CHAR" | "CHARACTER") ||
+                (head == "BINARY" && dialect == "redshift") ||
+                (head == "NATIONAL" && (dialect_family(dialect) is "mssql" | "duckdb") && i == start + 2) ||
+                (head == "NCHAR" && (dialect_family(dialect) is "mssql" | "snowflake")))) ||
             ((head is "SIGNED" | "UNSIGNED") && next == "INTEGER") ||
-            (head == "ANY" && next == "TYPE") {
+            (dialect == "sqlite" && head == "VARYING" && next == "CHARACTER") ||
+            (head == "ANY" && next == "TYPE") ||
+            (head == "LONG" && val_long_type(next, dialect)) {
             i += 1
         } else if (head is "CHAR" | "CHARACTER") && next == "LARGE" &&
             i + 1 < limit && tokens[i + 1].word("OBJECT") {
             i += 2
+        } else if dialect == "sqlite" && head == "UNSIGNED" && next == "BIG" &&
+            i + 1 < limit && tokens[i + 1].word("INT") {
+            i += 2
+        } else if head == "INTERVAL" && i == start + 1 && infer_interval_field(next) {
+            let p = ValParser { t: tokens.view_of()[..limit], sql: "", dialect, i }
+            if (try val_interval_options(mut p)).is_ok() { i = p.i }
+            else { i = infer_interval_value(tokens, start, limit, dialect) }
         } else if head == "INTERVAL" && i == start + 1 {
             i = infer_interval_value(tokens, start, limit, dialect)
         }
@@ -131,10 +180,24 @@ pub fn fmt_type_end(tokens: Vec<Token>, start: u64, end: u64, dialect: str = "ge
     } else if i == start + 1 && i < limit && tokens[i].text == "<" {
         i = fmt_angle_end(tokens, start, i, limit, dialect)
     }
-    if (head is "TIMESTAMP" | "TIME") && i + 2 < limit && (tokens[i].upper is "WITH" | "WITHOUT") &&
+    if head == "TIMESTAMP" && (dialect is "generic" | "oracle" | "flink" | "exasol" | "snowflake") && i + 3 < limit &&
+        tokens[i].word("WITH") && tokens[i + 1].word("LOCAL") &&
+        tokens[i + 2].word("TIME") && tokens[i + 3].word("ZONE") { i += 4 }
+    else if (head is "TIMESTAMP" | "TIME") && i + 2 < limit && (tokens[i].upper is "WITH" | "WITHOUT") &&
         tokens[i + 1].word("TIME") && tokens[i + 2].word("ZONE") { i += 3 }
     if i < limit && fmt_numeric_suffix(head, tokens[i].upper, dialect) { i += 1 }
-    if !(dialect is "generic" | "duckdb" | "postgres" | "redshift") { return i }
+    if dialect == "materialize" {
+        if head == "MAP" && i < limit && tokens[i].text == "[" { i = infer_step(tokens, i, limit) }
+        while i < limit && tokens[i].word("LIST") { i += 1 }
+    }
+    if head == "ARRAY" && dialect == "vertica" && i < limit && tokens[i].text == "[" {
+        return infer_step(tokens, i, limit)
+    }
+    if dialect is "duckdb" | "trino" {
+        while i < limit && tokens[i].word("ARRAY") { i += 1 }
+    }
+    if !val_type_brackets(dialect) { return i }
+    if dialect_family(dialect) == "postgres" && i < limit && tokens[i].word("ARRAY") { i += 1 }
     while i + 1 < limit && tokens[i].text == "[" {
         if tokens[i + 1].text == "]" {
             i += 2
@@ -152,6 +215,7 @@ pub fn fmt_type_end(tokens: Vec<Token>, start: u64, end: u64, dialect: str = "ge
 @derive(Copy, Eq)
 priv enum FmtTypeGroup {
     Type
+    XmlCollection
     Fields
     Columns
     Options
@@ -163,10 +227,15 @@ priv enum FmtTypeGroup {
 
 priv fn fmt_type_group(head: str, open: str, dialect: str, interval: bool) -> FmtTypeGroup {
     if open == "[" { return .Type }
-    if open == "<" && head == "STRUCT" { return .Fields }
-    if fmt_type_name(head, dialect).is_empty() && !fmt_type_suffix(head) && !interval { return .Modifiers }
+    if open == "<" && (head is "STRUCT" | "STRUCTURED" | "ROW") { return .Fields }
+    // A Trino generic parameter may itself be a multiword type.
+    if dialect != "trino" && fmt_type_name(head, dialect).is_empty() && !fmt_type_suffix(head) && !interval {
+        return .Modifiers
+    }
     match head {
-        "STRUCT" | "UNION" | "TUPLE" => .Fields
+        "XML" if dialect_family(dialect) == "mssql" => .XmlCollection
+        "REF" => .Options
+        "STRUCT" | "UNION" | "TUPLE" | "ROW" | "OBJECT" | "RECORD" => .Fields
         "TABLE" | "NESTED" => .Columns
         "ENUM" | "ENUM8" | "ENUM16" | "SET" => .Members
         "DATETIME64" => .DateTime64
@@ -309,20 +378,29 @@ pub fn format_data_type(tokens: Vec<Token>, start: u64, end: u64, dialect: str) 
                 text.push(",")
                 gap = group != .Precision
             }
+            ":" if group == .Fields => {
+                text.push(":")
+                gap = true
+            }
             _ => {
                 let custom = group == .Modifiers
                 let field = (group is .Fields | .Columns) && (prev is "<" | "," | "(") &&
-                    i + 1 < limit && tokens[i + 1].ident()
+                    i + 1 < limit && (tokens[i + 1].ident() || next == ":") &&
+                    (dialect != "trino" || val_named_type_field(ValParser { t: tokens.view_of()[..limit], i, sql: "", dialect }))
                 let suffix = i > start && !field && !after_field && !(prev is "<" | ",")
                 if suffix && token.word("SIGNED") && (dialect is "generic" | "mysql") { continue }
                 if group == .Precision && (token.text == "+" ||
                     (token.text == "-" && (std.num.parse_u64(next) ?? 1) == 0)) { continue }
                 if gap { text.push(if custom && prev != "," { ", " } else { " " }) }
-                if group == .Members && (prev is "(" | ",") {
+                if group == .Members && dialect == "clickhouse" && token.word("NULL") {
+                    text.push("NULL")
+                } else if group == .Members && (prev is "(" | ",") {
                     fmt_type_member(mut text, token, dialect)
                 } else if group == .DateTime64 && prev == "," {
                     fmt_type_member(mut text, token, dialect, true)
-                } else if group is .Members | .Options {
+                } else if group == .XmlCollection && prev == "(" && (token.upper is "CONTENT" | "DOCUMENT") {
+                    text.push(token.upper)
+                } else if group is .Members | .Options | .XmlCollection {
                     text.push(token.text)
                 } else if token.kind == "number" && !custom {
                     let parsed: Option<u64> = try std.num.parse_u64(token.text)
@@ -336,8 +414,13 @@ pub fn format_data_type(tokens: Vec<Token>, start: u64, end: u64, dialect: str) 
                 } else if token.word("ARRAY") && dialect == "clickhouse" && next == "(" {
                     text.push("Array")
                 } else if (suffix && (fmt_type_suffix(token.upper) ||
+                    (dialect == "sqlite" && prev == "UNSIGNED" && token.word("BIG") && next == "INT") ||
+                    (token.word("LOCAL") && prev == "WITH" && next == "TIME") ||
+                    ((token.upper is "NOT" | "NULL" | "COLLATE") &&
+                        (dialect_family(dialect) is "databricks" | "bigquery" | "flink" | "dremio")) ||
                     (group == .Columns && fmt_column_option(token.upper)) ||
-                    (group == .Fields && token.word("OPTIONS")))) || (token.word("STRUCT") && next == "<") ||
+                    (group == .Fields && (token.word("OPTIONS") || (dialect == "flink" && token.word("COMMENT")))))) ||
+                    ((token.upper is "STRUCT" | "MAP") && next == "<") ||
                     (interval && (fmt_date_field(token.upper) || token.word("TO"))) ||
                     (token.word("ANY") && next == "TYPE") {
                     text.push(token.upper)
@@ -347,7 +430,8 @@ pub fn format_data_type(tokens: Vec<Token>, start: u64, end: u64, dialect: str) 
                 }
                 after_field = field
                 gap = token.text != "-" && token.text != "+"
-                interval = token.word("INTERVAL") || (interval && (fmt_date_field(token.upper) || token.word("TO")))
+                interval = token.word("INTERVAL") || (interval &&
+                    (fmt_date_field(token.upper) || token.word("TO") || token.kind == "number"))
             }
         }
     }

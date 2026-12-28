@@ -1,0 +1,45 @@
+namespace flowscope
+
+priv fn tmpl_macro(mut env: TmplEnv, binding: TmplMacroBinding, args: Vec<u64>, line: u64,
+                   kwargs: bool, parent: TmplContext) -> u64 fails { TmplError } {
+    let definition = parent.macros[binding.index]
+    let count = if kwargs { args.len() - 1 } else { args.len() }
+    if count > definition.parameters.len() { fail tmpl_error(line, "too many arguments") }
+    let named = if kwargs { args[count] } else { TMPL_NONE }
+    let consumed: u64 = 0
+    let outer = env.scopes.len()
+    // Resolve free variables in the declaration's scope. Parameters in a
+    // calling macro and loops surrounding a call must not shadow them.
+    tmpl_scope(mut env, line)?
+    env.scopes[outer].parent = binding.scope
+    let frame = parent.frame
+    while frame is .Some(current) && current.scope > binding.scope { frame = current.outer }
+    let context = TmplContext { macros: parent.macros, frame }
+    tmpl_spend(mut env, definition.parameters.len())?
+    for i in 0..definition.parameters.len() {
+        let parameter = definition.parameters[i]
+        let name = parameter.text
+        let id = if tmpl_field(env, named, name) is .Some(value) {
+            if i < count { fail tmpl_invalid(line, "multiple values for macro argument $name") }
+            consumed += 1
+            value
+        } else if i < count { args[i] }
+        else if !parameter.args.is_empty() { tmpl_eval(mut env, parameter.args[0], context)? }
+        else { TMPL_UNDEFINED }
+        env.scopes[outer].bindings.insert(name.clone(), id)
+    }
+    if consumed != env.values[named].fields.len() { fail tmpl_invalid(line, "unexpected macro argument") }
+    // Macro text belongs to the call's output, even when a branch of its
+    // definition consists entirely of literal SQL.
+    let text = ""
+    let track = env.mapping.track
+    env.mapping.track = false
+    let capture = env.capture
+    tmpl_block(mut env, definition.body, context, mut text)?
+    env.capture = capture
+    env.mapping.track = track
+    env.scopes.truncate(outer)
+    env.line = line
+    let safe = env.escape
+    tmpl_store(mut env, TmplValue { kind: "string", text, safe })?
+}

@@ -1,0 +1,245 @@
+namespace flowscope
+
+test "ClickHouse expressions accept explicit aliases before clause and sorting options" {
+    let sql = "SELECT k FROM t PREWHERE n>0 AS positive WHERE n>1 AS ok GROUP BY n+1 AS k HAVING k>2 AS enough QUALIFY enough AS q ORDER BY k AS z DESC NULLS LAST LIMIT 3 AS n BY k AS key"
+    check_val_accept(sql, "clickhouse")
+    check_val_accept("SELECT sum(x) OVER (ORDER BY id AS k) FROM t", "clickhouse")
+    check_val_accept("SELECT sum(x) OVER w FROM t WINDOW w AS (ORDER BY id AS k)", "clickhouse")
+    check_val_accept("SELECT * FROM a JOIN b USING (id AS k, x+1 AS y)", "clickhouse")
+    check_val_accept("SELECT * FROM t ORDER BY x AS k WITH FILL FROM 1 AS first TO 5 AS last STEP 1 AS width", "clickhouse")
+    check_val_accept("SELECT * FROM t WHERE x AS {label:Identifier} ORDER BY x AS a, y AS b", "clickhouse")
+    for clause in ["WHERE", "PREWHERE", "GROUP BY", "HAVING", "QUALIFY", "ORDER BY", "LIMIT 1 BY"] {
+        check_val_error("SELECT * FROM t $clause x q", "clickhouse", "end of statement, found: q")
+        check_val_error("SELECT * FROM t $clause x AS 'q'", "clickhouse", "identifier, found: 'q'")
+        check_val_error("SELECT * FROM t $clause x AS", "clickhouse", "identifier, found: EOF")
+        check_val_error("SELECT * FROM t $clause * AS a", "clickhouse", "found: AS")
+    }
+    check_val_error("SELECT * FROM t ORDER BY x DESC AS y", "clickhouse", "end of statement, found: AS")
+    check_val_error("SELECT * FROM t QUALIFY x WINDOW w AS ()", "clickhouse", "end of statement, found: WINDOW")
+    check_val_error("SELECT * FROM t WHERE x AS ok", "postgres", "found: AS")
+    let expr = "n + 1 AS k DESC"
+    let t = lex(expr, "clickhouse")
+    let p = ValParser { t: t.view_of(), sql: expr, dialect: "clickhouse" }
+    let span = val_click_aliased(mut p)?
+    assert span.start == 0 && span.end == 3 && val_key(p) == "DESC"
+}
+
+test "ClickHouse grouping modifiers, GROUPING SETS and SHUFFLE bind to one SELECT" {
+    check_val_accept("SELECT count() FROM t WITH TOTALS", "clickhouse")
+    check_val_accept("SELECT count() FROM t WHERE active WITH ROLLUP WITH CUBE WITH TOTALS", "clickhouse")
+    check_val_accept("SELECT x, count() FROM t GROUP BY ALL WITH TOTALS", "clickhouse")
+    check_val_accept("SELECT count() FROM t GROUP BY CUBE(id AS k) WITH ROLLUP", "clickhouse")
+    check_val_accept("SELECT count() FROM t GROUP BY GROUPING SETS ((id%2 AS k1, id%3 AS k2), (id%2 AS k1), ()) WITH TOTALS", "clickhouse")
+    check_val_accept("SELECT x FROM t SHUFFLE LIMIT 3", "clickhouse")
+    check_val_accept("SELECT x AS shuffle FROM t AS shuffle", "clickhouse")
+    for suffix in ["WITH TOTALS WITH TOTALS", "GROUP BY x WITH ROLLUP WITH ROLLUP",
+        "GROUP BY CUBE(x) WITH CUBE", "GROUP BY ROLLUP(x) WITH TOTALS WITH ROLLUP"] {
+        check_val_error("SELECT count() FROM t $suffix", "clickhouse", "a distinct ROLLUP, CUBE, or TOTALS modifier")
+    }
+    for key in ["CUBE()", "GROUPING SETS ()", "GROUPING SETS ((x,),())", "GROUPING SETS ((x),)"] {
+        check_val_error("SELECT count() FROM t GROUP BY $key", "clickhouse", "an expression, found: )")
+    }
+    check_val_error("SELECT x FROM t SHUFFLE ORDER BY x", "clickhouse", "end of statement, found: ORDER")
+    check_val_error("SELECT x FROM t ORDER BY x SHUFFLE", "clickhouse", "end of statement, found: SHUFFLE")
+    check_val_error("SELECT count() FROM t WITH TOTALS", "postgres", "found: WITH")
+}
+
+test "ClickHouse trailing commas stop before a FROM clause, not before names in the select list" {
+    for name in ["explain", "where", "order", "select", "group", "except", "with"] {
+        check_val_accept("SELECT 1, $name FROM src", "clickhouse")
+    }
+    check_val_accept("SELECT 1, explain FROM (EXPLAIN SELECT count() FROM t)", "clickhouse")
+    check_val_accept("SELECT 1, except, arrayExcept(s, except) FROM t", "clickhouse")
+    check_val_accept("SELECT x, from + y, from IN [1,2], FROM t", "clickhouse")
+    check_val_accept("SELECT x, from.id, from[1] FROM t", "clickhouse")
+    check_val_accept("SELECT 1, FROM t |> SELECT x, |> LIMIT 1", "clickhouse")
+    check_val_accept("SELECT 1,", "clickhouse")
+    for sql in ["SELECT * FROM (SELECT 1,)", "SELECT 1, LIMIT 2", "SELECT 1, WHERE x=1",
+        "SELECT 1, ORDER BY x", "SELECT 1 AS x, ORDER BY (SELECT n FROM ordering)",
+        "SELECT 1, UNION ALL SELECT 2", "SELECT 1, SETTINGS x=1"] {
+        assert (try parse_sql_with_dialect(sql, "clickhouse")).is_err()
+    }
+}
+
+test "ClickHouse WITH permits scalar expressions and attaches INSERT only at a statement boundary" {
+    check_val_accept("WITH 1, 2 SELECT 1", "clickhouse")
+    check_val_accept("WITH (SELECT count() FROM src), x AS (SELECT 2) SELECT * FROM x", "clickhouse")
+    check_val_accept("EXPLAIN SYNTAX WITH 1, 2 SELECT 1", "clickhouse")
+    check_val_accept("WITH x AS (SELECT 1) INSERT INTO dst SELECT * FROM x", "clickhouse")
+    check_val_accept("WITH 1 AS n INSERT INTO dst SELECT n", "clickhouse")
+    check_val_accept("EXPLAIN AST (WITH x AS (SELECT 1) INSERT INTO dst SELECT * FROM x)", "clickhouse")
+    for body in ["DELETE FROM t WHERE 1", "UPDATE t SET x=1 WHERE 1", "TABLE t", "VALUES (1)", "(SELECT 1)"] {
+        check_val_error("WITH x AS (SELECT 1) $body", "clickhouse", "SELECT or FROM after WITH")
+    }
+    for sql in ["WITH RECURSIVE q AS (SELECT 1) INSERT INTO dst SELECT 1",
+        "WITH q AS (INSERT INTO dst SELECT 1) SELECT * FROM q",
+        "SELECT * FROM (WITH q AS (SELECT 1) INSERT INTO dst SELECT 1)",
+        "SELECT (WITH q AS (SELECT 1) INSERT INTO dst SELECT 1)",
+        "WITH 1 AS n INSERT INTO dst WITH y AS (SELECT 1) SELECT * FROM y"] {
+        assert (try parse_sql_with_dialect(sql, "clickhouse")).is_err()
+    }
+}
+
+test "ClickHouse result paging and LIMIT BY track independent offsets and FETCH syntax" {
+    for suffix in [
+        "OFFSET -5 ROWS FETCH FIRST -2 ROWS WITH TIES",
+        "OFFSET 1 AS first ROW FETCH NEXT n AS count ROWS ONLY",
+        "FETCH FIRST 1+2 ROWS ONLY SETTINGS max_threads=1",
+        "LIMIT 1 BY ALL LIMIT 2, 4",
+        "LIMIT 2 OFFSET 1 BY k OFFSET 3",
+        "LIMIT 2,3 BY k FETCH NEXT 1 ROW ONLY",
+        "LIMIT 1 AS n BY x AS k LIMIT 3 OFFSET 2 WITH TIES",
+    ] { check_val_accept("SELECT x FROM t ORDER BY x $suffix", "clickhouse") }
+    for suffix in [
+        "LIMIT 1 BY ALL,k", "LIMIT 1 BY k WITH TIES", "LIMIT 1 WITH TIES BY k",
+        "LIMIT 2 BY k OFFSET 1 LIMIT 3", "LIMIT 1 OFFSET 2 ROWS", "LIMIT 1,2 OFFSET 3",
+        "OFFSET 1 LIMIT 2", "OFFSET 1 FETCH FIRST 2 ROWS ONLY", "FETCH NEXT 1 ROW",
+        "FETCH FIRST ROW ONLY", "FETCH 2 ROWS ONLY", "FETCH FIRST NEXT 1 ROW ONLY",
+        "FETCH FIRST 1 ONLY", "FETCH NEXT 1 ROWS ROW ONLY", "SETTINGS x=1 FETCH NEXT 1 ROW ONLY",
+        "LIMIT 1 OFFSET 2 FETCH FIRST 2 ROWS ONLY", "LIMIT 1 BY k OFFSET 2 ROWS",
+    ] { assert (try parse_sql_with_dialect("SELECT x FROM t ORDER BY x $suffix", "clickhouse")).is_err() }
+}
+
+test "ClickHouse names can match SELECT and range keywords in unambiguous positions" {
+    for name in ["VIEW", "END", "SELECT", "CLUSTER", "TOP", "LOCAL", "LATERAL"] {
+        check_val_accept("SELECT x $name FROM t", "clickhouse")
+        check_val_accept("SELECT x FROM t $name", "clickhouse")
+    }
+    for name in ["ANY", "ALL", "PASTE", "ARRAY", "ONLY", "WINDOW", "FINAL"] {
+        assert (try parse_sql_with_dialect("SELECT x $name FROM t", "clickhouse")).is_err()
+        check_val_accept("SELECT x AS $name FROM t AS $name", "clickhouse")
+    }
+    check_val_accept("FROM a JOIN b select ON a.x=select.x WHERE select.id=1", "clickhouse")
+    check_val_accept("FROM select s SELECT s.id", "clickhouse")
+    check_val_accept("WITH 1 AS select SELECT select", "clickhouse")
+    check_val_accept("WITH `select` AS (SELECT 1) SELECT * FROM `select`", "clickhouse")
+    check_val_error("WITH SeLeCt AS (SELECT 1) SELECT * FROM select", "clickhouse", "a WITH item before SELECT")
+    check_val_error("SELECT 1 NOT", "clickhouse", "found: EOF")
+    for count in ["after", "until", "after, 2", "after AS n", "after BY number%2", "1 BY x LIMIT after",
+        "after FETCH FIRST 3 ROWS ONLY", "AFTER number>1 AS first ALL UNTIL number>5 AS last"] {
+        check_val_accept("WITH 2 AS after, 3 AS until SELECT number FROM numbers(8) LIMIT $count", "clickhouse")
+    }
+}
+
+test "ClickHouse query sources distinguish VALUES data and ambiguous sample offsets" {
+    check_val_accept("SELECT * FROM values('x Int32',1,2)", "clickhouse")
+    check_val_accept("INSERT INTO t VALUES (1),(2)", "clickhouse")
+    for sql in ["SELECT * FROM (VALUES (1)) t", "SELECT (VALUES (1))", "SELECT EXISTS((VALUES (1)))",
+        "SELECT 1 UNION ALL (VALUES (2))", "(VALUES (1), (2)) UNION ALL SELECT 3",
+        "WITH t(a,b) AS (VALUES (1, 'x'), (2, 'y')) SELECT a FROM t",
+        "SELECT * FROM (VALUES (1 AS id, 'a' AS name), (2,'b')) t",
+        "INSERT INTO t SELECT * FROM (VALUES (1),(2))"] { check_val_accept(sql, "clickhouse") }
+    for sql in ["VALUES (1)", "SELECT 1 UNION ALL VALUES (1)", "SELECT * FROM (VALUES ROW(1)) t",
+        "SELECT * FROM (VALUES (1) UNION ALL SELECT 1) t", "SELECT * FROM (VALUES (1) LIMIT 1) t",
+        "SELECT * FROM (VALUES 1,2) t", "SELECT * FROM (VALUES (1),) t",
+        "SELECT EXISTS(VALUES (1))", "SELECT 1 UNION ALL TABLE t"] {
+        assert (try parse_sql_with_dialect(sql, "clickhouse")).is_err()
+    }
+    for suffix in ["SELECT *", "WHERE id>1", "ORDER BY id", "LIMIT 2", "JOIN u USING id", ", u"] {
+        check_val_accept("FROM t SAMPLE 1/2 OFFSET 1/3 $suffix", "clickhouse")
+    }
+    for sql in ["FROM t SAMPLE 1 OFFSET 0", "FROM t SAMPLE 1 OFFSET 0 |> LIMIT 1",
+        "FROM t, u SAMPLE 1/2 OFFSET 1/3", "FROM t JOIN u SAMPLE 1 OFFSET 0 USING id"] {
+        check_val_error(sql, "clickhouse", "SELECT after SAMPLE with OFFSET")
+    }
+}
+
+test "ClickHouse FROM identifiers and aliased items preserve select-list boundaries" {
+    check_val_accept("SELECT from AS name, from WHERE x=1", "clickhouse")
+    check_val_accept("SELECT 1, FROM t", "clickhouse")
+    check_val_accept("SELECT `from` AS f FROM `from` AS x", "clickhouse")
+    check_val_accept("SELECT src.from f FROM src", "clickhouse")
+    check_val_accept("SELECT (SELECT FROM) AS f", "clickhouse")
+    check_val_accept("SELECT FROM UNION ALL SELECT 1", "clickhouse")
+    for sql in ["SELECT 1 AS n,", "SELECT 1 n,", "SELECT (from) x", "SELECT `from` x",
+        "SELECT from t FROM u", "SELECT 1, FROM", "SELECT x FROM `from` src"] {
+        assert (try parse_sql_with_dialect(sql, "clickhouse")).is_err()
+    }
+}
+
+test "ClickHouse lint permits complete SQLFluff VALUES operands and retains errors on broken rows" {
+    let config = fix_config(["LINT_LT_001"])
+    for sql in ["VALUES (1)", "SELECT 1 UNION ALL VALUES (2)", "SELECT 1 UNION ALL VALUE (2)",
+        "SELECT * FROM (VALUE (1) UNION ALL SELECT 2) AS v", "SELECT 1 AS n,",
+        "SELECT * FROM q JOIN (VALUES (1) UNION ALL SELECT 2) ON k=v"] {
+        assert (try parse_sql_with_dialect(sql, "clickhouse")).is_err()
+        assert !fix_errors(lint_source(sql, "clickhouse", config, .None), "PARSE_ERROR")
+    }
+    for sql in ["VALUES", "VALUE 1", "SELECT 1 UNION VALUE 1", "SELECT 1 UNION TABLE t",
+        "VALUES (1,)", "VALUES (1) UNION ALL", "SELECT * FROM (VALUES (1) LIMIT 1) t",
+        "SELECT * FROM q JOIN (VALUES (1) UNION ALL SELECT 2) ON"] {
+        assert fix_errors(lint_source(sql, "clickhouse", config, .None), "PARSE_ERROR")
+    }
+}
+
+test "ClickHouse leaves INTO for the result file after the complete query" {
+    check_val_accept("SELECT x INTO OUTFILE 'out.tsv' FORMAT TSV", "clickhouse")
+    check_val_accept("SELECT x AS into FROM t INTO OUTFILE 'out.tsv' FORMAT TSV", "clickhouse")
+    check_val_accept("SELECT INTO FROM src", "clickhouse")
+    for sql in ["SELECT x INTO t", "SELECT x INTO temporary t", "SELECT x INTO TABLE t FROM y",
+        "SELECT INTERVAL x INTO DAY", "SELECT x FROM t INTO new_table"] {
+        check_val_error(sql, "clickhouse", "end of statement, found: INTO")
+    }
+    check_val_error("SELECT x INTO OUTFILE 'out.tsv' FROM t", "clickhouse", "found: FROM")
+    check_val_accept("SELECT x INTO temporary t FROM y", "postgres")
+}
+
+test "ClickHouse TOP accepts signed numeric literals and applies each count to one set operand" {
+    for arg in ["0", "1", "(2)", "+2", "-1", "0.0", "1.0", "2.00", "0.5", "(.2)", "1e-1", "1e3",
+        "0x3", "0b11", "1_000", "18446744073709551615", "-9223372036854775808",
+        "-9223372036854775809", "-0x8000000000000001"] {
+        check_val_accept("SELECT DISTINCT TOP $arg number FROM numbers(4)", "clickhouse")
+    }
+    for arg in ["1.5", "(1.5)", "-0.5", "1.5e0", "(1 + 1)", "v", "(v)", "(1, 2)", "((1))",
+        "INF", "NAN", "?", "{n:UInt32}", "18446744073709551616", "-9223372036854776833", "2e30"] {
+        assert (try parse_sql_with_dialect("SELECT TOP $arg * FROM t", "clickhouse")).is_err()
+    }
+    for body in ["TOP 2 v FROM t LIMIT 1 BY k", "TOP 2 v FROM t OFFSET 1",
+        "TOP 2 WITH TIES v FROM t ORDER BY v", "TOP 2 v FROM t SHUFFLE", "TOP 1.5e1 + * FROM t",
+        "TOP 2 WITH TIES v FROM t FETCH FIRST 2 ROWS ONLY", "TOP 1 v FROM (SELECT v FROM t LIMIT 2)",
+        "TOP 2 v FROM t UNION ALL SELECT v FROM u LIMIT 3", "v FROM t LIMIT 1 UNION ALL SELECT TOP 2 v FROM u"] {
+        check_val_accept("SELECT $body", "clickhouse")
+    }
+    for body in ["TOP 1 v FROM t LIMIT 2", "TOP 1 v FROM t LIMIT 1 BY k LIMIT 2",
+        "TOP 1 v FROM t LIMIT AFTER v > 0", "TOP 1 WITH TIES v FROM t", "TOP 1 WITH TIES v FROM t SHUFFLE",
+        "TOP(1) + FROM t",
+        "TOP 1 WITH TIES v FROM t UNION ALL SELECT v FROM u ORDER BY v",
+        "v FROM t ORDER BY v UNION ALL SELECT TOP 2 WITH TIES v FROM u"] {
+        assert (try parse_sql_with_dialect("SELECT $body", "clickhouse")).is_err()
+    }
+}
+
+test "A grouped TOP call may be followed by a label, a window or arithmetic" {
+    for dialect in ["ansi", "databricks", "snowflake", "generic"] {
+        for expr in ["top(v) AS score", "top(v) OVER (ORDER BY k)", "top(v) / 4 AS score", "top(v) * 2 AS score"] {
+            let sql = "SELECT $expr FROM t"
+            check_val_accept(sql, dialect)
+            let t = lex(sql, dialect)
+            assert query_projection_start(t, 1, t.len(), dialect) == 1
+        }
+        for tail in ["*", "k"] {
+            let sql = "SELECT TOP(1) $tail FROM t"
+            check_val_accept(sql, dialect)
+            let t = lex(sql, dialect)
+            assert query_projection_start(t, 1, t.len(), dialect) == 5
+        }
+    }
+    for dialect in ["redshift", "clickhouse"] {
+        check_query_lint_only("SELECT top(v) score FROM t", dialect)
+        check_query_lint_only("SELECT top(v) OVER (ORDER BY k) FROM t", dialect)
+        check_query_lint_only("SELECT top(v) * 2 AS score FROM t", dialect)
+    }
+}
+
+test "ClickHouse lint distinguishes a typed TOP literal from a wildcard row limit" {
+    check_query_lint_only("SELECT TOP 1 v LIMIT 2", "clickhouse")
+    check_query_lint_only("SELECT TOP (1) v LIMIT 2", "clickhouse")
+    check_query_lint_only("SELECT TOP 1 v FROM t LIMIT", "clickhouse")
+    check_query_lint_only("SELECT TOP 1.5 v FROM t", "clickhouse")
+    check_query_lint_only("SELECT TOP (10+2) v FROM t", "clickhouse")
+    let config = fix_config(["LINT_LT_001"])
+    for sql in ["SELECT TOP 1.5 * FROM t", "SELECT TOP(1.5) * FROM t", "SELECT TOP (10+2) * FROM t",
+        "SELECT TOP 1 * FROM t LIMIT 2", "SELECT TOP 1 v FROM t AS s LIMIT", "SELECT TOP 1 v AS x LIMIT 2"] {
+        assert fix_errors(lint_source(sql, "clickhouse", config, .None), "PARSE_ERROR")
+    }
+}

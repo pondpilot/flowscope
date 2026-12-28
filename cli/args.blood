@@ -5,7 +5,7 @@ namespace flowscope_cli
 priv struct Args {
     @cli.Command(positional: true, value_name: "FILES", help: "SQL files, or stdin when omitted. Lint mode also accepts directories.")
     priv files: Vec<str>
-    @cli.Command(short: "d", default: "generic", help: "SQL dialect (generic, ansi, bigquery, clickhouse, databricks, duckdb, hive, mssql, mysql, oracle, postgres, redshift, snowflake, sqlite)")
+    @cli.Command(short: "d", default: "generic", help: "SQL dialect (generic, ansi, athena, bigquery, clickhouse, databricks, db2, doris, dremio, drill, druid, duckdb, dune, exasol, fabric, flink, greenplum, hive, impala, mariadb, materialize, mssql, mysql, oracle, postgres, presto, redshift, risingwave, singlestore, snowflake, solr, soql, sparksql, sqlite, starrocks, teradata, trino, vertica)")
     priv dialect: str
     @cli.Command(short: "f", default: "table", help: "Output format (table, json, mermaid, html, sql, csv, xlsx, duckdb, dali)")
     priv format: str
@@ -29,13 +29,17 @@ priv struct Args {
     priv fix: bool
     @cli.Command(require: "fix", help: "Skip post-fix lint reporting")
     priv fix_only: bool
+    @cli.Command(require: "fix", help: "Sync each directory once per fix batch instead of after every rename")
+    priv batch_directory_sync: bool
     @cli.Command(require: "fix", help: "Allow unsafe lint fixes")
     priv unsafe_fixes: bool
     @cli.Command(require: "fix", help: "Enable additional structural rewrites")
     priv legacy_ast_fixes: bool
     @cli.Command(require: "lint", help: "Report blocked and display-only fix candidates")
     priv show_fixes: bool
-    @cli.Command(require: "lint", delimiter: ",", help: "Comma-separated lint rules to exclude")
+    @cli.Command(require: "lint", delimiter: ",", help: "Run only these lint codes, names, groups or glob patterns")
+    priv rules: Vec<str>
+    @cli.Command(require: "lint", delimiter: ",", help: "Exclude matching lint selectors, overriding --rules")
     priv exclude_rules: Vec<str>
     @cli.Command(require: "lint", value_name: "JSON", help: "JSON object of per-rule options")
     priv rule_configs: Option<str>
@@ -47,7 +51,7 @@ priv struct Args {
     priv quiet: bool
     @cli.Command(short: "c", help: "Write compact JSON")
     priv compact: bool
-    @cli.Command(help: "Template preprocessing mode (jinja or dbt)")
+    @cli.Command(help: "Template preprocessing mode (raw, jinja or dbt)")
     priv template: Option<str>
     @cli.Command(long: "template-var", value_name: "KEY=VALUE", help: "Template variable, repeatable")
     priv template_vars: Vec<str>
@@ -62,15 +66,14 @@ priv struct Args {
 }
 
 priv fn usage_error(args: Args) -> Option<str> {
-    if !(args.dialect is "generic" | "ansi" | "bigquery" | "clickhouse" | "databricks" | "duckdb" | "hive"
-        | "mssql" | "mysql" | "oracle" | "postgres" | "redshift" | "snowflake" | "sqlite") {
+    if !flowscope.is_dialect(args.dialect) {
         return .Some("Invalid SQL dialect '${args.dialect}'")
     }
     if !(args.format is "table" | "json" | "mermaid" | "html" | "sql" | "csv" | "xlsx" | "duckdb" | "dali") {
         return .Some("Invalid output format '${args.format}'")
     }
     if !(args.view is "table" | "script" | "column" | "hybrid" | "all") { return .Some("Invalid Mermaid view") }
-    if args.template is .Some(mode) && !(mode is "jinja" | "dbt") { return .Some("Invalid template mode") }
+    if args.template is .Some(mode) && !(mode is "raw" | "jinja" | "dbt") { return .Some("Invalid template mode") }
     if args.jobs == .Some(0) { return .Some("--jobs must be greater than zero") }
     if args.port > 65535 { return .Some("--port must fit in 16 bits") }
     .None
@@ -78,14 +81,20 @@ priv fn usage_error(args: Args) -> Option<str> {
 
 test "argument parsing keeps repeated variables, file positions and comma-separated rules" {
     let args = cli.parse<Args>(["a.sql", "--template", "dbt", "--template-var", "x=true", "--template-var=y=3",
-        "--lint", "--exclude-rules", "LT01,LT02", "-d", "postgres", "-cfjson", "b.sql"])?
+        "--lint", "--rules", "core,LT*", "--exclude-rules", "LT01,LT02", "-d", "postgres", "-cfjson", "b.sql"])?
     assert args.dialect == "postgres"
     assert args.format == "json"
     assert args.files == ["a.sql", "b.sql"]
+    assert args.rules == ["core", "LT*"]
     assert args.exclude_rules == ["LT01", "LT02"]
     assert args.template_vars == ["x=true", "y=3"]
     assert args.compact
     assert (try cli.parse<Args>(["--fix"])).is_err()
     assert (try cli.parse<Args>(["--lint", "--unsafe-fixes"])).is_err()
+    assert (try cli.parse<Args>(["--lint", "--batch-directory-sync"])).is_err()
+    assert !cli.parse<Args>(["--lint", "--fix"])?.batch_directory_sync
+    assert cli.parse<Args>(["--lint", "--fix", "--batch-directory-sync"])?.batch_directory_sync
     assert usage_error(cli.parse<Args>(["--lint", "--jobs", "0"])?).is_some()
+    assert usage_error(cli.parse<Args>(["--template", "raw"])?).is_none()
+    assert usage_error(cli.parse<Args>(["--template", "invalid"])?).is_some()
 }

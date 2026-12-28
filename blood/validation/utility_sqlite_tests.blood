@@ -1,0 +1,67 @@
+namespace flowscope
+
+test "SQLite transaction names require TRANSACTION and a rollback can target a savepoint" {
+    let sql = "BEGIN IMMEDIATE TRANSACTION tx; SAVEPOINT 'left'; ROLLBACK TRANSACTION tx TO SAVEPOINT 'left'; RELEASE 'left'; END TRANSACTION tx"
+    let rows = parse_sql_with_dialect(sql, "sqlite")?
+    assert rows.len() == 5
+    for row in rows { assert row.kind == "TRANSACTION" }
+    check_utility("BEGIN EXCLUSIVE; ROLLBACK TO one; BEGIN DEFERRED TRANSACTION [name]; COMMIT TRANSACTION [name]", "sqlite")?
+    check_utility("BEGIN; SAVEPOINT pivot; RELEASE SAVEPOINT pivot; ROLLBACK TRANSACTION TO pivot", "sqlite")?
+    check_val_error("BEGIN TRY", "sqlite", "end of statement, found: TRY")
+    check_val_error("START TRANSACTION", "sqlite", "an SQL statement, found: START")
+    check_val_error("BEGIN WORK", "sqlite", "end of statement, found: WORK")
+    check_val_error("BEGIN IMMEDIATE tx", "sqlite", "end of statement, found: tx")
+    check_val_error("BEGIN TRANSACTION a.b", "sqlite", "end of statement, found: .")
+    check_val_error("COMMIT AND CHAIN", "sqlite", "end of statement, found: AND")
+    check_val_error("ROLLBACK TRANSACTION tx TO SAVEPOINT", "sqlite", "identifier, found: EOF")
+    check_val_error("SAVEPOINT WHERE", "sqlite", "identifier, found: WHERE")
+    check_val_error("RELEASE SAVEPOINT", "sqlite", "identifier, found: EOF")
+    check_utility("BEGIN WORK; START TRANSACTION; COMMIT AND CHAIN", "postgres")?
+}
+
+test "SQLite EXPLAIN takes one statement without a table-name fallback" {
+    check_utility("EXPLAIN ANALYZE main.t; EXPLAIN REINDEX t; EXPLAIN PRAGMA table_info(t)", "sqlite")?
+    check_utility("EXPLAIN QUERY PLAN WITH x AS (SELECT 1) REPLACE INTO t VALUES(1,2)", "sqlite")?
+    check_val_error("EXPLAIN QUERY SELECT 1", "sqlite", "PLAN, found: SELECT")
+    check_val_error("EXPLAIN QUERY PLAN t", "sqlite", "an SQL statement, found: t")
+    check_val_error("EXPLAIN EXPLAIN SELECT 1", "sqlite", "a statement after EXPLAIN")
+    check_val_error("EXPLAIN VERBOSE SELECT 1", "sqlite", "an SQL statement, found: VERBOSE")
+    check_val_error("EXPLAIN ANALYZE SELECT 1", "sqlite", "identifier, found: SELECT")
+    check_val_error("EXPLAIN QUERY PLAN INSERT t VALUES(1)", "sqlite", "INTO, found: t")
+    check_utility("EXPLAIN ANALYZE SELECT 1", "postgres")?
+}
+
+test "SQLite ATTACH and DETACH accept expressions for database names" {
+    check_utility("ATTACH DATABASE :path AS :schema KEY :optional; DETACH DATABASE ?1", "sqlite")?
+    check_utility("ATTACH 'db' || '.sqlite' AS 'aux' KEY ?; DETACH 'a' || 'ux'", "sqlite")?
+    check_utility("ATTACH ':memory:' AS (CASE WHEN 1 THEN 'test' ELSE 'temp' END)", "sqlite")?
+    check_val_error("ATTACH 'file' AS a KEY", "sqlite", "an expression, found: EOF")
+    check_val_error("DETACH DATABASE aux KEY 1", "sqlite", "end of statement, found: KEY")
+    check_val_error("ATTACH 'file' AS a KEY 1", "generic", "end of statement, found: KEY")
+}
+
+test "SQLite administration obeys object and PRAGMA name boundaries" {
+    check_utility("ANALYZE; ANALYZE 'main'.'t'; REINDEX [main].[table]; VACUUM 'main' INTO 'copy.db'", "sqlite")?
+    check_utility("PRAGMA main.'table_info'('t'); PRAGMA 'table'=DELETE; PRAGMA x==DEFAULT; PRAGMA y(ON)", "sqlite")?
+    check_utility("PRAGMA x=:arg; PRAGMA x(@ns::value); PRAGMA x=#flag; PRAGMA x=:ns::name(k,v)", "sqlite")?
+    check_val_error("ANALYZE t(col)", "sqlite", "end of statement, found: (")
+    check_val_error("ANALYZE a.b.c", "sqlite", "end of statement, found: .")
+    check_val_error("REINDEX ON", "sqlite", "identifier, found: ON")
+    check_val_error("REINDEX main.", "sqlite", "identifier, found: EOF")
+    check_val_error("VACUUM main.db", "sqlite", "end of statement, found: .")
+    check_val_error("VACUUM INTO", "sqlite", "an expression, found: EOF")
+    check_val_error("PRAGMA main.x.y=5", "sqlite", "end of statement, found: .")
+    check_val_error("PRAGMA x=NULL", "sqlite", "identifier, found: NULL")
+    check_val_error("PRAGMA x(SELECT)", "sqlite", "identifier, found: SELECT")
+    check_val_error("PRAGMA if.TABLE", "sqlite", "identifier, found: TABLE")
+    check_val_error("PRAGMA x=:arg extra", "sqlite", "end of statement, found: extra")
+    check_val_error("PRAGMA x=X'01'", "sqlite", "number or string or ? placeholder")
+}
+
+test "SQLite statements exclude generic scripting and server commands" {
+    for sql in ["SHOW TABLES", "TRUNCATE t", "PREPARE p AS SELECT 1", "DECLARE cur CURSOR FOR SELECT 1",
+                "COPY t FROM STDIN", "USE db", "SET x=1", "DESC t", "CALL p(2)", "(SELECT 1)"] {
+        check_val_error(sql, "sqlite", "an SQL statement")
+    }
+    check_utility("SHOW TABLES; TRUNCATE t; SET x=1; CALL p(2)", "mysql")?
+}

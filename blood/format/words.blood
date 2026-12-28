@@ -3,8 +3,13 @@ namespace flowscope
 // A single-quoted literal at the start of a frame bound parses as an
 // interval. Quotes inside the bound's expression retain their usual role.
 priv fn fmt_frame_interval(tokens: Vec<Token>, i: u64, scope: FmtScope, dialect: str) -> bool {
-    if i <= scope.start || scope.cases > 0 || !tokens[i].text.starts_with("'") ||
+    if (dialect is "trino" | "sqlite") || dialect_family(dialect) == "databricks" ||
+        i <= scope.start || scope.cases > 0 || !tokens[i].text.starts_with("'") ||
         (dialect == "bigquery" && tokens[i].text.starts_with("'''")) { return false }
+    if (dialect is "postgres" | "duckdb") && i + 1 < tokens.len() &&
+        !(tokens[i + 1].upper is "PRECEDING" | "FOLLOWING") && !val_interval_field(tokens[i + 1].upper, dialect) {
+        return false
+    }
     let prev = tokens[i - 1].upper
     if prev is "RANGE" | "ROWS" | "GROUPS" { return true }
     if i < scope.start + 2 { return false }
@@ -13,13 +18,24 @@ priv fn fmt_frame_interval(tokens: Vec<Token>, i: u64, scope: FmtScope, dialect:
         (prev == "AND" && (before is "ROW" | "PRECEDING" | "FOLLOWING"))
 }
 
+priv fn fmt_interval_operand(tokens: Vec<Token>, i: u64, end: u64, dialect: str) -> bool {
+    if dialect == "sparksql" {
+        return i < end && (tokens[i].kind == "string" || val_spark_magnitude(tokens.view_of()[..end], i) < end)
+    }
+    if !fmt_starts_value(tokens, i, end, dialect) { return false }
+    if !(dialect is "duckdb" | "postgres" | "clickhouse") || i == 0 || !tokens[i - 1].word("INTERVAL") { return true }
+    let p = ValParser { t: tokens.view_of()[..end], sql: "", dialect, i }
+    !val_interval_name(p)
+}
+
 priv fn fmt_date_field(word: str) -> bool {
     word is "YEAR" | "YEARS" | "MONTH" | "MONTHS" | "WEEK" | "WEEKS" | "DAY" | "DAYOFWEEK" |
         "DAYOFYEAR" | "DAYS" | "DATE" | "DATETIME" | "HOUR" | "HOURS" | "MINUTE" | "MINUTES" |
-        "SECOND" | "SECONDS" | "CENTURY" | "DECADE" | "DOW" | "DOY" | "EPOCH" | "ISODOW" |
-        "ISOYEAR" | "ISOWEEK" | "JULIAN" | "MICROSECOND" | "MICROSECONDS" | "MILLENIUM" |
+        "SECOND" | "SECONDS" | "CENTURY" | "DECADE" | "DOW" | "DOW_ISO" | "DOY" | "EPOCH" | "ISODOW" |
+        "ISOYEAR" | "ISOWEEK" | "WEEKOFYEAR" | "YEARWEEK" | "JULIAN" | "MICROSECOND" | "MICROSECONDS" | "MILLENIUM" |
         "MILLENNIUM" | "MILLISECOND" | "MILLISECONDS" | "NANOSECOND" | "NANOSECONDS" |
-        "QUARTER" | "TIME" | "TIMEZONE" | "TIMEZONE_ABBR" | "TIMEZONE_HOUR" |
+        "QUARTER" | "QUARTERS" | "CENTURIES" | "MILLENNIA" | "DECADES" | "ERA" |
+        "TIME" | "TIMEZONE" | "TIMEZONE_ABBR" | "TIMEZONE_HOUR" |
         "TIMEZONE_MINUTE" | "TIMEZONE_REGION"
 }
 
@@ -30,6 +46,39 @@ priv enum FmtWord {
     Lower
     Call(FmtGroup)
     Fixed(str)
+}
+
+// Conversion options can also be ordinary column names, including
+// CONTENT and VERSION inside a nested value expression.
+priv fn fmt_conversion(name: str, token: Token, prev: str, next: str, first: bool, value: bool, dialect: str) -> bool {
+    let word = token.upper
+    let oracle = dialect == "oracle"
+    match name {
+        "XMLPARSE" => (first && (word is "CONTENT" | "DOCUMENT")) ||
+            (oracle && value && word == "WELLFORMED") ||
+            (value && (word is "STRIP" | "PRESERVE") && next == "WHITESPACE") ||
+            ((prev is "STRIP" | "PRESERVE") && word == "WHITESPACE")
+        "XMLSERIALIZE" => (first && (word is "CONTENT" | "DOCUMENT")) ||
+            (value && word == "NO" && next == "INDENT") || (word == "INDENT" && (value || prev == "NO")) ||
+            (oracle && ((value && (word is "ENCODING" | "VERSION")) || (prev == "INDENT" && word == "SIZE") ||
+                ((word is "SHOW" | "HIDE") && next == "DEFAULTS") || ((prev is "SHOW" | "HIDE") && word == "DEFAULTS")))
+        "XMLPI" | "XMLELEMENT" => (first || oracle && (prev is "ENTITYESCAPING" | "NOENTITYESCAPING")) &&
+            (word == "NAME" || oracle && (word is "EVALNAME" | "ENTITYESCAPING" | "NOENTITYESCAPING"))
+        "XMLATTRIBUTES" | "XMLFOREST" => oracle && ((prev == "AS" && word == "EVALNAME") ||
+            (name == "XMLATTRIBUTES" && (first || (prev is "ENTITYESCAPING" | "NOENTITYESCAPING")) &&
+                (word is "ENTITYESCAPING" | "NOENTITYESCAPING" | "SCHEMACHECK" | "NOSCHEMACHECK")))
+        "XMLROOT" if !oracle => (prev == "," && (word is "VERSION" | "STANDALONE")) ||
+            (prev == "VERSION" && word == "NO" && next == "VALUE") ||
+            (prev == "STANDALONE" && (word is "YES" | "NO")) || (prev == "NO" && word == "VALUE")
+        "XMLEXISTS" => (value && word == "PASSING") || (word == "BY" && (next is "REF" | "VALUE")) ||
+            (prev == "BY" && (word is "REF" | "VALUE"))
+        "JSON" | "JSON_SERIALIZE" if !oracle => (value && word == "FORMAT" && next == "JSON") ||
+            (prev == "FORMAT" && word == "JSON") || (prev == "JSON" && word == "ENCODING") ||
+            (prev == "ENCODING" && (word is "UTF8" | "UTF16" | "UTF32")) ||
+            ((word is "WITH" | "WITHOUT") && next == "UNIQUE") ||
+            ((prev is "WITH" | "WITHOUT") && word == "UNIQUE") || (prev == "UNIQUE" && word == "KEYS")
+        _ => false
+    }
 }
 
 priv fn fmt_word_kind(
@@ -45,7 +94,8 @@ priv fn fmt_word_kind(
         return .Keyword
     }
     if scope.lambda && (prev is "," | "LAMBDA") { return .Name }
-    if fmt_argument_start(tokens, i, scope) && !(i == scope.start && (word is "ALL" | "DISTINCT")) &&
+    if word == "EXCEPT" && prev == "*" && next == "(" && dialect_family(dialect) == "databricks" { return .Keyword }
+    if fmt_argument_start(tokens, i, scope) && !(i == scope.start && val_call_quantifier(tokens.view_of()[..end], i, dialect)) &&
         fmt_named_argument(tokens, i, end, dialect) { return .Name }
     // IS [NOT] DISTINCT FROM is an operator, even inside SUBSTRING or SELECT.
     if word == "FROM" && prev == "DISTINCT" { return .Keyword }
@@ -58,18 +108,29 @@ priv fn fmt_word_kind(
             scope.group = .Arguments
             return .Name
         }
+        if scope.clause == .Projection && value && word == "OVER" && next != "(" && (dialect is "sqlite" | "trino") {
+            let p = ValParser { t: tokens.view_of()[..end], i: i + 1, sql: "", dialect }
+            if !val_over_name(p) { return .Name }
+        }
         if fmt_query_word(word, prev, next, value, dialect, mut scope) is .Some(form) { return form }
     }
+    if (dialect is "postgres" | "oracle") && (scope.group is .Arguments | .Cast) && scope.start >= 2 &&
+        (scope.start == 2 || tokens[scope.start - 3].text != ".") &&
+        fmt_conversion(tokens[scope.start - 2].upper, tokens[i], prev, next, i == scope.start, value, dialect) {
+        return .Keyword
+    }
     if !value && prev == "AS" && scope.group != .Cast { return .Name }
-    if word == "CASE" && fmt_case_end(tokens, i, end) > i + 1 {
+    if (word == "CASE" && fmt_case_end(tokens, i, end, dialect) > i + 1) ||
+        (word == "IF" && dialect == "exasol" && val_exasol_if(tokens.view_of()[..end], i)) {
         scope.cases += 1
         return .Keyword
     }
     if scope.cases > 0 {
-        if (word is "WHEN" | "THEN" | "ELSE") && (value || (prev == "CASE" && word == "WHEN")) {
+        if (word is "WHEN" | "THEN" | "ELSE") &&
+            (value || (prev == "CASE" && (word == "WHEN" || (dialect == "ansi" && word == "ELSE")))) {
             return .Keyword
         }
-        if word == "END" && value {
+        if (word == "END" || (word == "ENDIF" && dialect == "exasol")) && value {
             scope.cases -= 1
             return .Upper
         }
@@ -88,12 +149,23 @@ priv fn fmt_word_kind(
     match scope.group {
         .Window => {
             if word == "PARTITION" && next == "BY" { return .Keyword }
+            if dialect_family(dialect) == "databricks" {
+                if next == "BY" && (word is "CLUSTER" | "DISTRIBUTE" | "SORT") {
+                    if word == "SORT" { scope.ordered = true }
+                    return .Keyword
+                }
+                if word == "BY" && (prev is "CLUSTER" | "DISTRIBUTE" | "SORT") { return .Keyword }
+            }
             if (word is "RANGE" | "ROWS" | "GROUPS") && (value || i == scope.start) {
                 scope.frame = true
                 return .Keyword
             }
             if scope.frame {
-                if word is "BETWEEN" | "CURRENT" | "UNBOUNDED" { return .Keyword }
+                if word is "BETWEEN" | "CURRENT" ||
+                    (word == "UNBOUNDED" && (next is "PRECEDING" | "FOLLOWING")) { return .Keyword }
+                if word == "EXCLUDE" && (prev is "ROW" | "PRECEDING" | "FOLLOWING") { return .Keyword }
+                if prev == "EXCLUDE" && (word is "TIES" | "GROUP" | "NO") { return .Keyword }
+                if word == "OTHERS" && prev == "NO" { return .Upper }
                 if word is "ROW" | "PRECEDING" | "FOLLOWING" {
                     scope.interval = false
                     return .Upper
@@ -114,7 +186,7 @@ priv fn fmt_word_kind(
         }
         .SubstringComma if value && word == "FOR" => return .Fixed(",")
         .Substring | .SubstringFrom | .Overlay if value && (word is "FROM" | "FOR" | "PLACING") => return .Keyword
-        .Trim if value && word == "FROM" => return .Keyword
+        .Trim if (value || dialect == "postgres") && word == "FROM" => return .Keyword
         .Trim if i == scope.start && (word is "LEADING" | "TRAILING" | "BOTH") => return .Keyword
         .Cast if value && (word is "FORMAT" | "ARRAY") => return .Keyword
         .Convert if (value && (word is "USING" | "CHARACTER")) || (prev == "CHARACTER" && word == "SET") => return .Keyword
@@ -122,7 +194,10 @@ priv fn fmt_word_kind(
         .Against if word is "IN" | "BOOLEAN" | "NATURAL" | "LANGUAGE" | "MODE" |
             "WITH" | "QUERY" | "EXPANSION" => return .Keyword
         .Arguments => {
-            if i == scope.start && (word is "ALL" | "DISTINCT") && next != ")" { return .Keyword }
+            if i == scope.start && dialect_family(dialect) == "databricks" &&
+                val_spark_datetime_unit(tokens.view_of(), i, end) { return .Upper }
+            if value && dialect == "generic" && word == "PER" && next == "(" { return .Keyword }
+            if i == scope.start && val_call_quantifier(tokens.view_of()[..end], i, dialect) && next != ")" { return .Keyword }
             if value && (word is "LIMIT" | "SEPARATOR" | "HAVING" | "RETURNING" | "VALUE") { return .Keyword }
             if prev == "HAVING" && (word is "MIN" | "MAX") { return .Keyword }
             if word == "ON" && (next is "NULL" | "OVERFLOW") { return .Keyword }
@@ -134,25 +209,53 @@ priv fn fmt_word_kind(
         }
         _ => ()
     }
+    if prev == "BETWEEN" && val_between_modifier(tokens.view_of()[..end], i, dialect) { return .Keyword }
     let is_test = prev == "IS" || (prev == "NOT" && i >= scope.start + 2 && tokens[i - 2].word("IS"))
     if is_test {
-        if word is "UNKNOWN" | "TRUE" | "FALSE" | "NORMALIZED" { return .Upper }
+        if word is "UNKNOWN" | "TRUE" | "FALSE" | "NORMALIZED" ||
+            (dialect == "postgres" && word == "DOCUMENT") { return .Upper }
         if word is "DISTINCT" | "NFC" | "NFD" | "NFKC" | "NFKD" { return .Keyword }
     }
-    if word == "INTERVAL" && fmt_starts_value(tokens, i + 1, end, dialect) &&
+    if word == "INTERVAL" && (dialect is "mysql" | "mariadb") &&
+        val_mysql_interval_call(tokens.view_of()[..end], i + 1) { return .Name }
+    if word == "INTERVAL" && fmt_interval_operand(tokens, i + 1, end, dialect) &&
         !(next == "(" && i + 2 < end && tokens[i + 2].text == ")") {
         scope.interval = true
         return .Keyword
     }
     if scope.interval {
-        if word == "TO" && fmt_date_field(next) { return .Keyword }
-        if (value || prev == "TO") && fmt_date_field(word) {
-            scope.interval = next is "TO" | "("
+        if word == "TO" && (fmt_date_field(next) || dialect == "clickhouse" && val_interval_field(next, dialect)) {
+            return .Keyword
+        }
+        if (value || prev == "TO") && (fmt_date_field(word) || dialect == "clickhouse" && val_interval_field(word, dialect)) {
+            scope.interval = (next is "TO" | "(") ||
+                (dialect == "sparksql" && val_spark_magnitude(tokens.view_of()[..end], i + 1) < end)
             return if next == "(" { .Keyword } else { .Upper }
+        }
+    }
+    if value && word == "UESCAPE" && i > scope.start && val_unicode_prefix(tokens.view_of(), i, dialect) {
+        return .Keyword
+    }
+    if (dialect is "postgres" | "duckdb") && word == "OPERATOR" && next == "(" { return .Call(.Modifier) }
+    if (dialect is "trino" | "postgres" | "clickhouse") && word == "LOCAL" && prev == "AT" { return .Upper }
+    if dialect == "trino" {
+        if (word is "FINAL" | "RUNNING") && val_trino_processing_mode(tokens.view_of()[..end], i) { return .Keyword }
+        if word == "UNIQUE" && (prev == "MATCH" || next == "(" && (expr_is_query(tokens, i + 2, end) ||
+            val_scalar_relation(tokens.view_of()[..end], i + 2, dialect))) { return .Keyword }
+        if (word is "SIMPLE" | "PARTIAL" | "FULL") && (prev is "MATCH" | "UNIQUE") { return .Keyword }
+        if scope.group == .Window && (word is "MEASURES" | "PATTERN" | "SUBSET" | "DEFINE") { return .Keyword }
+    }
+    if dialect == "postgres" {
+        if (word == "COLLATION" && next == "FOR") || (prev == "COLLATION" && word == "FOR" && next == "(") {
+            return .Keyword
         }
     }
     if value || (prev == "NOT" && scope.infix_not) {
         match word {
+            "MOD" if dialect == "clickhouse" => return .Keyword
+            "REGEXP_LIKE" if dialect == "exasol" => return .Keyword
+            "GLOB" if dialect is "generic" | "duckdb" | "sqlite" => return .Keyword
+            "EXPORT_STATE" if dialect == "duckdb" && prev == ")" => return .Upper
             "NOT" if value && next == "NULL" => return .Fixed("IS NOT")
             "MEMBER" if next == "OF" => return .Keyword
             "OPERATOR" if value && next == "(" && (dialect is "generic" | "postgres") => return .Upper
@@ -163,12 +266,15 @@ priv fn fmt_word_kind(
             _ => ()
         }
     }
+    if word == "EXISTS" && next == "(" && (dialect_family(dialect) != "databricks" || prev == "NOT" ||
+        expr_is_query(tokens, i + 2, end) || val_scalar_relation(tokens.view_of()[..end], i + 2, dialect)) {
+        return .Keyword
+    }
     match word {
         "NULL" => .Upper
         "TRUE" | "FALSE" if !(dialect is "mssql" | "oracle") => .Lower
         "NOT" if fmt_not_prefix(tokens, i, end, dialect) => .Keyword
-        "EXISTS" if next == "(" && (dialect != "databricks" || prev == "NOT" ||
-            (i + 2 < end && (tokens[i + 2].upper is "SELECT" | "WITH"))) => .Keyword
+        "PRIOR" if dialect == "oracle" && fmt_starts_value(tokens, i + 1, end, dialect) => .Keyword
         "USING" if scope.group == .Root && i == scope.start && next == "(" => .Keyword
         "NATURAL" if scope.group == .Root && i == scope.start && i + 1 == end => .Upper
         "NULLS" if prev is "IGNORE" | "RESPECT" => .Upper
@@ -180,9 +286,9 @@ priv fn fmt_word_kind(
         "UNNEST" if prev == "IN" => .Upper
         "ARRAY" if next == "[" => .Upper
         "MAP" if next == "{" => .Keyword
-        "ANY" if prev is "LIKE" | "ILIKE" => {
+        _ if (prev is "LIKE" | "ILIKE") && val_like_quantifier(word, next, dialect) => {
             // The ILIKE ANY display variant with ESCAPE concatenates ANY and its pattern.
-            if prev == "ILIKE" && next == "(" {
+            if word == "ANY" && prev == "ILIKE" && next == "(" {
                 let stop = matching_paren(tokens, i + 1)
                 if stop + 1 < end && tokens[stop + 1].word("ESCAPE") { return .Upper }
             }

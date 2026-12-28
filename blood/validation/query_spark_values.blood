@@ -1,0 +1,127 @@
+namespace flowscope
+
+// In FROM, Spark tries a named relation before an inline table.
+// VALUES x and VALUES AS x therefore name a physical source, while
+// VALUES x.y and VALUES x AS y begin with an expression. An empty
+// argument list belongs to the table function named VALUES.
+priv fn val_spark_values_source(t: [Token], at: u64) -> bool {
+    if val_at(t, at) != "VALUES" { return false }
+    let next = val_at(t, at + 1)
+    if next is "" | ")" | ";" | "," | "." | "AS" | "|>" { return false }
+    if next == "(" {
+        if val_at(t, at + 2) == ")" { return false }
+        // A WATERMARK is available on table functions, not inline rows.
+        let end = val_spark_group_end(t, at + 1)
+        return !val_spark_watermark_start(ValParser { t, i: end, sql: "", dialect: "sparksql" })
+    }
+    if !t[at + 1].ident() { return true }
+    let alias = ValParser { t, sql: "", dialect: "sparksql", i: at + 1 }
+    if (try val_alias(mut alias, true)).is_err() { return true }
+    if val_key(alias) == "," {
+        // A later literal cannot be a relation following the alias.
+        for i in alias.i..t.len() {
+            if t[i].depth < t[at].depth { break }
+            if t[i].depth > t[at].depth { continue }
+            if t[i].text == "," {
+                if i + 1 < t.len() && !t[i + 1].ident() && val_at(t, i + 1) != "(" { return true }
+                if val_at(t, i + 1) == "(" && i + 2 < t.len() && (t[i + 2].kind is "number" | "string") { return true }
+            } else if t[i].upper is ";" | "WHERE" | "GROUP" | "HAVING" | "ORDER" | "LIMIT" | "UNION" | "|>" { break }
+        }
+        return false
+    }
+    !(val_key(alias) is "" | ";" | ")" | "|>") && !val_reserved(alias, true)
+}
+
+// Catalyst checks an inline table's width during parsing only when
+// every row can already be evaluated. Leave references, parameters,
+// scalar subqueries and unresolved calls to the analyzer. Count only
+// the outer row's commas, even in ((1,2)) and (1, STRUCT(2,3)).
+priv fn val_spark_row_width(t: [Token]) -> Option<u64> {
+    let depth = std.u64.MAX
+    let width: u64 = 1
+    for i in 0..t.len() {
+        let key = t[i].upper
+        if key is "(" | ")" { continue }
+        if key == "STRUCT" && val_at(t, i + 1) == "(" {
+            if t[i].depth < depth {
+                depth = t[i].depth + 1
+                width = if val_at(t, i + 2) == ")" { 0 } else { 1 }
+            }
+            continue
+        }
+        if t[i].depth < depth {
+            if width > 1 && !(key is "," | "AS") { return .None }
+            depth = t[i].depth
+            width = 1
+        }
+        if key == "," {
+            if t[i].depth == depth { width += 1 }
+            continue
+        }
+        if t[i].kind == "string" || t[i].kind == "number" && !key.starts_with("0X") ||
+            (key is "TRUE" | "FALSE" | "NULL" | "AS" | "::") { continue }
+        // Unary signs and arithmetic on Int literals need no coercion.
+        // Mixed numeric types and division can remain unresolved in Catalyst.
+        if (key is "+" | "-") && (i == 0 || (t[i - 1].text is "(" | ",")) { continue }
+        if (key is "+" | "-" | "*") && i > 0 && i + 1 < t.len() &&
+            (std.num.parse_u64(t[i - 1].text) ?? std.u64.MAX) <= 2147483647 &&
+            (std.num.parse_u64(t[i + 1].text) ?? std.u64.MAX) <= 2147483647 { continue }
+        if (key is "CAST" | "TRY_CAST") && val_at(t, i + 1) == "(" { continue }
+        if (key is "DATE" | "TIME" | "TIMESTAMP" | "TIMESTAMP_NTZ" | "TIMESTAMP_LTZ") &&
+            i + 1 < t.len() && t[i + 1].kind == "string" { continue }
+        if i > 0 && t[i].ident() && ((t[i - 1].upper is "AS" | "::") ||
+            (t[i - 1].kind is "number" | "string") && (val_at(t, i + 1) is "," | ")")) { continue }
+        return .None
+    }
+    .Some(width)
+}
+
+// The caller consumed VALUES. Visit whole expressions before the alias,
+// including parenthesized subqueries. Check widths only after the final
+// row, since any unresolved field defers the check for the entire list.
+priv fn val_spark_values(mut p: ValParser, source: bool, visit: Span -> ()) -> Option<u64> fails { ValError } {
+    let width: Option<u64> = .None
+    let mismatch: u64 = 0
+    let resolved = !p.lint_extensions
+    loop {
+        let start = p.i
+        val_expr(mut p)?
+        visit(Span { start, end: p.i })
+        if resolved {
+            let count = val_spark_row_width(p.t[start..p.i])
+            if count.is_none() { resolved = false }
+            else if width.is_none() { width = count }
+            else if count != width && mismatch == 0 { mismatch = start }
+        }
+        // FROM VALUES 1, VALUES 2 introduces another inline table.
+        // In contrast VALUES(2) can be an ordinary scalar call.
+        if source && val_next_is(p, "VALUES") && val_at(p.t, p.i + 2) != "(" { break }
+        if !val_take(mut p, ",") { break }
+    }
+    if !resolved { return .None }
+    if mismatch > 0 {
+        fail ValError { text: "Expected matching VALUES row widths", offset: .Some(p.t[mismatch].start) }
+    }
+    width
+}
+
+// Only the alias directly on VALUES declares its width. A surrounding
+// derived relation can supply a separate column list. SQLFluff also
+// accepts the column list without AS or a preceding table alias.
+priv fn val_spark_values_alias(mut p: ValParser, columns: Option<u64> = .None) fails { ValError } {
+    if (val_key(p) is "SELECT" | "FROM") && (val_next(p) is "" | ")" | ";") { p.i += 1; return }
+    let first = p.i
+    if val_matches(p, "(") { val_alias_columns(mut p)? } else { val_alias(mut p, true)? }
+    let .Some(width) = columns else { return }
+    if p.i == first || p.t[p.i - 1].text != ")" { return }
+    let name = if p.t[first].word("AS") { first + 1 } else { first }
+    if val_spark_literal_end(p.t, name) + 1 == p.i { return }
+    let count: u64 = 1
+    for i in name..p.i {
+        if p.t[i].text == "," && p.t[i].depth == p.t[p.i - 1].depth + 1 { count += 1 }
+    }
+    if count != width {
+        let unit = if width == 1 { "alias" } else { "aliases" }
+        fail ValError { text: "Expected $width column $unit for VALUES", offset: .Some(p.t[first].start) }
+    }
+}

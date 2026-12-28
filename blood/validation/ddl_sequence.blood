@@ -3,6 +3,13 @@ namespace flowscope
 // Sequences and identity columns both accept signed numbers and bind parameters.
 priv fn val_ddl_number(mut p: ValParser, signed: bool = true) fails { ValError } {
     if signed && !val_take(mut p, "+") { let _ = val_take(mut p, "-") }
+    // The PostgreSQL scanner validates radix literals, including lowercase
+    // 0x, which the general utility parser treats as a binary string.
+    if p.dialect == "postgres" && val_kind(p, "number") {
+        if val_key(p).ends_with("L") { fail val_expected(p, "literal number") }
+        p.i += 1
+        return
+    }
     val_utility_value(mut p, false)?
 }
 
@@ -25,15 +32,162 @@ priv fn val_sequence_options(mut p: ValParser) fails { ValError } {
 
 priv fn val_identity_options(mut p: ValParser) fails { ValError } {
     if val_take(mut p, "(") {
-        val_sequence_options(mut p)?
+        if val_in_family(p, "databricks") {
+            let start = false
+            let increment = false
+            loop {
+                if !start && val_pair(mut p, "START", "WITH") { start = true }
+                else if !increment && val_pair(mut p, "INCREMENT", "BY") { increment = true }
+                else { break }
+                val_ddl_number(mut p)?
+            }
+            if !start && !increment { fail val_expected(p, "START WITH or INCREMENT BY") }
+        } else if val_in_family(p, "postgres") {
+            if val_matches(p, ")") { fail val_expected(p, "sequence option") }
+            val_pg_sequence_options(mut p, false)?
+        }
+        else if p.dialect == "db2" { val_db2_sequence(mut p, false, true)? }
+        else if p.dialect == "generic" { val_flexible_sequence(mut p, false, true)? }
+        else { val_sequence_options(mut p)? }
         val_need(mut p, ")")?
     }
 }
 
 priv fn val_create_sequence(mut p: ValParser) fails { ValError } {
+    if val_in_family(p, "mssql") { val_mssql_sequence_statement(mut p, false)?; return }
     val_if_not_exists(mut p)
-    val_name(mut p)?
+    if p.dialect == "mariadb" {
+        val_mysql_table_name(mut p)?
+        val_flexible_sequence(mut p, false)?
+        val_mysql_table_options(mut p, false)?
+        return
+    }
+    val_ddl_name(mut p)?
+    if p.dialect == "db2" { val_db2_sequence(mut p, false)?; return }
+    if p.dialect is "ansi" | "generic" | "oracle" {
+        val_flexible_sequence(mut p, false)?
+        return
+    }
+    if val_in_family(p, "postgres") {
+        val_pg_sequence_options(mut p, false)?
+        return
+    }
     if val_take(mut p, "AS") { val_type(mut p)? }
     val_sequence_options(mut p)?
     if val_pair(mut p, "OWNED", "BY") && !val_take(mut p, "NONE") { val_name(mut p)? }
+}
+
+priv fn val_mariadb_sequence_number(mut p: ValParser, key: str) fails { ValError } {
+    if key == "CYCLE" { return }
+    if key == "RESTART" && !val_kind(p, "number") && !(val_key(p) is "WITH" | "=" | ":=" | "+" | "-") { return }
+    if !((key is "START" | "RESTART") && val_take(mut p, "WITH")) &&
+        !(key == "INCREMENT" && val_take(mut p, "BY")) { val_mysql_equal(mut p) }
+    val_mariadb_longlong(mut p)?
+}
+
+// MariaDB's longlong_num accepts a leading plus only on a NUM token.
+// A minus or no sign also admits LONG_NUM, up to the signed 64-bit limit.
+priv fn val_mariadb_longlong(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "+") { val_mysql_num(mut p)? }
+    else {
+        let _ = val_take(mut p, "-")
+        val_mysql_bounded_uint(mut p, 9223372036854775807)?
+    }
+}
+
+// These dialects accept options in any order. Count the positive, NO X and
+// NOX forms together, so an omitted bound cannot also have a value.
+priv fn val_flexible_sequence(mut p: ValParser, alter: bool, identity: bool = false) fails { ValError } {
+    let generic = p.dialect == "generic"
+    let maria = p.dialect == "mariadb"
+    let oracle = p.dialect == "oracle"
+    let seen = Set.new<str>()
+    let start = p.i
+    if !alter && !identity && !maria && !oracle && val_take(mut p, "AS") { val_type(mut p)? }
+    loop {
+        let separate = val_take(mut p, "NO")
+        let joined = (val_key(p) is "NOMINVALUE" | "NOMAXVALUE" |
+            "NOCACHE" | "NOCYCLE" | "NOORDER" | "NOKEEP" | "NOSCALE" | "NOSHARD")
+        let no = separate || joined
+        let key = if joined { val_key(p)[2..].clone() } else { val_key(p).to_owned() }
+        let flag = (key is "MINVALUE" | "MAXVALUE" | "CYCLE" | "CACHE") ||
+            ((generic || oracle || p.dialect == "ansi") && key == "ORDER") ||
+            ((generic || oracle) && (key is "KEEP" | "SCALE" | "SHARD"))
+        if separate && (joined || !flag) { fail val_expected(p, "sequence option after NO") }
+        if maria && separate && !(key is "MINVALUE" | "MAXVALUE") { fail val_expected(p, "MINVALUE or MAXVALUE") }
+        if identity && !flag && !(key is "START" | "INCREMENT") { break }
+        if !flag && !(key is "START" | "INCREMENT") && !(alter && key == "RESTART") &&
+            !((generic || oracle) && (key is "SHARING" | "SESSION" | "GLOBAL")) &&
+            !(generic && key == "COMMENT") && !(!maria && !oracle && key == "OWNED") { break }
+        let group = if key == "GLOBAL" { "SESSION" } else { key.clone() }
+        // MariaDB 11.4 permits an explicit lower bound to replace an
+        // earlier one, including NO MINVALUE. The reverse is an error.
+        if !seen.insert(move group) && !(maria && key == "MINVALUE" && !no) {
+            fail val_expected(p, "distinct sequence option")
+        }
+        p.i += 1
+        if no { continue }
+        if maria { val_mariadb_sequence_number(mut p, key)?; continue }
+        if key == "RESTART" {
+            if val_take(mut p, "WITH") || val_kind(p, "number") || (val_key(p) is "+" | "-") {
+                val_ddl_number(mut p)?
+            }
+        } else if key == "START" || key == "INCREMENT" {
+            if key == "START" { let _ = val_take(mut p, "WITH") }
+            else if oracle { val_need(mut p, "BY")? }
+            else { let _ = val_take(mut p, "BY") }
+            if generic { let _ = val_take(mut p, "=") }
+            val_ddl_number(mut p)?
+        } else if oracle && key == "CACHE" { val_uint(mut p)? }
+        else if key is "MINVALUE" | "MAXVALUE" | "CACHE" { val_ddl_number(mut p)? }
+        else if key == "OWNED" {
+            val_need(mut p, "BY")?
+            if !val_take(mut p, "NONE") { val_name(mut p)? }
+        } else if key == "COMMENT" {
+            val_need(mut p, "=")?
+            val_comment_value(mut p)?
+        } else if key == "SHARING" {
+            val_need(mut p, "=")?
+            if !val_take(mut p, "DATA") && !val_take(mut p, "METADATA") { val_need(mut p, "NONE")? }
+        } else if key is "SCALE" | "SHARD" {
+            if !val_take(mut p, "EXTEND") { let _ = val_take(mut p, "NOEXTEND") }
+        }
+    }
+    if (alter || identity) && p.i == start { fail val_expected(p, "sequence option") }
+}
+
+// ALTER COLUMN puts a separate SET before each identity sequence option.
+// Parse just one option so the next clause can start with SET or RESTART.
+priv fn val_pg_identity_option(mut p: ValParser) -> bool fails { ValError } {
+    if val_take(mut p, "INCREMENT") {
+        let _ = val_take(mut p, "BY")
+        val_ddl_number(mut p)?
+    } else if val_take(mut p, "START") {
+        let _ = val_take(mut p, "WITH")
+        val_ddl_number(mut p)?
+    } else if val_take(mut p, "MINVALUE") || val_take(mut p, "MAXVALUE") || val_take(mut p, "CACHE") {
+        val_ddl_number(mut p)?
+    } else if val_pair(mut p, "SEQUENCE", "NAME") { val_ddl_name(mut p)? }
+    else if p.dialect == "postgres" && (val_take(mut p, "LOGGED") || val_take(mut p, "UNLOGGED")) { return true }
+    else if !val_pair(mut p, "NO", "MINVALUE") && !val_pair(mut p, "NO", "MAXVALUE") &&
+        !val_pair(mut p, "NO", "CYCLE") && !val_take(mut p, "CYCLE") { return false }
+    true
+}
+
+priv fn val_pg_restart(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "WITH") || val_kind(p, "number") || (val_key(p) is "+" | "-") {
+        val_ddl_number(mut p)?
+    }
+}
+
+priv fn val_pg_sequence_options(mut p: ValParser, alter: bool) fails { ValError } {
+    let start = p.i
+    loop {
+        if val_take(mut p, "AS") { val_type(mut p)? }
+        else if val_pair(mut p, "OWNED", "BY") {
+            val_ddl_name(mut p)?
+        } else if alter && val_take(mut p, "RESTART") { val_pg_restart(mut p)? }
+        else if !val_pg_identity_option(mut p)? { break }
+    }
+    if alter && p.i == start { fail val_expected(p, "sequence option") }
 }

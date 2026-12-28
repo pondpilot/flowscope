@@ -52,16 +52,18 @@ priv fn infer_binary(tokens: Vec<Token>, start: u64, op_at: u64, end: u64, earli
                      child: InferVisit, mut issues: Vec<Issue>) -> InferredType {
     let rhs = infer_rhs_start(tokens, op_at, end, dialect)
     let op = match tokens[op_at].upper {
-        _ if rhs > op_at + 1 => "OPERATOR",
+        _ if rhs > op_at + 1 => {
+            let comparison = val_split_comparison(tokens[op_at].text, tokens[op_at + 1].text, dialect)
+            if comparison.is_empty() { "OPERATOR" } else { comparison.to_owned() }
+        },
         "!=" => "<>",
         "==" => "=",
         "&&" if dialect == "mysql" => "AND",
         other => other.clone(),
     }
-    let boolean = op is "AND" | "OR" | "=" | "<>" | "<" | "<=" | ">" | ">="
+    let boolean = op is "AND" | "OR" | "=" | "<>" | "<" | "<=" | ">" | ">=" | "REGEXP_LIKE" | "-|-" | "GLOB"
     let arithmetic = infer_arithmetic_op(op)
-    if rhs + 1 < end && (tokens[rhs].upper is "ANY" | "ALL" | "SOME") &&
-        tokens[rhs + 1].text == "(" { return .Unknown }
+    if val_quantified_rhs(tokens.view_of()[..end], rhs, dialect) { return .Unknown }
     if !arithmetic && child.statement_index.is_none() {
         return if boolean { .Boolean } else { .Unknown }
     }
@@ -91,7 +93,7 @@ priv fn infer_binary(tokens: Vec<Token>, start: u64, op_at: u64, end: u64, earli
     if child.statement_index is .Some(index) {
         // Parenthesized or cast NULL is a different AST node from a literal.
         let has_null = (op_at == start + 1 && tokens[start].word("NULL")) ||
-            (end == op_at + 2 && tokens[op_at + 1].word("NULL"))
+            (end == rhs + 1 && tokens[rhs].word("NULL"))
         infer_mismatch(op, left, right, has_null, child.compare_bool_int, index, mut issues)
     }
     if boolean { return .Boolean }
@@ -125,10 +127,11 @@ priv fn infer_check_predicate(tokens: Vec<Token>, start: u64, op: u64, end: u64,
         }
         return
     }
-    let i = infer_separator(tokens, op + 1, end, "AND")
+    let low = if val_between_modifier(tokens.view_of()[..end], op + 1, dialect) { op + 2 } else { op + 1 }
+    let i = infer_separator(tokens, low, end, "AND", dialect)
     if i < end {
         let _ = infer_visit(tokens, start, left_end, dialect, child, mut issues)
-        let _ = infer_visit(tokens, op + 1, i, dialect, child, mut issues)
+        let _ = infer_visit(tokens, low, i, dialect, child, mut issues)
         let _ = infer_visit(tokens, i + 1, end, dialect, child, mut issues)
     }
 }

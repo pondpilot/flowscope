@@ -1,0 +1,18 @@
+namespace flowscope
+
+// HIGH/LOW decorate each preference. PLUS, PRIOR TO and INVERSE
+// separate them. Only the operands and partition keys supply names.
+priv fn rf_exasol_preferences(doc: LintInput, start: u64, end: u64, mut block: RfBlock) {
+    let t = doc.tokens
+    let p = ValParser { t: t.view_of()[..end], sql: doc.sql, dialect: doc.dialect, i: start }
+    let grouped = val_take(mut p, "(")
+    loop {
+        if !val_take(mut p, "HIGH") { let _ = val_take(mut p, "LOW") }
+        let value = p.i
+        if (try val_expr(mut p)).is_err() || p.i <= value { return }
+        rf_add(mut block, value, p.i, .Expressions)
+        if !val_take(mut p, "PLUS") && !val_pair(mut p, "PRIOR", "TO") && !val_take(mut p, "INVERSE") { break }
+    }
+    if grouped && !val_take(mut p, ")") { return }
+    if val_pair(mut p, "PARTITION", "BY") { rf_add(mut block, p.i, end, .Expressions) }
+}

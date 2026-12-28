@@ -1,0 +1,122 @@
+namespace flowscope
+
+priv fn val_mssql_text(mut p: ValParser, nonempty: bool = false) fails { ValError } {
+    if nonempty && (val_key(p) is "''" | "N''") { fail val_expected(p, "a nonempty string") }
+    val_mssql_literal_string(mut p, "string literal")?
+}
+
+priv fn val_mssql_credential(mut p: ValParser, provider: bool) fails { ValError } {
+    val_mssql_source_ident(mut p)?
+    val_need(mut p, "WITH")?
+    val_need(mut p, "IDENTITY")?
+    val_need(mut p, "=")?
+    val_mssql_text(mut p)?
+    if val_take(mut p, ",") {
+        val_need(mut p, "SECRET")?
+        val_need(mut p, "=")?
+        val_mssql_text(mut p)?
+    }
+    if provider && val_pair(mut p, "FOR", "CRYPTOGRAPHIC") {
+        val_need(mut p, "PROVIDER")?
+        val_mssql_source_ident(mut p)?
+    }
+}
+
+priv fn val_mssql_master_key(mut p: ValParser, alter: bool) fails { ValError } {
+    let service = false
+    if alter {
+        service = val_take(mut p, "ADD") || val_take(mut p, "DROP")
+        if !service {
+            let _ = val_take(mut p, "FORCE")
+            val_need(mut p, "REGENERATE")?
+            val_need(mut p, "WITH")?
+        }
+    } else if !val_matches(p, "ENCRYPTION") { return }
+    val_need(mut p, "ENCRYPTION")?
+    val_need(mut p, "BY")?
+    if service && val_triple(mut p, "SERVICE", "MASTER", "KEY") { return }
+    val_mssql_password_literal(mut p)?
+}
+
+priv fn val_mssql_binary(mut p: ValParser, empty: bool = false) fails { ValError } {
+    if !val_kind(p, "number") || !val_key(p).starts_with("0X") || !empty && val_key(p).len() <= 2 {
+        fail val_expected(p, "binary literal")
+    }
+    p.i += 1
+}
+
+priv fn val_mssql_user(mut p: ValParser, alter: bool) fails { ValError } {
+    let linked = false
+    if !alter {
+        if val_take(mut p, "FROM") || val_take(mut p, "FOR") {
+            linked = true
+            if val_take(mut p, "LOGIN") || val_take(mut p, "CERTIFICATE") || val_pair(mut p, "ASYMMETRIC", "KEY") {
+                val_mssql_source_ident(mut p)?
+            } else if !val_pair(mut p, "EXTERNAL", "PROVIDER") { fail val_expected(p, "principal source") }
+        } else { linked = val_pair(mut p, "WITHOUT", "LOGIN") }
+        if !val_matches(p, "WITH") { return }
+    }
+    val_need(mut p, "WITH")?
+    loop {
+        let key = p.i
+        if !val_kind(p, "word") { fail val_expected(p, "principal option") }
+        p.i += 1
+        val_need(mut p, "=")?
+        match p.t[key].upper {
+            "PASSWORD" if !linked => val_mssql_password_value(mut p, alter, false)?,
+            "ALLOW_ENCRYPTED_VALUE_MODIFICATIONS" => val_mssql_ddl_switch(mut p)?,
+            "DEFAULT_SCHEMA" => { if !val_take(mut p, "NULL") { val_mssql_source_ident(mut p)? } },
+            "DEFAULT_LANGUAGE" if !linked => {
+                if val_kind(p, "number") { val_mssql_integer(mut p)? } else { val_mssql_source_ident(mut p)? }
+            },
+            "SID" if !alter => val_mssql_binary(mut p, true)?,
+            "OBJECT_ID" if !alter => val_mssql_text(mut p)?,
+            "NAME" | "LOGIN" | "SID" | "OBJECT_ID" if alter => val_mssql_source_ident(mut p)?,
+            "TYPE" => val_mssql_source_ident(mut p)?,
+            _ => { p.i = key; fail val_expected(p, "principal option") },
+        }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_mssql_application_role(mut p: ValParser, alter: bool) fails { ValError } {
+    val_mssql_source_ident(mut p)?
+    val_need(mut p, "WITH")?
+    loop {
+        let key = val_mssql_option_key(mut p)?
+        match p.t[key].upper {
+            "PASSWORD" => val_mssql_text(mut p)?,
+            "DEFAULT_SCHEMA" => val_mssql_source_ident(mut p)?,
+            "NAME" | "LOGIN" if alter => val_mssql_source_ident(mut p)?,
+            _ => { p.i = key; fail val_expected(p, "an application role option") },
+        }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_mssql_principal(mut p: ValParser, alter: bool) -> bool fails { ValError } {
+    if val_pair(mut p, "APPLICATION", "ROLE") {
+        val_mssql_application_role(mut p, alter)?
+        return true
+    }
+    if val_pair(mut p, "SERVER", "ROLE") {
+        if alter { val_alter_role(mut p)? }
+        else { val_create_role(mut p)? }
+        return true
+    }
+    if val_pair(mut p, "MASTER", "KEY") {
+        val_mssql_master_key(mut p, alter)?
+        return true
+    }
+    let scoped = val_triple(mut p, "DATABASE", "SCOPED", "CREDENTIAL")
+    if scoped || val_take(mut p, "CREDENTIAL") {
+        val_mssql_credential(mut p, !scoped && !alter)?
+        return true
+    }
+    let login = val_take(mut p, "LOGIN")
+    if !login && !val_take(mut p, "USER") { return false }
+    val_mssql_source_ident(mut p)?
+    if login { val_mssql_login(mut p, alter)? }
+    else { val_mssql_user(mut p, alter)? }
+    true
+}

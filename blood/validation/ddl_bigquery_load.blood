@@ -1,0 +1,36 @@
+namespace flowscope
+
+// LOAD can select columns from a self-describing file by name. A Hive
+// partition column declaration always includes its type.
+priv fn val_bigquery_load_columns(mut p: ValParser, partition: bool) fails { ValError } {
+    val_need(mut p, "(")?
+    loop {
+        if partition {
+            val_bigquery_identifier(mut p)?
+            val_type(mut p)?
+        } else if val_next(p) is "," | ")" {
+            val_bigquery_identifier(mut p)?
+        } else { val_column(mut p)? }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+// INTO can address one partition by its literal value. PARTITION BY,
+// which describes a new table's partitioning, is a separate clause.
+priv fn val_bigquery_load_partition(mut p: ValParser) fails { ValError } {
+    let _ = val_take(mut p, "OVERWRITE")
+    val_need(mut p, "PARTITIONS")?
+    val_need(mut p, "(")?
+    val_bigquery_identifier(mut p)?
+    val_need(mut p, "=")?
+    if val_kind(p, "number") || val_matches(p, "-") {
+        let _ = val_take(mut p, "-")
+        if !val_kind(p, "number") { fail val_expected(p, "a partition number") }
+        p.i += 1
+    } else {
+        if val_key(p) is "DATE" | "DATETIME" | "TIMESTAMP" { p.i += 1 }
+        val_bigquery_text(mut p)?
+    }
+    val_need(mut p, ")")?
+}

@@ -1,0 +1,55 @@
+namespace flowscope
+
+priv fn val_clickhouse_move(mut p: ValParser, part: bool) fails { ValError } {
+    val_need(mut p, "TO")?
+    if !part && val_take(mut p, "TABLE") {
+        val_click_table(mut p)?
+        return
+    }
+    if !val_take(mut p, "DISK") && !val_take(mut p, "VOLUME") && !(part && val_take(mut p, "SHARD")) {
+        fail val_expected(p, if part { "DISK, VOLUME or SHARD" } else { "DISK, VOLUME or TABLE" })
+    }
+    val_comment_value(mut p)?
+}
+
+priv fn val_clickhouse_partition_action(mut p: ValParser) -> bool fails { ValError } {
+    if val_pair(mut p, "MATERIALIZE", "TTL") || val_pair(mut p, "REWRITE", "PARTS") ||
+        val_pair(mut p, "APPLY", "PATCHES") || val_triple(mut p, "APPLY", "DELETED", "MASK") {
+        if val_pair(mut p, "IN", "PARTITION") { val_clickhouse_partition(mut p)? }
+        return true
+    }
+    if val_key(p) is "FREEZE" | "UNFREEZE" {
+        let unfreeze = val_matches(p, "UNFREEZE")
+        p.i += 1
+        if val_take(mut p, "PARTITION") { val_clickhouse_partition(mut p)? }
+        if unfreeze || val_matches(p, "WITH") {
+            val_need(mut p, "WITH")?
+            val_need(mut p, "NAME")?
+            val_comment_value(mut p)?
+        }
+        return true
+    }
+    if val_pair(mut p, "UNLOCK", "SNAPSHOT") {
+        val_comment_value(mut p)?
+        if val_take(mut p, "FROM") { val_clickhouse_call(mut p)? }
+        return true
+    }
+    if !(val_key(p) is "ATTACH" | "DETACH" | "REPLACE" | "FORGET" | "MOVE" | "FETCH" | "DROP") ||
+        !(val_next(p) is "PART" | "PARTITION" | "DETACHED") { return false }
+    let action = val_key(p).to_owned()
+    p.i += 1
+    if action == "DROP" { let _ = val_take(mut p, "DETACHED") }
+    let part = !(action is "REPLACE" | "FORGET") && val_take(mut p, "PART")
+    if part { val_clickhouse_string_parameter(mut p)? }
+    else {
+        val_need(mut p, "PARTITION")?
+        val_clickhouse_partition(mut p)?
+    }
+    if action == "MOVE" { val_clickhouse_move(mut p, part)? }
+    else if (action is "REPLACE" | "FETCH") || (action == "ATTACH" && val_matches(p, "FROM")) {
+        val_need(mut p, "FROM")?
+        if part || action == "FETCH" { val_comment_value(mut p)? }
+        else { val_click_table(mut p)? }
+    }
+    true
+}

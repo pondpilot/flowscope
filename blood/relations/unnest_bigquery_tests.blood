@@ -1,0 +1,106 @@
+namespace flowscope
+
+test "BigQuery multiway UNNEST binds each input once before exposing aliases and offset" {
+    for (args, first, second) in [
+        ("e.a AS x, e.b AS y, mode=>'PAD'", "x", "y"),
+        ("e.a AS x, e.b AS y", "x", "y"),
+        ("e.a AS b, b AS c", "b", "c"),
+        ("e.a AS tag, e.b", "tag", "b"),
+        ("e.a, e.b", "a", "b"),
+    ] {
+        let sql = "SELECT $first AS left_val, $second AS right_val, off FROM src e, UNNEST($args) WITH OFFSET AS off"
+        assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == ["src"]
+        let ctx = rel_alias_context("bigquery")
+        let _ = query_test_sql(mut ctx, sql)
+        // The tracker records each array read as well as its FROM item.
+        assert ctx.tracker.consumed.map { s => s.canonical.clone() } == ["src","src","src"]
+        assert query_source_flow(ctx, "src", "a", "left_val")
+        assert query_source_flow(ctx, "src", "b", "right_val")
+        assert !query_source_flow(ctx, "src", "a", "right_val")
+        assert !query_source_flow(ctx, "src", "b", "left_val")
+        assert !query_source_flow(ctx, "src", "off", "off")
+        assert ctx.issues.is_empty()
+    }
+}
+
+test "BigQuery UNNEST array ranges qualify nested paths and scalar subqueries keep independent sources" {
+    for array in ["UNNEST(e.a AS x, e.b AS y)", "UNNEST(e.a AS x)", "UNNEST(e.a) AS x"] {
+        let sql = "SELECT child.value AS v FROM events e CROSS JOIN $array CROSS JOIN x.children AS child"
+        assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == ["events"]
+        let ctx = query_test_context("bigquery")
+        let _ = query_test_sql(mut ctx, sql)
+        assert query_source_flow(ctx, "events", "a", "v")
+        let expected: Vec<str> = if array.contains(",") { ["events","events","events"] } else { ["events","events"] }
+        assert ctx.tracker.consumed.map { s => s.canonical.clone() } == expected
+    }
+    let array = "UNNEST(ARRAY(SELECT id FROM users) AS x, ARRAY(SELECT k FROM items) AS y, mode=>(SELECT policy FROM modes))"
+    let sql = "SELECT x, y FROM $array"
+    assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == ["users","items","modes"]
+    let ctx = query_test_context("bigquery")
+    let cols = query_test_sql(mut ctx, sql)
+    assert cols.map { c => c.name.clone() } == ["x","y"]
+    assert ctx.tracker.consumed.map { s => s.canonical.clone() } == ["users","items","modes"]
+    let labels = ["id", "k"]
+    for index in 0..labels.len() {
+        let label = labels[index]
+        assert ctx.nodes.any { n => n.label == label && ctx.edge_ids.contains(edge_id(n.id, cols[index].node_id)) }
+        assert !(ctx.nodes.any { n => n.label == label && ctx.edge_ids.contains(edge_id(n.id, cols[1 - index].node_id)) })
+    }
+    let merge = "MERGE target USING $array ON FALSE WHEN MATCHED THEN DELETE"
+    assert extract_tables(parse_sql_with_dialect(merge, "bigquery")?) == ["target","users","items","modes"]
+    let dml = dml_test_context("bigquery", .None)
+    dml_test_sql(mut dml, merge, "MERGE")
+    assert dml.tracker.consumed.map { s => s.canonical.clone() } == ["target","users","items","modes"]
+}
+
+test "BigQuery stars expand known UNNEST labels and offsets at their FROM position" {
+    let source = "src e, UNNEST(e.a AS x, e.b AS y, mode=>'TRUNCATE') WITH OFFSET AS pos, (SELECT 3 AS n) d"
+    let ctx = rel_alias_context("bigquery")
+    let fields = query_test_sql(mut ctx, "SELECT * FROM $source")
+    assert fields.map { c => c.name.clone() } == ["a","b","x","y","pos","n"]
+    assert fields[4].data_type == .Some("INT64")
+    assert query_source_flow(ctx, "src", "a", "x") && query_source_flow(ctx, "src", "b", "y")
+    assert !query_source_flow(ctx, "src", "a", "y") && !query_source_flow(ctx, "src", "pos", "pos")
+    let base = rel_alias_context("bigquery")
+    let original = query_test_sql(mut base, "SELECT e.* FROM $source")
+    assert original.map { c => c.name.clone() } == ["a","b"]
+    let generated = query_test_context("bigquery")
+    let values = query_test_sql(mut generated, "SELECT * FROM UNNEST([1,2] AS x, [3,4] AS y) WITH OFFSET")
+    assert values.map { c => c.name.clone() } == ["x","y","offset"]
+    assert generated.tracker.consumed.is_empty()
+    let singleton = rel_alias_context("bigquery")
+    let item = query_test_sql(mut singleton, "SELECT * FROM src e, UNNEST(e.a)")
+    assert item.map { c => c.name.clone() } == ["a","b"]
+    let sql = "WITH q AS (SELECT * FROM events e, UNNEST(e.a AS x, e.b AS y) WITH OFFSET AS pos) SELECT x,y,pos,k FROM q"
+    let result = analyze_at(AnalyzeRequest { dialect: "bigquery", sql }, 0)
+    assert !result.summary.has_errors
+    for key in ["events.a","events.b","events.k"] {
+        assert result.nodes.any { n => n.qualified_name == .Some(key.clone()) }
+    }
+    for key in ["events.x","events.y","events.pos","events.mode"] {
+        assert !(result.nodes.any { n => n.qualified_name == .Some(key.clone()) })
+    }
+}
+
+test "BigQuery element and offset completion stays in the active range and preserves editing spans" {
+    let source = "users u CROSS JOIN UNNEST(u.id AS element_id, u.email AS element_mail, mode=>'PAD') WITH OFFSET AS element_pos"
+    let prefix = "SELECT 'π', "
+    let request = completion_test_request("${prefix}ele| FROM $source")
+    request.dialect = "bigquery"
+    let context = completion_context(request)
+    assert context.token is .Some(token) && token.span == Span { start: prefix.len(), end: prefix.len() + 3 }
+    assert context.columns_in_scope.map { c => c.name.clone() } == ["element_id","element_mail","element_pos"]
+    assert !(context.tables_in_scope.any { t => t.name == "UNNEST" })
+    let values = items_scoped_names("bigquery", "${prefix}ele| FROM $source")
+    for name in ["element_id","element_mail","element_pos"] { assert values.contains(name) }
+    assert items_scoped_names("bigquery", "SELECT u.| FROM $source") == ["email","id"]
+    let projected = items_scoped_names("bigquery", "SELECT q.| FROM (SELECT * FROM $source) AS q")
+    for name in ["element_id","element_mail","element_pos","email","id"] { assert projected.contains(name) }
+    assert items_scoped_names("bigquery", "SELECT q.| FROM (SELECT u.* FROM $source) AS q") == ["email","id"]
+    let inside = items_scoped_names("bigquery", "SELECT * FROM users u, UNNEST(ele| AS element_id, u.email AS element_mail)")
+    assert !inside.contains("element_id") && !inside.contains("element_mail")
+    let other = items_scoped_names("bigquery", "SELECT * FROM $source UNION ALL SELECT ele| FROM users")
+    assert !other.contains("element_mail")
+    let unrelated = items_scoped_names("postgres", "SELECT ele| FROM $source")
+    assert !unrelated.contains("element_id") && !unrelated.contains("element_pos")
+}

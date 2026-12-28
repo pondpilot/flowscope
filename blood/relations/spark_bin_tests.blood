@@ -1,0 +1,171 @@
+namespace flowscope
+
+priv fn rel_spark_bin_schema() -> SchemaMetadata {
+    SchemaMetadata { tables: [
+        SchemaTable { name: "metrics", columns: [
+            ColumnSchema { name: "id", data_type: .Some("int") },
+            ColumnSchema { name: "ts_start", data_type: .Some("timestamp") },
+            ColumnSchema { name: "ts_end", data_type: .Some("timestamp") },
+            ColumnSchema { name: "value", data_type: .Some("double") },
+            ColumnSchema { name: "weight", data_type: .Some("double") },
+        ] },
+        SchemaTable { name: "categories", columns: [
+            ColumnSchema { name: "category_id", data_type: .Some("int") },
+            ColumnSchema { name: "category", data_type: .Some("string") },
+        ] },
+    ] }
+}
+
+priv fn rel_spark_bin_context() -> Context {
+    let ctx = query_test_context("sparksql")
+    ctx.reg = schema_new(.Some(rel_spark_bin_schema()), "sparksql", mut ctx.issues)
+    ctx
+}
+
+test "Spark BIN BY and pipe forms keep input order and derive independent weighted metrics" {
+    let bins = "BIN BY (RANGE m.ts_start TO m.ts_end BIN WIDTH INTERVAL '5' MINUTE DISTRIBUTE UNIFORM (m.weight, m.value) BIN_START AS lo BIN_END AS hi BIN_DISTRIBUTE_RATIO AS frac)"
+    for sql in [
+        "SELECT z.* FROM metrics m $bins AS z",
+        "FROM metrics m $bins z SELECT *",
+        "FROM metrics m |> $bins AS z |> SELECT z.*",
+        "FROM metrics m |> $bins AS z",
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == ["metrics"]
+        let ctx = rel_spark_bin_context()
+        let cols = query_test_sql(mut ctx, sql)
+        assert cols.map { c => c.name.clone() } == ["id","ts_start","ts_end","value","weight","lo","hi","frac"]
+        assert ctx.issues.is_empty() && ctx.tracker.consumed.len() == 1
+        assert cols[0].data_type == .Some("INTEGER") && cols[5].data_type == .Some("TIMESTAMP")
+        assert cols[7].data_type == .Some("FLOAT")
+        let result = scoped_id("derived", 3, "z")
+        let source = node_id("table", "metrics")
+        assert ctx.edge_ids.contains(edge_id(source, result))
+        for name in ["lo","hi","frac","weight","value"] {
+            let node = column_id(.Some(result.clone()), name)
+            assert ctx.edge_ids.contains(edge_id(node, column_id(ctx.sink, name)))
+            for bound in ["ts_start", "ts_end"] {
+                assert ctx.edge_ids.contains(edge_id(column_id(.Some(source.clone()), bound), node))
+            }
+            for metric in ["value", "weight"] {
+                assert ctx.edge_ids.contains(edge_id(column_id(.Some(source.clone()), metric), node)) == (name == metric)
+            }
+        }
+    }
+}
+
+test "Spark BIN BY preserves qualifiers only on untouched fields and isolates the join condition" {
+    let bins = "BIN BY (RANGE ts_start TO ts_end BIN WIDTH INTERVAL '5' MINUTE DISTRIBUTE UNIFORM (value))"
+    for sql in ["SELECT m.* FROM metrics m $bins", "FROM metrics m |> $bins |> SELECT m.*"] {
+        assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == ["metrics"]
+        let ctx = rel_spark_bin_context()
+        let cols = query_test_sql(mut ctx, sql)
+        assert cols.map { c => c.name.clone() } == ["id","ts_start","ts_end","weight"]
+        assert query_source_flow(ctx, "metrics", "weight", "weight") && ctx.issues.is_empty()
+    }
+    let join = "JOIN categories c ON m.id=c.category_id"
+    let filtered = rel_spark_bin_context()
+    let remaining = query_test_sql(mut filtered, "SELECT m.* EXCEPT (weight) FROM metrics m $bins")
+    assert remaining.map { c => c.name.clone() } == ["id","ts_start","ts_end"]
+    for (suffix, before) in [("$join $bins", true), ("$bins $join", false)] {
+        let sql = "SELECT * FROM metrics m $suffix"
+        assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == ["metrics", "categories"]
+        let ctx = rel_spark_bin_context()
+        let cols = query_test_sql(mut ctx, sql)
+        assert cols.len() == 10 && ctx.issues.is_empty()
+        let category: u64 = if before { 5 } else { 8 }
+        let bin: u64 = if before { 7 } else { 5 }
+        assert cols[category].name == "category_id"
+        assert cols[bin].name == "bin_start"
+        let relation = node_id("table", "categories")
+        assert ctx.join_conditions.lookup(relation) == .Some("m.id = c.category_id")
+    }
+}
+
+test "Spark BIN BY resolves static names, nested inputs and only genuine passthrough wildcard fields" {
+    let bins = "BIN BY (RANGE IDENTIFIER('m.ts_start') TO m.ts_end BIN WIDTH (SELECT width FROM cfg) DISTRIBUTE UNIFORM (m.IDENTIFIER('value')) BIN_START AS IDENTIFIER('lo'))"
+    let sql = "SELECT z.id, z.lo, z.value, z.bin_end FROM metrics m $bins AS IDENTIFIER('z')"
+    assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == ["metrics"]
+    let ctx = query_test_context("sparksql")
+    let cols = query_test_sql(mut ctx, sql)
+    assert cols.len() == 4 && ctx.tracker.consumed.map { c => c.canonical.clone() } == ["metrics", "cfg"]
+    propagate_wildcards(mut ctx)
+    let owner = scoped_id("derived", 3, "z")
+    let source = node_id("table", "metrics")
+    for name in ["id","value"] {
+        assert ctx.edge_ids.contains(edge_id(column_id(.Some(source.clone()), name), column_id(.Some(owner.clone()), name)))
+    }
+    for name in ["lo","bin_end","bin_distribute_ratio","identifier","width"] {
+        assert !ctx.node_index.contains(column_id(.Some(source.clone()), name))
+    }
+    let lo = column_id(.Some(owner), "lo")
+    assert ctx.nodes.any { n => n.label == "width" && ctx.edge_ids.contains(edge_id(n.id, lo)) }
+}
+
+test "Spark grouped BIN BY exposes the full transformed result through its new alias" {
+    let bins = "BIN BY (RANGE m.ts_start TO m.ts_end BIN WIDTH INTERVAL '5' MINUTE DISTRIBUTE UNIFORM (value))"
+    for source in ["(metrics m $bins) z", "(metrics m $bins b) z", "((metrics m $bins b) x) z"] {
+        let sql = "SELECT z.* FROM $source"
+        assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == ["metrics"]
+        let ctx = rel_spark_bin_context()
+        let cols = query_test_sql(mut ctx, sql)
+        assert cols.map { c => c.name.clone() } == [
+            "id","ts_start","ts_end","value","weight","bin_start","bin_end","bin_distribute_ratio",
+        ]
+        assert ctx.issues.is_empty()
+    }
+}
+
+test "Spark BIN BY sees renamed pipe inputs without restoring discarded fields" {
+    let bins = "BIN BY (RANGE lo TO hi BIN WIDTH INTERVAL '5' MINUTE DISTRIBUTE UNIFORM (x))"
+    let fields = "ts_start AS lo, ts_end AS hi, value AS x"
+    for sql in [
+        "SELECT $fields FROM metrics |> $bins",
+        "FROM metrics |> SELECT $fields |> $bins",
+        "FROM (SELECT $fields FROM metrics) m |> $bins",
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == ["metrics"]
+        let ctx = rel_spark_bin_context()
+        let cols = query_test_sql(mut ctx, sql)
+        assert cols.map { c => c.name.clone() } == ["lo","hi","x","bin_start","bin_end","bin_distribute_ratio"]
+        assert ctx.issues.is_empty()
+        assert !ctx.node_index.contains(column_id(.Some(node_id("table", "metrics")), "x"))
+    }
+}
+
+test "Spark USING keys appear once in the transformed row and remain on both qualified stars" {
+    let bins = "BIN BY (RANGE ts_start TO ts_end BIN WIDTH INTERVAL '5' MINUTE DISTRIBUTE UNIFORM (value))"
+    let join = "FULL JOIN categories c(id,category) USING(id)"
+    for (suffix, expected) in [
+        ("$join $bins", ["id","ts_start","ts_end","value","weight","category","bin_start","bin_end","bin_distribute_ratio"]),
+        ("$bins $join", ["id","ts_start","ts_end","value","weight","bin_start","bin_end","bin_distribute_ratio","category"]),
+    ] {
+        let sql = "SELECT * FROM metrics m $suffix"
+        assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == ["metrics", "categories"]
+        let ctx = rel_spark_bin_context()
+        let cols = query_test_sql(mut ctx, sql)
+        assert cols.map { c => c.name.clone() } == expected
+        assert ctx.issues.is_empty() && cols[0].data_type == .Some("INTEGER")
+        let qualified = rel_spark_bin_context()
+        let fields = query_test_sql(mut qualified, "SELECT m.*, c.* FROM metrics m $suffix")
+        assert fields.map { c => c.name.clone() } == ["id","ts_start","ts_end","weight","id","category"]
+        assert query_source_flow(qualified, "metrics", "id", "id")
+        assert query_source_flow(qualified, "categories", "category_id", "id")
+        assert qualified.issues.is_empty()
+    }
+    let hidden = rel_spark_bin_context()
+    assert query_test_sql(mut hidden, "SELECT m.* FROM metrics m $bins AS z").is_empty()
+    let reordered = rel_spark_bin_context()
+    let result = query_test_sql(mut reordered, "SELECT * EXCEPT(ts_end) FROM metrics m JOIN categories c(weight,id) USING(weight,id)")
+    assert result.map { c => c.name.clone() } == ["weight","id","ts_start","value"]
+}
+
+test "Table-only Spark analysis keeps scalar BIN BY dependencies" {
+    let bins = "BIN BY (RANGE ts_start TO ts_end BIN WIDTH (SELECT width FROM sizes) ALIGN TO (SELECT ts FROM starts) DISTRIBUTE UNIFORM (value))"
+    let sql = "SELECT * FROM metrics m $bins"
+    assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == ["metrics"]
+    let ctx = query_test_context("sparksql")
+    ctx.column_lineage = false
+    let _ = query_test_sql(mut ctx, sql)
+    assert ctx.tracker.consumed.map { c => c.canonical.clone() } == ["metrics","sizes","starts"]
+    assert !ctx.nodes.any { n => n.node_type == "column" }
+}

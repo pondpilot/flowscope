@@ -1,40 +1,119 @@
 namespace flowscope
 
-// Set expressions are left-associative, with INTERSECT binding more tightly.
+// Set expressions are left-associative. SQLite gives all operators the
+// same precedence, while INTERSECT normally binds more tightly.
 // Visit the branches in source order and record an operation only when both
 // of its operands have been visited. A long UNION chain uses constant stack.
 priv fn query_set(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64,
-                  target: Option<str>) {
+                  target: Option<str>, inherited: Set<str>, relation: bool = false,
+                  assigned: Vec<str> = []) {
+    let pipe = query_pipe_boundary(tokens, start, end, ctx.reg.dialect)
+    if pipe < end {
+        let pipeline = query_pipe_stages(tokens, pipe, end, ctx.reg.dialect)
+        if !pipeline.is_empty() {
+            query_pipe(mut ctx, tokens, start, pipeline, end, target)
+            return
+        }
+    }
     let pending: Vec<u64> = []
+    let selected = inherited.clone()
     let branch = start
     let first = query_branch_start(tokens, branch, end, ctx.reg.dialect)
     let i = first
+    let stages: Vec<Span> = []
+    let offset = ctx.query_columns.len()
+    let positions = assigned.clone()
     while i < end {
         if tokens[i].depth == tokens[start].depth {
             let tail = query_tail(tokens, first, i, end, ctx.reg.dialect)
-            let next = query_next_branch(tokens, i, end, ctx.reg.dialect)
+            let (operator, next) = query_next_branch(tokens, i, end, ctx.reg.dialect)
             // ORDER BY, FETCH FIRST and FOR UPDATE can be a name and an
             // implicit alias, even in FROM. On an ambiguous boundary let
             // the grammar skip the rest of this operand in one pass.
-            if (tail || next < end) && (tokens[i - 1].upper is "," | "FROM" | "JOIN" ||
+            // ClickHouse consumes its own ORDER BY in val_set_operand.
+            // A valid trailing comma already identifies the clause here.
+            let trailing = tail && tokens[i - 1].text == "," && ctx.reg.dialect == "clickhouse" &&
+                val_click_list_end(ValParser { t: tokens.view_of()[..end], i, sql: "", dialect: "clickhouse" })
+            // A Spark FROM-first operand can own several SELECT bodies
+            // with independent ordering and limits before the next set.
+            if !trailing && (tail || next < end) && (ctx.reg.dialect == "sparksql" && tokens[branch].word("FROM") ||
+                tokens[i - 1].upper is "," | "FROM" | "JOIN" ||
                 !query_after_value(tokens, i, first, ctx.reg.dialect)) {
                 let p = ValParser { t: tokens.view_of()[..end], i: branch, sql: "", dialect: ctx.reg.dialect }
-                if (try val_set_operand(mut p)).is_ok() && p.i > i {
-                    i = p.i
+                if (try val_set_operand(mut p)).is_ok() {
+                    if p.i > i {
+                        i = p.i
+                        continue
+                    }
+                } else if tail && tokens[i - 1].text == "," && !query_trailing_comma(ctx.reg.dialect) {
+                    // In incomplete SQL a pair like "order by" can be a
+                    // column plus alias. Only recover here after failure,
+                    // leaving valid trailing commas to the grammar.
+                    i += 1
                     continue
                 }
             }
-            if tail { break }
+            if tail && (ctx.reg.dialect == "clickhouse" ||
+                dialect_family(ctx.reg.dialect) == "mssql" && tokens[i].word("ORDER")) {
+                // The parser can bind an ORDER BY before the next set
+                // operator, including on a SQL Server TOP operand.
+                let p = ValParser { t: tokens.view_of()[..end], i, sql: "", dialect: ctx.reg.dialect }
+                if (try val_query_tail(mut p)).is_ok() && p.i > i {
+                    if ctx.reg.dialect == "clickhouse" && (tokens[branch].upper is "SELECT" | "FROM" | "WITH") &&
+                        (tokens[i].upper is "ORDER" | "LIMIT" | "OFFSET") {
+                        i = p.i
+                        continue
+                    }
+                    if p.i == end { break }
+                    let (op, after) = query_next_branch(tokens, p.i, end, ctx.reg.dialect)
+                    if after < end {
+                        operator = op
+                        next = after
+                    }
+                }
+            }
+            if tail && val_pipe_start(tokens.view_of()[..end], i, ctx.reg.dialect) &&
+                (tokens[branch].word("FROM") || dialect_family(ctx.reg.dialect) == "databricks") {
+                stages = query_pipe_stages(tokens, i, end, ctx.reg.dialect)
+                // A Spark query primary can have its own pipes before the
+                // next ordinary set operator. Skip the whole pipeline,
+                // including any UNION operators belonging to its stages.
+                if !stages.is_empty() && dialect_family(ctx.reg.dialect) == "databricks" {
+                    i = stages[stages.len() - 1].end
+                    continue
+                }
+                if !stages.is_empty() { i = end }
+                break
+            }
+            if tail && next == end { break }
             if next < end {
-                query_branch(mut ctx, tokens, branch, i, target)
+                if ctx.reg.dialect == "bigquery" && tokens[operator + 1].text == "@" {
+                    query_clause_queries(mut ctx, tokens, QueryRange { start: operator + 1, end: next }, target)
+                }
+                if branch == start && dialect_family(ctx.reg.dialect) is "bigquery" | "generic" | "trino" {
+                    let names = query_set_names(ctx, tokens, branch, i, operator, next, end)
+                    if !names.is_empty() {
+                        selected = if inherited.is_empty() { move names }
+                            else { query_common_names(inherited, names) }
+                    }
+                }
+                query_branch(mut ctx, tokens, branch, i, target, selected, stages, positions, relation)
+                if operator > i && dialect_family(ctx.reg.dialect) == "mssql" {
+                    query_expression_list(mut ctx, tokens, i + 2, operator, "ORDER BY")
+                }
+                if relation && positions.is_empty() && branch == start && selected.is_empty() && stages.is_empty() {
+                    positions = query_position_names(ctx, tokens, start, i, end, offset)
+                }
+                stages.clear()
                 if target.is_some() {
                     while !pending.is_empty() {
                         let prev = pending[pending.len() - 1]
-                        if tokens[i].word("INTERSECT") && !tokens[prev].word("INTERSECT") { break }
+                        if ctx.reg.dialect != "sqlite" && tokens[operator].word("INTERSECT") &&
+                            !tokens[prev].word("INTERSECT") { break }
                         ctx.operation = .Some(tokens[prev].upper.clone())
                         let _ = pending.try_pop()
                     }
-                    pending.push(i)
+                    pending.push(operator)
                 }
                 branch = next
                 first = query_branch_start(tokens, branch, end, ctx.reg.dialect)
@@ -44,12 +123,14 @@ priv fn query_set(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64,
         }
         i = query_step(tokens, i, end, ctx.reg.dialect)
     }
-    query_branch(mut ctx, tokens, branch, i, target)
+    query_branch(mut ctx, tokens, branch, i, target, selected, stages, positions, relation)
     if !pending.is_empty() { ctx.operation = .Some(tokens[pending[0]].upper.clone()) }
 
     // ORDER BY belongs to the whole query, outside the final SELECT's scope.
-    if i + 2 < end && tokens[i].word("ORDER") && tokens[i + 1].word("BY") {
-        let begin = i + 2
+    let by = query_order_by(tokens, i + 1, end, ctx.reg.dialect)
+    if by + 1 < end && tokens[i].word("ORDER") && tokens[by].word("BY") {
+        if by > i + 1 { query_clause_queries(mut ctx, tokens, QueryRange { start: i + 1, end: by }, target) }
+        let begin = by + 1
         let stop = begin
         while stop < end {
             if tokens[stop].depth == tokens[i].depth &&
@@ -59,7 +140,13 @@ priv fn query_set(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64,
             }
             stop = query_step(tokens, stop, end, ctx.reg.dialect)
         }
-        query_expression_list(mut ctx, tokens, begin, stop, "ORDER BY")
+        query_expression_list(mut ctx, tokens, begin, stop, "ORDER BY", [], target)
+        i = stop
+    }
+    // Oracle cursors can place FOR UPDATE before an ORDER BY.
+    if i + 1 < end && ((tokens[i].upper is "LIMIT" | "OFFSET" | "FETCH") ||
+        ctx.reg.dialect == "oracle" && tokens[i].word("FOR")) {
+        query_clause_queries(mut ctx, tokens, QueryRange { start: i + 1, end }, target)
     }
 }
 
@@ -67,10 +154,18 @@ priv fn query_set(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64,
 // Only parentheses contribute to Token.depth.
 priv fn query_step(tokens: Vec<Token>, i: u64, end: u64, dialect: str) -> u64 {
     if tokens[i].text is "(" | "[" | "{" { return infer_step(tokens, i, end) }
+    // A DuckDB parameter name can itself be a keyword or a set operator.
+    if dialect == "duckdb" && val_duck_named_marker(tokens.view_of()[..end], i) { return i + 2 }
     if i > 0 && tokens[i - 1].text == "." { return i + 1 }
+    // ClickHouse SAMPLE takes its own OFFSET before the rest of FROM.
+    if dialect == "clickhouse" && (tokens[i].upper is "SAMPLE" | "STREAM") && i > 0 &&
+        !tokens[i - 1].word("AS") {
+        let p = ValParser { t: tokens.view_of()[..end], i, sql: "", dialect }
+        if (try val_click_table_suffix(mut p)).is_ok() && p.i > i { return p.i }
+    }
     // MySQL index hints can contain FOR ORDER BY or FOR GROUP BY. Neither
     // begins a query clause, and the following list contains index names.
-    if dialect == "mysql" && tokens[i].word("FOR") && i > 0 &&
+    if tokens[i].word("FOR") && dialect_family(dialect) == "mysql" && i > 0 &&
         (tokens[i - 1].upper is "INDEX" | "KEY") && i + 3 < end &&
         (tokens[i + 1].upper is "ORDER" | "GROUP") && tokens[i + 2].word("BY") &&
         tokens[i + 3].text == "(" { return infer_step(tokens, i + 3, end) }
@@ -78,9 +173,14 @@ priv fn query_step(tokens: Vec<Token>, i: u64, end: u64, dialect: str) -> u64 {
         let body = infer_lambda_body(tokens, i, end)
         if body > i { return body }
     }
-    if (tokens[i].upper is "STRUCT" | "ARRAY") && i + 1 < end && tokens[i + 1].text == "<" {
+    if val_angle_type(tokens[i].upper) && i + 1 < end && tokens[i + 1].text == "<" {
         let next = fmt_type_end(tokens, i, end, dialect)
-        if i > 0 && tokens[i - 1].text == "::" && tokens[next - 1].text.ends_with(">") { return next }
+        if next <= i + 1 { return i + 1 }
+        if i > 0 && tokens[i - 1].text == "::" { return next }
+        if fmt_typed_value(tokens, next, end, dialect) { return next }
+        if tokens[i].word("ARRAY") && dialect == "bigquery" && next < end && tokens[next].text == "[" {
+            return next
+        }
         if tokens[i].word("STRUCT") && (dialect is "generic" | "bigquery" | "databricks") &&
             next < end && tokens[next].text == "(" { return next }
     }
@@ -94,47 +194,58 @@ priv fn query_ends_cast(tokens: Vec<Token>, first: u64, end: u64, dialect: str) 
     while i > first + 1 {
         i -= 1
         if tokens[i].text == "::" {
-            return (tokens[i + 1].upper is "ARRAY" | "STRUCT") &&
+            return val_angle_type(tokens[i + 1].upper) &&
                 fmt_type_end(tokens, i + 1, end, dialect) == end
         }
-        if tokens[i].kind == "operator" && !(tokens[i].text is "<" | ">" | ">>" | ">>>") { return false }
+        // A colon separates a Spark STRUCT field from its type.
+        if tokens[i].kind == "operator" && !(tokens[i].text is "<" | ">" | ">>" | ">>>" | ":") { return false }
     }
     false
 }
 
 priv fn query_branch_start(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
-    if tokens[start].word("SELECT") { return query_projection_start(tokens, start + 1, end, dialect) }
-    start + 1
+    let first = if dialect == "clickhouse" && tokens[start].word("WITH") {
+        let (body, _) = query_with_ranges(tokens, start, end, dialect)
+        body
+    } else { start }
+    if first >= end { return end }
+    if tokens[first].upper is "SELECT" | "SEL" { return query_projection_start(tokens, first + 1, end, dialect) }
+    first + 1
 }
 
 priv fn query_trailing_comma(dialect: str) -> bool {
-    dialect is "generic" | "duckdb" | "bigquery" | "snowflake"
+    dialect is "generic" | "duckdb" | "bigquery" | "snowflake" | "ansi" | "clickhouse" | "redshift"
 }
 
 // EXCEPT may introduce wildcard exclusions. Even outside a wildcard, a set
 // keyword is an operator only if the next operand actually starts a query.
-priv fn query_next_branch(tokens: Vec<Token>, op: u64, end: u64, dialect: str) -> u64 {
-    if !(tokens[op].upper is "UNION" | "EXCEPT" | "INTERSECT" | "MINUS") { return end }
-    let i = op + 1
-    if tokens[op].word("EXCEPT") && tokens[op - 1].text == "*" && i < end &&
-        tokens[i].text == "(" && (dialect is "bigquery" | "generic" | "databricks" | "clickhouse") {
-        return end
+priv fn query_next_branch(tokens: Vec<Token>, op: u64, end: u64, dialect: str) -> (u64, u64) {
+    if !(tokens[op].upper is "UNION" | "EXCEPT" | "INTERSECT" | "MINUS" |
+        "FULL" | "LEFT" | "INNER" | "OUTER") {
+        return (op, end)
     }
-    if i < end && tokens[i].upper is "ALL" | "DISTINCT" { i += 1 }
-    if i + 1 < end && tokens[i].word("BY") && tokens[i + 1].word("NAME") { i += 2 }
-    let first = i
-    while i < end && tokens[i].text == "(" { i += 1 }
-    if i < end && ((tokens[i].upper is "SELECT" | "WITH" | "VALUES" | "VALUE" | "TABLE") ||
-        (tokens[i].word("FROM") && (dialect is "generic" | "duckdb" | "clickhouse"))) {
-        return first
+    if tokens[op].word("EXCEPT") && tokens[op - 1].text == "*" && op + 1 < end &&
+        tokens[op + 1].text == "(" && (dialect is "bigquery" | "generic" | "databricks" | "clickhouse" | "duckdb") {
+        return (op, end)
     }
-    end
+    let p = ValParser { t: tokens.view_of()[..end], i: op, sql: "", dialect }
+    let .Some(operator) = val_set_operator(mut p) ?? .None else { return (op, end) }
+    let first = p.i
+    while val_take(mut p, "(") {}
+    if val_query_start(p) && !(val_key(p) is "INSERT" | "UPDATE" | "DELETE" | "MERGE") {
+        return (operator, first)
+    }
+    (op, end)
 }
 
 // Snowflake permits LIMIT and OFFSET as implicit aliases. After a comma
 // only a limit value (including the dialect's empty string) ends the list.
 priv fn query_limit(tokens: Vec<Token>, first: u64, i: u64, dialect: str) -> bool {
     if tokens[i - 1].word("WITH") { return false }
+    // A T-SQL window reference can be named OFFSET or LIMIT. Ending
+    // the projection at that name would drop its entire FROM list.
+    if tokens[i - 1].word("OVER") && dialect_family(dialect) == "mssql" { return false }
+    if i == first && dialect == "postgres" && tokens[i - 1].word("SELECT") { return true }
     let next = tokens[i + 1]
     if dialect == "snowflake" {
         if next.kind == "number" || next.word("NULL") || next.text == "''" ||
@@ -151,20 +262,34 @@ priv fn query_limit(tokens: Vec<Token>, first: u64, i: u64, dialect: str) -> boo
     query_after_value(tokens, i, first, dialect) || (tokens[i - 1].text == "," && query_trailing_comma(dialect))
 }
 
+priv fn query_order_by(tokens: Vec<Token>, first: u64, end: u64, dialect: str) -> u64 {
+    if dialect == "oracle" && first < end && tokens[first].word("SIBLINGS") { return first + 1 }
+    query_after_hint(tokens, first, end, dialect)
+}
+
 priv fn query_tail(tokens: Vec<Token>, first: u64, i: u64, end: u64, dialect: str) -> bool {
     if i + 1 >= end { return false }
+    if dialect == "trino" && tokens[i].upper is "LIMIT" | "OFFSET" | "FETCH" {
+        return val_trino_query_suffix(tokens.view_of()[..end], i)
+    }
     match tokens[i].upper {
-        "ORDER" => tokens[i + 1].word("BY"),
+        "ORDER" => val_at(tokens.view_of()[..end], query_order_by(tokens, i + 1, end, dialect)) == "BY",
         "LIMIT" | "OFFSET" => query_limit(tokens, first, i, dialect),
         "FETCH" => {
             let p = ValParser { t: tokens.view_of()[..end], i: i + 1, sql: "", dialect }
+            if dialect == "oracle" && (val_key(p) is "EXACT" | "APPROX" | "APPROXIMATE") {
+                return val_next(p) is "FIRST" | "NEXT"
+            }
+            if dialect == "mssql" && (val_key(p) is "APPROX" | "APPROXIMATE") {
+                p.i += 1
+                return (try val_mssql_paging(mut p, true)).is_ok()
+            }
             tokens[i + 1].upper is "FIRST" | "NEXT" | "ROW" | "ROWS" || val_take_value(mut p)
         },
         "FOR" => tokens[i + 1].upper is "UPDATE" | "SHARE" | "NO" | "KEY" | "JSON" | "XML" | "BROWSE",
         "SETTINGS" | "FORMAT" => (dialect is "generic" | "clickhouse") &&
             tokens[i + 1].text != "," && !tokens[i + 1].word("FROM") && query_after_value(tokens, i, first, dialect),
-        "|" => tokens[i + 1].text == ">",
-        "|>" => true,
+        "|" | "|>" => tokens[i + 1].text == ">" || val_pipe_start(tokens.view_of()[..end], i, dialect),
         _ => false,
     }
 }
@@ -178,6 +303,9 @@ priv fn query_after_value(tokens: Vec<Token>, i: u64, first: u64, dialect: str =
     let begin = i
     let invert = false
     while begin > first {
+        if dialect == "duckdb" && begin >= first + 2 && val_duck_named_marker(tokens.view_of(), begin - 2) {
+            return !invert
+        }
         if tokens[begin - 1].word("AS") { begin -= 1 }
         else if tokens[begin - 1].word("BY") && begin > first + 1 &&
             (tokens[begin - 2].upper is "GROUP" | "ORDER" | "CLUSTER" | "DISTRIBUTE" | "SORT" | "CONNECT") {
@@ -201,7 +329,23 @@ priv fn query_ends_operand(tokens: Vec<Token>, i: u64, first: u64, dialect: str)
     if prev.kind != "word" {
         if prev.text is ">" | ">>" | ">>>" { return query_ends_cast(tokens, first, i, dialect) }
         if prev.text == "*" {
-            return i == first + 1 || tokens[i - 2].upper is "." | "," | "SELECT" | "ALL" | "DISTINCT"
+            if dialect_family(dialect) is "databricks" | "clickhouse" | "duckdb" {
+                // These dialects allow a wildcard as a scalar operand.
+                // Consecutive stars alternate between a multiplication
+                // and a wildcard, beginning with whichever is due.
+                let at = i - 1
+                while at > first && tokens[at - 1].text == "*" { at -= 1 }
+                // Spark's leading quantifier is already outside the
+                // projection. Any remaining ALL or DISTINCT is a name.
+                let wildcard = at == first || (tokens[at - 1].upper is "." | "," | "SELECT" |
+                    "AND" | "OR" | "NOT" | "WHEN" | "THEN" | "ELSE" | "BETWEEN" | "LIKE") ||
+                    dialect == "duckdb" && tokens[at - 1].text == ":" ||
+                    dialect != "sparksql" && (tokens[at - 1].upper is "ALL" | "DISTINCT") ||
+                    tokens[at - 1].kind == "operator" && !query_question_parameter(tokens[at - 1], dialect)
+                return wildcard == ((i - at) % 2 == 1)
+            }
+            return i == first + 1 || tokens[i - 2].upper is "." | "," | "SELECT" | "ALL" | "DISTINCT" ||
+                dialect == "bigquery" && tokens[i - 2].end == prev.start && tokens[i - 2].ident()
         }
         return prev.kind is "number" | "string" | "quoted" ||
             prev.text is ")" | "]" | "}" | "!" || query_question_parameter(prev, dialect)
@@ -227,20 +371,62 @@ priv fn query_ends_operand(tokens: Vec<Token>, i: u64, first: u64, dialect: str)
 }
 
 priv fn query_branch(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64,
-                     target: Option<str>) {
+                     target: Option<str>, selected: Set<str>, stages: Vec<Span>, positions: Vec<str>, relation: bool) {
     if start >= end { return }
+    if !stages.is_empty() {
+        query_pipe(mut ctx, tokens, start, stages, end, target)
+        return
+    }
+    let body = if positions.is_empty() { QueryRange { start, end } } else { query_unwrap(tokens, start, end) }
+    if body.start > start && (ctx.reg.dialect is "postgres" | "duckdb") {
+        // Every operand in this group feeds the enclosing result's slots.
+        query_visit(mut ctx, tokens, body.start, body.end, target, selected, relation, positions)
+        return
+    }
+    if ctx.reg.dialect == "sparksql" && body.start < body.end && tokens[body.start].word("FROM") &&
+        query_spark_parts(tokens, body.start, body.end) is .Some(input) {
+        query_spark_from(mut ctx, tokens, body.start, input, target, relation, positions)
+        return
+    }
+    if ctx.reg.dialect == "sparksql" && body.start < body.end && tokens[body.start].word("VALUES") &&
+        query_spark_values(mut ctx, tokens, body.start, body.end, target, positions) { return }
+    if !positions.is_empty() {
+        // A group with several projections was handled above.
+        query_select(mut ctx, tokens, body.start, body.end, target, selected, positions)
+        return
+    }
     match tokens[start].upper {
-        "SELECT" | "FROM" => query_select(mut ctx, tokens, start, end, target),
+        "WITH" if ctx.reg.dialect == "clickhouse" => query_visit(mut ctx, tokens, start, end, target, selected),
+        "MAP" | "REDUCE" if ctx.reg.dialect == "sparksql" => query_select(mut ctx, tokens, start, end, target, selected),
+        "SELECT" | "SEL" | "FROM" => query_select(mut ctx, tokens, start, end, target, selected),
         "(" => {
             let close = matching_paren(tokens, start)
-            if close < end { query_visit(mut ctx, tokens, start + 1, close, target) }
+            // A query tail can sit outside a grouped set. Its inner
+            // result still supplies the enclosing relation's columns.
+            if close < end { query_visit(mut ctx, tokens, start + 1, close, target, selected, relation) }
         },
         "VALUES" | "VALUE" => {
+            if ctx.reg.dialect == "duckdb" && query_duck_values(mut ctx, tokens, start, end, target) { return }
+            let rows_end = end
+            if dialect_family(ctx.reg.dialect) is "databricks" | "exasol" {
+                let p = ValParser { t: tokens.view_of()[..end], i: start + 1, sql: "", dialect: ctx.reg.dialect }
+                if (try val_values(mut p)).is_ok() {
+                    rows_end = p.i
+                    let _ = val_take(mut p, "AS")
+                    if val_ident_at(p) { p.i += 1 }
+                    if p.i < end && target is .Some(owner) {
+                        let names = rel_alias_columns(tokens, p.i, end, ctx.reg.dialect)
+                        let columns: Vec<OutputColumn> = []
+                        rel_name_outputs(mut ctx, owner, names, mut columns)
+                        ctx.query_columns.append_move(move columns)
+                    }
+                }
+            }
             let i = start + 1
-            while i < end {
+            while i < rows_end {
                 if tokens[i].text == "(" {
                     let close = matching_paren(tokens, i)
-                    if close >= end { break }
+                    if close >= rows_end { break }
                     query_expression_list(mut ctx, tokens, i + 1, close, "")
                     i = close
                 }
@@ -248,12 +434,42 @@ priv fn query_branch(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64,
             }
         },
         "TABLE" if start + 1 < end => {
-            // sqlparser reads three tokens even for an unqualified TABLE.
-            // Only the token after a dot, or the first name, is the source.
-            let name = if start + 3 < end && tokens[start + 2].text == "." { start + 3 } else { start + 1 }
-            let raw = unquote(tokens[name].text)
-            if !raw.is_empty() { rel_source(mut ctx, tokens, raw, .None, target) }
+            let (inputs, alias) = query_table_operand(tokens, start, end, ctx.reg.dialect)
+            push_scope(mut ctx)
+            rel_inputs(mut ctx, tokens, inputs, alias, target)
+            query_implicit_star(mut ctx, tokens, target, selected)
+            pop_scope(mut ctx)
         },
+        "PIVOT" | "UNPIVOT" | "PIVOT_WIDER" | "PIVOT_LONGER" if ctx.reg.dialect == "duckdb" => {
+            query_duck_pivot(mut ctx, tokens, start, end, target)
+        },
+        "SHOW" | "SUMMARIZE" | "DESCRIBE" | "DESC" | "EXPLAIN" => {
+            query_description(mut ctx, tokens, start, end, target)
+        },
+        "IMPORT" if ctx.reg.dialect == "exasol" => dml_exasol_import(mut ctx, tokens, start, end, target),
         _ => (),
     }
+}
+
+// TABLE is a complete query operand. Inheritance markers are part of
+// the grammar, but not the qualified object name.
+priv fn query_table_operand(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> (Vec<RelInput>, Option<u64>) {
+    if dialect == "bigquery" {
+        let p = ValParser { t: tokens.view_of()[..end], i: start + 1, sql: "", dialect }
+        let options: Vec<RelInput> = []
+        let .Ok((input, query)) = try val_bigquery_table_input(mut p, false, { expr =>
+            if expr.start + 2 < expr.end {
+                options.push(RelInput { start: expr.start, end: expr.end, modifier: true })
+            }
+        }) else { return ([], .None) }
+        let alias: Option<u64> = if !query && input.end > input.start && tokens[input.end - 1].text == ")" {
+            rel_alias_at(tokens, query_after_hint(tokens, input.end, p.i, dialect), p.i, dialect)
+        } else { .None }
+        let inputs = rel_bigquery_input(tokens, input, query)
+        inputs.append_move(move options)
+        return (move inputs, alias)
+    }
+    let first = rel_object_start(tokens, start + 1, end, dialect)
+    if first >= end { return ([], .None) }
+    ([RelInput { start: first, end: rel_name_end(tokens, first, end, dialect) }], .None)
 }

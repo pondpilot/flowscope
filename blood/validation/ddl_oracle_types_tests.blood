@@ -1,0 +1,65 @@
+namespace flowscope
+
+test "Oracle object type attributes, methods and inheritance have separate grammar" {
+    let valid = [
+        "CREATE OR REPLACE TYPE hr.person_t AS OBJECT (id NUMBER(8), name VARCHAR2(100), MEMBER FUNCTION get_id RETURN NUMBER) NOT FINAL",
+        "CREATE TYPE employee_t UNDER hr.person_t (salary NUMBER, OVERRIDING MEMBER FUNCTION get_id RETURN NUMBER) NOT INSTANTIABLE",
+        "CREATE TYPE temp_t AS OBJECT (val PLS_INTEGER) NOT PERSISTABLE",
+        "CREATE TYPE demo_t AS OBJECT (id NUMBER, STATIC PROCEDURE reset(x IN NUMBER), MAP MEMBER FUNCTION score RETURN NUMBER)",
+        "CREATE TYPE demo_t AS OBJECT (id NUMBER, CONSTRUCTOR FUNCTION demo_t(x NUMBER) RETURN SELF AS RESULT)",
+        "CREATE TYPE BODY hr.person_t IS MEMBER FUNCTION get_id RETURN NUMBER IS BEGIN RETURN id; END; END",
+        "CREATE TYPE BODY demo_t IS CONSTRUCTOR FUNCTION demo_t(x NUMBER) RETURN SELF AS RESULT IS BEGIN SELF.id := x; RETURN; END; END",
+        "CREATE TYPE BODY demo_t AS OVERRIDING MEMBER FUNCTION score RETURN NUMBER IS BEGIN RETURN 1; END; STATIC PROCEDURE reset IS BEGIN NULL; END; END",
+    ]
+    for sql in valid {
+        let parsed = parse_sql_with_dialect(sql, "oracle") ?? []
+        assert parsed.len() == 1 && parsed[0].span == Span { start: 0, end: sql.len() }
+    }
+    check_val_error("CREATE TYPE t AS OBJECT ()", "oracle", "identifier, found: )")
+    check_val_error("CREATE TYPE t AS OBJECT (id NUMBER, MEMBER FUNCTION f)", "oracle", "RETURN, found: )")
+    check_val_error("CREATE TYPE t AS OBJECT (id NUMBER) NOT NULL", "oracle", "INSTANTIABLE or PERSISTABLE")
+    check_val_error("CREATE TYPE t UNDER parent (id NUMBER", "oracle", "), found: EOF")
+    check_val_error("CREATE TYPE t AS OBJECT (CONSTRUCTOR FUNCTION t RETURN NUMBER AS RESULT)", "oracle", "SELF, found: NUMBER")
+    check_val_error("CREATE TYPE BODY t IS MEMBER FUNCTION f RETURN NUMBER; END", "oracle", "IS, found: ;")
+    check_val_error("CREATE TYPE BODY t AS v NUMBER; END", "oracle", "MEMBER, found: v")
+    assert (try parse_sql_with_dialect("CREATE TYPE t AS OBJECT (id NUMBER)", "postgres")).is_err()
+}
+
+test "Oracle collection types validate sizes and nested elements" {
+    let valid = [
+        "CREATE TYPE IF NOT EXISTS int_array AS VARRAY(3) OF (PLS_INTEGER) NOT PERSISTABLE",
+        "CREATE TYPE phone_list AS VARYING ARRAY(5) OF VARCHAR2(25)",
+        "CREATE TYPE addresses AS TABLE OF app.address_t NOT NULL",
+        "CREATE TYPE ids IS TABLE OF (PLS_INTEGER) NOT PERSISTABLE",
+    ]
+    for sql in valid {
+        let parsed = parse_sql_with_dialect(sql, "oracle") ?? []
+        assert parsed.len() == 1 && parsed[0].span.end == sql.len()
+    }
+    check_val_error("CREATE TYPE t AS VARRAY() OF INT", "oracle", "found: )")
+    check_val_error("CREATE TYPE t AS VARRAY(5) INT", "oracle", "OF, found: INT")
+    check_val_error("CREATE TYPE t AS TABLE OF (PLS_INTEGER", "oracle", "), found: EOF")
+    check_val_error("CREATE TYPE t AS TABLE OF INT NOT FINAL", "oracle", "end of statement")
+}
+
+test "Oracle table functions and aggregate implementations end at USING" {
+    let valid = [
+        "CREATE FUNCTION f(tab TABLE, col COLUMNS) RETURN TABLE PIPELINED ROW POLYMORPHIC USING app.pkg",
+        "CREATE FUNCTION f(val NUMBER) RETURN NUMBER PARALLEL_ENABLE AGGREGATE USING app.aggregate_t",
+        "CREATE FUNCTION f(tab SYS_REFCURSOR) RETURN app.rows_t PIPELINED PARALLEL_ENABLE (PARTITION tab BY HASH (id, dept)) IS BEGIN RETURN; END",
+        "CREATE FUNCTION f RETURN NUMBER AUTHID CURRENT_USER RESULT_CACHE RELIES_ON (app.items) IS BEGIN RETURN 2; END",
+        "CREATE FUNCTION f(x VARCHAR2) RETURN RAW AS LANGUAGE JAVA NAME 'Class.method(java.lang.String) return byte[]'",
+        "CREATE PACKAGE pkg ACCESSIBLE BY (PROCEDURE app.proc) AS FUNCTION f(t TABLE) RETURN TABLE PIPELINED TABLE POLYMORPHIC USING pkg; END pkg",
+    ]
+    for sql in valid {
+        let parsed = parse_sql_with_dialect(sql, "oracle") ?? []
+        assert parsed.len() == 1 && parsed[0].span.end == sql.len()
+    }
+    check_val_error("CREATE FUNCTION f RETURN NUMBER PIPELINED ROW USING pkg", "oracle", "POLYMORPHIC, found: USING")
+    check_val_error("CREATE FUNCTION f RETURN NUMBER AGGREGATE USING", "oracle", "identifier, found: EOF")
+    check_val_error("CREATE FUNCTION f RETURN NUMBER PARALLEL_ENABLE (PARTITION t BY HASH ())", "oracle", "identifier, found: )")
+    check_val_error("CREATE FUNCTION f RETURN NUMBER", "oracle", "IS, found: EOF")
+    check_val_error("CREATE FUNCTION f RETURN NUMBER AS LANGUAGE JAVA NAME", "oracle", "found: EOF")
+    check_val_error("CREATE PACKAGE pkg AS FUNCTION f RETURN NUMBER; BEGIN NULL; END", "oracle", "END, found: BEGIN")
+    check_val_error("CREATE PACKAGE pkg AS END", "oracle", "package declaration")
+}

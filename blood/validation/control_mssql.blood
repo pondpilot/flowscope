@@ -1,0 +1,290 @@
+namespace flowscope
+
+// The colon is part of the label token in T-SQL, including on a keyword
+// such as START. A separated colon can introduce an expression parameter.
+priv fn val_mssql_label(t: [Token], i: u64) -> bool {
+    val_at(t, i + 1) == ":" && t[i].kind == "word" && !t[i].text.starts_with("@") &&
+        t[i].end == t[i + 1].start
+}
+
+@derive(Copy, Eq)
+priv enum ValMssqlBoundary { Statement, Transaction, Argument, Projection, Table, Return }
+
+priv fn val_mssql_grouped_select(p: ValParser) -> bool {
+    if !val_matches(p, "(") { return false }
+    let i = p.i + 1
+    while val_at(p.t, i) == "(" { i += 1 }
+    val_at(p.t, i) == "SELECT"
+}
+
+// A complete statement can be followed by another T-SQL verb. In
+// particular WITH cannot start a CTE after an unterminated statement.
+priv fn val_mssql_statement_start(p: ValParser, slot: ValMssqlBoundary = .Statement) -> bool {
+    if val_mssql_label(p.t, p.i) { return true }
+    if val_matches(p, "(") { return slot == .Statement && !p.lint_extensions && val_mssql_grouped_select(p) }
+    // THROW can name a column or procedure argument. A following
+    // message number distinguishes it from an implicit projection alias.
+    if val_matches(p, "THROW") {
+        return slot == .Statement || val_next(p).starts_with("@") ||
+            slot == .Return && val_next_is(p, "(") && val_at(p.t, p.i + 2) == "SELECT" ||
+            !(slot is .Transaction | .Argument) && p.i + 1 < p.t.len() && p.t[p.i + 1].kind == "number"
+    }
+    if val_key(p) is "RECEIVE" | "SEND" | "MOVE" | "GET" { return val_mssql_broker_start(p, slot) }
+    val_key(p) is "BEGIN" | "IF" | "WHILE" | "BREAK" | "CONTINUE" | "RETURN" | "PRINT" |
+        "RAISERROR" | "DECLARE" | "SET" | "EXEC" | "EXECUTE" | "OPEN" | "FETCH" |
+        "CLOSE" | "DEALLOCATE" | "SELECT" | "INSERT" | "BULK" | "DELETE" | "UPDATE" |
+        "MERGE" | "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "USE" | "GRANT" |
+        "REVOKE" | "DENY" | "COMMIT" | "ROLLBACK" | "SAVE" | "WAITFOR" | "GOTO" | "REVERT" |
+        "DBCC" | "CHECKPOINT" | "RECONFIGURE" | "LINENO" | "BACKUP" | "RESTORE" |
+        "SETUSER" | "SHUTDOWN" | "KILL" | "READTEXT" | "WRITETEXT" | "UPDATETEXT" ||
+        (val_has_pair(p, "END", "CONVERSATION")) ||
+        ((val_key(p) is "ENABLE" | "DISABLE") && val_next_is(p, "TRIGGER")) ||
+        (val_matches(p, "ADD") && (val_next(p) is "SENSITIVITY" | "SIGNATURE" | "COUNTER"))
+}
+
+// GO ends a batch, even if it follows a semicolon. It cannot join an
+// ELSE or a CATCH to the previous batch or appear inside a block.
+priv fn val_mssql_separators(mut p: ValParser) {
+    while !val_kind(p, "batch") && val_take(mut p, ";") {}
+}
+
+priv fn val_mssql_conditional(mut p: ValParser) fails { ValError } {
+    let condition = val_matches(p, "IF")
+    p.i += 1
+    if val_key(p) is "BEGIN" | "END" | "ELSE" | "SELECT" | "PRINT" | "SET" | "RETURN" {
+        fail val_expected(p, "condition")
+    }
+    // Preserve the bare identifier shorthand used for IF flags. A
+    // variable or compound condition still requires a predicate.
+    let body = ValParser { t: p.t, i: p.i + 1, sql: p.sql, dialect: p.dialect }
+    if condition && val_kind(p, "word") && !(val_key(p) is "TRUE" | "FALSE") &&
+        !val_key(p).starts_with("@") && !val_mssql_source_reserved(val_key(p)) &&
+        val_kind(body, "word") && val_mssql_statement_start(body) { p.i += 1 }
+    else { val_search_condition(mut p)? }
+    // Both IF and WHILE own exactly one statement. A compound statement
+    // recursively owns its internal delimiters and any nested ELSE.
+    val_statement(mut p)?
+    if !condition { return }
+    let end = p.i
+    val_mssql_separators(mut p)
+    if val_take(mut p, "ELSE") { val_statement(mut p)? }
+    else { p.i = end }
+}
+
+priv fn val_mssql_statements(mut p: ValParser, block: bool, allow_empty: bool = false) fails { ValError } {
+    val_mssql_separators(mut p)
+    let first = p.i
+    while p.i < p.t.len() && !val_kind(p, "batch") &&
+        (!val_matches(p, "END") || val_next_is(p, "CONVERSATION") || val_mssql_label(p.t, p.i)) {
+        val_statement(mut p)?
+        if val_matches(p, ";") { val_mssql_separators(mut p) }
+        else if !val_matches(p, "END") && !val_mssql_statement_start(p) && (block || p.i < p.t.len()) {
+            fail val_expected(p, ";")
+        }
+    }
+    if p.i == first && (!block || !allow_empty && !p.lint_extensions && val_matches(p, "END")) {
+        fail val_expected(p, "an SQL statement")
+    }
+    if block { val_need(mut p, "END")? }
+}
+
+priv fn val_mssql_block(mut p: ValParser) fails { ValError } {
+    let guarded = val_take(mut p, "TRY")
+    val_mssql_statements(mut p, true)?
+    if guarded {
+        val_need(mut p, "TRY")?
+        val_mssql_separators(mut p)
+        val_need(mut p, "BEGIN")?
+        val_need(mut p, "CATCH")?
+        val_mssql_statements(mut p, true, true)?
+        val_need(mut p, "CATCH")?
+    }
+}
+
+priv fn val_mssql_transaction(mut p: ValParser) fails { ValError } {
+    let begin = val_matches(p, "BEGIN")
+    let save = val_matches(p, "SAVE")
+    let commit = val_matches(p, "COMMIT")
+    p.i += 1
+    let distributed = begin && val_take(mut p, "DISTRIBUTED")
+    let named = val_take(mut p, "TRAN") || val_take(mut p, "TRANSACTION")
+    if !named {
+        if distributed || save { fail val_expected(p, "TRAN or TRANSACTION") }
+        if begin {
+            // Keep the standalone transaction shorthand. Nested BEGIN
+            // always opens a block, even at the end of incomplete input.
+            if p.level == 1 && p.i == p.t.len() && (p.i == 1 || p.t[p.i - 2].kind == "batch") { return }
+            val_mssql_block(mut p)?
+            return
+        }
+        let _ = val_take(mut p, "WORK")
+    }
+    // SQLFluff permits a name after a bare COMMIT or ROLLBACK, and a
+    // SAVE TRANSACTION without one. The native grammar pairs both parts.
+    if named && (val_kind(p, "number") || val_matches(p, "-")) {
+        // Distributed transaction identifiers can use the form -1:db.name.
+        let _ = val_take(mut p, "-")
+        val_mssql_integer(mut p)?
+        val_need(mut p, ":")?
+        val_mssql_source_ident(mut p)?
+        val_need(mut p, ".")?
+        val_mssql_source_ident(mut p)?
+    } else if (save && !p.lint_extensions) || ((named || p.lint_extensions) && val_ident_at(p) &&
+        !val_mssql_statement_start(p, .Transaction) && !(val_key(p) is "END" | "ELSE" | "WITH")) {
+        val_mssql_ident_or_variable(mut p)?
+    }
+    if begin && val_pair(mut p, "WITH", "MARK") {
+        if val_kind(p, "string") || val_key(p).starts_with("@") { val_mssql_string_arg(mut p)? }
+    } else if commit && val_take(mut p, "WITH") {
+        val_need(mut p, "(")?
+        val_need(mut p, "DELAYED_DURABILITY")?
+        val_need(mut p, "=")?
+        if !val_take(mut p, "ON") { val_need(mut p, "OFF")? }
+        val_need(mut p, ")")?
+    }
+}
+
+priv fn val_mssql_throw(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    if (val_key(p) is "END" | "ELSE" | ";" | "") || val_mssql_statement_start(p) { return }
+    val_mssql_integer_arg(mut p)?
+    val_need(mut p, ",")?
+    val_mssql_string_arg(mut p)?
+    val_need(mut p, ",")?
+    val_mssql_integer_arg(mut p)?
+}
+
+priv fn val_mssql_variable(p: ValParser) -> bool {
+    val_ident_at(p) && unquote(p.t[p.i].text).starts_with("@")
+}
+
+priv fn val_mssql_cursor_option(key: view str) -> bool {
+    key is "LOCAL" | "GLOBAL" | "FORWARD_ONLY" | "SCROLL" | "STATIC" |
+        "KEYSET" | "DYNAMIC" | "FAST_FORWARD" | "READ_ONLY" | "SCROLL_LOCKS" |
+        "OPTIMISTIC" | "TYPE_WARNING"
+}
+
+priv fn val_mssql_cursor(mut p: ValParser) fails { ValError } {
+    while val_mssql_cursor_option(val_key(p)) { p.i += 1 }
+    val_need(mut p, "FOR")?
+    val_query(mut p, .MssqlCursor)?
+}
+
+priv fn val_mssql_declare(mut p: ValParser) fails { ValError } {
+    let first = p.i
+    loop {
+        // A quoted [@c] is a cursor name. The bare @c instead declares a
+        // cursor variable, except for SQLFluff's extended declaration form.
+        let cursor = val_next(p) is "CURSOR" | "INSENSITIVE" | "SCROLL"
+        let legacy = p.lint_extensions && (!val_next_is(p, "CURSOR") || val_at(p.t, p.i + 2) == "FOR" ||
+            val_mssql_cursor_option(val_at(p.t, p.i + 2)))
+        if p.i == first && cursor && (!val_key(p).starts_with("@") || legacy) {
+            if legacy { val_mssql_ident_or_variable(mut p)? }
+            else { val_mssql_source_ident(mut p)? }
+            while val_key(p) is "INSENSITIVE" | "SCROLL" { p.i += 1 }
+            val_need(mut p, "CURSOR")?
+            val_mssql_cursor(mut p)?
+            return
+        }
+        let single = p.i == first
+        let variable = val_mssql_variable(p)
+        val_ident(mut p)?
+        if !variable { fail ValError { text: "Invalid MsSql variable declaration." } }
+        let _ = val_take(mut p, "AS")
+        if (single || p.lint_extensions) && val_take(mut p, "TABLE") {
+            val_columns(mut p)?
+            // Native table variables occupy their own DECLARE statement.
+            if !p.lint_extensions { return }
+        } else {
+            if !val_take(mut p, "CURSOR") { val_type(mut p)? }
+            if val_take(mut p, "NOT") { val_need(mut p, "NULL")? }
+            else { let _ = val_take(mut p, "NULL") }
+            if val_take(mut p, "=") {
+                if val_matches(p, "DEFAULT") { fail val_expected(p, "an expression") }
+                val_mssql_scalar(mut p)?
+            }
+        }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_mssql_cursor_id(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "GLOBAL") { val_mssql_ident_or_variable(mut p)?; return }
+    // GLOBAL is itself a cursor name unless followed by an identifier.
+    // A label starts the next statement even when its name is unreserved.
+    if !val_ident_at(p) || val_mssql_source_reserved(val_key(p)) || val_mssql_label(p.t, p.i) { return }
+    val_mssql_source_ident(mut p)?
+}
+
+// The orientation words are also legal cursor names. A completed FETCH
+// or an INTO clause after NEXT therefore needs no FROM.
+priv fn val_mssql_fetch(mut p: ValParser) fails { ValError } {
+    let offset = val_key(p) is "ABSOLUTE" | "RELATIVE"
+    if offset || (val_key(p) is "NEXT" | "PRIOR" | "FIRST" | "LAST") {
+        let next = ValParser { t: p.t, sql: p.sql, i: p.i + 1, dialect: p.dialect }
+        if !(val_next(p) is "INTO" | ";" | "END" | "ELSE" | "") && !val_mssql_statement_start(next) {
+            p.i += 1
+            if offset {
+                if p.lint_extensions && val_take(mut p, "+") { val_mssql_integer(mut p)? }
+                else { val_mssql_integer_arg(mut p, true)? }
+            }
+            // SQLFluff makes FROM optional after the direction.
+            if !val_take(mut p, "FROM") && !p.lint_extensions { fail val_error(p, "Expected FROM or IN") }
+        }
+    } else { let _ = val_take(mut p, "FROM") }
+    val_mssql_cursor_id(mut p)?
+    if val_take(mut p, "INTO") {
+        loop {
+            if val_key(p).starts_with("@") { p.i += 1 }
+            else {
+                // Preserve the qualified record-field destination.
+                val_mssql_source_ident(mut p)?
+                val_need(mut p, ".")?
+                val_mssql_source_ident(mut p)?
+            }
+            if !val_take(mut p, ",") { break }
+        }
+    }
+}
+
+priv fn val_mssql_compound_assignment(mut p: ValParser) -> bool {
+    if (val_key(p) is "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^") && val_next_is(p, "=") &&
+        p.t[p.i].end == p.t[p.i + 1].start {
+        p.i += 2
+        return true
+    }
+    if val_key(p) is "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "||=" {
+        p.i += 1
+        return true
+    }
+    false
+}
+
+priv fn val_mssql_string_arg(mut p: ValParser, what: str = "string or variable") fails { ValError } {
+    if val_key(p).starts_with("@") { p.i += 1 }
+    else { val_mssql_literal_string(mut p, what)? }
+}
+
+priv fn val_mssql_integer_arg(mut p: ValParser, signed: bool = false) fails { ValError } {
+    if val_key(p).starts_with("@") { p.i += 1; return }
+    if signed { let _ = val_take(mut p, "-") }
+    val_mssql_integer(mut p)?
+}
+
+priv fn val_mssql_ident_or_variable(mut p: ValParser) fails { ValError } {
+    if val_key(p).starts_with("@") { p.i += 1 }
+    else { val_mssql_source_ident(mut p)? }
+}
+
+priv fn val_mssql_end_conversation(mut p: ValParser) fails { ValError } {
+    p.i += 2
+    val_mssql_command_value(mut p)?
+    if val_take(mut p, "WITH") && !val_take(mut p, "CLEANUP") {
+        val_need(mut p, "ERROR")?
+        val_need(mut p, "=")?
+        val_mssql_integer_arg(mut p)?
+        val_need(mut p, "DESCRIPTION")?
+        val_need(mut p, "=")?
+        val_mssql_string_arg(mut p)?
+    }
+}

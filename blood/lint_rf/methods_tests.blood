@@ -1,0 +1,46 @@
+namespace flowscope
+
+test "SQL Server datatype methods preserve case-sensitive receivers and output labels" {
+    let sql = "SELECT t.geom.STArea(), t.other.STArea(), t.geom.starea(), t.id FROM tab AS t"
+    let computed = al_test(sql, "mssql", "LINT_AL_003")
+    assert computed.len() == 1
+    let .Some(span) = computed[0].span else { assert false }
+    assert sql[span.start..span.end] == "t.geom.starea()"
+    let aliases = al_test(sql, "mssql", "LINT_AL_008")
+    assert aliases.len() == 1 && aliases[0].message == "Reuse of column alias '.STArea()' from line 1."
+    assert al_test("SELECT t.c.query('x') FROM tab AS t", "mssql", "LINT_AL_005").is_empty()
+    let self_alias = al_test("SELECT c.value() AS c FROM t", "mssql", "LINT_AL_009")
+    assert self_alias.len() == 1 && self_alias[0].autofix.is_none()
+    assert al_test("SELECT t.c.value(), t.id FROM t", "ansi", "LINT_AL_003").len() == 1
+}
+
+test "SQL Server methods anchor full references but qualify only their receivers" {
+    let method = "geom.STDistance(peer)"
+    let sql = "SELECT t.id, $method FROM tab AS t"
+    let issues = rf_test(sql, "mssql", "{}")?
+    assert rf_test_count(issues, "LINT_RF_003") == 3
+    let pos = sql.find(method)?
+    let anchor = Span { start: pos, end: pos + method.len() }
+    assert issues.filter { i => i.span == .Some(anchor) }.len() == 2
+    let fixed = "SELECT t.id, t.geom.STDistance(t.peer) FROM tab AS t"
+    assert rf_test_fix(sql, issues, "LINT_RF_003") == fixed
+    assert rf_test_count(rf_test(fixed, "mssql", "{}")?, "LINT_RF_003") == 0
+    let multi = "SELECT geom.STArea() FROM tab AS t JOIN others AS b ON t.id=b.id"
+    let refs = rf_test(multi, "mssql", "{}")?.filter { i => i.code == "LINT_RF_002" }
+    assert refs.len() == 1 && refs[0].span == .Some(Span { start: 7, end: 20 })
+    assert refs[0].message.contains("'geom.STArea()'")
+    let variable = "SELECT t.id, @shape.STArea() FROM tab AS t"
+    // SQLFluff 4.6.1 reports both the unqualified method and the
+    // transition, but its attempted t.t.@shape edit is not a SQL variable.
+    let parameter = lint_test_findings(variable, "mssql", "LINT_RF_003")?
+    assert parameter.len() == 2
+    for finding in parameter {
+        assert finding.span == .Some(Span { start: 13, end: 28 })
+        assert finding.message.contains("'@shape.STArea()'") && finding.autofix.is_none()
+    }
+    assert parameter[0].message != parameter[1].message
+    assert lint_test_findings("SELECT t.id, @shape FROM tab AS t", "mssql", "LINT_RF_003")?.is_empty()
+    let missing = "SELECT absent.xmlcol.query('a') FROM tab AS t"
+    let unknown = rf_test(missing, "mssql", "{}")?.filter { i => i.code == "LINT_RF_001" }
+    assert unknown.len() == 1 && unknown[0].message.contains("\"absent.xmlcol.query('a')\"")
+}

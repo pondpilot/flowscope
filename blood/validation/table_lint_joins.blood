@@ -1,0 +1,200 @@
+namespace flowscope
+
+// SQLFluff can diagnose a missing join predicate once both relations
+// are complete. Do not recover an unfinished ON or USING expression.
+priv fn val_lint_join_end(p: ValParser, first: u64) -> bool {
+    // A nested PostgreSQL query still needs its filter. Do not offer
+    // fixes for a broken scalar subquery in an outer expression.
+    if p.dialect == "postgres" && p.t[first].depth > 0 { return val_matches(p, "WHERE") }
+    match val_key(p) {
+        "" | ";" | ")" | "," | "WHERE" | "HAVING" | "LIMIT" | "OFFSET" | "FETCH" |
+        "UNION" | "EXCEPT" | "INTERSECT" => true,
+        "GROUP" | "ORDER" => val_next_is(p, "BY"),
+        "QUALIFY" | "SELECT" => p.dialect == "duckdb",
+        _ => false,
+    }
+}
+
+// Some table functions can be named using or on. They cannot fill in
+// the missing source of an otherwise incomplete JOIN on a lint retry.
+priv fn val_lint_join_input(t: [Token], at: u64) -> bool {
+    if at >= t.len() || (t[at].upper is "ON" | "USING" | "JOIN" | "WHERE" | "SELECT" |
+        "GROUP" | "ORDER" | "LIMIT" | "HAVING" | "UNION" | ")" | ";" | ",") { return false }
+    !(val_at(t, at + 1) == "JOIN" && (t[at].upper is "LEFT" | "RIGHT" | "INNER" | "FULL" |
+        "NATURAL" | "CROSS" | "OUTER"))
+}
+
+// At the position just after a candidate alias, require a complete
+// join introducer. LEFT OUTER belongs together, never to two names.
+priv fn val_lint_join_after(t: [Token], at: u64, dialect: str) -> bool {
+    let i = at
+    let asof = dialect == "duckdb" && val_at(t, i) == "ASOF"
+    if asof { i += 1 }
+    else if val_at(t, i) == "NATURAL" {
+        if dialect == "db2" { return false }
+        i += 1
+    }
+    match val_at(t, i) {
+        "LEFT" | "RIGHT" | "FULL" => {
+            let semi = val_at(t, i) == "LEFT" && dialect_family(dialect) == "databricks" ||
+                val_at(t, i) != "FULL" && dialect == "clickhouse"
+            i += 1
+            if val_at(t, i) == "OUTER" || semi && (val_at(t, i) is "SEMI" | "ANTI") { i += 1 }
+        },
+        "INNER" => i += 1,
+        "CROSS" if !asof => i += 1,
+        "SEMI" | "ANTI" if dialect_family(dialect) is "duckdb" | "databricks" => i += 1,
+        "ASOF" if dialect == "clickhouse" => i += 1,
+        "POSITIONAL" if dialect == "duckdb" && !asof => i += 1,
+        _ => (),
+    }
+    val_at(t, i) == "JOIN" && val_lint_join_input(t, i + 1)
+}
+
+// Databricks allows the word AS itself to be the implicit label.
+// Preserve the following join type, including LEFT OUTER or LEFT SEMI.
+priv fn val_lint_as_label(t: [Token], at: u64, dialect: str) -> bool {
+    dialect == "databricks" && val_at(t, at) == "AS" && val_lint_join_after(t, at + 1, dialect)
+}
+
+// A word that introduces a join in one dialect may instead bind the
+// preceding source. Keep a real MATCH_CONDITION with its ASOF join.
+priv fn val_lint_join_label(p: ValParser) -> bool {
+    let key = val_key(p)
+    if !(key is "ASOF" | "SEMI" | "ANTI" | "OUTER" | "ORDER" | "GLOBAL" | "POSITIONAL" | "LOCAL") ||
+        !val_lint_join_after(p.t, p.i + 1, p.dialect) { return false }
+    if key == "ORDER" { return p.dialect == "databricks" }
+    if key == "OUTER" { return p.dialect is "databricks" | "materialize" }
+    if p.dialect == "duckdb" {
+        if key == "ASOF" { return !val_lint_join_after(p.t, p.i, p.dialect) }
+        return (key is "SEMI" | "ANTI" | "POSITIONAL") && !val_next_is(p, "JOIN")
+    }
+    if p.dialect == "clickhouse" {
+        // A native SEMI/ANTI joins to the left or right. A native
+        // ASOF joins to the left or inner side. SQLFluff instead
+        // reads a label when only the following join type is legal.
+        if (key is "ASOF" | "SEMI" | "ANTI") && ((val_next(p) is "CROSS" | "ASOF") ||
+            (val_next(p) is "LEFT" | "RIGHT") && (val_at(p.t, p.i + 2) is "SEMI" | "ANTI")) { return true }
+        if key == "ASOF" { return val_next(p) is "RIGHT" | "FULL" }
+        return (key is "SEMI" | "ANTI") && (val_next(p) is "INNER" | "FULL")
+    }
+    if !(p.dialect is "ansi" | "athena" | "databricks" | "db2" | "doris" | "exasol" |
+        "flink" | "greenplum" | "hive" | "impala" | "materialize" | "oracle" | "postgres" |
+        "redshift" | "soql" | "sparksql" | "starrocks" | "teradata" | "trino" | "vertica") { return false }
+    if key == "ASOF" { return !val_spark_asof(p) && val_at(p.t, p.i + 3) != "MATCH_CONDITION" }
+    if key is "SEMI" | "ANTI" {
+        if p.dialect is "databricks" | "sparksql" | "impala" | "doris" { return false }
+        return !val_next_is(p, "JOIN") || !(p.dialect == "vertica" || key == "SEMI" && p.dialect == "hive")
+    }
+    if key == "LOCAL" { return !(p.dialect is "athena" | "exasol") }
+    key == "POSITIONAL" || key == "GLOBAL" && p.dialect != "exasol"
+}
+
+// These VALUES productions accept a scalar where other dialects require
+// parentheses. The next token can be an alias or the join itself. The
+// range passed by a lint visitor may end just before that join.
+priv fn val_lint_value_operand(t: [Token], at: u64, dialect: str) -> bool {
+    if at == 0 || at >= t.len() || !t[at].ident() ||
+        !(dialect == "oracle" && t[at - 1].word("VALUE") || t[at - 1].word("VALUES") &&
+            (dialect is "oracle" | "athena" | "trino" | "exasol" | "db2" | "databricks" | "sparksql")) { return false }
+    let next = val_at(t, at + 1)
+    let alias = (next is "ASOF" | "GLOBAL" | "LOCAL" | "SEMI" | "ANTI" | "POSITIONAL" | "OUTER" | "NATURAL") &&
+        !(next == "LOCAL" && (dialect is "athena" | "exasol") || next == "GLOBAL" && dialect == "exasol") &&
+        val_lint_join_after(t, at + 2, dialect)
+    if !alias && !(next is "" | ";" | ")") && !val_lint_join_after(t, at + 1, dialect) { return false }
+    match t[at].upper {
+        "OUTER" => dialect == "databricks",
+        "LEFT" | "RIGHT" => dialect_family(dialect) == "databricks",
+        "SEMI" | "ANTI" => dialect != "databricks",
+        "NATURAL" => dialect == "db2",
+        "ASOF" | "POSITIONAL" => true,
+        "GLOBAL" => dialect != "exasol",
+        "LOCAL" => !(dialect is "athena" | "exasol"),
+        "AS" | "SELECT" | "WITH" | "ROW" => false,
+        _ => alias && !val_reserved(ValParser { t, i: at, sql: "", dialect }, true),
+    }
+}
+
+priv fn val_lint_dual_values(dialect: str) -> bool {
+    dialect_family(dialect) == "postgres" ||
+        (dialect is "redshift" | "duckdb" | "sparksql" | "databricks" | "exasol")
+}
+
+// A second alias has no native fallback. Keep it separate from join
+// modifiers, set operators and the start of a paging or window clause.
+priv fn val_lint_outer_end(p: ValParser) -> bool {
+    let d = p.dialect
+    let spark = dialect_family(d) == "databricks"
+    match val_key(p) {
+        "" | ")" | ";" | "," | "ON" | "USING" | "WHERE" | "HAVING" |
+        "UNION" | "EXCEPT" | "INTERSECT" => true,
+        "ORDER" | "GROUP" => val_next_is(p, "BY"),
+        "CLUSTER" | "DISTRIBUTE" | "SORT" => spark && val_next_is(p, "BY"),
+        "LIMIT" => {
+            if !spark { return true }
+            // Spark's lint LIMIT accepts a count or function but no offset.
+            let end = p.i + 2
+            if val_at(p.t, end) == "(" { end = val_group_end(p.t, end) }
+            val_at(p.t, end) is "" | ")" | ";" | "UNION" | "EXCEPT" | "INTERSECT"
+        },
+        "OFFSET" => dialect_family(d) == "postgres" || (d is "duckdb" | "redshift"),
+        "FETCH" => !(d is "exasol" | "greenplum") && (val_next(p) is "FIRST" | "NEXT"),
+        "SELECT" => d == "duckdb",
+        "QUALIFY" => spark || (d is "duckdb" | "redshift" | "exasol"),
+        "WINDOW" => d != "exasol" && val_at(p.t, p.i + 2) == "AS" &&
+            val_at(p.t, p.i + 3) == "(" && val_at(p.t, p.i + 4) != ")",
+        _ => val_lint_join_after(p.t, p.i, d),
+    }
+}
+
+// Some SQLFluff grammars attach a label to the row list and a second
+// label to the enclosing table. Only the latter is visible to a join.
+priv fn val_lint_outer_label(p: ValParser, at: u64) -> u64 {
+    if !val_lint_dual_values(p.dialect) { return at }
+    if val_lint_as_label(p.t, at, p.dialect) { return at + 1 }
+    let i = at
+    if val_at(p.t, i) == "AS" { i += 1 }
+    if i >= p.t.len() { return at }
+    let label = ValParser { t: p.t, i, dialect: p.dialect, sql: p.sql, level: p.level, lint_extensions: true }
+    if p.dialect == "duckdb" && val_next(label) == "SELECT" &&
+        (val_key(label) == "SORT" || i != at && val_key(label) == "MINUS") { return i + 1 }
+    if p.dialect == "duckdb" && (val_key(label) is "GLOBAL" | "LOCAL") &&
+        val_lint_join_after(p.t, i + 1, p.dialect) { return i + 1 }
+    if val_lint_join_label(label) { return i + 1 }
+    let d = p.dialect
+    let key = val_key(label)
+    let spark = dialect_family(d) == "databricks"
+    let explicit = i != at
+    if (key is "AS" | "ON" | "USING" | "WHERE" | "FROM" | "JOIN" | "UNION" | "EXCEPT" |
+        "INTERSECT" | "LIMIT" | "HAVING") || (key is "ORDER" | "GROUP") && d != "databricks" ||
+        key == "OFFSET" && !spark && d != "exasol" ||
+        key == "MINUS" && !(d == "databricks" || explicit && d == "duckdb") ||
+        spark && (key is "LEFT" | "RIGHT") || d == "sparksql" && (key is "LATERAL" | "SEMI" | "ANTI") ||
+        !explicit && (val_lint_join_after(p.t, i, d) ||
+            (key is "FETCH" | "WINDOW" | "QUALIFY") && !(key == "FETCH" && d == "databricks")) { return at }
+    let quoted = val_kind(label, "string") && (spark || (d is "duckdb" | "exasol") && p.t[i].text.starts_with("'"))
+    if !quoted && !val_lint_star_name(p.t[i], d) && !(d == "databricks" && key == "SELECT" ||
+        spark && (key is "TRUE" | "FALSE")) { return at }
+    label.i += 1
+    if val_key(label) == "(" && !val_lint_field_list(mut label, false) { return at }
+    if val_lint_outer_end(label) { label.i } else { at }
+}
+
+priv fn val_lint_values_join_label(p: ValParser, values: bool) -> bool {
+    let key = val_key(p)
+    if values && (key == "GLOBAL" && (p.dialect is "databricks" | "sparksql" | "materialize" | "greenplum" | "redshift") ||
+        key == "OUTER" && (p.dialect is "databricks" | "materialize")) &&
+        val_lint_join_after(p.t, p.i + 2, p.dialect) {
+        return val_lint_outer_label(p, p.i + 1) == p.i + 2
+    }
+    if !(key is "SEMI" | "ANTI" | "ASOF" | "POSITIONAL" | "RIGHT") { return false }
+    if key == "RIGHT" && !(values && p.dialect == "materialize") { return false }
+    if values && val_lint_outer_label(p, p.i + 1) > p.i + 1 { return true }
+    if !val_lint_join_after(p.t, p.i + 1, p.dialect) { return false }
+    if p.dialect == "duckdb" && (values || p.i > 0 && p.t[p.i - 1].word("VALUES")) {
+        // The row label precedes a table alias. Once the row label
+        // exists, ASOF LEFT is owned by the join rather than the table.
+        return values || !val_lint_join_after(p.t, p.i, p.dialect)
+    }
+    key == "RIGHT" && !val_next_is(p, "JOIN")
+}

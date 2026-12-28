@@ -1,0 +1,288 @@
+namespace flowscope
+
+// The join prefix determines which constraint (if any) follows its source.
+// ARRAY JOIN expands expressions in the current scope and has no new table.
+@derive(Copy, Eq)
+priv enum ValJoin { Ordinary, Unconstrained, Match, AsOf, Any, Array }
+
+priv fn val_join_hint(p: ValParser) -> bool {
+    if !val_next_is(p, "JOIN") { return false }
+    match dialect_family(p.dialect) {
+        "snowflake" => val_matches(p, "DIRECTED"),
+        "bigquery" => val_key(p) is "HASH" | "LOOKUP",
+        "mssql" => val_key(p) is "HASH" | "LOOP" | "MERGE" | "REMOTE",
+        _ => false,
+    }
+}
+
+priv fn val_join_head(mut p: ValParser, after_comma: bool = false) -> Option<ValJoin> fails { ValError } {
+    if val_in_family(p, "mssql") && !p.lint_extensions { return val_mssql_join_head(mut p)? }
+    if p.dialect == "sqlite" { return val_sqlite_join(mut p)? }
+    if p.dialect is "mysql" | "mariadb" { return val_mysql_join(mut p)? }
+    if p.dialect == "clickhouse" { return val_click_join(mut p)? }
+    if val_set_prefix(p) || (p.dialect is "postgres" | "trino") && (val_key(p) is "GLOBAL" | "SEMI" | "ANTI" |
+        "ASOF" | "STRAIGHT_JOIN") { return .None }
+    if after_comma && p.dialect == "bigquery" && (val_key(p) is "RIGHT" | "FULL") {
+        fail val_expected(p, "a parenthesized RIGHT or FULL JOIN after a comma")
+    }
+    let plain = val_matches(p, "JOIN")
+    let global = val_take(mut p, "GLOBAL")
+    let natural = val_take(mut p, "NATURAL")
+    if !natural && p.dialect == "sparksql" {
+        if ((val_key(p) is "LEFT" | "INNER") && val_next_is(p, "ASOF")) ||
+            val_has_pair(p, "LEFT", "OUTER") && val_at(p.t, p.i + 2) == "ASOF" {
+            p.i += 1
+            let _ = val_take(mut p, "OUTER")
+            p.i += 1
+            val_need(mut p, "JOIN")?
+            return .Some(.Match)
+        }
+    }
+    if !natural && p.dialect == "duckdb" {
+        if val_take(mut p, "POSITIONAL") {
+            val_need(mut p, "JOIN")?
+            return .Some(.Unconstrained)
+        }
+        if val_take(mut p, "ASOF") {
+            if val_take(mut p, "LEFT") || val_take(mut p, "RIGHT") || val_take(mut p, "FULL") {
+                let _ = val_take(mut p, "OUTER")
+            } else if val_key(p) is "INNER" | "SEMI" | "ANTI" { p.i += 1 }
+            val_need(mut p, "JOIN")?
+            return .Some(.AsOf)
+        }
+    }
+    if p.dialect == "vertica" && !natural &&
+        (val_pair(mut p, "NULLAWARE", "ANTI") || val_take(mut p, "SEMIALL")) {
+        val_need(mut p, "JOIN")?
+        return .Some(.Ordinary)
+    }
+    // Vertica's explicit NATURAL INNER and NATURAL <side> OUTER forms
+    // belong to the join grammar with an optional ON or USING clause.
+    let typed_natural = natural && p.dialect == "vertica" && (val_matches(p, "INNER") ||
+        (val_key(p) is "LEFT" | "RIGHT" | "FULL") && val_next_is(p, "OUTER"))
+    match val_key(p) {
+        "SEMI" | "ANTI" if natural && (p.dialect is "postgres" | "trino") => fail val_expected(p, "a join type after NATURAL"),
+        // SQLFluff treats NATURAL CROSS as a join without a predicate.
+        // Catalyst rejects the two join types together.
+        "CROSS" if natural && !global && p.lint_extensions && val_in_family(p, "databricks") => {
+            p.i += 1
+            val_need(mut p, "JOIN")?
+            return .Some(.Unconstrained)
+        },
+        "CROSS" | "ASOF" if natural => fail val_expected(p, "a join type after NATURAL"),
+        "OUTER" if natural => fail val_expected(p, "LEFT, RIGHT, or FULL"),
+        "CROSS" => {
+            p.i += 1
+            if (p.dialect is "bigquery" | "snowflake") && val_join_hint(p) {
+                p.i += 2
+                return .Some(.Unconstrained)
+            }
+            if val_take(mut p, "JOIN") {
+                return .Some(if dialect_family(p.dialect) is "mysql" | "databricks" { .Ordinary } else { .Unconstrained })
+            }
+            if (p.dialect is "duckdb" | "sparksql" | "bigquery") || (p.dialect is "postgres" | "trino") && val_matches(p, "APPLY") {
+                fail val_expected(p, "JOIN after CROSS")
+            }
+            if val_take(mut p, "APPLY") { return .Some(.Unconstrained) }
+            fail val_expected(p, "JOIN or APPLY after CROSS")
+        },
+        "OUTER" => {
+            if p.dialect is "duckdb" | "postgres" | "trino" | "sparksql" | "bigquery" {
+                fail val_expected(p, "LEFT, RIGHT or FULL before OUTER")
+            }
+            p.i += 1
+            val_need(mut p, "APPLY")?
+            return .Some(.Unconstrained)
+        },
+        "ASOF" => {
+            p.i += 1
+            val_need(mut p, "JOIN")?
+            return .Some(.Match)
+        },
+        "LEFT" | "RIGHT" => {
+            let side = p.i
+            p.i += 1
+            match val_key(p) {
+                "SEMI" | "ANTI" if (p.dialect is "postgres" | "trino" | "bigquery") ||
+                    p.dialect == "sparksql" && p.t[side].word("RIGHT") => fail val_expected(p, "OUTER or JOIN"),
+                "OUTER" | "SEMI" | "ANTI" => p.i += 1,
+                "JOIN" => (),
+                _ if val_join_hint(p) => (),
+                _ => fail ValError { text: "expected OUTER, SEMI, ANTI or JOIN after ${p.t[side].upper}" },
+            }
+        },
+        "INNER" | "FULL" | "SEMI" | "ANTI" => {
+            let full = val_matches(p, "FULL")
+            p.i += 1
+            if full { let _ = val_take(mut p, "OUTER") }
+        },
+        "JOIN" => (),
+        "STRAIGHT_JOIN" => {
+            p.i += 1
+            return .Some(.Ordinary)
+        },
+        _ if val_join_hint(p) => (),
+        _ if natural => fail val_expected(p, "a join type after NATURAL"),
+        _ if global => fail val_expected(p, "JOIN"),
+        _ => return .None,
+    }
+    if val_join_hint(p) { p.i += 1 }
+    val_need(mut p, "JOIN")?
+    if p.dialect == "duckdb" && val_triple(mut p, "BY", "(", "TYPE") {
+        if !plain { fail val_expected(p, "a plain JOIN before BY (TYPE ...)") }
+        let kind = val_key(p)
+        if kind.ends_with("_JOIN") { kind = kind[0..kind.len() - 5] }
+        if !(kind is "INNER" | "LEFT" | "RIGHT" | "FULL" | "SEMI" | "ANTI" |
+            "RIGHT_SEMI" | "RIGHT_ANTI" | "MARK" | "SINGLE") {
+            fail val_expected(p, "a join type")
+        }
+        p.i += 1
+        val_need(mut p, ")")?
+    }
+    if natural && !typed_natural { .Some(.Unconstrained) } else { .Some(.Ordinary) }
+}
+
+// SQLite combines up to three join attributes in any order. LEFT and
+// RIGHT together denote a FULL join, while CROSS implies INNER.
+priv fn val_sqlite_join(mut p: ValParser) -> Option<ValJoin> fails { ValError } {
+    let start = p.i
+    let natural = false
+    let inner = false
+    let outer = false
+    let sided = false
+    for _ in 0..3 {
+        match val_key(p) {
+            "NATURAL" => natural = true,
+            "CROSS" | "INNER" => inner = true,
+            "LEFT" | "RIGHT" | "FULL" => sided = true,
+            "OUTER" => outer = true,
+            _ => break,
+        }
+        p.i += 1
+    }
+    if start == p.i && !val_matches(p, "JOIN") { return .None }
+    if outer && !sided || inner && sided { fail val_expected(p, "a valid SQLite join type") }
+    val_need(mut p, "JOIN")?
+    if natural { .Some(.Unconstrained) } else { .Some(.Ordinary) }
+}
+
+priv fn val_click_strictness(key: str) -> bool {
+    key is "ANY" | "ALL" | "ASOF" | "SEMI" | "ANTI" | "ONLY"
+}
+
+// LOCAL is a name except immediately before a join. ARRAY JOIN is
+// separate from a table join and cannot have a locality modifier.
+priv fn val_click_local_join(p: ValParser) -> bool {
+    let next = val_next(p)
+    if (next is "LEFT" | "INNER") && val_at(p.t, p.i + 2) == "ARRAY" { return false }
+    val_click_strictness(next) ||
+        (next is "NATURAL" | "LEFT" | "RIGHT" | "INNER" | "FULL" | "CROSS" | "PASTE" | "JOIN")
+}
+
+priv fn val_click_join(mut p: ValParser) -> Option<ValJoin> fails { ValError } {
+    if val_matches(p, "ARRAY") || (val_key(p) is "LEFT" | "INNER") && val_next_is(p, "ARRAY") {
+        if !val_take(mut p, "ARRAY") { p.i += 2 }
+        val_need(mut p, "JOIN")?
+        return .Some(.Array)
+    }
+    let locality = val_take(mut p, "GLOBAL") ||
+        val_matches(p, "LOCAL") && val_click_local_join(p) && val_take(mut p, "LOCAL")
+    let natural = val_take(mut p, "NATURAL")
+    let strict = p.i
+    let prefix = val_click_strictness(val_key(p))
+    if prefix { p.i += 1 }
+    let side = p.i
+    if val_key(p) is "CROSS" | "PASTE" {
+        if prefix || natural { fail val_expected(p, "an ordinary JOIN type") }
+        p.i += 1
+        val_need(mut p, "JOIN")?
+        return .Some(.Unconstrained)
+    }
+    let sided = val_key(p) is "LEFT" | "RIGHT" | "FULL" | "INNER"
+    if sided { p.i += 1 }
+    if !locality && !natural && !sided && !prefix && !val_matches(p, "JOIN") { return .None }
+    // The strictness can occur on either side of the kind, once.
+    if !prefix && val_click_strictness(val_key(p)) {
+        strict = p.i
+        p.i += 1
+    }
+    let mode = val_at(p.t, strict)
+    let kind = val_at(p.t, side)
+    if natural && val_click_strictness(mode) { fail val_expected(p, "a NATURAL JOIN without strictness") }
+    if mode == "ASOF" && (kind is "RIGHT" | "FULL") { fail val_expected(p, "LEFT or INNER ASOF JOIN") }
+    if (mode is "SEMI" | "ANTI" | "ONLY") && (kind is "INNER" | "FULL") {
+        fail val_expected(p, "LEFT or RIGHT for SEMI or ANTI JOIN")
+    }
+    let join = if natural { ValJoin.Unconstrained } else if mode == "ASOF" { ValJoin.AsOf }
+        else if mode == "ANY" { ValJoin.Any } else { ValJoin.Ordinary }
+    if sided && kind != "INNER" { let _ = val_take(mut p, "OUTER") }
+    val_need(mut p, "JOIN")?
+    .Some(join)
+}
+
+priv fn val_array_join(mut p: ValParser) fails { ValError } {
+    loop {
+        if val_matches(p, "WHERE") && val_next(p) != "" { fail val_expected(p, "an array expression") }
+        let matcher = val_argument_expr(mut p)?
+        if !matcher && val_take(mut p, "AS") { val_click_identifier(mut p)? }
+        else if !matcher && p.lint_extensions && !val_reserved(p, true) &&
+            (val_kind(p, "word") || val_kind(p, "quoted")) { p.i += 1 }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+// NEAREST, APPROX and EXACT remain possible table aliases before ON.
+priv fn val_duck_nearest_start(p: ValParser) -> bool {
+    (val_key(p) is "APPROX" | "EXACT") && val_next_is(p, "NEAREST") ||
+        val_matches(p, "NEAREST") && (val_next_is(p, "BY") || val_at(p.t, p.i + 2) == "BY")
+}
+
+// Spark requires the mode even when the result count defaults to one.
+priv fn val_nearest_start(p: ValParser) -> bool {
+    if p.dialect == "duckdb" { return val_duck_nearest_start(p) }
+    p.dialect == "sparksql" && (val_key(p) is "APPROX" | "EXACT") && val_next_is(p, "NEAREST")
+}
+
+priv fn val_nearest_join(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "APPROX") { let _ = val_take(mut p, "EXACT") }
+    val_need(mut p, "NEAREST")?
+    if val_kind(p, "number") {
+        if p.dialect == "sparksql" {
+            let count = std.num.parse_u64(p.t[p.i].text) ?? 0
+            if count == 0 || count > 100000 { fail val_expected(p, "a NEAREST count from 1 to 100000") }
+        } else {
+            let count = std.num.parse_i64(p.t[p.i].text.replace("_", "")) ?? 0
+            if count <= 0 { fail val_expected(p, "a positive NEAREST count") }
+        }
+        p.i += 1
+    }
+    val_need(mut p, "BY")?
+    if !val_take(mut p, "DISTANCE") && !val_take(mut p, "SIMILARITY") {
+        fail val_expected(p, "DISTANCE or SIMILARITY")
+    }
+    val_expr(mut p)?
+}
+
+// Trino NEAREST and Spark ASOF require the outer operator to be an
+// inequality. A nested expression on either side can be more complex.
+priv fn val_match_inequality(mut p: ValParser) fails { ValError } {
+    if val_matches(p, "(") && val_after_group(p) == ")" {
+        val_enter(mut p)?
+        p.i += 1
+        val_match_inequality(mut p)?
+        val_need(mut p, ")")?
+        p.level -= 1
+        return
+    }
+    if p.dialect == "sparksql" {
+        let root = val_expr_root(mut p, 0)?
+        if !(val_at(p.t, root) is "<" | "<=" | ">" | ">=") {
+            fail val_expected(p, "an ASOF inequality")
+        }
+        return
+    }
+    val_subexpr(mut p, 20)?
+    if !(val_key(p) is "<" | "<=" | ">" | ">=") { fail val_expected(p, "a NEAREST inequality") }
+    p.i += 1
+    val_subexpr(mut p, 20)?
+}

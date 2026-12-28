@@ -1,0 +1,160 @@
+namespace flowscope
+
+// A procedure group number follows the name, before any parameters.
+// A semicolon preceding a new line or a comment is a terminator.
+priv fn val_mssql_procedure_number(mut p: ValParser) fails { ValError } {
+    if !val_matches(p, ";") || val_kind(p, "batch") || p.i + 1 >= p.t.len() ||
+        p.t[p.i + 1].kind != "number" { return }
+    if !p.sql.is_empty() && lex_batch_space(p.sql, p.t[p.i].end, true) != p.t[p.i + 1].start { return }
+    p.i += 1
+    val_mssql_integer(mut p)?
+    // Even an incomplete exponent joins the preceding digits in T-SQL.
+    if p.i < p.t.len() && p.t[p.i - 1].end == p.t[p.i].start && val_key(p).starts_with("E") {
+        fail val_expected(p, "a procedure number")
+    }
+}
+
+// The first command in a batch can omit EXEC. Require a recognizable
+// argument or procedure number before treating an ordinary name as a call.
+priv fn val_mssql_implicit_exec(p: ValParser) -> bool {
+    if p.level != 1 || (p.i > 0 && p.t[p.i - 1].kind != "batch") { return false }
+    let head = ValParser { t: p.t, sql: p.sql, dialect: p.dialect, i: p.i }
+    if val_key(head).starts_with("@") { head.i += 1 }
+    else if (try val_mssql_object_name(mut head, 4)).is_err() { return false }
+    val_kind(head, "number") || val_kind(head, "string") || val_key(head).starts_with("@") ||
+        (val_key(head) is "DEFAULT" | "NULL" | "-" | "{") ||
+        (val_key(head) == ";" && head.i + 1 < p.t.len() && p.t[head.i + 1].kind == "number")
+}
+
+priv fn val_mssql_execute(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "AS") {
+        if !val_take(mut p, "CALLER") {
+            if !val_take(mut p, "LOGIN") { val_need(mut p, "USER")? }
+            val_need(mut p, "=")?
+            if val_matches(p, "DEFAULT") { fail val_expected(p, "an expression") }
+            val_mssql_scalar(mut p)?
+        }
+        if val_take(mut p, "WITH") && !val_pair(mut p, "NO", "REVERT") {
+            val_need(mut p, "COOKIE")?
+            val_need(mut p, "INTO")?
+            if !val_key(p).starts_with("@") { fail val_expected(p, "local variable") }
+            p.i += 1
+        }
+        return
+    }
+    if val_take(mut p, "(") { val_mssql_exec_sql(mut p)? }
+    else { val_mssql_exec_procedure(mut p)? }
+    if !val_take(mut p, "WITH") { return }
+    let recompile = false
+    let results = false
+    loop {
+        if !recompile && val_take(mut p, "RECOMPILE") { recompile = true }
+        else if !results && val_pair(mut p, "RESULT", "SETS") {
+            results = true
+            if !val_take(mut p, "UNDEFINED") && !val_take(mut p, "NONE") {
+                val_need(mut p, "(")?
+                val_mssql_result_set(mut p)?
+                while val_take(mut p, ",") { val_mssql_result_set(mut p)? }
+                val_need(mut p, ")")?
+            }
+        } else { fail val_expected(p, "RECOMPILE or RESULT SETS") }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+// Dynamic EXEC concatenates SQL text before the optional argument list.
+// AS LOGIN/USER is distinct from the standalone EXECUTE AS statement.
+priv fn val_mssql_exec_sql(mut p: ValParser) fails { ValError } {
+    loop {
+        if val_key(p).starts_with("@") { p.i += 1 }
+        else { val_mssql_literal_string(mut p, "an expression")? }
+        if !val_take(mut p, "+") { break }
+    }
+    if val_take(mut p, ",") { val_mssql_exec_args(mut p)? }
+    val_need(mut p, ")")?
+    if val_take(mut p, "AS") {
+        if !val_take(mut p, "LOGIN") { val_need(mut p, "USER")? }
+        if val_take(mut p, "=") { val_mssql_literal_string(mut p, "user or login name")? }
+    }
+    if val_take(mut p, "AT") {
+        let _ = val_take(mut p, "DATA_SOURCE")
+        val_mssql_source_ident(mut p)?
+    }
+}
+
+priv fn val_mssql_exec_procedure(mut p: ValParser) fails { ValError } {
+    if val_key(p).starts_with("@") && val_next_is(p, "=") { p.i += 2 }
+    if val_key(p).starts_with("@") { p.i += 1 }
+    else {
+        if val_key(p) is "END" | "ELSE" { fail val_expected(p, "procedure name") }
+        if val_matches(p, "OPENDATASOURCE") { let _ = val_mssql_data_source(mut p, true)? }
+        else if val_next_is(p, "(") { val_ident(mut p)? }
+        else { val_mssql_object_name(mut p, 4)? }
+        val_mssql_procedure_number(mut p)?
+    }
+    // The compatibility grammar accepts a parenthesized call with USING.
+    // On the lint pass a group may itself be a subquery or an OUTPUT value.
+    if !p.lint_extensions && val_mssql_grouped_select(p) && val_after_group(p) != "USING" { return }
+    if !p.lint_extensions && val_take(mut p, "(") {
+        if !val_take(mut p, ")") { val_expr_list(mut p)?; val_need(mut p, ")")? }
+        val_need(mut p, "USING")?
+        val_execute_using(mut p)?
+        return
+    }
+    if !(val_key(p) is "" | ";" | "WITH" | "END" | "ELSE" | ")") && !val_mssql_statement_start(p, .Argument) {
+        val_mssql_exec_args(mut p, true)?
+    }
+}
+
+// Procedure defaults, EXEC arguments and SET commands share constants,
+// variables and unqualified names. Only the procedure slots allow DEFAULT.
+priv fn val_mssql_constant_or_identifier(mut p: ValParser, default_allowed: bool = true) fails { ValError } {
+    if val_key(p) is "" | "," | ")" | ";" { fail val_expected(p, "an expression") }
+    if default_allowed && val_take(mut p, "DEFAULT") { return }
+    if !val_matches(p, "NULL") && !val_key(p).starts_with("@") && (val_kind(p, "word") || val_kind(p, "quoted")) {
+        val_mssql_source_ident(mut p)?
+    } else { val_mssql_constant(mut p)? }
+}
+
+priv fn val_mssql_exec_args(mut p: ValParser, procedure: bool = false) fails { ValError } {
+    let named = false
+    loop {
+        if val_key(p).starts_with("@") && val_next_is(p, "=") { p.i += 2; named = true }
+        else if named && !p.lint_extensions { fail val_expected(p, "a named procedure argument") }
+        // SQLFluff permits expressions and positional values after named
+        // arguments. Native OUTPUT parameters require variables.
+        if val_matches(p, "?") { fail val_expected(p, "a procedure argument") }
+        let output = p.lint_extensions || val_key(p).starts_with("@")
+        if p.lint_extensions {
+            if !val_take(mut p, "DEFAULT") { val_expr(mut p)? }
+        } else { val_mssql_constant_or_identifier(mut p)? }
+        if output && !val_take(mut p, "OUTPUT") { let _ = val_take(mut p, "OUT") }
+        if val_take(mut p, ",") { continue }
+        // SQLFluff can start a new group of procedure arguments without
+        // a comma. Leave statement keywords to the enclosing batch.
+        if !(procedure && p.lint_extensions && (val_key(p).starts_with("@") || val_kind(p, "number") ||
+            val_kind(p, "string") || val_matches(p, "DEFAULT"))) { break }
+    }
+}
+
+priv fn val_mssql_result_set(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "AS") { val_mssql_typed_columns(mut p)?; return }
+    if val_take(mut p, "FOR") { val_need(mut p, "XML")?; return }
+    if !val_take(mut p, "TYPE") { val_need(mut p, "OBJECT")? }
+    val_mssql_object_name(mut p, 4)?
+}
+
+// INSERT BULK and inline RESULT SETS describe a row shape, without
+// table constraints, computed columns or column defaults.
+priv fn val_mssql_typed_columns(mut p: ValParser, bulk: bool = false) fails { ValError } {
+    val_need(mut p, "(")?
+    loop {
+        val_mssql_source_ident(mut p)?
+        if !bulk || !p.t[p.i - 1].word("TIMESTAMP") || !val_mssql_implicit_timestamp(p) { val_type(mut p)? }
+        if val_take(mut p, "COLLATE") { val_mssql_collation(mut p)? }
+        if val_take(mut p, "NOT") { val_need(mut p, "NULL")? }
+        else { let _ = val_take(mut p, "NULL") }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}

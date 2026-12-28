@@ -1,0 +1,93 @@
+namespace flowscope
+
+test "ST02 retains SQLite CASE affinity in comparisons and downstream consumers" {
+    let config = fix_config(["LINT_ST_002"])
+    let value = "CASE WHEN k IS NOT NULL THEN k END"
+    for sql in [
+        "CREATE TABLE t(k TEXT); SELECT $value = 1 FROM t",
+        "CREATE TABLE t(k COLLATE NOCASE); SELECT 'A' = ($value) FROM t",
+        "SELECT k FROM t WHERE $value IN ('1')",
+        "SELECT $value AS v FROM t WHERE v = 1",
+        "SELECT ($value) [label] FROM t JOIN u ON label=u.k",
+        "SELECT $value + $value FROM t",
+        "SELECT CASE $value WHEN 1 THEN 2 END FROM t",
+        "SELECT 1 IN (SELECT $value FROM t)",
+        "SELECT DISTINCT $value FROM t",
+        "SELECT $value v FROM t GROUP BY v",
+        "SELECT $value FROM t ORDER BY 1",
+        "SELECT $value FROM t UNION SELECT 1",
+        "SELECT 1 EXCEPT SELECT $value FROM t",
+        "SELECT max($value) FROM t",
+        "SELECT (SELECT $value FROM t) = 1",
+        "WITH x(v) AS (SELECT $value FROM t) SELECT v=1 FROM x",
+        "SELECT v=1 FROM (SELECT $value AS v FROM t)",
+        "CREATE VIEW v AS SELECT $value AS a FROM t",
+        "DELETE FROM t WHERE CASE WHEN k IS NULL THEN NULL ELSE k END=1",
+        "SELECT CASE WHEN k IS NOT NULL THEN k ELSE NULL END = 1 FROM t",
+    ] {
+        let hits = lint_test_findings(sql, "sqlite", "LINT_ST_002")?
+        let start = sql.find("k IS")?
+        assert hits.len() == (if sql.contains(" + ") { 2 } else { 1 })
+        assert hits[0].span == .Some(Span { start, end: sql.find(" THEN")? })
+        assert hits[0].message == "Unnecessary CASE statement. Just use column 'k'."
+        assert hits[0].autofix.is_none()
+        assert !fix_sql(sql, "sqlite", config, FixOptions {}).changed
+        assert !fix_sql(sql, "sqlite", config, FixOptions { include_unsafe: true }).changed
+    }
+}
+
+test "ST02 simplifies independent SQLite outputs and retains COALESCE expressions" {
+    let config = fix_config(["LINT_ST_002"])
+    let value = "CASE WHEN k IS NOT NULL THEN k END"
+    for sql in [
+        "SELECT $value FROM t",
+        "SELECT ALL (($value)) AS label FROM t",
+        "SELECT 1, $value val, k FROM t WHERE k IS NOT NULL",
+        "WITH x AS (SELECT * FROM t) SELECT $value AS val FROM x",
+        "CREATE TABLE t(k TEXT COLLATE NOCASE); SELECT $value FROM t LIMIT 1",
+    ] {
+        let fixed = fix_sql(sql, "sqlite", config, FixOptions {})
+        assert fixed.sql == sql.replace(value, "k")
+        assert !fix_sql(fixed.sql, "sqlite", config, FixOptions {}).changed
+    }
+    let fallback = "SELECT CASE WHEN k IS NULL THEN 'x' ELSE k END = 1 FROM t"
+    assert fix_sql(fallback, "sqlite", config, FixOptions {}).sql == "SELECT coalesce(k, 'x') = 1 FROM t"
+    let compared = "SELECT $value = 1 FROM t"
+    assert fix_sql(compared, "postgres", config, FixOptions {}).sql == "SELECT k = 1 FROM t"
+}
+
+test "ST02 respects SQLite columns and output aliases shadowing Boolean literals" {
+    let config = fix_config(["LINT_ST_002"])
+    let value = "CASE WHEN x=1 THEN TRUE ELSE FALSE END"
+    for sql in [
+        "CREATE TABLE t(x, [TrUe]); SELECT $value FROM t",
+        "CREATE TEMP TABLE 't'('false', x); SELECT $value FROM 't'",
+        "CREATE TABLE t(true,x); SELECT CASE WHEN x=1 THEN FALSE ELSE TRUE END FROM t",
+        "ALTER TABLE t ADD COLUMN false INT; SELECT $value FROM t",
+        "ALTER TABLE t RENAME COLUMN y TO true; SELECT $value FROM t",
+        "CREATE TABLE a(false, x); ALTER TABLE a RENAME TO t; SELECT $value FROM main.t q",
+        "CREATE TABLE t(x, true); UPDATE t SET x=$value",
+        "CREATE TABLE t(x, true); SELECT (SELECT $value) FROM t",
+        "SELECT 3 AS true, x FROM t WHERE $value=3",
+        "SELECT 3 AS [false], x FROM t JOIN u ON $value=3",
+        "SELECT 3 AS true, x FROM t ORDER BY $value",
+        "SELECT 3 true, x FROM t WHERE $value=3",
+        "SELECT (3) 'false', x FROM t WHERE $value=3",
+    ] {
+        let hits = lint_test_findings(sql, "sqlite", "LINT_ST_002")?
+        let start = sql.find("x=1")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + 3 })
+        assert hits[0].autofix.is_none()
+        assert !fix_sql(sql, "sqlite", config, FixOptions { include_unsafe: true }).changed
+    }
+    for sql in [
+        "CREATE TABLE b(true); SELECT $value FROM t",
+        "CREATE TABLE t(x INT DEFAULT TRUE); SELECT $value FROM t",
+        "CREATE TABLE t(true); WITH t AS (SELECT 1 x) SELECT $value FROM t",
+        "SELECT 3 AS true, $value AS false FROM t",
+        "SELECT x IS TRUE FROM t WHERE $value=1",
+        "SELECT $value FROM t; CREATE TABLE t(false, x)",
+    ] {
+        assert fix_sql(sql, "sqlite", config, FixOptions {}).sql == sql.replace(value, "coalesce(x=1, false)")
+    }
+}

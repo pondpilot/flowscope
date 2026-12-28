@@ -1,0 +1,84 @@
+namespace flowscope
+
+test "RF frame offsets retain bound expressions but skip direction and exclusion syntax" {
+    let q = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    let sql = "SELECT SUM(amount) OVER (ORDER BY k RANGE BETWEEN x PRECEDING AND y FOLLOWING) FROM tbl t"
+    rf_write_names(sql, "postgres", "amount k x y tbl t")?
+    let found = lint_test_findings(sql, "postgres", "LINT_RF_003", q)?
+    assert found.len() == 4
+    // A PostgreSQL frame offset might be a parameter. Only DuckDB
+    // allows offsets referencing columns in the current row.
+    assert rf_test_fix(sql, found, "LINT_RF_003") ==
+        "SELECT SUM(t.amount) OVER (ORDER BY t.k RANGE BETWEEN x PRECEDING AND y FOLLOWING) FROM tbl t"
+    let duck = lint_test_findings(sql, "duckdb", "LINT_RF_003", q)?
+    assert rf_test_fix(sql, duck, "LINT_RF_003") ==
+        "SELECT SUM(t.amount) OVER (ORDER BY t.k RANGE BETWEEN t.x PRECEDING AND t.y FOLLOWING) FROM tbl t"
+    let named = "SELECT SUM(amount) OVER w FROM tbl t WINDOW w AS (ORDER BY k ROWS BETWEEN n PRECEDING AND CURRENT ROW)"
+    rf_write_names(named, "postgres", "amount w tbl t w k n")?
+    let only = lint_test_findings(named, "postgres", "LINT_RF_003", q)?
+    assert only.len() == 1 && rf_test_fix(named, only, "LINT_RF_003") == named.replace("amount", "t.amount")
+    let literals = "SELECT SUM(a) OVER (ORDER BY k RANGE BETWEEN INTERVAL '1 day' PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE TIES) FROM t"
+    rf_write_names(literals, "postgres", "a k t")?
+}
+
+test "RF separates POSITION identifiers from expression operands" {
+    let q = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    let sql = "SELECT POSITION(sep IN col) FROM tbl t"
+    for dialect in ["ansi", "postgres", "duckdb"] { rf_write_names(sql, dialect, "sep col tbl t")? }
+    assert lint_test_findings(sql, "postgres", "LINT_RF_003", q)?.is_empty()
+    let duck = lint_test_findings(sql, "duckdb", "LINT_RF_003", q)?
+    assert rf_test_fix(sql, duck, "LINT_RF_003") == "SELECT POSITION(t.sep IN t.col) FROM tbl t"
+    let expr = "SELECT POSITION(LOWER(sep) IN UPPER(col)) FROM tbl t"
+    assert lint_test_findings(expr, "postgres", "LINT_RF_003", q)?.len() == 2
+    let path = "SELECT POSITION('#' IN tbl.col_a -> 'b') FROM tbl"
+    rf_write_names(path, "postgres", "tbl col_a tbl")?
+    let u = r#"{"RF03":{"single_table_references":"unqualified"}}"#
+    let found = lint_test_findings(path, "postgres", "LINT_RF_003", u)?
+    assert rf_test_fix(path, found, "LINT_RF_003") == path.replace("tbl.col_a", "col_a")
+}
+
+test "RF distinguishes date parts and clock functions from columns" {
+    let q = r#"{"RF03":{"single_table_references":"qualified","force_enable":true}}"#
+    let sql = "SELECT DATE_PART(year FROM day) FROM tbl t"
+    rf_write_names(sql, "snowflake", "day tbl t")?
+    let issues = lint_test_findings(sql, "snowflake", "LINT_RF_003", q)?
+    assert rf_test_fix(sql, issues, "LINT_RF_003") == sql.replace("FROM day", "FROM t.day")
+    let clocks = "SELECT LOCALTIME, LOCALTIMESTAMP, CURRENT_TIME FROM tbl t"
+    rf_write_names(clocks, "postgres", "tbl t")?
+    rf_write_names(clocks, "ansi", "LOCALTIME LOCALTIMESTAMP tbl t")?
+    let names = lint_test_findings(clocks, "ansi", "LINT_RF_003", q)?
+    assert names.len() == 2 && rf_test_fix(clocks, names, "LINT_RF_003") == clocks
+}
+
+test "RF treats the ANSI OVERLAPS clause separately from a comparison operator" {
+    let q = r#"{"RF03":{"single_table_references":"qualified","force_enable":true}}"#
+    let sql = "SELECT id FROM tbl t WHERE start1 OVERLAPS start2"
+    for dialect in ["ansi", "athena"] {
+        rf_write_names(sql, dialect, "id tbl t start1 start2")?
+        let issues = lint_test_findings(sql, dialect, "LINT_RF_003", q)?
+        assert issues.len() == 2
+        assert rf_test_fix(sql, issues, "LINT_RF_003") == "SELECT t.id FROM tbl t WHERE t.start1 OVERLAPS start2"
+    }
+    let op = "SELECT id FROM tbl t WHERE (a,b) OVERLAPS (c,d)"
+    assert lint_test_findings(op, "postgres", "LINT_RF_003", q)?.len() == 5
+}
+
+test "RF protects the grammar of POSITION when an operand has more than one token" {
+    let q = r#"{"RF03":{"single_table_references":"qualified","force_enable":true}}"#
+    let plain = "SELECT POSITION(sep IN col+1) FROM tbl t"
+    rf_write_names(plain, "ansi", "sep col tbl t")?
+    assert lint_test_findings(plain, "ansi", "LINT_RF_003", q)?.is_empty()
+    let pg = lint_test_findings(plain, "postgres", "LINT_RF_003", q)?
+    assert rf_test_fix(plain, pg, "LINT_RF_003") == plain.replace("col", "t.col")
+    let call = "SELECT POSITION(sep IN LOWER(col)) FROM tbl t"
+    assert lint_test_findings(call, "postgres", "LINT_RF_003", q)?.len() == 2
+    let left = "SELECT POSITION(LOWER(sep) IN col) FROM tbl t"
+    rf_write_names(left, "ansi", "sep IN col tbl t")?
+    let issues = lint_test_findings(left, "ansi", "LINT_RF_003", q)?
+    assert issues.len() == 3 && rf_test_fix(left, issues, "LINT_RF_003") ==
+        "SELECT POSITION(LOWER(t.sep) IN t.col) FROM tbl t"
+    let set = "SELECT POSITION(sep IN col) FROM tbl t"
+    rf_write_names(set, "clickhouse", "sep col tbl t")?
+    let names = lint_test_findings(set, "clickhouse", "LINT_RF_003", q)?
+    assert rf_test_fix(set, names, "LINT_RF_003") == set.replace("sep", "t.sep")
+}

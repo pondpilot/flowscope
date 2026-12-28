@@ -1,0 +1,32 @@
+namespace flowscope
+
+test "stage paths protect comment markers only after the slash" {
+    for stage in ["@s", "@~", "@%events", "@db.sch.events", "@\"my/quoted stage\""] {
+        for path in ["a--b", "--note", "a//b", "a/*b", "☃/a#part", "/a.csv", "FROM"] {
+            let first = "SELECT * FROM (SELECT * FROM $stage/$path) AS x"
+            let tokens = lex_with_comments(first, "snowflake")
+            let paths = tokens.filter { t => t.kind == "stage_path" }
+            assert paths.len() == 1 && paths[0].text == path
+            assert first[paths[0].start..paths[0].end] == path
+            assert !tokens.any { t => t.kind == "comment" }
+            assert parse_sql_with_dialect(first, "snowflake")?.len() == 1
+            lex_assert_split("$first; SELECT 2", "snowflake", [first.clone(), "SELECT 2"])
+        }
+    }
+    let pair = "SELECT * FROM @s/a--b, @t/c--d (PATTERN => 'a') /* keep */ WHERE 1=1"
+    let tokens = lex_with_comments(pair, "snowflake")
+    assert tokens.filter { t => t.kind == "comment" }.len() == 1
+    assert tokens.filter { t => t.kind == "stage_path" }.len() == 2
+    assert parse_sql_with_dialect(pair, "snowflake")?.len() == 1
+    for s in ["SELECT n/d", "SELECT 4 /*x*/ / 2", "SELECT * FROM @s /*x*/", "SELECT * FROM @s/ -- keep"] {
+        assert !lex_primary(s, "snowflake").any { t => t.kind == "stage_path" }
+    }
+    assert (try parse_sql_with_dialect("SELECT * FROM @s/a /* missing", "snowflake")).is_err()
+}
+
+test "Snowflake policy placeholders do not consume ordinary hash comments" {
+    let t = lex_primary("POLICY #unknown_policy AS SELECT 1 # comment", "snowflake")
+    assert t.len() == 6 && t[1].word("#UNKNOWN_POLICY") && t[5].kind == "comment"
+    assert lex_primary("#unknown_policy", "snowflake")[0].kind == "comment"
+    assert lex_primary("POLICY #unknown_policy2", "snowflake")[1].kind == "comment"
+}

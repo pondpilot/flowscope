@@ -1,0 +1,29 @@
+namespace flowscope
+
+test "PostgreSQL aggregates distinguish legacy options, signatures and state functions" {
+    check_utility("CREATE AGGREGATE app.total (sfunc1 = int4pl, basetype = int4, stype1 = int4, initcond1 = -100)", "postgres")?
+    check_utility("CREATE AGGREGATE old_count (SFUNC = int8inc, BASETYPE = 'ANY', STYPE = int8, INITCOND = '0')", "postgres")?
+    check_utility("CREATE AGGREGATE total(int4) (SFUNC = pg_catalog.int4_sum(int8, int4), STYPE = int8, COMBINEFUNC = int8pl(int8, int8), PARALLEL = SAFE, INITCOND = 0)", "postgres")?
+    check_utility("CREATE AGGREGATE minimum(int) (sfunc = int4smaller, stype = int, sortop = OPERATOR(pg_catalog.<))", "postgres")?
+    check_utility("CREATE AGGREGATE moving(float8) (sfunc = float8pl, stype = float8, msfunc = float8pl, minvfunc = float8mi, mstype = float8, mfinalfunc = finish, mfinalfunc_modify = read_only, mfinalfunc_extra)", "postgres")?
+    check_val_error("CREATE AGGREGATE f(sfunc = f, stype = int)", "postgres", "BASETYPE, found: )")
+    check_val_error("CREATE AGGREGATE f(int) (STYPE=int)", "postgres", "SFUNC and STYPE")
+    check_val_error("CREATE AGGREGATE f(int) (STYPE=int, SFUNC=f, SFUNC1=g)", "postgres", "a distinct aggregate option")
+    check_val_error("CREATE AGGREGATE f(int) (SFUNC=f, STYPE=int, PARALLEL=pear)", "postgres", "SAFE, RESTRICTED or UNSAFE")
+    check_val_error("CREATE AGGREGATE f(int) (SFUNC=f, STYPE=int, INITCOND=-)", "postgres", "a value, found: )")
+    check_val_error("CREATE AGGREGATE f(int) (SFUNC=f, STYPE=int, OTHER=1)", "postgres", "Unknown aggregate option OTHER")
+}
+
+test "PostgreSQL ordered-set aggregates enforce argument modes and options" {
+    check_utility("CREATE AGGREGATE my_rank(VARIADIC \"any\" ORDER BY VARIADIC \"any\") (STYPE=internal, SFUNC=ordered_set_transition_multi, FINALFUNC=rank_final, FINALFUNC_EXTRA=true, HYPOTHETICAL)", "postgres")?
+    check_utility("CREATE OR REPLACE AGGREGATE pct(IN fraction float8 ORDER BY v anyelement) (STYPE=internal, SFUNC=ordered_set_transition, FINALFUNC=percentile_disc_final, FINALFUNC_EXTRA, FINALFUNC_MODIFY=read_write)", "postgres")?
+    check_utility("ALTER AGGREGATE app.total(ORDER BY numeric) RENAME TO subtotal", "postgres")?
+    check_utility("DROP AGGREGATE app.least_agg(VARIADIC items anyarray), app.count_rows(*)", "postgres")?
+    check_val_error("DROP AGGREGATE f(OUT n int)", "postgres", "an aggregate input argument")
+    check_val_error("DROP AGGREGATE f(ORDER BY)", "postgres", "a data type name, found: )")
+    check_val_error("DROP AGGREGATE f(int DEFAULT 1)", "postgres", "Expected: ), found: DEFAULT")
+    check_val_error("DROP AGGREGATE f(VARIADIC text[] ORDER BY VARIADIC int[])", "postgres", "a matching VARIADIC argument")
+    check_val_error("CREATE AGGREGATE f(int) (SFUNC=f, STYPE=int, HYPOTHETICAL)", "postgres", "an ordered-set aggregate")
+    check_val_error("CREATE AGGREGATE f(int) (SFUNC=f, STYPE=int, FINALFUNC_EXTRA=42)", "postgres", "a boolean flag")
+    check_val_error("CREATE AGGREGATE f(int) (SFUNC=f, STYPE=int, FINALFUNC_MODIFY=write)", "postgres", "READ_ONLY, SHAREABLE or READ_WRITE")
+}

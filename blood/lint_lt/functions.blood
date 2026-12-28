@@ -1,9 +1,9 @@
 namespace flowscope
 
-// LT06 collects the names of functions in expressions, then checks the first
-// unqualified occurrence of any of those names in the entire statement.
-// Track query clauses separately at each depth so relation names, column
-// lists and type declarations do not count as expression function calls.
+// The generic API reports only the first unqualified call whose name
+// occurred in the expression visitor. Track query clauses at each depth
+// to preserve its treatment of relation names and column declarations.
+// Explicit SQL dialects use each bracket's own grammar role instead.
 @derive(Copy, Eq)
 priv enum LtClause { Other, Relations, JoinOn, Expression, Arguments, Values, Group, Window }
 
@@ -110,29 +110,19 @@ priv fn lt_after_wildcard(tokens: [Token], at: u64) -> bool {
     star && lt_wildcard(tokens, LtTarget { first, last: at - 1 })
 }
 
-priv fn lt_group_constructor(dialect: str) -> bool {
-    match dialect {
-        "generic" | "postgres" | "bigquery" | "snowflake" | "databricks" |
-        "clickhouse" | "oracle" | "duckdb" => true,
-        _ => false,
-    }
-}
-
 // These syntaxes have their own expression nodes. Their contents are not
 // visited by the expression walker used for collecting function names.
-priv fn lt_special_form(tokens: [Token], i: u64, dialect: str, clause: LtClause) -> bool {
+priv fn lt_special_form(tokens: [Token], i: u64, clause: LtClause) -> bool {
     let prev = tokens[i - 1].upper
     match tokens[i].upper {
         "CONVERT" | "EXTRACT" | "TRIM" | "SUBSTR" | "SUBSTRING" | "OVERLAY" | "CEIL" |
-        "FLOOR" | "OVER" | "FILTER" | "TOP" | "INTERVAL" => true,
+        "FLOOR" | "OVER" | "FILTER" | "TOP" | "INTERVAL" | "STRUCT" | "TRY_CONVERT" => true,
         "GROUP" if prev == "WITHIN" => true,
         "ON" if prev == "DISTINCT" => true,
-        "STRUCT" => dialect == "generic" || dialect == "bigquery",
-        "TRY_CONVERT" => dialect == "generic" || dialect == "mssql",
         "ANY" | "ALL" | "SOME" => lt_compare(prev),
-        "ROLLUP" | "CUBE" | "SETS" => clause == .Group && lt_group_constructor(dialect),
+        "ROLLUP" | "CUBE" | "SETS" => clause == .Group,
         "REPLACE" | "EXCLUDE" | "EXCEPT" | "RENAME" => lt_after_wildcard(tokens, i),
-        "MATCH" if dialect == "generic" || dialect == "mysql" => {
+        "MATCH" => {
             let close = lt_close(tokens, i + 1)
             close + 1 < tokens.len() && tokens[close + 1].word("AGAINST")
         },
@@ -247,7 +237,7 @@ priv fn lt_create_query_start(tokens: [Token]) -> u64 {
     tokens.len()
 }
 
-priv fn lt_function_names(tokens: [Token], dialect: str) -> Set<str> {
+priv fn lt_generic_functions(tokens: [Token]) -> Set<str> {
     let names: Set<str> = []
     if tokens.is_empty() { return names }
     let calls: Vec<u64> = []
@@ -299,7 +289,7 @@ priv fn lt_function_names(tokens: [Token], dialect: str) -> Set<str> {
                 (clause == .Window && t.word("AS"))) {
                 i = lt_close(tokens, i + 1)
             } else if call && clause != .Other && clause != .Relations {
-                if lt_special_form(tokens, i, dialect, clause) {
+                if lt_special_form(tokens, i, clause) {
                     i = lt_close(tokens, i + 1)
                 } else if prev != "AS" && prev != "::" && prev != "INTERVAL" &&
                     lt_call_name(tokens, i, clause, operator_rhs) {
@@ -317,32 +307,46 @@ priv fn lt_function_names(tokens: [Token], dialect: str) -> Set<str> {
     move names
 }
 
-// Two parsed statements can share one lexical recovery slice. Collect the
-// function names from this statement alone before scanning the whole slice.
-priv fn lt_functions(doc: LintInput, tokens: [Token], parsed: [Token], index: u64, mut issues: Vec<Issue>) {
+// Recovery can share a source slice among several parsed statements.
+// Only the generic API looks up names across the whole source slice.
+priv fn lt_functions(doc: LintInput, source: [Token], parsed: [Token], index: u64, mut issues: Vec<Issue>) {
+    let dialect = doc.dialect
+    let tokens = if dialect == "generic" { source } else { parsed }
+    let mapped = dialect != "generic" && doc.source_map.track && !doc.source_map.parameters &&
+        doc.rendered_sql.is_none()
     let names: Option<Set<str>> = .None
+    let context = LtNameContext {}
+    let groups: Vec<LtNameContext> = []
     for i in 1..tokens.len() {
         let word = tokens[i - 1]
-        if tokens[i].text != "(" || word.kind != "word" || word.end == tokens[i].start { continue }
-        if i >= 2 && tokens[i - 2].text == "." { continue }
-        match word.upper {
-            "CAST" | "TRY_CAST" | "SAFE_CAST" | "CONVERT" => (),
-            "EXISTS" => {
+        if dialect != "generic" { lt_name_context(tokens, i - 1, dialect, mut context, mut groups) }
+        if tokens[i].text != "(" || !lt_bracket_name(word, dialect) { continue }
+        let gap = Span { start: word.end, end: tokens[i].start }
+        // An erased tag can be the first segment after a function name,
+        // even when the rendered opening bracket touches the name. The
+        // projection pass resolves this point against the source tags.
+        let boundary = mapped && lt_erased_after_name(doc.source_map, word.end)
+        if gap.start == gap.end && !boundary { continue }
+        if dialect == "generic" {
+            if word.kind != "word" || (i >= 2 && tokens[i - 2].text == ".") { continue }
+            if word.word("EXISTS") {
                 if i < 2 || (!tokens[i - 2].word("SELECT") && tokens[i - 2].text != ",") { continue }
-            },
-            _ => {
-                if names.is_none() { names = .Some(lt_function_names(parsed, doc.dialect)) }
+            } else if !(word.upper is "CAST" | "TRY_CAST" | "SAFE_CAST" | "CONVERT") {
+                if names.is_none() { names = .Some(lt_generic_functions(parsed)) }
                 if names is .Some(found) && !found.contains(word.upper) { continue }
-            },
+            }
+        } else if lt_bracket_role(tokens, i - 1, dialect, context) != .Call { continue }
+        // SQLFluff anchors at the gap. A comment or a hint in that gap
+        // is a finding, but must not be deleted to close the space.
+        let edits: Vec<IssuePatchEdit> = []
+        if !boundary && lt_whitespace(doc.sql[gap.start..gap.end]) && (!mapped ||
+            lint_contiguous_source(doc.source_map, Span { start: gap.start, end: gap.end + 1 }).is_some()) {
+            edits.push(lt_edit(gap.start, gap.end, ""))
         }
-        // Never remove optimizer hints or cross an executable comment boundary.
-        let gap = doc.sql[word.end..tokens[i].start]
-        let edits: Vec<IssuePatchEdit> = if gap.contains("/*+") || gap.contains("--+") ||
-            gap.contains("/*!") || (gap.contains("*/") && doc.sql.contains("/*!")) {
-            []
-        } else { [lt_edit(word.end, tokens[i].start, "")] }
-        issues.push(lt_issue("LINT_LT_006", "Function call spacing appears inconsistent.", index,
-            .Some(word.span()), move edits))
-        return
+        let anchor = if boundary { Span { start: gap.start, end: gap.start } }
+            else if dialect == "generic" { gap } else { lt_first_segment(doc.sql, gap.start, gap.end, dialect) }
+        issues.push(lt_issue("LINT_LT_006", "Function name not immediately followed by parenthesis.", index,
+            .Some(anchor), move edits))
+        if doc.dialect == "generic" { return }
     }
 }

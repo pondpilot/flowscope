@@ -1,0 +1,191 @@
+namespace flowscope
+
+test "DuckDB wildcard patterns choose ordered fields and interpolate aliases in analysis and completion" {
+    let inputs: Vec<str> = ["id", "id_1", "idy", "p%q", "左", "名.左", "Ä", "ä"]
+    let schema = SchemaMetadata { tables: [SchemaTable {
+        name: "src", columns: inputs.map { name =>
+            ColumnSchema { name: name.clone(), data_type: .Some("integer") }
+        }
+    }] }
+    for (item, expected) in [
+        ("* LIKE 'id!_%' ESCAPE '!'", "id_1"),
+        (r"* LIKE 'p\%q' ESCAPE '\'", "p%q"),
+        ("s.* EXCLUDE (id) LIKE 'id%'", "id_1 idy"),
+        ("* ILIKE 'Ä'", "Ä ä"),
+        ("* LIKE '_'", "左 Ä ä"),
+        ("* GLOB 'id[!x-z]*'", "id_1"),
+        ("* NOT GLOB '???*'", "id 左 Ä ä"),
+        ("* SIMILAR TO 'id|名.左'", "id 名.左"),
+        ("* ~ '左'", "左 名.左"),
+        ("COLUMNS(['idy','ID','id'])", "id idy"),
+        ("COLUMNS(lambda col: col LIKE 'id!_%' ESCAPE '!')", "id_1"),
+        ("COLUMNS(s.* EXCLUDE (id_1,idy,\"p%q\",左,\"名.左\",Ä,ä))", "id"),
+        (r"COLUMNS('^id_(.*)') AS 'x_\1'", "x_1"),
+        (r"COLUMNS(* REPLACE (id_1 AS id)) AS 'x_\0'", "x_id_1 x_id_1_1 x_idy x_p%q x_左 x_名.左 x_Ä x_ä"),
+        (r"* LIKE 'id%' AS 'pre_\0'", "pre_id pre_id_1 pre_idy"),
+        ("(s.* LIKE 'id%') AS field", "field field_1 field_2"),
+        ("fields: COLUMNS('^id')", "fields fields_1 fields_2"),
+    ] {
+        let sql = "SELECT d.* FROM (SELECT $item FROM src s) d"
+        assert extract_tables(parse_sql_with_dialect(sql,"duckdb")?) == ["src"]
+        let ctx = query_test_context("duckdb")
+        ctx.reg = schema_new(.Some(schema.clone()), "duckdb", mut ctx.issues)
+        let columns = query_test_sql(mut ctx, sql)
+        let names = expected.split(" ")
+        assert columns.map { c => c.name.clone() } == names
+        assert ctx.issues.is_empty()
+        // Keep regex alternation intact while placing the cursor after d.
+        let request = CompletionRequest {
+            sql: "SELECT d. FROM (SELECT $item FROM src s) d", cursor_offset: "SELECT d.".len(),
+            dialect: "duckdb", schema: .Some(schema.clone())
+        }
+        let labels = completion_items(request).items.map { c => c.label.clone() }
+        assert labels.len() == names.len() && (names.all { n => labels.contains(n) })
+    }
+}
+
+test "DuckDB mixed-case physical fields keep distinct identities in either reference order" {
+    let schema = SchemaMetadata { tables: [SchemaTable { name: "src", columns: [
+        ColumnSchema { name: "Ä", data_type: .Some("integer") },
+        ColumnSchema { name: "ä", data_type: .Some("text") },
+        ColumnSchema { name: "Älfa", data_type: .Some("real") },
+        ColumnSchema { name: "älfa", data_type: .Some("date") },
+        ColumnSchema { name: "Ö", data_type: .Some("bigint") },
+    ] }] }
+    for (list, source) in [
+        ("s.Ä AS x, s.ä AS y", "src s"),
+        ("s.\"ä\" AS y, s.\"Ä\" AS x", "src AS s"),
+        ("s.hi AS x, s.lo AS y", "src AS s(hi,lo)"),
+        ("s.ä AS y, s.hi AS x", "src s(hi)"),
+    ] {
+        let ctx = query_test_context("duckdb")
+        ctx.reg = schema_new(.Some(schema.clone()), "duckdb", mut ctx.issues)
+        let sql = "SELECT $list, s.ÄLFA AS z, s.\"äLFA\" AS w, s.Ö AS u FROM $source"
+        assert extract_tables(parse_sql_with_dialect(sql, "duckdb")?) == ["src"]
+        let fields = query_test_sql(mut ctx, sql)
+        assert fields.len() == 5 && ctx.issues.is_empty()
+        assert query_source_flow(ctx,"src","Ä","x") && !query_source_flow(ctx,"src","Ä","y")
+        assert query_source_flow(ctx,"src","ä","y") && !query_source_flow(ctx,"src","ä","x")
+        assert query_source_flow(ctx,"src","Älfa","z") && !query_source_flow(ctx,"src","älfa","z")
+        assert query_source_flow(ctx,"src","älfa","w") && !query_source_flow(ctx,"src","Älfa","w")
+        assert query_source_flow(ctx,"src","ö","u")
+        assert schema_lookup_column_type(ctx.reg,"src","ÄLFA") == .Some("real")
+        assert schema_lookup_column_type(ctx.reg,"src","äLFA") == .Some("date")
+        let result = analyze_at(AnalyzeRequest { dialect: "duckdb", sql, schema: .Some(schema.clone()) }, 0)
+        for name in ["Ä","ä","Älfa","älfa"] {
+            let id = node_id("column", "src.$name")
+            assert result.nodes.any { n => n.id == id && n.qualified_name == .Some("src.$name") }
+        }
+    }
+}
+
+test "DuckDB empty, dynamic and unsupported filters cannot imply source columns" {
+    for item in ["* LIKE 'missing%'", "COLUMNS('^z')", "* LIKE ?", r"COLUMNS($1)", "COLUMNS('(?=a)')",
+        "COLUMNS(lambda field: ends_with(field, suffix))"] {
+        let ctx = rel_alias_context("duckdb")
+        let sql = "SELECT $item FROM src"
+        assert extract_tables(parse_sql_with_dialect(sql, "duckdb")?) == ["src"]
+        assert query_test_sql(mut ctx, sql).is_empty()
+        let request = completion_test_request("SELECT d.| FROM ($sql) d")
+        request.dialect = "duckdb"
+        request.schema = .Some(rel_alias_schema())
+        assert completion_items(request).items.is_empty()
+        let anonymous = query_test_context("duckdb")
+        let _ = query_test_sql(mut anonymous, "WITH d AS ($sql) SELECT d.a FROM d")
+        propagate_wildcards(mut anonymous)
+        assert !anonymous.node_index.contains(column_id(.Some(node_id("table","src")), "a"))
+    }
+    let ctx = rel_alias_context("duckdb")
+    let fields = query_test_sql(mut ctx, "SELECT COLUMNS('a') AS chosen FROM src")
+    assert fields.len() == 1 && fields[0].name == "chosen"
+    assert query_source_flow(ctx,"src","a","chosen") && !query_source_flow(ctx,"src","b","chosen")
+    for item in ["COLUMNS(a,b)","COLUMNS()","COLUMNS(a,)","\"columns\"('a')","COLUMNS(a) + 1"] {
+        let t = lex(item,"duckdb")
+        assert projection_duck_star(t,0,t.len(),true).is_none()
+    }
+}
+
+test "DuckDB wildcard lists keep source order through nested aliases, exclusions and renames" {
+    for (item, names) in [
+        ("s.* EXCLUDE(s.a)", "b"),
+        ("s.* EXCEPT (b)", "a"),
+        ("* RENAME (s.a AS x,s.b AS x)", "x x_1"),
+        ("* RENAME (a AS x,s.a AS y)", "y b"),
+        ("s.* AS rest", "rest rest_1"),
+        ("(s.*) AS rest", "rest rest_1"),
+        ("rest: s.*", "rest rest_1"),
+        ("rest: *", "rest rest_1"),
+        ("rest: (s.* EXCLUDE(a))", "rest"),
+    ] {
+        let sql = "SELECT d.* FROM (SELECT $item FROM src s) d"
+        assert extract_tables(parse_sql_with_dialect(sql, "duckdb")?) == ["src"]
+        let ctx = rel_alias_context("duckdb")
+        let fields = query_test_sql(mut ctx, sql)
+        assert fields.map { f => f.name.clone() } == names.split(" ") && ctx.issues.is_empty()
+        let request = completion_test_request("SELECT d.| FROM (SELECT $item FROM src s) d")
+        request.dialect = "duckdb"
+        request.schema = .Some(rel_alias_schema())
+        let labels = completion_items(request).items.map { x => x.label.clone() }
+        assert labels.len() == fields.len() && (fields.all { f => labels.contains(f.name) })
+    }
+}
+
+test "DuckDB named wildcard changes bind individual join inputs and scalar queries" {
+    let sql = "SELECT * EXCLUDE (x.b, y.a) RENAME (x.a AS p, y.b AS q) FROM src x CROSS JOIN other y"
+    assert extract_tables(parse_sql_with_dialect(sql,"duckdb")?) == ["src","other"]
+    let ctx = query_test_context("duckdb")
+    ctx.reg = schema_new(.Some(rel_spark_slot_schema()), "duckdb", mut ctx.issues)
+    let fields = query_test_sql(mut ctx, sql)
+    assert fields.map { c => c.name.clone() } == ["p","q"] && ctx.issues.is_empty()
+    assert query_source_flow(ctx,"src","a","p") && query_source_flow(ctx,"other","b","q")
+    assert !query_source_flow(ctx,"src","b","q") && !query_source_flow(ctx,"other","a","p")
+    let replace = "SELECT s.* REPLACE (CAST(s.b AS INT) AS a, (SELECT n FROM limits) AS b) FROM src s"
+    assert extract_tables(parse_sql_with_dialect(replace,"duckdb")?) == ["src"]
+    let two = rel_alias_context("duckdb")
+    let result = query_test_sql(mut two, replace)
+    assert result.map { c => c.name.clone() } == ["a","b"]
+    assert query_source_flow(two,"src","b","a") && !query_source_flow(two,"src","a","a")
+    assert !query_source_flow(two,"src","b","b")
+    let source = column_id(.Some(node_id("table","limits")), "n")
+    assert two.edges.any { e => e.source == source && two.edge_ids.contains(edge_id(e.target, result[1].node_id)) }
+    let unknown = query_test_context("duckdb")
+    let unresolved = query_test_sql(mut unknown, replace)
+    assert unresolved.is_empty() && unknown.issues.any { x => x.code == "APPROXIMATE_LINEAGE" }
+    assert unknown.tracker.consumed.any { item => item.canonical == "limits" }
+    let tables = query_test_context("duckdb")
+    tables.column_lineage = false
+    assert query_test_sql(mut tables, replace).is_empty()
+    for name in ["src","limits"] { assert tables.node_index.contains(node_id("table", name)) }
+}
+
+test "DuckDB wildcard labels do not imply same-named physical columns" {
+    for star in ["* AS x", "x: s.*", "* RENAME (i AS x)", "* REPLACE (42 AS x)", "*"] {
+        let ctx = query_test_context("duckdb")
+        let _ = query_test_sql(mut ctx, "WITH d AS (SELECT $star FROM src s) SELECT d.x FROM d")
+        propagate_wildcards(mut ctx)
+        let id = column_id(.Some(node_id("table","src")), "x")
+        assert ctx.node_index.contains(id) == (star == "*")
+    }
+}
+
+test "DuckDB expands only complete stars and keeps qualifiers separate from modifiers" {
+    for expr in ["*", "x.*", "(*)", "(x.*)", "x.* EXCLUDE (a)", "(x.* EXCLUDE(a)) AS rest",
+        "x.* RENAME (a AS first)", "x.* REPLACE (a + 1 AS a)", "rest: x.*", "rest: (x.*)"] {
+        let tokens = lex(expr, "duckdb")
+        let item = projection_item(tokens, 0, tokens.len(), "duckdb")
+        assert item.wildcard && tokens[item.end - 1].text == "*"
+        let owner = wildcard_qualifier(tokens, item.start, item.end, "duckdb")
+        if expr.contains("x.") { assert owner == .Some("x") } else { assert owner.is_none() }
+        if expr.contains("rest") { assert item.alias is .Some(i) && tokens[i].text == "rest" }
+    }
+    for expr in ["x + *", "x.* + 1", "x.*[1]", "x.*.a", "(x.*).b", "*::INT", "COUNT(x.*)", "COLUMNS(x.*)"] {
+        let tokens = lex(expr, "duckdb")
+        assert projection_duck_star(tokens, 0, tokens.len()).is_none()
+    }
+    for expr in ["*", "s.*", "(*)"] {
+        let ctx = rel_alias_context("duckdb")
+        let fields = query_test_sql(mut ctx, "SELECT $expr FROM src s")
+        assert fields.map { c => c.name.clone() } == ["a","b"]
+        assert query_source_flow(ctx, "src", "a", "a") && query_source_flow(ctx, "src", "b", "b")
+    }
+}

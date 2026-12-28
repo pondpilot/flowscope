@@ -1,0 +1,104 @@
+namespace flowscope
+
+// BigQuery accepts raw, triple-quoted and adjacent string chunks.
+priv fn val_bigquery_imported_model(p: ValParser, value: u64) -> bool {
+    let kind = ""
+    for i in value..p.i {
+        let chunk = p.t[i].upper
+        let start: u64 = if chunk.starts_with("R") { 1 } else { 0 }
+        let triple = chunk[start..].starts_with("'''") || chunk[start..].starts_with("\"\"\"")
+        let width: u64 = if triple { 3 } else { 1 }
+        if chunk.len() < start + 2 * width || !chunk.ends_with(chunk[start..start + width]) { return false }
+        kind.push(chunk[start + width..chunk.len() - width])
+    }
+    kind is "ONNX" | "TENSORFLOW" | "TENSORFLOW_LITE" | "XGBOOST"
+}
+
+// An imported model has a path in place of a training query. An
+// arbitrary option list cannot complete an unfinished training model.
+priv fn val_bigquery_model_options(mut p: ValParser) -> bool fails { ValError } {
+    val_need(mut p, "(")?
+    let imported = false
+    let path = false
+    loop {
+        let key = unquote(val_key(p).to_owned())
+        if key is "MODEL_TYPE" | "MODEL_PATH" {
+            val_bigquery_identifier(mut p)?
+            val_need(mut p, "=")?
+            let value = p.i
+            val_bigquery_text(mut p)?
+            if key == "MODEL_PATH" { path = true }
+            else { imported = val_bigquery_imported_model(p, value) }
+        } else { val_bigquery_option(mut p)? }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+    imported && path
+}
+
+// ARIMA's custom calendar is a second named input query. Keep the
+// outer pair distinct from an ordinary parenthesized SELECT. GoogleSQL
+// forbids locks on the latter but allows them within named inputs.
+priv fn val_bigquery_training_data(mut p: ValParser) fails { ValError } {
+    if !val_matches(p, "(") || !(val_next(p) is "TRAINING_DATA" | "CUSTOM_HOLIDAY") {
+        val_bigquery_definition(mut p)?
+        return
+    }
+    p.i += 1
+    let training = val_matches(p, "TRAINING_DATA")
+    p.i += 1
+    for i in 0..2 {
+        if i == 1 {
+            val_need(mut p, ",")?
+            if training { val_need(mut p, "CUSTOM_HOLIDAY")? }
+            else { val_need(mut p, "TRAINING_DATA")? }
+        }
+        val_need(mut p, "AS")?
+        val_need(mut p, "(")?
+        val_query(mut p, .ReadOnly)?
+        val_need(mut p, ")")?
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_bigquery_model_signature(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "INPUT") {
+        val_columns(mut p)?
+        val_need(mut p, "OUTPUT")?
+        val_columns(mut p)?
+    }
+}
+
+priv fn val_bigquery_model(mut p: ValParser) fails { ValError } {
+    if p.dialect == "bigquery" { val_bigquery_path(mut p)? }
+    else { val_table_name(mut p)? }
+    let remote = false
+    if p.dialect != "ansi" {
+        if p.dialect == "bigquery" { val_bigquery_model_signature(mut p)? }
+        if val_take(mut p, "TRANSFORM") {
+            val_need(mut p, "(")?
+            val_projection(mut p)?
+            val_need(mut p, ")")?
+        }
+        if p.dialect == "generic" { val_bigquery_model_signature(mut p)? }
+        remote = val_take(mut p, "REMOTE")
+        if remote {
+            val_need(mut p, "WITH")?
+            val_need(mut p, "CONNECTION")?
+            if p.dialect == "bigquery" { val_bigquery_connection(mut p)? }
+            else { val_table_name(mut p)? }
+        }
+    }
+    if p.dialect == "bigquery" {
+        val_need(mut p, "OPTIONS")?
+        if val_bigquery_model_options(mut p)? && !remote { return }
+    } else if p.dialect != "ansi" || val_matches(p, "OPTIONS") {
+        val_need(mut p, "OPTIONS")?
+        val_sql_options(mut p, false)?
+    }
+    if !remote || val_matches(p, "AS") {
+        val_need(mut p, "AS")?
+        if p.dialect == "bigquery" { val_bigquery_training_data(mut p)? }
+        else { val_query(mut p)? }
+    }
+}

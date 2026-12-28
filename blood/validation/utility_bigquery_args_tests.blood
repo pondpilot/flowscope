@@ -1,0 +1,59 @@
+namespace flowscope
+
+test "BigQuery CALL uses table function arguments and a required procedure path" {
+    for sql in [
+        "CALL p()", "CALL `my-project`.ds.p(1, @value, (SELECT 1 FROM t))",
+        "CALL t.SELECT(STRUCT(1 AS a), (1,2), a=>NULL, proto=>TRUE)",
+        "CALL p(TABLE (t PARTITION BY k ORDER BY ts), TABLE ((SELECT 1)), TABLE f(TABLE x) AS n)",
+        "CALL p(TABLE my-project.ds.src, MODEL ds.m, GRAPH ds.g, FUNCTION ds.fn, CONNECTION DEFAULT)",
+        "CALL p(CONNECTION (k=1, v='x'), INPUT TABLE, COLUMNS(x), DESCRIPTOR(a,b))",
+        "CALL p(a=>MODEL ds.m, b=>TABLE ds.t, c=>FUNCTION fn, d=>SEQUENCE s)",
+        "CALL p(TABLE, MODEL, MODEL+1, TABLE+1, GRAPH, CONNECTION, SEQUENCE)",
+        "CALL p(x->x+1, (a,b)->a+b, f=>()->1, x.y->x, (a.b,c.1)->a.b, ((x))->x)"
+    ] { check_utility(sql, "bigquery")? }
+    for sql in [
+        "CALL p", "CALL p.()", "CALL a-b.ds.p()", "CALL @name()", "CALL 'p'()", "CALL SELECT()",
+        "CALL p(1,)", "CALL p(*)", "CALL p(DISTINCT x)", "CALL p(1 ORDER BY x)", "CALL p(1) OVER()",
+        "CALL p(1 AS x)", "CALL p(a=>)", "CALL p(SELECT 1)", "CALL p(TABLE (SELECT 1))",
+        "CALL p(TABLE (t AS n))", "CALL p(TABLE (t ORDER BY))", "CALL p(TABLE f(TABLE t,))",
+        "CALL p(MODEL f())", "CALL p(CONNECTION (1))", "CALL p(CONNECTION (k=))",
+        "CALL p(DESCRIPTOR(a.b))", "CALL p(COLUMNS(x,y))", "CALL p((a AS b)->b)"
+    ] { assert (try parse_sql_with_dialect(sql, "bigquery")).is_err() }
+    check_utility("CALL p", "mysql")?
+}
+
+test "BigQuery table inputs distinguish nested calls, queries and ordinary values" {
+    let sql = "f(TABLE (s.t AT (ver=>(SELECT n FROM versions)) PARTITION BY a ORDER BY b), MODEL ds.m, (SELECT 1 FROM u), inp=>TABLE ((SELECT * FROM v) PARTITION BY k), a=>(SELECT 1 FROM w), TABLE nested(TABLE x) @{hint=2} AS n, CONNECTION c) AS q"
+    let tokens = lex(sql, "bigquery")
+    let p = ValParser { t: tokens.view_of(), i: 2, sql, dialect: "bigquery" }
+    let inputs: Vec<str> = []
+    let kinds: Vec<bool> = []
+    let scalars: Vec<str> = []
+    let modifiers: Vec<str> = []
+    val_bigquery_visit_table_args(mut p, { source, query =>
+        inputs.push(sql[tokens[source.start].start..tokens[source.end - 1].end].clone())
+        kinds.push(query)
+    }, { expression =>
+        scalars.push(sql[tokens[expression.start].start..tokens[expression.end - 1].end].clone())
+    }, { expression =>
+        modifiers.push(sql[tokens[expression.start].start..tokens[expression.end - 1].end].clone())
+    })?
+    assert val_key(p) == "AS" && p.level == 0
+    assert inputs == ["s.t", "SELECT * FROM v", "nested(TABLE x)"]
+    assert kinds == [false, true, false]
+    assert scalars == ["(SELECT 1 FROM u)", "(SELECT 1 FROM w)"]
+    assert modifiers == ["(SELECT n FROM versions)", "2"]
+}
+
+test "BigQuery INSERT accepts grouped table inputs within the statement nesting budget" {
+    for source in ["(src PARTITION BY k ORDER BY ts)", "((SELECT 1) ORDER BY 1)", "f(TABLE t) AS z"] {
+        check_utility("INSERT dst TABLE $source", "bigquery")?
+    }
+    for source in ["src ORDER BY x", "src |> SELECT x", "(SELECT 1)", "(src ORDER BY k PARTITION BY x)"] {
+        assert (try parse_sql_with_dialect("INSERT dst TABLE $source", "bigquery")).is_err()
+    }
+    let deep = "CALL p("
+    for _ in 0..55 { deep.push("TABLE f(") }
+    for _ in 0..56 { deep.push(")") }
+    check_val_error(deep, "bigquery", "recursion limit exceeded")
+}

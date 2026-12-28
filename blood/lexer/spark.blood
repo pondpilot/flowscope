@@ -1,0 +1,87 @@
+namespace flowscope
+
+@derive(Copy)
+priv struct LexSpark {
+    priv ready: bool = true
+    priv explain: bool = false
+    priv blocks: u64 = 0
+    priv equal: u64 = 0
+    priv value: u64 = 0
+}
+
+// SET's configuration key is a single raw path or a quoted identifier.
+// SET VAR name = ..., SET (a,b) = ... and SET TIME ZONE are SQL instead.
+priv fn lex_spark_config(sql: str, after_set: u64, mut state: LexSpark) {
+    let key = lex_skip_whitespace(sql, after_set)
+    if key == sql.len() { return }
+    let end = key
+    if sql.byte(key) == '`' {
+        end = lex_quoted(sql, key, false).end
+    } else {
+        while end < sql.len() && (std.text.is_ascii_alnum(sql.byte(end)) ||
+            (sql.byte(end) is '_' | '.' | ':' | '\\')) { end += 1 }
+    }
+    if end == key { return }
+    let eq = lex_skip_whitespace(sql, end)
+    if eq == sql.len() || sql.byte(eq) != '=' { return }
+    let value = lex_skip_whitespace(sql, eq + 1)
+    if value == sql.len() || sql.byte(value) == ';' { return }
+    // Leave a delimited value to the SQL lexer, including a semicolon in
+    // backticks and any following comments. A bare opening tick is raw.
+    if sql.byte(value) == '`' && lex_quoted(sql, value, false).closed { return }
+    if std.text.eq_ignore_ascii_case(sql[key..end], "PATH") {
+        // PATH can instead introduce a list of catalog-qualified schemas.
+        let stop = std.bytes.find_byte(sql, value, sql.len(), ';')
+        if !sql[value..stop].contains("/") { return }
+    }
+    state.equal = eq
+    state.value = value
+}
+
+// In a standalone Spark SET the raw value can include unmatched quotes,
+// parentheses, additional equals signs and path globs ending with /*.
+// Script assignments, by contrast, need normal expression tokenization.
+priv fn lex_spark_scan(sql: str, at: u64, prev: u8, primary: bool, mut state: LexSpark) -> (u64, str) {
+    if state.value != 0 {
+        if at == state.equal { return (at + 1, "operator") }
+        if at == state.value {
+            state.value = 0
+            let end = std.bytes.find_byte(sql, at, sql.len(), ';')
+            while end > at && lex_ascii_space(sql.byte(end - 1)) { end -= 1 }
+            return (end, "config_value")
+        }
+    }
+    let (end, kind) = lex_dialect_scan(sql, at, "sparksql", "databricks", prev, primary)
+    if kind == "space" || kind == "comment" { return (end, move kind) }
+    if kind == "word" && (state.ready || prev == ':' || state.blocks > 0) {
+        let word = sql[at..end]
+        if state.ready && state.blocks == 0 && std.text.eq_ignore_ascii_case(word, "EXPLAIN") {
+            state.explain = true
+            return (end, move kind)
+        }
+        if state.explain && (std.text.eq_ignore_ascii_case(word, "LOGICAL") ||
+            std.text.eq_ignore_ascii_case(word, "FORMATTED") || std.text.eq_ignore_ascii_case(word, "EXTENDED") ||
+            std.text.eq_ignore_ascii_case(word, "CODEGEN") || std.text.eq_ignore_ascii_case(word, "COST")) {
+            state.explain = false
+            return (end, move kind)
+        }
+        if state.ready && state.blocks == 0 && std.text.eq_ignore_ascii_case(word, "SET") {
+            lex_spark_config(sql, end, mut state)
+        } else if std.text.eq_ignore_ascii_case(word, "BEGIN") {
+            let next = lex_skip_whitespace(sql, end)
+            if next < sql.len() && sql.byte(next) != ';' { state.blocks += 1 }
+        } else if state.ready && state.blocks > 0 && std.text.eq_ignore_ascii_case(word, "END") {
+            let next = lex_skip_whitespace(sql, end)
+            let suffix = sql[next..lex_word_tail(sql, next, "databricks")]
+            if !std.text.eq_ignore_ascii_case(suffix, "CASE") && !std.text.eq_ignore_ascii_case(suffix, "IF") &&
+                !std.text.eq_ignore_ascii_case(suffix, "FOR") && !std.text.eq_ignore_ascii_case(suffix, "REPEAT") &&
+                !std.text.eq_ignore_ascii_case(suffix, "WHILE") && !std.text.eq_ignore_ascii_case(suffix, "LOOP") {
+                state.blocks -= 1
+            }
+        }
+    }
+    state.explain = false
+    state.ready = sql.byte(at) == ';'
+    if state.ready { state.value = 0 }
+    (end, move kind)
+}

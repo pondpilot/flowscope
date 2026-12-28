@@ -1,0 +1,170 @@
+namespace flowscope
+
+// In the aggregate grammar SEPARATOR introduces a literal. The same
+// word can name a column, or a user-defined type in a fresh argument.
+priv fn cp_separator_argument(t: [Token], i: u64, call: CpCall, dialect: str, mut words: Map<u64, CpWord>) {
+    if i + 1 >= t.len() || t[i + 1].text == "(" || words.contains(t[i].start) { return }
+    let prev = t[i - 1].upper
+    let value = t[i + 1]
+    let literal = (value.kind is "string" | "number") || (value.upper is "TRUE" | "FALSE" | "NULL")
+    let fresh = prev is "(" | "," | "DISTINCT" | "ALL"
+    if dialect == "snowflake" {
+        let temporal = i + 2 < t.len() && t[i + 2].kind == "string" &&
+            cp_date_constructor(value.upper, t[i + 2], dialect)
+        let plain = literal && (value.kind != "string" || value.text.starts_with("'") || value.text.starts_with("$"))
+        let keyword = (plain || temporal) && (i == call.open + 1 || !fresh && prev != "BY")
+        words.insert(t[i].start, if keyword { .Keyword } else { .Identifier })
+    } else if literal && (!fresh || cp_reserved_word("SEPARATOR", dialect)) ||
+        dialect == "exasol" && (value.text is "+" | "-") && i + 2 < t.len() && t[i + 2].kind == "number" {
+        words.insert(t[i].start, .Keyword)
+    } else if !cp_reserved_word("SEPARATOR", dialect) {
+        let typed = literal && fresh && cp_literal_datatype("SEPARATOR", dialect, false)
+        words.insert(t[i].start, if typed { .Type } else { .Identifier })
+    }
+}
+
+// The generic function grammar accepts a sequence of expressions.
+// For example, FOR 3 in SUBSTRING can be a typed constant, while
+// PostgreSQL and related dialects have a dedicated FOR production.
+priv fn cp_string_argument(t: [Token], i: u64, call: CpCall, dialect: str, mut words: Map<u64, CpWord>) {
+    if call.argument != 1 || call.open == 0 || i <= call.open + 1 || i + 1 >= t.len() ||
+        !(t[call.open - 1].upper is "SUBSTR" | "SUBSTRING" | "OVERLAY") { return }
+    let key = t[i].upper
+    let next = t[i + 1]
+    let family = dialect_family(dialect)
+    if (key is "SIMILAR" | "ESCAPE") && family == "postgres" && next.kind == "string" {
+        words.insert(t[i].start, .Type)
+        return
+    }
+    if !(key is "FOR" | "PLACING") || (t[i - 1].upper is "FROM" | "FOR" | "PLACING" | "AS") { return }
+    if key == "FOR" && (family is "postgres" | "redshift" | "duckdb" | "vertica") {
+        words.insert(t[i].start, .Keyword)
+    } else if next.text == "(" { words.insert(t[i].start, .Function) }
+    else if (family is "ansi" | "db2" | "flink" | "oracle" | "sqlite" | "teradata" | "vertica" |
+        "postgres" | "duckdb" | "clickhouse") && ((next.kind is "string" | "number") ||
+            dialect == "sqlite" && next.text == "?") {
+        words.insert(t[i].start, .Type)
+    }
+}
+
+priv fn cp_argument_call(t: [Token], open: u64, dialect: str, words: Map<u64, CpWord>) -> bool {
+    // ClickHouse parametric aggregates put parameters and row arguments
+    // in separate lists, as in quantile(0.5)(DISTINCT amount).
+    if dialect == "clickhouse" && open > 0 && t[open - 1].text == ")" { return true }
+    open > 0 && t[open - 1].kind == "word" && ((open > 1 && t[open - 2].text == ".") ||
+        words.lookup(t[open - 1].start) == .Some(CpWord.Function) || cp_function(t, open - 1, dialect))
+}
+
+priv fn cp_modifier_type(t: [Token], at: u64, end: u64, dialect: str) -> bool {
+    if at + 1 >= end { return false }
+    let arg = t[at + 1]
+    // Oracle requires an interval qualifier for this constructor. A plain
+    // DATE '...' there is itself a typed value after the DISTINCT keyword.
+    let temporal = if dialect == "sqlite" {
+        // Only DATE and DATETIME use the date-constructor grammar.
+        // A TIME or TIMESTAMP argument already owns its type prefix.
+        at + 2 < end && cp_date_constructor(arg.upper, t[at + 2], dialect)
+    } else { (arg.upper is "DATE" | "TIME" | "TIMESTAMP") &&
+        (dialect == "vertica" || (at + 2 < end && t[at + 2].kind == "string" &&
+            (dialect != "oracle" || (at + 3 < end && val_interval_field(t[at + 3].upper, dialect))))) }
+    let literal = temporal || (arg.kind is "string" | "number") || (arg.upper is "NULL" | "TRUE" | "FALSE")
+    literal && (dialect == "clickhouse" || cp_literal_datatype(t[at].upper, dialect, false))
+}
+
+// ALL and DISTINCT need a preceding SELECT, set operator or function
+// opener to act as modifiers. In another operand position a dialect may
+// instead accept a name, function or typed literal with that spelling.
+priv fn cp_modifier_operand(t: [Token], i: u64, dialect: str, projection: bool, mut words: Map<u64, CpWord>) {
+    if i == 0 || (dialect is "generic" | "soql") || dialect_family(dialect) == "mssql" { return }
+    let prev = t[i - 1].upper
+    // Redshift's SELECT quantifier precedes TOP. A call after its
+    // numeric row count starts the first expression.
+    if dialect == "redshift" && projection && i >= 2 && t[i - 1].kind == "number" &&
+        t[i - 2].word("TOP") && val_at(t, i + 1) == "(" {
+        words.insert(t[i].start, .Function)
+        return
+    }
+    if projection && ((prev == "SELECT" && (val_at(t, i + 1) == "." ||
+        dialect == "sparksql" && val_spark_quantifier_name(t, i) ||
+        dialect == "trino" && val_trino_all_name(t, i))) ||
+        (prev is "ALL" | "DISTINCT") && t[i].word("ALL") && i > 1 && t[i - 2].word("SELECT") &&
+            !cp_reserved_word(t[i].upper, dialect)) {
+        words.insert(t[i].start, .Identifier)
+        return
+    }
+    if t[i - 1].kind != "operator" && !(prev is "(" | "[" | "," | "=" | "+" | "-" | "*" | "/" |
+        "WHEN" | "THEN" | "ELSE" | "WHERE" | "HAVING" | "QUALIFY" | "AND" | "OR") &&
+        !(t[i].word("DISTINCT") && (prev is "LIKE" | "ILIKE")) { return }
+    // The first argument may still belong to a DISTINCT list. Decide it
+    // when the enclosing call closes and its full arity is known.
+    if prev == "(" && cp_argument_call(t, i - 1, dialect, words) { return }
+    let next = val_at(t, i + 1)
+    let reserved = cp_reserved_word(t[i].upper, dialect)
+    if next == "(" {
+        words.insert(t[i].start, .Function)
+    } else if cp_modifier_type(t, i, t.len(), dialect) || (reserved && (next is "+" | "-") &&
+        i + 2 < t.len() && t[i + 2].kind == "number" && cp_literal_datatype(t[i].upper, dialect, false)) {
+        words.insert(t[i].start, .Type)
+    } else if !reserved {
+        words.insert(t[i].start, .Identifier)
+    } else if projection && prev == "," && dialect_family(dialect) == "mysql" {
+        words.insert(t[i].start, .Protected)
+    }
+    if projection && prev == "," && i + 1 < t.len() && t[i + 1].kind == "word" &&
+        words.lookup(t[i].start) != .Some(CpWord.Type) && !cp_reserved_word(next, dialect) &&
+        cp_alias_end(t, i + 1, dialect) { words.insert(t[i + 1].start, .ColumnAlias) }
+}
+
+// Function contents try an expression before a DISTINCT argument list.
+// With a single argument, DISTINCT(…) can itself be a call, or DISTINCT
+// can prefix a typed literal. An outer comma makes the list match longer.
+// ALL has no such list production in these dialects.
+priv fn cp_argument_modifier(t: [Token], call: CpCall, close: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    let open = call.open
+    let at = open + 1
+    if at >= close || !(t[at].upper is "DISTINCT" | "ALL") || (dialect is "generic" | "soql") ||
+        dialect_family(dialect) == "mssql" || !cp_argument_call(t, open, dialect, words) { return }
+    let all = t[at].word("ALL")
+    // A comma immediately after DISTINCT leaves no expression for a
+    // modifier. Spark can read the group as a list of output names.
+    if !all && dialect == "sparksql" && t[at + 1].text == "," && call.projection &&
+        cp_spark_output_list(t, open, dialect) {
+        words.insert(t[open - 1].start, .Identifier)
+        cp_mark_words(t[at..close], .Identifier, mut words)
+        return
+    }
+    let arg = t[at + 1]
+    if arg.word("INTERVAL") && cp_interval_modifier(t, call, close, dialect, mut words) { return }
+    if !all && call.argument != 1 { return }
+    if arg.text == "(" {
+        if dialect_family(dialect) == "databricks" && words.lookup(t[at].start) == .Some(CpWord.Keyword) { return }
+        if dialect == "sparksql" && !all && val_at(t, at + 2) == "SELECT" && cp_spark_table_query(t, at, dialect) {
+            words.insert(t[at].start, .Keyword)
+            return
+        }
+        words.insert(t[at].start, .Function)
+        return
+    }
+    if cp_modifier_type(t, at, close, dialect) {
+        words.insert(t[at].start, .Type)
+        return
+    }
+    if !cp_reserved_word(t[at].upper, dialect) && (all || (arg.upper is "+" | "-" | ")" | "AS")) {
+        words.insert(t[at].start, .Identifier)
+        return
+    }
+    if call.argument != 1 || !arg.ident() || (dialect_family(dialect) != "postgres" && dialect != "redshift") { return }
+    // A PostgreSQL function signature can be an expression. ALL can
+    // name a parameter. DISTINCT wins as a list modifier unless the
+    // type is reserved as a bare operand, as in Redshift's TIMESTAMP.
+    let end = cp_path_end(t, at + 1)
+    if !all && !(dialect == "redshift" && end == close && end == at + 2 &&
+        cp_reserved_word(arg.upper, dialect) && cp_literal_datatype(arg.upper, dialect, false)) { return }
+    if end != close && !(end < close && t[end].text == "(" && t[close - 1].text == ")" &&
+        val_lint_literal_parameters(t[end - 1].upper, dialect) && cp_literal_modifiers(t, end, close - 1, dialect)) { return }
+    let start = open - 1
+    while start >= 2 && t[start - 1].text == "." && t[start - 2].ident() { start -= 2 }
+    cp_mark_words(t[start..open], .Identifier, mut words)
+    cp_mark_words(t[at..end - 1], .Protected, mut words)
+    if t[end - 1].kind == "word" { words.insert(t[end - 1].start, .Type) }
+}

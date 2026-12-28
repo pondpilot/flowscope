@@ -1,0 +1,60 @@
+namespace flowscope
+
+priv struct RelBigQueryArrays {
+    priv inputs: Vec<(Span, Option<u64>)> = []
+    priv mode: Option<Span> = .None
+}
+
+// The parser reports only array expressions and the optional scalar mode.
+// An explicit element alias is a range variable, never part of the input.
+priv fn rel_bigquery_arrays(t: Vec<Token>, start: u64, close: u64) -> Option<RelBigQueryArrays> {
+    if start >= close || close >= t.len() { return .None }
+    let p = ValParser { t: t.view_of()[..close + 1], i: start, sql: "", dialect: "bigquery" }
+    let arrays = RelBigQueryArrays {}
+    let mode: Option<Span> = .None
+    let parsed = try val_bigquery_unnest_args(mut p, { input, alias =>
+        arrays.inputs.push((input, alias))
+    }, { value => mode = .Some(value) })
+    if parsed.is_err() || p.i != close + 1 { return .None }
+    arrays.mode = mode
+    // Multiway UNNEST infers an element alias from a path's final field.
+    // Singleton inference requires a separate, opt-in GoogleSQL feature.
+    if arrays.inputs.len() > 1 {
+        for i in 0..arrays.inputs.len() {
+            let (input, alias) = arrays.inputs[i]
+            if alias.is_some() { continue }
+            let path = ValParser { t: t.view_of()[..input.end], i: input.start, sql: "", dialect: "bigquery" }
+            if (try val_bigquery_path(mut path)).is_ok() && path.i == input.end {
+                arrays.inputs[i] = (input, .Some(input.end - 1))
+            }
+        }
+    }
+    .Some(move arrays)
+}
+
+priv fn rel_array_alias(arrays: RelBigQueryArrays, i: u64, alias: Option<u64>) -> Option<u64> {
+    if arrays.inputs.len() == 1 && arrays.inputs[i].1.is_none() { alias } else { arrays.inputs[i].1 }
+}
+
+// Resolve every expression before binding the first alias. For instance,
+// UNNEST(e.a AS b, b AS c) still reads the original b for its second input.
+priv fn rel_bigquery_unnest(mut ctx: Context, t: Vec<Token>, arrays: RelBigQueryArrays, close: u64,
+                            end: u64, alias: Option<u64>, target: Option<str>) {
+    let inputs: Vec<Vec<ColumnRef>> = []
+    for (span, _) in arrays.inputs {
+        inputs.push(rel_expansion_sources(mut ctx, t, span.start, span.end, true))
+    }
+    if arrays.mode is .Some(expr) {
+        query_clause_queries(mut ctx, t, QueryRange { start: expr.start, end: expr.end }, target)
+    }
+    for i in 0..arrays.inputs.len() {
+        let label = rel_array_alias(arrays, i, alias)
+        let .Some(index) = label else { continue }
+        let name = projection_alias_name(t[index], "bigquery")
+        column_bind_alias(mut ctx, .None, name, inputs[i].clone())
+        rel_generated_field(mut ctx, name)
+        if label != alias { rel_subquery_alias(mut ctx, t, label) }
+    }
+    let after = if alias is .Some(index) { index + 1 } else { rel_bigquery_alias_start(t, close + 1, end) }
+    rel_generated_index(mut ctx, t, after, end)
+}

@@ -1,0 +1,311 @@
+namespace flowscope
+
+test "ANSI trailing SELECT commas end at clauses while preserving FROM retry provenance" {
+    for sql in [
+        "SELECT a, ORDER BY a",
+        "SELECT 1, UNION ALL SELECT 2,",
+        "SELECT a, /* keep */ FROM t",
+        "SELECT a,FROM t",
+        "SELECT a, -- keep\nFROM t",
+        "SELECT a, WHERE x = 1",
+        "SELECT (SELECT 1,) AS n, LIMIT 1",
+    ] {
+        check_val_accept(sql, "ansi")
+        assert !parser_fallback_used(sql, lex(sql, "ansi"), "ansi")
+    }
+    let sql = "SELECT a, b, FROM foo"
+    check_val_accept(sql, "ansi")
+    assert parser_fallback_used(sql, lex(sql, "ansi"), "ansi")
+    let tokens = lex(sql, "ansi")
+    let p = ValParser { t: tokens.view_of(), i: 1, dialect: "ansi", sql: "" }
+    let _ = val_select_head(mut p)?
+    assert val_key(p) == "FROM"
+    check_val_error("SELECT a,, FROM t", "ansi", "Expected: an expression")
+    check_val_error("SELECT a, ORDER BY", "ansi", "Expected: an expression")
+    check_val_error("SELECT a, UNION ALL", "ansi", "Expected: SELECT")
+    check_val_error("SELECT a, ORDER BY a", "postgres", "Expected: an expression, found: ORDER")
+}
+
+test "Greenplum and Vertica storage options terminate optional aliases" {
+    for (dialect, tail) in [
+        ("greenplum", "DISTRIBUTED RANDOMLY"),
+        ("greenplum", "DISTRIBUTED REPLICATED"),
+        ("greenplum", "DISTRIBUTED BY (id)"),
+        ("vertica", "SEGMENTED BY hash(id) ALL NODES"),
+        ("vertica", "UNSEGMENTED ALL NODES"),
+        ("vertica", "KSAFE 1"),
+    ] {
+        for base in ["SELECT 1", "SELECT * FROM tab"] {
+            let sql = "$base $tail"
+            let tokens = lex(sql, dialect)
+            let p = ValParser { t: tokens.view_of(), sql, dialect }
+            val_query(mut p)?
+            assert p.i < tokens.len() && tokens[p.i].start == base.len() + 1
+        }
+    }
+    check_val_accept("SELECT a distributed FROM t distributed", "greenplum")
+    check_val_accept("SELECT a segmented FROM t ksafe", "vertica")
+}
+
+test "Databricks loop bodies and cursor restrictions terminate an unaliased query" {
+    for dialect in ["databricks", "sparksql"] {
+        for base in ["SELECT 1", "SELECT n FROM tab"] {
+            for tail in ["DO SET acc=1", "DO SELECT n", "DO label: LOOP", "FOR READ ONLY"] {
+                let sql = "$base $tail"
+                let tokens = lex(sql, dialect)
+                let p = ValParser { t: tokens.view_of(), sql, dialect }
+                val_query(mut p)?
+                assert p.i < tokens.len() && tokens[p.i].start == base.len() + 1
+            }
+        }
+        check_val_accept("SELECT n do FROM tab do WHERE n > 1", dialect)
+        check_val_error("SELECT n FROM tab FOR READ ONLY", dialect, "end of statement, found: FOR")
+    }
+}
+
+test "generic generators return named columns and can expose a structured result" {
+    check_val_accept("SELECT posexplode(xs) AS (pos, val) FROM t", "generic")
+    check_val_accept("SELECT 'val' AS col, stack(2,1,2,3) AS (first,second)", "generic")
+    check_val_accept("SELECT some_udf(t.data).* FROM t", "generic")
+    check_val_error("SELECT 1 AS (a,b)", "generic", "Expected: an identifier after AS")
+    check_val_error("SELECT abs(x) AS (a,b)", "generic", "Expected: an identifier after AS")
+    check_val_error("SELECT stack(n)+sum(x) AS (a,b)", "generic", "Expected: an identifier after AS")
+    check_val_error("SELECT posexplode(xs) AS ()", "generic", "Expected: identifier")
+    check_val_error("SELECT f(some_udf(data).*) FROM t", "generic", "Expected: )")
+    check_val_error("SELECT f(x)+g(x).* FROM t", "generic", "end of statement, found: .")
+}
+
+test "a Teradata hexadecimal literal does not swallow a following string as its alias" {
+    check_val_accept("SELECT '41'XC AS a, '42'XCV b, 'plain' XC", "teradata")
+    check_val_error("SELECT '41'XC '42'", "teradata", "Expected: an alias after a hexadecimal")
+}
+
+test "wildcard EXCEPT yields to set operations and preserves qualified exclusions" {
+    check_val_accept("SELECT a.* EXCEPT a.x, a.y FROM t a", "generic")
+    check_val_accept("SELECT * EXCEPT (SELECT x FROM t)", "generic")
+    check_val_accept("SELECT * EXCEPT (x.a, b,) REPLACE (2 AS c) FROM x", "duckdb")
+    check_val_accept("SELECT * EXCEPT a FROM x", "duckdb")
+    check_val_accept("SELECT * EXCEPT (table, other) FROM x", "generic")
+    check_val_accept("SELECT * EXCEPT DISTINCT SELECT x FROM t", "bigquery")
+    check_val_accept("SELECT * EXCEPT DISTINCT BY NAME SELECT x FROM t", "bigquery")
+    check_val_accept("SELECT * EXCEPT DISTINCT CORRESPONDING BY (x) SELECT x FROM t", "bigquery")
+    check_val_accept("SELECT * EXCEPT (corresponding) FROM t", "bigquery")
+    check_val_accept("SELECT * EXCEPT ALL STRICT CORRESPONDING SELECT x FROM t", "generic")
+    check_val_error("SELECT * EXCEPT DISTINCT BY NAME ON () SELECT x", "bigquery", "Expected: identifier")
+    check_val_accept("SELECT t.* EXCEPT (a, b) FROM t EXCEPT ALL SELECT * FROM u", "sparksql")
+    check_val_error("SELECT * EXCEPT (a, b FROM t)", "generic", "Expected: )")
+    check_val_error("SELECT * EXCEPT DISTINCT SELECT", "bigquery", "Expected: an expression")
+}
+
+test "DuckDB prefix aliases bind once to a projection or a relation" {
+    check_val_accept("SELECT e: 1+2, f: len('value'), s: (SELECT 42)", "duckdb")
+    check_val_accept("SELECT \"id alias\" /* name */: a.id::BIGINT FROM a: db.main.source", "duckdb")
+    check_val_accept("SELECT * FROM r: range(10), v: (VALUES (42)), s: (FROM range(10))", "duckdb")
+    check_val_accept("SELECT * FROM t prewhere", "duckdb")
+    check_val_accept("SELECT DATE :arg AS due, INT :count AS n, date: d + 1 FROM t", "duckdb")
+    check_val_error("SELECT x: FROM t", "duckdb", "Expected an expression")
+    check_val_error("SELECT x: WHERE", "duckdb", "Expected an expression")
+    check_val_error("SELECT x: 1 AS y", "duckdb", "end of statement, found: AS")
+    check_val_error("SELECT * FROM t: WHERE", "duckdb", "Expected: a relation after ':'")
+    check_val_error("SELECT * FROM p: (SELECT 1) q", "duckdb", "duplicate alias p")
+    check_val_error("SELECT x: 1", "generic", "end of statement, found: :")
+}
+
+test "DuckDB wildcard filters and substitutions preserve list boundaries" {
+    check_val_accept("SELECT * EXCLUDE y REPLACE 3 AS x, 6 AS z FROM t", "duckdb")
+    check_val_accept("SELECT * EXCLUDE (t.a, b,) REPLACE (x + 1) AS x FROM t", "duckdb")
+    check_val_accept("SELECT * RENAME (a AS apple, b AS berry,) FROM t", "duckdb")
+    check_val_accept("SELECT * NOT ILIKE 'col%', * GLOB 'a*', * SIMILAR TO 'c.' FROM t", "duckdb")
+    check_val_accept("SELECT * ~~ 'a%', * ~~* 'b%', * !~~ 'c%', * ~~~ 'd*' FROM t", "duckdb")
+    check_val_error("SELECT * REPLACE (x+1 x) FROM t", "duckdb", "Expected: AS")
+    check_val_error("SELECT * NOT LIKE FROM t", "duckdb", "Expected: a wildcard pattern")
+    check_val_error("SELECT * SIMILAR 'missing' FROM t", "duckdb", "Expected: TO")
+    check_val_error("SELECT * REPLACE 3 AS x FROM t", "snowflake", "Expected: ( after REPLACE")
+}
+
+test "ClickHouse tuple ordinals and JSON subcolumns terminate wildcard lookahead" {
+    check_val_accept("SELECT t.1 AS n, json.a.:Int64 AS val, t.* FROM t", "clickhouse")
+    check_val_error("SELECT j.:", "clickhouse", "Expected:")
+    check_val_error("SELECT x.1 FROM t", "postgres", "end of statement")
+}
+
+test "T-SQL statement verbs stay outside implicit aliases" {
+    assert parse_sql_with_dialect("SELECT 1\nCREATE TABLE #t (n int)", "mssql")?.len() == 2
+    assert parse_sql_with_dialect("SELECT id FROM t\nDROP TABLE t", "mssql")?.len() == 2
+    check_val_accept("SELECT [preceding] = count(*) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t", "mssql")
+    check_val_accept("SELECT 1 AS [create], a AS [drop] FROM t", "mssql")
+}
+
+test "projection exclusions, wildcard aliases and terminal commas have dialect boundaries" {
+    check_val_accept("SELECT *, 4 AS n EXCLUDE col2, col3 FROM t", "redshift")
+    check_val_accept("SELECT a.col1, b.* EXCLUDE (b.col2, b.col3) FROM a, b", "redshift")
+    check_val_accept("SELECT 1 EXCLUDE FROM t", "redshift")
+    check_val_accept("SELECT f(t).a.* AS nested, f(t)[OFFSET(0)].* AS first FROM t", "bigquery")
+    check_val_accept("SELECT a, b AS c,", "ansi")
+    check_val_accept("SELECT 1, 2,;", "ansi")
+    check_val_error("SELECT a,,", "ansi", "Expected: an expression")
+    check_val_error("SELECT * EXCLUDE (a,) FROM t", "redshift", "Expected: identifier")
+    check_val_error("SELECT * EXCLUDE FROM t", "redshift", "Expected: a column to exclude")
+    check_val_error("SELECT * AS x FROM t", "bigquery", "end of statement, found: AS")
+}
+
+test "single-quoted aliases require dialect support in both select lists and table factors" {
+    for dialect in ["bigquery", "databricks", "hive", "postgres", "presto", "snowflake", "trino"] {
+        check_val_error("SELECT 1 'foo'", dialect, "end of statement, found: 'foo'")
+        check_val_accept("SELECT 1 AS 'foo'", dialect)
+        check_val_error("SELECT * FROM t 'foo'", dialect, "end of statement, found: 'foo'")
+        check_val_accept("SELECT * FROM t AS 'foo'", dialect)
+        check_val_accept("SELECT 1 AS foo FROM t bar", dialect)
+    }
+    for dialect in ["sparksql", "clickhouse"] {
+        check_val_error("SELECT 1 'foo'", dialect, "end of statement, found: 'foo'")
+        check_val_error("SELECT 1 AS 'foo'", dialect, "an identifier after AS")
+        check_val_error("SELECT * FROM t 'foo'", dialect, "end of statement, found: 'foo'")
+        check_val_error("SELECT * FROM t AS 'foo'", dialect, "an identifier after AS")
+        check_val_accept("SELECT 1 AS foo FROM t bar", dialect)
+        check_val_accept("SELECT 1 AS `foo` FROM t AS `bar`", dialect)
+    }
+    check_val_accept("SELECT 1 AS 'foo' FROM t AS 'bar'", "duckdb")
+    check_val_error("SELECT 1 'foo'", "duckdb", "end of statement, found: 'foo'")
+    check_val_error("SELECT * FROM t 'bar'", "duckdb", "end of statement, found: 'bar'")
+    check_val_accept("SELECT DATE '2025-02-03' AS d", "postgres")
+    check_val_accept("SELECT 1 AS `foo` FROM t AS `bar`", "bigquery")
+    for dialect in ["mysql", "mssql", "sqlite", "exasol"] {
+        check_val_accept("SELECT 1 'foo', 2 AS 'bar'", dialect)
+    }
+}
+
+test "generic CONNECT_BY_ROOT wraps a projection without reserving a column name" {
+    check_val_accept("SELECT CONNECT_BY_ROOT x AS y FROM employees", "generic")
+    check_val_accept("SELECT CONNECT_BY_ROOT e.x AS root FROM e CONNECT BY PRIOR parent_id = id", "generic")
+    check_val_accept("SELECT CONNECT_BY_ROOT, CONNECT_BY_ROOT(t.x) AS f FROM t", "generic")
+    check_val_error("SELECT CONNECT_BY_ROOT x AS", "generic", "an identifier after AS")
+    check_val_error("SELECT CONNECT_BY_ROOT x AS y", "postgres", "end of statement, found: AS")
+}
+
+test "ClickHouse trailing commas distinguish VIEW calls from clause boundaries" {
+    check_val_accept("SELECT x, VIEW((SELECT y FROM src)), FROM t", "clickhouse")
+    check_val_error("SELECT x, VIEW((SELECT y FROM))", "clickhouse", "Expected: identifier")
+    check_val_error("SELECT x, VIEW(SELECT y FROM src), FROM t", "clickhouse", "), found: y")
+    check_val_error("SELECT x, VIEW(SELECT y FROM)", "clickhouse", "), found: y")
+}
+
+test "T-SQL BEGIN cannot stand in for a projection" {
+    for dialect in ["mssql", "fabric"] {
+        check_val_error("SELECT begin", dialect, "an expression, found: begin")
+        check_val_error("SELECT a, BEGIN FROM t", dialect, "an expression, found: BEGIN")
+        check_val_accept("SELECT [begin], t.[begin] FROM t", dialect)
+        assert parse_sql_with_dialect("SELECT 1 BEGIN SELECT 2 END", dialect)?.len() == 2
+    }
+    check_val_accept("SELECT begin FROM t", "postgres")
+}
+
+test "PostgreSQL and DuckDB relation keywords differ from output labels" {
+    for dialect in ["postgres", "duckdb"] {
+        check_val_accept("SELECT x AS WHERE, y AS FROM FROM t", dialect)
+        check_val_accept("SELECT top, top(2), left(x, 2), right(y, 1) FROM t AS top", dialect)
+        check_val_accept("SELECT * FROM left('word', 2) q", dialect)
+        check_val_accept("SELECT * FROM \"where\" AS \"select\"", dialect)
+        check_val_error("SELECT SELECT x FROM t", dialect, "an expression, found: SELECT")
+        check_val_error("SELECT x FROM FROM t", dialect, "a relation name")
+        check_val_error("SELECT * FROM WHERE", dialect, "a relation name")
+        check_val_error("SELECT * FROM a JOIN WHERE ON true", dialect, "a relation name")
+        check_val_error("SELECT * FROM t AS WHERE", dialect, "an identifier after AS")
+        check_val_error("CREATE TABLE t AS SELECT * FROM WITH DATA", dialect, "a relation name")
+        check_val_error("SELECT TOP 2 x FROM t", dialect, "end of statement, found: 2")
+    }
+}
+
+test "PostgreSQL qualified stars can denote a composite row inside an expression" {
+    check_val_accept("SELECT row(i.*::int8_tbl)::nestedcomposite FROM int8_tbl i", "postgres")
+    check_val_accept("SELECT t.*::record AS r, t.* IS NOT NULL AS known, t.* AS cols FROM t", "postgres")
+    check_val_accept("SELECT f(s.t.*::x), count(t.*), t.* = u.* FROM s.t, u", "postgres")
+    check_val_error("SELECT t.*::", "postgres", "a data type name")
+    check_val_error("SELECT *::record FROM t", "postgres", "end of statement")
+    check_val_error("SELECT t.*[1] FROM t", "postgres", "end of statement")
+    check_val_error("SELECT t.* IS NOT NULL FROM t", "generic", "end of statement")
+}
+
+test "PostgreSQL labels, function names and table names have separate keyword rules" {
+    check_val_accept("SELECT n view, n cluster, n exclude, n left, n AS month FROM t partition", "postgres")
+    check_val_accept("SELECT n AS year, n AS precision, n AS \"year\" FROM t qualify WHERE true", "postgres")
+    check_val_accept("SELECT year, day, precision, left(x, 2) FROM s.user AS q(\"user\", n)", "postgres")
+    check_val_accept("SELECT n AS select, n AS end FROM t AS \"left\"", "postgres")
+    check_val_accept("SELECT * FROM s.integer(1) AS q(i), integer AS k", "postgres")
+    check_val_accept("SELECT * FROM t global JOIN u ON global.k=u.k", "postgres")
+    check_val_error("SELECT n year FROM t", "postgres", "end of statement, found: year")
+    check_val_error("SELECT n filter FROM t", "postgres", "end of statement, found: filter")
+    check_val_error("SELECT n AS \"\" FROM t", "postgres", "an identifier after AS")
+    check_val_error("SELECT * FROM t AS user", "postgres", "an identifier after AS")
+    check_val_error("SELECT * FROM t AS s(left)", "postgres", "identifier, found: left")
+    check_val_error("SELECT * FROM integer(1)", "postgres", "a table function")
+    check_val_error("SELECT * FROM app.'key'", "postgres", "identifier, found: 'key'")
+    check_val_error("SELECT * FROM a.b.c.d", "postgres", "at most three relation name components")
+    check_val_error("SELECT sum(x) OVER w FROM t WINDOW w AS (), left AS ()", "postgres", "identifier, found: left")
+    check_val_error("SELECT t.*:: FROM t", "postgres", "a data type name, found: FROM")
+}
+
+test "PostgreSQL column keyword categories distinguish ordinary names and special productions" {
+    let sql = "integer xmlparse left \"integer\" date"
+    let tokens = lex(sql, "postgres")
+    let p = ValParser { t: tokens.view_of(), sql, dialect: "postgres" }
+    assert val_pg_column_word(p) && !val_pg_call_name(p)
+    p.i += 1
+    assert val_pg_column_word(p) && val_pg_call_name(p)
+    p.i += 1
+    assert !val_pg_column_word(p) && val_pg_type_function_word(p) && val_pg_call_name(p)
+    p.i += 1
+    assert !val_pg_column_word(p) && val_pg_call_name(p)
+    p.i += 1
+    assert !val_pg_column_word(p) && !val_pg_type_function_word(p) && val_pg_call_name(p)
+}
+
+test "scalar stars terminate expressions while multiplication still requires an operand" {
+    for dialect in ["sparksql", "databricks", "clickhouse"] {
+        for sql in ["x + *", "1 + *", "t.*", "x * *", "* * *", "x + * * *"] {
+            let tokens = lex(sql, dialect)
+            assert query_after_value(tokens, tokens.len(), 0, dialect)
+        }
+        for sql in ["x *", "1 *", "t.* *", "* *", "x + * *"] {
+            let tokens = lex(sql, dialect)
+            assert !query_after_value(tokens, tokens.len(), 0, dialect)
+        }
+    }
+    let tokens = lex("1 + *", "postgres")
+    assert !query_after_value(tokens, tokens.len(), 0, "postgres")
+    for sql in ["SELECT x + * FROM t", "SELECT 1 + * AS y FROM t", "SELECT x * * AS y FROM t"] {
+        for dialect in ["sparksql", "clickhouse"] {
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["t"]
+        }
+    }
+}
+
+test "BigQuery lint accepts an implicit single-quoted label after a complete target" {
+    let config = fix_config(["LINT_LT_001"])
+    for sql in ["SELECT TIMESTAMPTZ 'value', y FROM t", "SELECT t.x 'label' FROM t",
+        "SELECT COUNT(*) 'row count' FROM t", "SELECT 1 'one'", "SELECT * FROM t 'label'"] {
+        assert (try parse_sql_with_dialect(sql, "bigquery")).is_err()
+        assert !fix_errors(lint_source(sql, "bigquery", config, .None), "PARSE_ERROR")
+    }
+    for sql in ["SELECT foo \"label\"", "SELECT foo 'label' AS more", "SELECT foo AS col 'label'",
+        "SELECT * 'label' FROM t", "SELECT b'bytes' 'text'", "SELECT foo 'label' FROM"] {
+        assert fix_errors(lint_source(sql, "bigquery", config, .None), "PARSE_ERROR")
+    }
+    check_val_accept("SELECT DATE '2025-01-01', 'foo' 'bar' AS words, B'one' b'two'", "bigquery")
+}
+
+test "Databricks marker aliases are explicit lint extensions" {
+    let config = fix_config(["LINT_LT_001"])
+    for sql in ["SELECT 1 AS :name, x AS :foo FROM t", "SELECT x AS :`column name` FROM t",
+        "SELECT x AS :select FROM t", "SELECT * FROM t AS :name"] {
+        for dialect in ["databricks", "sparksql"] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+            assert fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR") == (dialect == "sparksql")
+        }
+    }
+    for sql in ["SELECT x AS :", "SELECT x AS : name", "SELECT x AS :1", "SELECT x AS :t.k FROM t",
+        "SELECT x AS :name AS y FROM t"] {
+        assert fix_errors(lint_source(sql, "databricks", config, .None), "PARSE_ERROR")
+    }
+    check_val_accept("SELECT x::INT:tag FROM t", "databricks")
+}

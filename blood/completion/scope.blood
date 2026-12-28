@@ -1,39 +1,218 @@
 namespace flowscope
 
-/// The context API lists all visible relation names in the statement. The
-/// item API additionally resolves qualifiers against nested SELECT scopes.
-priv fn completion_tables(tokens: Vec<Token>, reg: Registry, indices: Vec<u64> = []) -> Vec<CompletionTable> {
+// A Redshift collection value can itself qualify a later path. Keep
+// its binding in source order without resolving the path as a table.
+priv fn completion_redshift_path(t: Vec<Token>, first: u64, end: u64, reg: Registry,
+                                 tables: [CompletionTable], mut values: Set<str>,
+                                 prefix: bool = false) -> Option<(RelRedshiftPath, str)> {
+    if rel_redshift_unnest_value(t, first, end) is .Some(value) {
+        let _ = values.insert(normalize_identifier(reg, value))
+        return .None
+    }
+    let .Some(path) = rel_redshift_path(t, first, end, prefix) else { return .None }
+    let key = normalize_identifier(reg, projection_alias_name(t[path.input.start], "redshift"))
+    if !path.explicit && !values.contains(key) &&
+        !(path.qualified && (tables.any { table => completion_binding(table, reg) == key })) { return .None }
+    let name = projection_alias_name(t[path.value], "redshift")
+    let _ = values.insert(normalize_identifier(reg, name))
+    .Some((path, name))
+}
+
+/// Read table factors at the scope's depth. Parenthesized argument lists,
+/// EXTRACT(... FROM ...) and nested queries cannot contribute stray tables.
+priv fn completion_tables(
+    tokens: Vec<Token>, reg: Registry, indices: Vec<u64> = [], cursor: Option<u64> = .None,
+    write: Option<CompletionWrite> = .None, group: Option<Span> = .None,
+) -> Vec<CompletionTable> {
+    let oracle = CompletionOracleFields {}
+    completion_table_sources(tokens, reg, mut oracle, indices, cursor, write, group)
+}
+
+priv fn completion_table_sources(
+    tokens: Vec<Token>, reg: Registry, mut oracle: CompletionOracleFields,
+    indices: Vec<u64> = [], cursor: Option<u64> = .None,
+    write: Option<CompletionWrite> = .None, group: Option<Span> = .None,
+) -> Vec<CompletionTable> {
     let tables: Vec<CompletionTable> = []
-    let in_from = false
-    let expecting = false
+    let in_from = group.is_some()
+    let expecting = in_from
+    let in_condition = false
+    let mysql_query = false
+    let redshift_values: Set<str> = []
+    let join_start: u64 = 0
     // Keep names and aliases tied to adjacent tokens in the source. An
     // empty index list selects the entire statement for the context API.
     let scoped = !indices.is_empty()
-    let size = if scoped { indices.len() } else { tokens.len() }
+    let first = if group is .Some(span) { span.start } else { 0 }
+    let size = if group is .Some(span) { span.end - span.start }
+        else if scoped { indices.len() } else { tokens.len() }
+    if size == 0 { return tables }
+    let depth = tokens[if scoped { indices[0] } else { first }].depth
+    let end = if scoped { indices[size - 1] + 1 } else { first + size }
     let next: u64 = 0
     for offset in 0..size {
-        let i = if scoped { indices[offset] } else { offset }
-        if i < next { continue }
-        if tokens[i].kind == "word" {
+        let i = if scoped { indices[offset] } else { first + offset }
+        // An ON predicate can refer to its operands, never to a later JOIN.
+        // A projection before FROM still needs to see the whole source list.
+        if in_condition && cursor is .Some(at) && tokens[i].start >= at { break }
+        if i < next || (i > 0 && tokens[i - 1].text == "." && tokens[i - 1].end == tokens[i].start) { continue }
+        let target = write is .Some(w) && i == w.target
+        if write is .Some(w) {
+            if i < w.target { continue }
+            if target || w.source == .Some(i) {
+                expecting = true
+                in_from = !target || (w.command is .Update | .Delete && dialect_family(reg.dialect) == "mysql")
+            } else if tokens[i].depth == depth && (tokens[i].upper is "SET" | "OUTPUT" | "RETURNING") {
+                if w.source is .Some(source) && i < source { next = source; continue }
+                break
+            }
+        }
+        // An unfinished call immediately before FROM can leave the rest
+        // of the query one level too deep. Never promote an EXTRACT or
+        // TRIM operand whose parenthesis closes later in the input.
+        if !in_from && cursor is .Some(at) && i > 0 && tokens[i].depth > depth &&
+            tokens[i].word("FROM") && tokens[i].start >= at && (tokens[i - 1].start < at ||
+                i > 1 && tokens[i - 1].text == "," && tokens[i - 2].start < at) {
+            let closed = for j in offset + 1..size {
+                let after = if scoped { indices[j] } else { first + j }
+                if tokens[after].depth < tokens[i].depth { break true }
+            } else { false }
+            if !closed { depth = tokens[i].depth }
+        }
+        if tokens[i].depth != depth { continue }
+        if reg.dialect == "bigquery" && tokens[i].text == "@" {
+            let stop = val_bigquery_hint_end(tokens, i)
+            if stop > i { next = stop; continue }
+        }
+        if in_from && tokens[i].text is "[" | "{" {
+            if expecting && rel_odbc_marker(tokens, i, tokens.len(), reg.dialect) {
+                // ODBC join members use the enclosing scope. Skip only
+                // the opening brace and the escape marker.
+                next = i + 2
+                continue
+            }
+            // Array and struct fields in an ON predicate are not factors.
+            next = infer_step(tokens, i, tokens.len())
+            continue
+        }
+        if reg.dialect == "oracle" && tokens[i].word("MODEL") && !target &&
+            val_oracle_model_start(ValParser { t: tokens.view_of()[..end], i, sql: "", dialect: "oracle" }) {
+            let head = if scoped { indices[0] } else { first }
+            completion_oracle_model(tokens, head, i, end, cursor, reg, mut tables, mut oracle)
+            break
+        }
+        if reg.dialect == "oracle" && in_from && !target && tokens[i].kind == "word" &&
+            tokens[i].upper is "JOIN" | "NESTED" | "JSON_TABLE" {
+            let p = ValParser { t: tokens.view_of()[..end], sql: "", i, dialect: "oracle" }
+            if !expecting && !in_condition && val_oracle_nested_start(p) ||
+                expecting && tokens[i].word("JSON_TABLE") && val_next(p) == "(" {
+                let .Ok(after) = try completion_oracle_json_source(tokens, i, end, reg, cursor, mut tables, mut oracle)
+                    else { break }
+                next = after
+                expecting = false
+                continue
+            }
+            if !expecting && val_key(p) == "JOIN" && val_next(p) == "TO" && val_at(p.t, i + 2) == "ONE" {
+                if val_at(p.t, i + 3) != "(" || depth >= 50 { break }
+                let close = std.num.min(end, matching_paren(tokens, i + 3))
+                let start = completion_oracle_join_start(tokens, i + 4, close)
+                if start >= close { break }
+                let aliases = completion_tables(tokens, reg, [], cursor, .None, .Some(Span { start, end: close }))
+                tables.append_move(move aliases)
+                if close == end || cursor is .Some(at) && tokens[i + 3].end <= at && at <= tokens[close].start {
+                    break
+                }
+                next = close + 1
+                in_condition = false
+                continue
+            }
+        }
+        if !target && tokens[i].kind == "word" {
+            if reg.dialect is "mysql" | "mariadb" {
+                if tokens[i].word("SELECT") { mysql_query = true }
+                // INTO assigns variables or writes a file. A locking
+                // FOR UPDATE clause does not introduce another target.
+                if mysql_query && tokens[i].word("INTO") {
+                    let p = ValParser { t: tokens.view_of(), i: i + 1, sql: "", dialect: reg.dialect }
+                    if (try val_into_targets(mut p)).is_ok() { next = p.i }
+                    in_from = false
+                    expecting = false
+                    continue
+                }
+                if mysql_query && tokens[i].word("FOR") && val_at(tokens.view_of(), i + 1) == "UPDATE" {
+                    let p = ValParser { t: tokens.view_of(), i, sql: "", dialect: reg.dialect }
+                    if (try val_mysql_query_locks(mut p)).is_ok() { next = p.i }
+                    continue
+                }
+            }
+            if expecting && rel_mysql_dual(tokens, i, i + 1, reg.dialect) && val_at(tokens.view_of(), i + 1) != "." {
+                expecting = false
+                continue
+            }
             match tokens[i].upper {
-                "FROM" | "JOIN" | "INTO" | "UPDATE" => {
+                // A FROM-first query may have a trailing comma before
+                // SELECT. The projection is never another table factor.
+                "SELECT" if in_from && val_from_first(reg.dialect) => {
+                    in_from = false
+                    in_condition = false
+                    expecting = false
+                    continue
+                },
+                "FROM" if i > 0 && (tokens[i - 1].word("DISTINCT") ||
+                    expr_navigation_from(tokens, i, end, reg.dialect)) => continue,
+                "LATERAL" if expecting && reg.dialect != "mariadb" => continue,
+                "ONLY" if expecting && !(reg.dialect is "mysql" | "mariadb") => continue,
+                "GROUP" if expecting && reg.dialect == "bigquery" &&
+                    rel_bigquery_group_rows(tokens, i, tokens.len()) => (),
+                "QUALIFY" if expecting => (),
+                "WINDOW" if reg.dialect == "sqlite" && !(i + 2 < tokens.len() && tokens[i + 2].word("AS")) => (),
+                "STRAIGHT_JOIN" if dialect_family(reg.dialect) != "mysql" => (),
+                "APPLY" if !(dialect_family(reg.dialect) is "mssql" | "oracle") => (),
+                "ON" if in_from && !expecting && write.is_none() && cursor is .Some(at) &&
+                    tokens[i].start < at => in_condition = true,
+                "FROM" | "JOIN" | "INTO" | "UPDATE" | "APPLY" | "STRAIGHT_JOIN" => {
+                    in_condition = false
                     if tokens[i].word("FROM") { in_from = true }
+                    if reg.dialect == "duckdb" && tokens[i].word("JOIN") && val_at(tokens.view_of(), i + 1) == "BY" {
+                        let p = ValParser { t: tokens.view_of(), i, sql: "", dialect: reg.dialect }
+                        if (try val_join_head(mut p)).is_ok() { next = p.i }
+                    }
                     expecting = true
                     continue
                 },
-                "WHERE" | "GROUP" | "ORDER" | "HAVING" | "LIMIT" | "QUALIFY" | "WINDOW" => {
+                "MINUS" if !completion_minus_operator(tokens, i, reg.dialect) => (),
+                "WHERE" | "PREWHERE" | "GROUP" | "ORDER" | "HAVING" | "LIMIT" |
+                "QUALIFY" | "WINDOW" | "UNION" | "EXCEPT" | "INTERSECT" | "MINUS" => {
                     in_from = false
                     expecting = false
+                    in_condition = false
                 },
                 _ => (),
             }
         }
         if in_from && tokens[i].text == "," {
+            join_start = tables.len()
+            in_condition = false
             expecting = true
             continue
         }
         if !expecting { continue }
 
+        if !target && reg.dialect == "redshift" {
+            if completion_redshift_path(tokens, i, end, reg, tables.view_of(), mut redshift_values, true) is .Some((path, value)) {
+                tables.push(CompletionTable { name: "", canonical: "", alias: .Some(move value) })
+                next = path.end
+                expecting = false
+                continue
+            }
+            if tokens[i].word("UNPIVOT") { continue }
+        }
+
+        // STREAM can name a relation, wrap one, or be a function.
+        // A Spark alias follows the entire snapshot or watermark clause.
+        let spark: Option<RelSparkSource> = if !target && reg.dialect == "sparksql" {
+            rel_spark_source(tokens, i, end)
+        } else { .None }
         let name = ""
         if tokens[i].text == "(" {
             let close = if scoped {
@@ -44,29 +223,159 @@ priv fn completion_tables(tokens: Vec<Token>, reg: Registry, indices: Vec<u64> =
             } else {
                 matching_paren(tokens, i)
             }
-            i = if close == tokens.len() { close } else { close + 1 }
-        } else if tokens[i].ident() {
+            // Unaliased parenthesized joins expose their members. Keep
+            // inner bindings private when the whole group has an alias.
+            let first = i + 1
+            while first < close && tokens[first].text == "(" { first += 1 }
+            let script = reg.dialect == "sparksql" && first < close &&
+                val_spark_script_start(tokens.view_of()[..close], first)
+            let after = if spark is .Some(source) { source.alias_start } else { close + 1 }
+            if tokens[i].depth < 50 && first < close && (tokens[first].ident() ||
+                reg.dialect == "mariadb" && tokens[first].text == ".") && !script &&
+                !(tokens[first].upper is "SELECT" | "WITH" | "FROM" | "VALUE" | "VALUES") {
+                let inside = cursor is .Some(at) && at >= tokens[i].end &&
+                    (close == tokens.len() || at <= tokens[close].start)
+                let p = ValParser { t: tokens.view_of(), i: after, sql: "", dialect: reg.dialect }
+                if inside || !val_ident_at(p) || val_reserved(p, true) && val_key(p) != "AS" {
+                    let inner = Span { start: i + 1, end: close }
+                    let nested = CompletionOracleFields {}
+                    let members = completion_table_sources(tokens, reg, mut nested, [], cursor, .None, .Some(inner))
+                    if reg.dialect == "oracle" {
+                        for j in 0..members.len() { completion_oracle_transfer(mut oracle, mut nested, j, tables.len() + j) }
+                    }
+                    tables.append_move(move members)
+                    expecting = false
+                    next = after
+                    continue
+                }
+            }
+            // The derived relation does not exist inside its own query.
+            // Keep any other visible bindings from the enclosing SELECT.
+            if cursor is .Some(at) && tokens[i].end <= at && (close == tokens.len() || at <= tokens[close].start) {
+                // A derived relation cannot see its siblings unless lateral.
+                // DuckDB infers lateral references without a keyword.
+                if write.is_none() && first < close && (script || (tokens[first].upper is "SELECT" | "WITH" | "VALUES" | "FROM")) {
+                    if i > 0 && tokens[i - 1].upper is "LATERAL" | "APPLY" || reg.dialect == "duckdb" {
+                        return move tables
+                    }
+                    if dialect_family(reg.dialect) is "postgres" | "mysql" | "mssql" | "sqlite" | "oracle" { return [] }
+                }
+                expecting = false
+                next = close
+                continue
+            }
+            i = if close == tokens.len() { close } else { after }
+        } else if spark is .Some(source) {
+            let input = source.input
+            if source.call.is_none() { name = rel_spark_name(tokens, input.start, input.end, reg.dialect) ?? "" }
+            i = source.alias_start
+        } else if !target && reg.dialect == "bigquery" && rel_bigquery_group_rows(tokens, i, tokens.len()) {
+            i += 2
+        } else if !target && reg.dialect is "bigquery" | "redshift" && tokens[i].word("UNNEST") &&
+            i + 1 < tokens.len() && tokens[i + 1].text == "(" {
+            // A value table is never a physical object named UNNEST.
+            i += 1
+        } else if rel_mssql_rowset(tokens, i, tokens.len(), reg.dialect) is .Some(rowset) {
+            if target && cursor is .Some(at) && tokens[i + 1].end <= at && at < tokens[rowset.end - 1].end {
+                return []
+            }
+            if rowset.path is .Some(path) { name = rel_table_name(tokens, path.start, path.end, reg.dialect) }
+            i = rowset.end
+        } else if !target && dialect_family(reg.dialect) == "databricks" &&
+            rel_values_factor(tokens, i, tokens.len(), reg.dialect) {
+            // A comma between rows is not the start of a new table.
+            // The optional relation alias follows the complete row set.
+            let p = ValParser { t: tokens.view_of(), i: i + 1, sql: "", dialect: reg.dialect }
+            if (try val_values(mut p, true)).is_err() { break }
+            i = p.i
+        } else if tokens[i].ident() || rel_omitted_owner(tokens[i], reg.dialect) {
             // A keyword like PUBLIC is valid here, but a dangling schema
             // prefix ("FROM public.") is not yet a complete table name.
             let end = qualified_end(tokens, i)
             let start = i
-            while i < end {
-                if i > start { name.push(".") }
-                name.push(unquote(tokens[i].text))
-                i += 2
+            if !target && reg.dialect == "flink" && rel_flink_window(tokens, start, tokens.len()) is .Some(window) {
+                if !window.input.query {
+                    name = rel_table_name(tokens, window.input.start, window.input.end, reg.dialect)
+                }
+            } else if reg.dialect == "oracle" && (end < tokens.len() && tokens[end].text == "@" ||
+                end > start && tokens[end - 1].text.contains("@")) {
+                end = rel_oracle_link_end(tokens, end, tokens.len())
+                name = rel_table_name(tokens, start, end, reg.dialect)
+            } else if dialect_family(reg.dialect) == "mssql" || reg.dialect == "mariadb" && tokens[i].text == "." {
+                let p = ValParser { t: tokens.view_of(), i, sql: "", dialect: reg.dialect }
+                if (try val_table_name(mut p, true)).is_ok() {
+                    end = p.i
+                    if !target && val_key(p) == "(" {
+                        let close = matching_paren(tokens, end)
+                        if rel_parenthesized_suffix(tokens, end, close, reg.dialect) {
+                            name = rel_table_name(tokens, start, end, reg.dialect)
+                        }
+                    } else { name = rel_table_name(tokens, start, end, reg.dialect) }
+                }
+            } else if dialect_family(reg.dialect) == "databricks" {
+                // Preserve quoted path boundaries until the registry has
+                // resolved the table. A dynamic name can still have an alias.
+                let p = ValParser { t: tokens.view_of(), i, sql: "", dialect: reg.dialect }
+                let insert = target && write is .Some(w) && w.command is .Insert
+                if (try val_spark_relation_name(mut p, insert, !target)).is_ok() {
+                    end = p.i
+                    if target || val_key(p) != "(" { name = rel_spark_name(tokens, start, end, reg.dialect) ?? "" }
+                } else if end > start && !tokens[end - 1].word("IDENTIFIER") {
+                    name = rel_spark_name(tokens, start, end, reg.dialect) ?? ""
+                }
+            } else {
+                while i < end {
+                    if i > start { name.push(".") }
+                    name.push(unquote(tokens[i].text))
+                    i += 2
+                }
             }
             i = end
+            if reg.dialect == "redshift" && !target && i < tokens.len() && tokens[i].text == "*" { i += 1 }
             if i < tokens.len() && tokens[i].text == "." {
                 i += 1
                 if i == tokens.len() { break }
             }
+            // The binding follows any temporal clause or Oracle partition
+            // selector. Keep the simple name when that suffix is unfinished.
+            if !target && !(reg.dialect is "bigquery" | "mysql" | "mariadb") && i < tokens.len() {
+                let p = ValParser { t: tokens.view_of(), i, sql: "", dialect: reg.dialect }
+                if (try val_table_version(mut p)).is_ok() { i = p.i }
+            }
         } else { continue }
-        if i < tokens.len() && tokens[i].word("AS") { i += 1 }
+        if !target { i = rel_mssql_path_end(tokens, i, tokens.len(), reg.dialect) }
+        // At a write target the parentheses name destination columns. For
+        // table functions the arguments precede the optional alias.
+        if !target && i < tokens.len() && tokens[i].text == "(" {
+            let unnest = reg.dialect == "redshift" && i > 0 && tokens[i - 1].word("UNNEST")
+            let close = matching_paren(tokens, i)
+            if close < tokens.len() { i = close + 1 }
+            if unnest && i + 1 < tokens.len() && tokens[i].word("WITH") && tokens[i + 1].word("OFFSET") { i += 2 }
+        }
+        if reg.dialect == "bigquery" { i = rel_bigquery_alias_start(tokens, i, tokens.len()) }
+        if reg.dialect is "mysql" | "mariadb" { i = rel_mysql_suffix(tokens, i, tokens.len(), reg.dialect) }
+        if target && dialect_family(reg.dialect) == "mssql" && i + 1 < tokens.len() &&
+            tokens[i].word("WITH") && tokens[i + 1].text == "(" {
+            let close = matching_paren(tokens, i + 1)
+            if close < tokens.len() { i = close + 1 }
+        }
+        let explicit = i < tokens.len() && rel_explicit_alias(tokens[i], reg.dialect)
+        if explicit { i = rel_alias_start(tokens, i, tokens.len(), reg.dialect) }
         let alias: Option<str> = .None
-        if i < tokens.len() && tokens[i].ident() &&
-            (tokens[i].kind == "quoted" || !completion_keyword(tokens[i].upper)) {
-            alias = .Some(unquote(tokens[i].text))
-            i += 1
+        // Lexical keywords include ordinary aliases such as ID and NAME.
+        // Reserve only what the table grammar treats as a clause boundary.
+        let p = ValParser { t: tokens.view_of(), i, sql: "", dialect: reg.dialect }
+        let implicit = !target || (write is .Some(w) && w.command is .Update | .Delete | .Merge)
+        if (explicit || implicit && !val_oracle_nested_start(p) && !val_oracle_model_start(p)) && i < tokens.len() && tokens[i].ident() &&
+            (explicit || tokens[i].kind == "quoted" ||
+            (!val_reserved(p, true) && !(tokens[i].upper is "INDEXED" | "FINAL" | "APPLY" | "VALUES" | "OUTPUT"))) {
+            if reg.dialect == "sparksql" {
+                alias = completion_alias_at(tokens, i, reg.dialect)
+                i = expr_identifier_end(tokens, i, tokens.len(), reg.dialect, true)
+            } else {
+                alias = .Some(unquote(tokens[i].text))
+                i += 1
+            }
         }
         if name.is_empty() {
             tables.push(CompletionTable { name: "", canonical: "", alias })
@@ -78,21 +387,176 @@ priv fn completion_tables(tokens: Vec<Token>, reg: Registry, indices: Vec<u64> =
         }
         next = i
         expecting = false
+        if write is .Some(w) && (!(w.command is .Update | .Delete | .Merge) ||
+            (w.command is .Merge && !target)) { break }
+    }
+    // JOIN binds more tightly than comma in these dialects. SQLite gives
+    // the two forms the same precedence and keeps earlier factors visible.
+    if in_condition && join_start > 0 && dialect_family(reg.dialect) is "postgres" | "mysql" | "mssql" {
+        return tables.slice(join_start, tables.len())
+    }
+    // SQL Server's UPDATE u ... FROM users AS u declares the actual target
+    // later. Do not keep a second unresolved table with the same binding.
+    if write is .Some(w) && w.command is .Update | .Delete &&
+        (dialect_family(reg.dialect) == "mssql" || (w.command is .Delete && dialect_family(reg.dialect) == "mysql")) &&
+        tables.len() > 1 && tables[0].alias.is_none() {
+        let name = normalize_identifier(reg, tables[0].name)
+        for i in 1..tables.len() {
+            if tables[i].alias is .Some(alias) && normalize_identifier(reg, alias) == name {
+                if (try tables.remove(i)) is .Ok(actual) { tables[0] = actual }
+                break
+            }
+        }
     }
     move tables
 }
 
+// An unfinished projection can end in a dot immediately before FROM.
+// A completed path such as a.from and IS DISTINCT FROM are not clauses.
+priv fn completion_source_start(t: Vec<Token>, range: Span, cursor: Option<u64>) -> u64 {
+    if range.start >= range.end || range.end > t.len() { return range.end }
+    let depth = t[range.start].depth
+    for i in range.start..range.end {
+        if t[i].depth == depth && t[i].word("FROM") && (i == range.start ||
+            t[i - 1].text != "." && !t[i - 1].word("DISTINCT") ||
+            t[i - 1].text == "." && cursor is .Some(at) && t[i - 1].end <= at && at < t[i].start) { return i }
+    }
+    range.end
+}
+
+// Even an unfinished SELECT can have a complete FROM list. A generated
+// field belongs to its input position. Snowflake and Flink metadata
+// also keep the qualifier of the input.
+priv fn completion_generated_fields(t: Vec<Token>, range: Span, cursor: Option<u64>,
+                                    reg: Registry, tables: Vec<CompletionTable>,
+                                    group: bool = false) -> Map<u64, Vec<CompletionColumn>> {
+    let fields: Map<u64, Vec<CompletionColumn>> = []
+    if range.start >= range.end || range.end > t.len() { return fields }
+    let spark = reg.dialect == "sparksql"
+    if spark {
+        if !(t.any { token => token.word("WATERMARK") }) { return fields }
+    } else if reg.dialect == "snowflake" {
+        if !(t.any { token => token.word("RESAMPLE") }) { return fields }
+    } else if reg.dialect == "flink" {
+        if !(t.any { token => rel_flink_window_name(token) }) { return fields }
+    } else if reg.dialect == "redshift" {
+        if !(tables.any { table => table.name.is_empty() && table.alias.is_some() }) { return fields }
+    } else if reg.dialect != "bigquery" || !(t.any { token => (token.upper is "UNNEST" | "TABLESAMPLE") }) {
+        return fields
+    }
+    let from = if group { range.start } else { completion_source_start(t, range, cursor) }
+    if from >= range.end { return fields }
+    let first = if group { from } else { from + 1 }
+    let p = ValParser { t: t.view_of()[..range.end], i: first, sql: "", dialect: reg.dialect }
+    let factors: Vec<Span> = []
+    let visited = try val_visit_tables(mut p) { factor => factors.push(factor) }
+    // A cursor can follow a complete factor and an unfinished JOIN. A
+    // derived wildcard needs the complete row layout before publishing it.
+    if visited.is_err() && cursor.is_none() { return fields }
+    let redshift_values: Set<str> = []
+    for i in 0..factors.len() {
+        let factor = factors[i]
+        let start = factor.start
+        if reg.dialect == "redshift" {
+            if i >= tables.len() { break }
+            if !tables[i].name.is_empty() { continue }
+            let .Some((path, name)) = completion_redshift_path(t, start, factor.end, reg,
+                tables.view_of()[..i], mut redshift_values) else { continue }
+            if cursor is .Some(at) && at >= t[from].start && at <= t[factor.end - 1].end { break }
+            let values: Vec<CompletionColumn> = [CompletionColumn { name }]
+            if path.index is .Some(index) {
+                values.push(CompletionColumn { name: projection_alias_name(t[index], "redshift") })
+            }
+            fields.insert(i, move values)
+            continue
+        }
+        if reg.dialect == "flink" {
+            if i >= tables.len() { break }
+            let .Some(window) = rel_flink_window(t, start, factor.end) else { continue }
+            if cursor is .Some(at) && at >= t[from].start && at <= t[window.end - 1].end { break }
+            let label = tables[i].alias ?? tables[i].name.clone()
+            let time = expr_identifier_name(t, window.time, "flink")
+            let ty = schema_lookup_column_type(reg, tables[i].canonical, time)
+            let columns: Vec<CompletionColumn> = []
+            rel_flink_fields(ty) { name, data_type =>
+                columns.push(CompletionColumn { name: name.clone(), data_type: data_type.clone(), table: .Some(label.clone()) })
+            }
+            fields.insert(i, move columns)
+            continue
+        }
+        if reg.dialect == "snowflake" {
+            if i >= tables.len() { break }
+            let .Some(spec) = rel_snow_resample(t, start, factor.end) else { continue }
+            if cursor is .Some(at) && at >= t[from].start && at <= t[factor.end - 1].end { break }
+            let label = tables[i].alias ?? tables[i].name.clone()
+            let time = expr_identifier_name(t, spec.columns[0].end - 1, "snowflake")
+            let columns: Vec<CompletionColumn> = []
+            for (function, name) in spec.metadata {
+                let ty: Option<str> = if t[function].word("IS_GENERATED") { .Some("BOOLEAN") }
+                    else { schema_lookup_column_type(reg, tables[i].canonical, time) }
+                columns.push(CompletionColumn {
+                    name: projection_alias_name(t[name], "snowflake"), data_type: ty, table: .Some(label.clone())
+                })
+            }
+            if !columns.is_empty() { fields.insert(i, move columns) }
+            continue
+        }
+        if spark {
+            let .Some(source) = rel_spark_source(t, start, factor.end) else { continue }
+            let .Some((expr, name)) = rel_spark_watermark(t, source) else { continue }
+            if cursor is .Some(at) && at >= t[from].start && at <= t[source.alias_start - 1].end { break }
+            let data_type = rel_spark_event_type(t, expr)
+            if data_type.is_none() && i < tables.len() && projection_simple(t, expr.start, expr.end, reg.dialect) &&
+                rel_spark_column(t, expr) is .Some(column) {
+                data_type = schema_lookup_column_type(reg, tables[i].canonical, column.column)
+            }
+            fields.insert(i, [CompletionColumn { name, data_type }])
+            continue
+        }
+        let columns: Vec<CompletionColumn> = []
+        if start + 2 < factor.end && t[start].word("UNNEST") && t[start + 1].text == "(" {
+            let close = matching_paren(t, start + 1)
+            if close >= factor.end { continue }
+            if cursor is .Some(at) && at >= t[from].start && at <= t[close].end { break }
+            let .Some(arrays) = rel_bigquery_arrays(t, start + 2, close) else { continue }
+            let first = rel_bigquery_alias_start(t, close + 1, factor.end)
+            let alias = rel_alias_at(t, first, factor.end, "bigquery")
+            for j in 0..arrays.inputs.len() {
+                if rel_array_alias(arrays, j, alias) is .Some(index) {
+                    columns.push(CompletionColumn { name: projection_alias_name(t[index], "bigquery") })
+                }
+            }
+            let after = if alias is .Some(index) { index + 1 } else { first }
+            if after + 1 < factor.end && t[after].word("WITH") && t[after + 1].word("OFFSET") {
+                let offset = rel_alias_at(t, after + 2, factor.end, "bigquery")
+                let name = if offset is .Some(index) { projection_alias_name(t[index], "bigquery") } else { "offset" }
+                columns.push(CompletionColumn { name, data_type: .Some("INT64") })
+            }
+        }
+        let sample = rel_bigquery_sample_start(t, start, factor.end)
+        if sample < factor.end {
+            let parser = ValParser { t: t.view_of()[..factor.end], i: sample, sql: "", dialect: "bigquery" }
+            while parser.i < factor.end {
+                let .Ok(weight) = try val_bigquery_sample(mut parser, { _ => () }) else { break }
+                if weight is .Some(at) {
+                    if cursor is .Some(pos) && pos >= t[from].start && pos <= t[at].end { break }
+                    columns.push(CompletionColumn { name: rel_bigquery_weight(t, at), data_type: .Some("DOUBLE") })
+                }
+            }
+        }
+        if columns.is_empty() { continue }
+        fields.insert(i, move columns)
+    }
+    move fields
+}
+
 pub fn completion_columns(tables: Vec<CompletionTable>, reg: Registry) -> Vec<CompletionColumn> {
     let columns: Vec<CompletionColumn> = []
-    let seen: Set<str> = Set.new()
-    let ambiguous: Set<str> = Set.new()
     for table in tables {
         if table.canonical.is_empty() { continue }
         let .Some(entry) = schema_lookup(reg, table.canonical) else { continue }
         let label = table.alias ?? table.name.clone()
         for column in entry.columns {
-            let key = normalize_identifier(reg, column.name)
-            if !seen.insert(key.clone()) { let _ = ambiguous.insert(key) }
             columns.push(CompletionColumn {
                 name: column.name.clone(),
                 data_type: column.data_type.clone(),
@@ -101,12 +565,83 @@ pub fn completion_columns(tables: Vec<CompletionTable>, reg: Registry) -> Vec<Co
             })
         }
     }
-    if !ambiguous.is_empty() {
-        for column in mut columns {
-            column.is_ambiguous = ambiguous.contains(normalize_identifier(reg, column.name))
+    if tables.len() > 1 { completion_ambiguity(mut columns, reg) }
+    move columns
+}
+
+// USING and NATURAL merge the right-hand key into the left-hand output.
+// Keep the original input columns available for qualified references.
+priv struct CompletionJoinKeys {
+    priv natural: Set<str> = []
+    priv keys: Set<(str, str)> = []
+    priv positions: Map<str, u64> = []
+}
+
+priv fn completion_merged(merged: CompletionJoinKeys, owner: str, key: str) -> bool {
+    merged.natural.contains(owner) || merged.keys.contains((owner.clone(), key.clone()))
+}
+
+priv fn completion_join_keys(
+    tokens: Vec<Token>, source: QueryRange, tables: Vec<CompletionTable>, reg: Registry,
+) -> CompletionJoinKeys {
+    let keys = CompletionJoinKeys {}
+    if tables.len() < 2 || source.start >= source.end { return keys }
+    let factors = rel_from_items(tokens, source.start, source.end, reg.dialect)
+    // Correlated sources and grouped joins are not necessarily in a
+    // one-to-one relationship with this FROM list.
+    if factors.len() != tables.len() { return keys }
+    for i in 1..factors.len() {
+        let factor = factors[i]
+        let table = tables[i]
+        let label = normalize_identifier(reg, table.alias ?? table.name.clone())
+        if factor.natural { let _ = keys.natural.insert(label); continue }
+        let open = factor.clause + 1
+        if factor.clause == 0 || open >= factor.clause_end ||
+            !tokens[factor.clause].word("USING") || tokens[open].text != "(" { continue }
+        let j = open + 1
+        while j < factor.clause_end && tokens[j].text != ")" {
+            if !tokens[j].ident() { j += 1; continue }
+            let at = j
+            j = expr_identifier_end(tokens, j, factor.clause_end, reg.dialect, true)
+            let .Some(name) = completion_alias_at(tokens, at, reg.dialect) else { continue }
+            let key = normalize_identifier(reg, name)
+            let _ = keys.keys.insert((label.clone(), key))
         }
     }
-    move columns
+    if !keys.natural.is_empty() {
+        for i in 0..tables.len() {
+            let table = tables[i]
+            keys.positions.insert(normalize_identifier(reg, table.alias ?? table.name.clone()), i)
+        }
+    }
+    keys
+}
+
+priv fn completion_ambiguity(
+    mut columns: Vec<CompletionColumn>, reg: Registry, merged: CompletionJoinKeys = CompletionJoinKeys {},
+) {
+    let seen: Set<str> = Set.new()
+    let ambiguous: Set<str> = Set.new()
+    // Schema columns precede projected ones in the context. For a NATURAL
+    // join we need source order to know whether a prior operand actually
+    // exposed the same name before the right side introduced it.
+    if !merged.natural.is_empty() {
+        columns.sort_by_key { c => if c.table is .Some(name) {
+            merged.positions.lookup(normalize_identifier(reg, name)) ?? 0
+        } else { 0 } }
+    }
+    for column in columns {
+        let key = normalize_identifier(reg, column.name)
+        if (!merged.keys.is_empty() || !merged.natural.is_empty()) && column.table is .Some(table) {
+            let label = normalize_identifier(reg, table)
+            if (merged.natural.contains(label) && seen.contains(key)) ||
+                merged.keys.contains((label, key.clone())) { continue }
+        }
+        if !seen.insert(key.clone()) { let _ = ambiguous.insert(key) }
+    }
+    for column in mut columns {
+        column.is_ambiguous = ambiguous.contains(normalize_identifier(reg, column.name))
+    }
 }
 
 priv struct CompletionScope {
@@ -117,19 +652,27 @@ priv struct CompletionScope {
     priv indices: Vec<u64> = []
 }
 
+// MINUS is an ordinary identifier in DuckDB and several other dialects.
+// Splitting a scope there hides FROM sources following the cursor.
+priv fn completion_minus_operator(tokens: Vec<Token>, i: u64, dialect: str) -> bool {
+    let p = ValParser { t: tokens.view_of(), i, sql: "", dialect }
+    (val_set_operator(mut p) ?? .None).is_some()
+}
+
 /// A SELECT introduces a scope even when the SQL ends at an incomplete
 /// qualifier. Each token belongs to at most one scope, so nested queries need
 /// no repeated full-statement scans.
-priv fn completion_scopes(tokens: Vec<Token>, end: u64) -> Vec<CompletionScope> {
+priv fn completion_scopes(tokens: Vec<Token>, end: u64, dialect: str) -> Vec<CompletionScope> {
     let scopes: Vec<CompletionScope> = []
     let active: Option<u64> = .None
     let depth: u64 = 0
     for i in 0..tokens.len() {
         let closes = tokens[i].text == ")"
-        let select = tokens[i].word("SELECT")
+        let select = tokens[i].word("SELECT") && (i == 0 || tokens[i - 1].text != ".")
         let except_star = tokens[i].word("EXCEPT") && i > 0 && tokens[i - 1].text == "*" &&
             i + 1 < tokens.len() && tokens[i + 1].text == "("
         let branch = tokens[i].word("UNION") || tokens[i].word("INTERSECT") ||
+            tokens[i].word("MINUS") && completion_minus_operator(tokens, i, dialect) ||
             (tokens[i].word("EXCEPT") && !except_star)
         if closes || select || branch {
             while active is .Some(id) {
@@ -156,20 +699,15 @@ priv fn completion_scopes(tokens: Vec<Token>, end: u64) -> Vec<CompletionScope> 
 
 priv fn completion_binding(table: CompletionTable, reg: Registry) -> str {
     if table.alias is .Some(alias) { return normalize_identifier(reg, alias) }
+    if reg.dialect == "oracle" && table.name.contains("@") {
+        return normalize_identifier(reg, simple_name(schema_oracle_object(table.name)))
+    }
     let parts = table.name.split(".")
     if parts.is_empty() { return "" }
     normalize_identifier(reg, parts[parts.len() - 1])
 }
 
-/// Resolve inner bindings first. Only an inner alias with the same normalized
-/// name hides an outer relation; correlated references remain available.
-pub fn completion_scoped_tables(
-    tokens: Vec<Token>, cursor: u64, statement_end: u64, reg: Registry,
-) -> Vec<CompletionTable> {
-    let scopes = completion_scopes(tokens, std.num.max(statement_end, cursor))
-    if scopes.len() == 1 && scopes[0].indices.len() == tokens.len() {
-        return completion_tables(tokens, reg)
-    }
+priv fn completion_active_scope(scopes: Vec<CompletionScope>, cursor: u64) -> Option<u64> {
     let active: Option<u64> = .None
     let depth: u64 = 0
     for i in 0..scopes.len() {
@@ -178,21 +716,68 @@ pub fn completion_scoped_tables(
             depth = scopes[i].depth
         }
     }
-    if active.is_none() { return completion_tables(tokens, reg) }
+    active
+}
+
+/// Resolve inner bindings first. Only an inner alias with the same normalized
+/// name hides an outer relation; correlated references remain available.
+pub fn completion_scoped_tables(
+    tokens: Vec<Token>, cursor: u64, statement_end: u64, reg: Registry,
+) -> Vec<CompletionTable> {
+    let oracle = CompletionOracleFields {}
+    completion_scoped_sources(tokens, cursor, statement_end, reg, mut oracle)
+}
+
+priv fn completion_scoped_sources(
+    tokens: Vec<Token>, cursor: u64, statement_end: u64, reg: Registry, mut oracle: CompletionOracleFields,
+) -> Vec<CompletionTable> {
+    let write = completion_write(tokens, cursor, reg.dialect)
+    if write is .Some(w) && !w.in_query { return completion_tables(tokens, reg, [], .Some(cursor), write) }
+    if !tokens.is_empty() && tokens[0].word("FROM") && dialect_family(reg.dialect) is "hive" | "databricks" {
+        let sources: Vec<u64> = []
+        for i in 0..tokens.len() {
+            if tokens[i].depth == 0 && tokens[i].word("INSERT") { break }
+            sources.push(i)
+        }
+        if sources.len() < tokens.len() { return completion_tables(tokens, reg, sources, .Some(cursor)) }
+    }
+    let scopes = completion_scopes(tokens, std.num.max(statement_end, cursor), reg.dialect)
+    if scopes.len() == 1 && scopes[0].indices.len() == tokens.len() {
+        return completion_table_sources(tokens, reg, mut oracle, [], .Some(cursor))
+    }
+    let active = completion_active_scope(scopes, cursor)
+    if active.is_none() || active is .Some(at) && scopes[at].depth == 0 && tokens[0].word("FROM") {
+        return completion_table_sources(tokens, reg, mut oracle, [], .Some(cursor))
+    }
 
     let tables: Vec<CompletionTable> = []
     let shadowed: Set<str> = Set.new()
     while active is .Some(id) {
-        let bindings = completion_tables(tokens, reg, scopes[id].indices)
+        let nested = CompletionOracleFields {}
+        let bindings = completion_table_sources(tokens, reg, mut nested, scopes[id].indices, .Some(cursor))
         let first = tables.len()
-        for table in bindings {
-            let key = completion_binding(table, reg)
-            if key.is_empty() || !shadowed.contains(key) { tables.push(table.clone()) }
+        for i in 0..bindings.len() {
+            let key = completion_binding(bindings[i], reg)
+            if !key.is_empty() && shadowed.contains(key) { continue }
+            if reg.dialect == "oracle" { completion_oracle_transfer(mut oracle, mut nested, i, tables.len()) }
+            tables.push(bindings[i].clone())
         }
         for i in first..tables.len() {
             let _ = shadowed.insert(completion_binding(tables[i], reg))
         }
         active = scopes[id].parent
+    }
+    if write is .Some(w) && w.command is .Update | .Delete | .Merge {
+        if w.command is .Merge && w.source is .Some(start) && start < tokens.len() && tokens[start].text == "(" {
+            let close = matching_paren(tokens, start)
+            if close == tokens.len() || tokens[close].start >= cursor { return move tables }
+        }
+        let outer = completion_tables(tokens, reg, [], .Some(cursor), write)
+        for i in 0..outer.len() {
+            if (w.scope is .Source && i == 0) || (w.scope is .Target && i > 0) { continue }
+            let table = outer[i]
+            if !shadowed.contains(completion_binding(table, reg)) { tables.push(table.clone()) }
+        }
     }
     move tables
 }

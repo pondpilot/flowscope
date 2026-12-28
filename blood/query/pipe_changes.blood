@@ -1,0 +1,171 @@
+namespace flowscope
+
+// A SET, EVAL, RENAME or DROP after the last SELECT changes which
+// columns reach the sink. Decide this before projecting the original
+// names, so overwritten fields never contribute stale graph edges.
+priv struct PipeChanges {
+    priv hidden: Set<str> = []
+    priv names: Vec<str> = []
+    priv values: Map<str, PipeValue> = Map.new()
+}
+
+// SET replaces a column in place. RENAME can change its name several
+// times without moving it, including simultaneous name swaps.
+priv struct PipeValue {
+    priv expression: Span
+    priv original: str
+}
+
+// A plain SELECT * passes through the preceding stage, including its
+// computed columns. Expanding the original FROM list would lose them.
+priv fn query_pipe_star(t: Vec<Token>, stage: Span) -> bool {
+    t[stage.start].word("SELECT") && stage.start + 2 == stage.end && t[stage.start + 1].text == "*"
+}
+
+priv fn query_pipe_changes(ctx: Context, t: Vec<Token>, stages: Vec<Span>, first: u64) -> PipeChanges {
+    let changes = PipeChanges {}
+    if !ctx.column_lineage { return changes }
+    let seen: Set<str> = []
+    for stage in stages {
+        if stage.start < first { continue }
+        let key = t[stage.start].upper
+        if !(key is "SET" | "EVAL" | "RENAME" | "DROP") { continue }
+        let items = dml_list(t, stage.start + 1, stage.end)
+        let renamed: Map<str, str> = Map.new()
+        if key is "DROP" | "RENAME" {
+            // All source names refer to the preceding stage. Remove them
+            // together before publishing either half of a name swap.
+            for (start, end) in items {
+                let input = if key == "DROP" { end - 1 } else { start }
+                let name = normalize_identifier(ctx.reg, projection_alias_name(t[input], ctx.reg.dialect))
+                let previous = changes.values.remove(name)
+                if key == "RENAME" {
+                    let next = normalize_identifier(ctx.reg, projection_alias_name(t[end - 1], ctx.reg.dialect))
+                    let origin = if previous is .Some(prior) { prior.original.clone() } else { name.clone() }
+                    renamed.insert(move next, move origin)
+                }
+                let _ = changes.hidden.insert(move name)
+            }
+            if key == "DROP" { continue }
+        }
+        for (start, end) in items {
+            if key != "RENAME" && (start + 2 >= end || t[start + 1].text != "=") { continue }
+            let index = if key == "RENAME" { end - 1 } else { start }
+            let name = normalize_identifier(ctx.reg, projection_alias_name(t[index], ctx.reg.dialect))
+            let value = if key == "RENAME" { Span { start, end: start + 1 } } else { Span { start: start + 2, end } }
+            if seen.insert(name.clone()) { changes.names.push(name.clone()) }
+            let _ = changes.hidden.insert(name.clone())
+            let original = if renamed.remove(name) is .Some(old) { old }
+                else if changes.values.get_view(name) is .Some(previous) { previous.original.clone() }
+                else { name.clone() }
+            changes.values.insert(move name, PipeValue { expression: value, original })
+        }
+    }
+    changes
+}
+
+priv fn query_pipe_hidden(ctx: Context, t: Vec<Token>, item: ProjectionItem, index: u64,
+                          hidden: Set<str>, mut slots: Vec<(u64, str)>) -> bool {
+    if hidden.is_empty() { return false }
+    let name = if item.alias is .Some(at) { expr_identifier_name(t, at, ctx.reg.dialect) }
+        else { derive_column_name(t, item.start, item.end, index, ctx.reg.dialect) }
+    let key = normalize_identifier(ctx.reg, name)
+    if !hidden.contains(key) { return false }
+    slots.push((ctx.query_columns.len(), move key))
+    true
+}
+
+priv fn query_pipe_filtered_star(mut ctx: Context, t: Vec<Token>, qualifier: Option<str>, hidden: Set<str>,
+                                 sink: Option<str>, mut slots: Vec<(u64, str)>, generated_excluded: Set<str> = []) {
+    let at = ctx.query_columns.len()
+    let fields = projection_filtered_fields(mut ctx, t, qualifier, hidden, false, sink, generated_excluded) { offset, name =>
+        slots.push((at + offset, name.clone()))
+    }
+    ctx.query_columns.append_move(move fields)
+}
+
+priv fn query_pipe_publish(mut ctx: Context, t: Vec<Token>, changes: PipeChanges,
+                           sink: Option<str>, selected: Set<str>, slots: Vec<(u64, str)>) {
+    if changes.names.is_empty() || ctx.scopes.is_empty() { return }
+    let depth = ctx.scopes.len() - 1
+    let replacements: Map<str, OutputColumn> = Map.new()
+    for name in changes.names {
+        if !selected.is_empty() && !selected.contains(name) { continue }
+        let .Some(assignment) = changes.values.get_view(name) else { continue }
+        let value = assignment.expression
+        let .Some(refs) = ctx.scopes[depth].column_aliases.lookup((.None, name.clone())) else { continue }
+        let simple = projection_simple(t, value.start, value.end, ctx.reg.dialect)
+        let expression: Option<str> = if simple { .None }
+            else { .Some(format_sql(t, value.start, value.end, ctx.reg.dialect)) }
+        let inferred = infer_expr_type(t, value.start, value.end, ctx.reg.dialect)
+        let kind = projection_type(mut ctx, refs, simple, move inferred)
+        if add_output(mut ctx, sink, name, refs, expression, kind, .None, false) is .Some(out) {
+            replacements.insert(assignment.original.clone(), move out)
+        }
+    }
+    // Fill the omitted positions from right to left. A dropped field
+    // has no replacement. Move the remaining suffix at most once.
+    let suffix: Vec<OutputColumn> = []
+    let i = slots.len()
+    while i > 0 {
+        i -= 1
+        let (at, original) = slots[i]
+        let .Some(field) = replacements.remove(original) else { continue }
+        while ctx.query_columns.len() > at {
+            let .Some(previous) = ctx.query_columns.try_pop() else { break }
+            suffix.push(move previous)
+        }
+        suffix.push(move field)
+    }
+    while suffix.try_pop() is .Some(field) { ctx.query_columns.push(move field) }
+    // Newly introduced fields have no input position.
+    for name in changes.names {
+        let .Some(assignment) = changes.values.get_view(name) else { continue }
+        if replacements.remove(assignment.original) is .Some(out) { ctx.query_columns.push(move out) }
+    }
+}
+
+priv fn query_pipe_project(mut ctx: Context, t: Vec<Token>, first: u64, end: u64, sink: Option<str>,
+                           selected: Set<str>, hidden: Set<str>, mut slots: Vec<(u64, str)>) {
+    let edits = ctx.reg.dialect == "bigquery" && first < end &&
+        (t.view_of()[first..end].any { token => token.upper is "EXCEPT" | "REPLACE" })
+    if hidden.is_empty() && !edits {
+        let columns = analyze_projection_grouped(mut ctx, t, first, end, [], sink, selected)
+        ctx.query_columns.append_move(move columns)
+        return
+    }
+    let aliases: Map<str, Vec<ColumnRef>> = Map.new()
+    let lateral = projection_supports_lateral(ctx.reg.dialect)
+    let i = first
+    let index: u64 = 0
+    while i < end {
+        let next = projection_item_end(t, i, end, ctx.reg.dialect)
+        let item = projection_item(t, i, next, ctx.reg.dialect)
+        if item.aliases is .Some(list) {
+            let fields = projection_spark_fields(mut ctx, t, item, list)
+            let expression = projection_spark_display(t, item, fields)
+            for field in move fields {
+                let key = normalize_identifier(ctx.reg, field.name)
+                if hidden.contains(key) { slots.push((ctx.query_columns.len(), move key)) }
+                else if projection_spark_output(mut ctx, move field, sink, expression, index,
+                    [], selected, mut aliases) is .Some(out) { ctx.query_columns.push(move out) }
+                index += 1
+            }
+            i = next + 1
+            continue
+        } else if item.wildcard && edits && item.end < next && (t[item.end].upper is "EXCEPT" | "REPLACE") {
+            query_pipe_star_edits(mut ctx, t, item, next, sink, selected, hidden, mut slots)
+        } else if item.wildcard {
+            let q = wildcard_qualifier(t, item.start, item.end, ctx.reg.dialect)
+            let excluded = projection_generated_exclusions(ctx, t, item, next)
+            query_pipe_filtered_star(mut ctx, t, q, hidden, sink, mut slots, excluded)
+        } else {
+            if !query_pipe_hidden(ctx, t, item, index, hidden, mut slots) &&
+                projection_column(mut ctx, t, item, index, sink, [], mut aliases, lateral, selected) is .Some(out) {
+                ctx.query_columns.push(move out)
+            }
+        }
+        index += 1
+        i = next + 1
+    }
+}

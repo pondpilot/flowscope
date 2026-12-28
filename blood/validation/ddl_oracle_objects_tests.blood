@@ -1,0 +1,131 @@
+namespace flowscope
+
+test "Oracle database links and synonyms consume their own qualifiers and credentials" {
+    let valid = [
+        "CREATE PUBLIC DATABASE LINK rem.us.example.com USING 'rem'",
+        "CREATE DATABASE LINK l CONNECT TO CURRENT_USER USING 'alias'",
+        "CREATE SHARED DATABASE LINK s CONNECT TO app IDENTIFIED BY pwd AUTHENTICATED BY hr IDENTIFIED BY token",
+        "ALTER SHARED PUBLIC DATABASE LINK IF EXISTS l CONNECT TO usr IDENTIFIED BY secret",
+        "ALTER DATABASE LINK l CONNECT WITH app_credential",
+        "DROP PUBLIC DATABASE LINK IF EXISTS rem.us.example.com",
+        "CREATE OR REPLACE PUBLIC SYNONYM view_alias FOR hr.employees@rem.us.example.com",
+        "CREATE EDITIONABLE SYNONYM app.alias FOR app.\"source\"@other",
+        "ALTER PUBLIC SYNONYM alias COMPILE",
+        "ALTER SYNONYM alias NONEDITIONABLE",
+        "DROP PUBLIC SYNONYM alias FORCE",
+    ]
+    for sql in valid {
+        let parsed = parse_sql_with_dialect(sql, "oracle") ?? []
+        assert parsed.len() == 1 && parsed[0].span == Span { start: 0, end: sql.len() }
+        assert parsed[0].kind != "CREATE_DATABASE"
+    }
+    check_val_error("CREATE DATABASE LINK remote CONNECT TO scott", "oracle", "IDENTIFIED, found: EOF")
+    check_val_error("CREATE PUBLIC DATABASE LINK remote USING srv", "oracle", "found: srv")
+    check_val_error("ALTER DATABASE LINK linkname", "oracle", "CONNECT or AUTHENTICATED BY")
+    check_val_error("ALTER DATABASE LINK remote CONNECT TO u IDENTIFIED BY", "oracle", "identifier, found: EOF")
+    check_val_error("CREATE PUBLIC SYNONYM a FOR", "oracle", "identifier, found: EOF")
+    check_val_error("CREATE SYNONYM a FOR tab@", "oracle", "identifier, found: EOF")
+    assert (try parse_sql_with_dialect("CREATE PUBLIC SYNONYM x FOR h.t", "ansi")).is_err()
+}
+
+test "Oracle user authentication and resource clauses preserve required values" {
+    let valid = [
+        "CREATE USER app IDENTIFIED BY secret HTTP DIGEST ENABLE DEFAULT TABLESPACE users QUOTA 20M ON users PROFILE app.auth PASSWORD EXPIRE ACCOUNT LOCK",
+        r#"CREATE USER ops$proxy IDENTIFIED EXTERNALLY AS "CN=ops" TEMPORARY TABLESPACE temp"#,
+        "CREATE USER c##report IDENTIFIED GLOBALLY AS 'CN=report' PROFILE DEFAULT ACCOUNT UNLOCK CONTAINER = ALL",
+        "CREATE USER IF NOT EXISTS app NO AUTHENTICATION QUOTA UNLIMITED ON app_ts ENABLE EDITIONS",
+    ]
+    for sql in valid {
+        let parsed = parse_sql_with_dialect(sql, "oracle") ?? []
+        assert parsed.len() == 1 && parsed[0].span == Span { start: 0, end: sql.len() }
+    }
+    check_val_error("CREATE USER usr IDENTIFIED BY", "oracle", "identifier, found: EOF")
+    check_val_error("CREATE USER usr IDENTIFIED EXTERNALLY AS bare", "oracle", "found: bare")
+    check_val_error("CREATE USER usr IDENTIFIED BY p QUOTA 20M ts", "oracle", "ON, found: ts")
+    check_val_error("CREATE USER usr IDENTIFIED BY p ACCOUNT ACTIVE", "oracle", "UNLOCK, found: ACTIVE")
+    check_val_error("CREATE USER usr IDENTIFIED BY p CONTAINER = LOCAL", "oracle", "ALL, found: LOCAL")
+}
+
+test "Oracle sequence order, index maintenance and compile clauses are object specific" {
+    let valid = [
+        "CREATE SEQUENCE seq INCREMENT BY -1 START WITH 200 NOMAXVALUE NOMINVALUE NOCYCLE",
+        "CREATE SEQUENCE IF NOT EXISTS seq ORDER NOCACHE",
+        "CREATE SEQUENCE app.seq SHARING = METADATA SCALE EXTEND NOKEEP NOORDER",
+        "ALTER SEQUENCE IF EXISTS app.seq INCREMENT BY 2 NOCACHE NOCYCLE",
+        "ALTER INDEX app.idx REBUILD NOREVERSE TABLESPACE ind",
+        "ALTER INDEX app.idx PARAMETERS ('ODCI_OPTIMIZE=ALL')",
+        "ALTER INDEX app.idx NOMONITORING USAGE",
+        "ALTER INDEX app.idx RENAME TO idx2",
+        "ALTER PROCEDURE IF EXISTS app.p COMPILE",
+        "ALTER FUNCTION app.f COMPILE DEBUG PLSQL_OPTIMIZE_LEVEL = 2 REUSE SETTINGS",
+        "ALTER PACKAGE app.pkg COMPILE BODY",
+        "ALTER TRIGGER trg DISABLE",
+        "ALTER TRIGGER trg RENAME TO app.new_trg",
+    ]
+    for sql in valid {
+        let parsed = parse_sql_with_dialect(sql, "oracle") ?? []
+        assert parsed.len() == 1 && parsed[0].span == Span { start: 0, end: sql.len() }
+    }
+    check_val_error("CREATE SEQUENCE s INCREMENT BY", "oracle", "found: EOF")
+    check_val_error("CREATE SEQUENCE s INCREMENT 3", "oracle", "BY, found: 3")
+    check_val_error("CREATE SEQUENCE s NOORDER ORDER", "oracle", "distinct sequence option")
+    check_val_error("ALTER SEQUENCE s CACHE 2 NOCACHE", "oracle", "distinct sequence option")
+    check_val_error("ALTER INDEX idx PARAMETERS ()", "oracle", "found: )")
+    check_val_error("ALTER INDEX idx MONITORING", "oracle", "USAGE, found: EOF")
+    check_val_error("ALTER PACKAGE app.pkg COMPILE REUSE", "oracle", "end of statement, found: REUSE")
+    check_val_error("ALTER FUNCTION f DISABLE", "oracle", "COMPILE, found: DISABLE")
+    assert (try parse_sql_with_dialect("ALTER INDEX idx REBUILD REVERSE", "postgres")).is_err()
+}
+
+test "Oracle temporary table lifetime precedes physical options and CTAS" {
+    let ctas = "CREATE GLOBAL TEMPORARY TABLE t ON COMMIT PRESERVE ROWS NOLOGGING TABLESPACE temp AS SELECT * FROM src"
+    let local = r"CREATE PRIVATE TEMPORARY TABLE ora$ptt_demo ON COMMIT DROP DEFINITION AS SELECT 1 AS x FROM dual"
+    for sql in [ctas, local] {
+        let parsed = parse_sql_with_dialect(sql, "oracle") ?? []
+        assert parsed.len() == 1 && parsed[0].kind == "CREATE_TABLE_AS"
+    }
+    for sql in [
+        "CREATE PRIVATE TEMPORARY TABLE t (id NUMBER) ON COMMIT PRESERVE DEFINITION",
+        "CREATE GLOBAL TEMPORARY TABLE t (id NUMBER) ON COMMIT DELETE ROWS TABLESPACE temp PCTFREE 5 STORAGE (INITIAL 1M)",
+    ] {
+        let parsed = parse_sql_with_dialect(sql, "oracle") ?? []
+        assert parsed.len() == 1 && parsed[0].kind == "CREATE_TABLE"
+    }
+    check_val_error("CREATE PRIVATE TEMPORARY TABLE t (id NUMBER) ON COMMIT DROP ROWS", "oracle", "DEFINITION, found: ROWS")
+    check_val_error("CREATE GLOBAL TEMPORARY TABLE t (id NUMBER) ON COMMIT DELETE DEFINITION", "oracle", "ROWS, found: DEFINITION")
+    check_val_error("CREATE GLOBAL TEMPORARY TABLE t ON COMMIT PRESERVE ROWS", "oracle", "columns or AS query")
+    check_val_error("CREATE GLOBAL TEMPORARY TABLE t (id NUMBER) TABLESPACE temp ON COMMIT DELETE ROWS", "oracle", "end of statement")
+}
+
+test "Oracle drop object suffixes are confined to their object kinds" {
+    let valid = [
+        "DROP PACKAGE BODY IF EXISTS hr.pkg",
+        "DROP CLUSTER IF EXISTS hr.storage INCLUDING TABLES CASCADE CONSTRAINTS",
+        "DROP PROFILE IF EXISTS app_profile CASCADE",
+        "DROP TABLE foo.bar CASCADE CONSTRAINTS PURGE",
+        "DROP TYPE IF EXISTS person_t FORCE",
+        "DROP TYPE BODY hr.addr",
+        "DROP TRIGGER IF EXISTS order_t",
+    ]
+    for sql in valid { check_val_accept(sql, "oracle") }
+    check_val_error("DROP CLUSTER c CASCADE CONSTRAINTS", "oracle", "end of statement")
+    check_val_error("DROP TABLE foo CASCADE", "oracle", "CONSTRAINTS, found: EOF")
+    check_val_error("DROP PACKAGE BODY", "oracle", "identifier, found: EOF")
+    check_val_error("DROP PROFILE a PURGE", "oracle", "end of statement")
+}
+
+test "Oracle CTAS and view queries return rows without PL/SQL assignment" {
+    for head in ["CREATE TABLE dst AS", "CREATE GLOBAL TEMPORARY TABLE dst ON COMMIT PRESERVE ROWS AS",
+        "CREATE VIEW v AS", "CREATE MATERIALIZED VIEW mv AS"] {
+        check_val_accept("$head SELECT k FROM t", "oracle")
+        check_val_accept("$head WITH src AS (SELECT k FROM t) SELECT k FROM src", "oracle")
+        check_val_error("$head DELETE FROM t", "oracle", "a SELECT query")
+        for query in ["SELECT k INTO v FROM t", "SELECT k BULK COLLECT INTO keys FROM t",
+            "WITH src AS (SELECT k FROM t) SELECT k INTO :dest FROM src"] {
+            check_val_error("$head $query", "oracle", "a SELECT without INTO")
+        }
+    }
+    check_val_accept("CREATE OR REPLACE VIEW v AS SELECT k FROM t WITH READ ONLY", "oracle")
+    check_val_accept("SELECT k INTO :dest FROM t", "oracle")
+    check_val_accept("SELECT k BULK COLLECT INTO keys FROM t", "oracle")
+}

@@ -1,8 +1,23 @@
 namespace flowscope
 
-priv fn val_copy(mut p: ValParser) fails { ValError } {
-    let unload = val_key(p) == "UNLOAD"
+// Generic COPY permits an optional INTO before its table or export
+// query. INTO itself can still name a table with an optional column list.
+// The table visitor uses this same lookahead after the COPY keyword.
+priv fn val_generic_copy_into(p: ValParser) -> bool {
+    if p.dialect != "generic" || !val_matches(p, "INTO") || p.i + 1 >= p.t.len() { return false }
+    if val_next_is(p, "(") {
+        return val_query_statement(val_at(p.t, p.i + 2), p.dialect) && val_at(p.t, p.i + 3) != ","
+    }
+    p.t[p.i + 1].ident() && !(val_next(p) is "FROM" | "TO")
+}
+
+priv fn val_copy(mut p: ValParser, psql: bool = false) fails { ValError } {
+    if p.dialect == "duckdb" && val_matches(p, "COPY") { val_duck_copy(mut p)?; return }
+    let unload = val_matches(p, "UNLOAD")
     let stdin = false
+    let postgres = val_in_family(p, "postgres")
+    let from = false
+    let modern = false
     p.i += 1
     if unload {
         val_need(mut p, "(")?
@@ -13,54 +28,162 @@ priv fn val_copy(mut p: ValParser) fails { ValError } {
         val_ident(mut p)?
         if val_take(mut p, "IAM_ROLE") { val_copy_role(mut p)? }
         if val_take(mut p, "WITH") { val_sql_options(mut p)? }
+    } else if p.dialect == "snowflake" && val_pair(mut p, "FILES", "INTO") {
+        val_snow_copy_files(mut p)?
+        return
     } else if p.dialect == "snowflake" && val_take(mut p, "INTO") {
         val_copy_into(mut p)?
         return
+    } else if p.dialect == "databricks" && val_take(mut p, "INTO") {
+        val_databricks_copy(mut p)?
+        return
+    } else if val_in_family(p, "mssql") && val_take(mut p, "INTO") {
+        val_mssql_copy(mut p)?
+        return
     } else {
-        let query = val_take(mut p, "(")
-        if query { val_derived(mut p)? } else {
+        let into = val_generic_copy_into(p)
+        if into { p.i += 1 }
+        let binary = p.dialect == "postgres" && val_take(mut p, "BINARY")
+        let query = !binary && val_take(mut p, "(")
+        if query && p.dialect == "materialize" && val_matches(p, "SUBSCRIBE") {
+            val_subscribe(mut p)?
+            val_need(mut p, ")")?
+        } else if query { val_derived(mut p)? } else {
             val_name(mut p)?
-            if val_key(p) == "(" { val_names(mut p)? }
+            if val_matches(p, "(") { val_copy_columns(mut p)? }
         }
-        if val_take(mut p, "FROM") {
+        from = val_take(mut p, "FROM")
+        if from {
             if query { fail ValError { text: "COPY ... FROM does not support query as a source" } }
         } else if !val_take(mut p, "TO") { fail val_expected(p, "FROM or TO") }
-        stdin = val_take(mut p, "STDIN")
-        if !stdin && !val_take(mut p, "STDOUT") {
+        // PostgreSQL takes the direction from FROM/TO. Its server grammar
+        // treats STDIN and STDOUT as equivalent stream designators. The
+        // psql client command still distinguishes input from output.
+        let server = p.dialect == "postgres" && !psql
+        if postgres && !server && ((from && val_matches(p, "STDOUT")) || (!from && val_matches(p, "STDIN"))) {
+            fail val_expected(p, if from { "STDIN or source file" } else { "STDOUT or destination file" })
+        }
+        if val_key(p) is "STDIN" | "STDOUT" {
+            stdin = if server { from } else { val_matches(p, "STDIN") }
+            p.i += 1
+        } else {
             let _ = val_take(mut p, "PROGRAM")
-            val_literal_string(mut p)?
-        }
-        let _ = val_take(mut p, "WITH")
-        if val_take(mut p, "(") {
-            loop {
-                val_copy_option(mut p)?
-                if !val_take(mut p, ",") { break }
-                if p.dialect == "duckdb" && val_list_end(p) { break }
+            if postgres && val_take(mut p, ":") {
+                if p.i == p.t.len() || p.t[p.i - 1].end != p.t[p.i].start { fail val_expected(p, "psql variable") }
+                val_ident(mut p)?
+            } else if p.dialect == "postgres" { val_text_literal(mut p)? }
+            else { val_literal_string(mut p)? }
+            if p.dialect == "vertica" && from {
+                while val_take(mut p, ",") { val_comment_value(mut p)? }
             }
-            val_need(mut p, ")")?
+        }
+        if p.dialect == "greenplum" { let _ = val_pair(mut p, "ON", "SEGMENT") }
+        if p.dialect == "postgres" && !query &&
+            (val_pair(mut p, "USING", "DELIMITERS") || val_take(mut p, "DELIMITERS")) { val_copy_char(mut p)? }
+        let options = val_take(mut p, "WITH")
+        modern = val_matches(p, "(")
+        if modern { val_copy_options(mut p)? }
+        else if into && options { val_legacy_option(mut p)? }
+    }
+    if p.dialect == "postgres" {
+        if !modern { val_pg_copy_legacy(mut p)? }
+    } else {
+        // Legacy options are speculative. A malformed option terminates the
+        // list and the enclosing statement diagnoses its leading keyword.
+        while p.i < p.t.len() && val_kind(p, "word") {
+            let start = p.i
+            if (try val_legacy_option(mut p)).is_err() {
+                p.i = start
+                break
+            }
         }
     }
-    // Legacy options are speculative. A malformed option terminates the
-    // list and the enclosing statement diagnoses its leading keyword.
-    while p.i < p.t.len() && val_kind(p, "word") {
-        let start = p.i
-        if (try val_legacy_option(mut p)).is_err() {
-            p.i = start
-            break
+    if from && postgres && val_take(mut p, "WHERE") { val_expr(mut p)? }
+    if from && p.dialect == "greenplum" && val_pair(mut p, "LOG", "ERRORS") {
+        if val_pair(mut p, "SEGMENT", "REJECT") {
+            val_need(mut p, "LIMIT")?
+            val_uint(mut p)?
+            if !val_take(mut p, "PERCENT") { val_need(mut p, "ROWS")? }
         }
     }
-    // COPY FROM STDIN consumes a TSV payload, including SQL-looking rows.
-    // The strict parser may include the header delimiter in the token list.
-    if stdin {
-        if p.i == p.t.len() && val_has_delimiter(p) { return }
-        val_need(mut p, ";")?
-        while p.i < p.t.len() {
-            // COPY consumes a complete escape pair. An escaped backslash
-            // cannot start the end marker, even when followed by a dot.
-            if val_take(mut p, "\\") && val_take(mut p, ".") { break }
-            if p.i < p.t.len() { p.i += 1 }
+    if !stdin || psql || (p.dialect is "materialize" | "vertica") { return }
+    // A PostgreSQL client can send just the command, with the rows supplied
+    // separately. Embedded data in a dump is terminated by backslash-dot.
+    if postgres && val_kind(p, "copy_data") { p.i += 1; return }
+    if p.i == p.t.len() && (postgres || val_has_delimiter(p)) { return }
+    val_need(mut p, ";")?
+    let rows = p.i
+    while p.i < p.t.len() {
+        // A client command can submit a query with no semicolon before
+        // the next COPY. Stop here to avoid rescanning every later batch.
+        if postgres && ((p.t[p.i - 1].text == ";" && p.t[p.i].word("COPY")) ||
+            (p.t[p.i].text == "\\" && (val_psql_buffer(p) || val_next_is(p, "COPY") ||
+                val_client_start(p.t, p.i, p.dialect)))) { break }
+        // An escaped backslash cannot start the end marker.
+        if val_take(mut p, "\\") && val_take(mut p, ".") {
+            if !postgres { return }
+            let marker = p.t[p.i - 2]
+            if marker.end != p.t[p.i - 1].start { continue }
+            // Keep the legacy same-line spelling. A complete multiline
+            // stream was already handled by the lexer. Leave a statement
+            // after an unseparated marker for the usual delimiter error.
+            if !val_client_newline(p.sql, p.t[rows - 1].end, marker.start) ||
+                (marker.start > 0 && marker.start <= p.sql.len() && (p.sql.byte(marker.start - 1) is '\r' | '\n') &&
+                p.i < p.t.len() && !val_matches(p, ";") &&
+                !val_client_newline(p.sql, p.t[p.i - 1].end, p.t[p.i].start)) { return }
+            continue
         }
+        if p.i < p.t.len() { p.i += 1 }
     }
+    if postgres && rows < p.t.len() { p.i = rows - 1 }
+}
+
+// PostgreSQL's unparenthesized options are independent, so QUOTE or
+// FREEZE may precede CSV. They cannot follow a modern option group.
+priv fn val_pg_copy_legacy(mut p: ValParser) fails { ValError } {
+    loop {
+        if val_key(p) is "BINARY" | "FREEZE" | "CSV" | "HEADER" { p.i += 1 }
+        else if val_key(p) is "QUOTE" | "ESCAPE" | "FORCE" { val_csv_option(mut p)? }
+        else if val_take(mut p, "DELIMITER") {
+            let _ = val_take(mut p, "AS")
+            val_copy_char(mut p)?
+        } else if val_take(mut p, "NULL") {
+            let _ = val_take(mut p, "AS")
+            val_text_literal(mut p)?
+        } else if val_take(mut p, "ENCODING") { val_text_literal(mut p)? }
+        else { break }
+    }
+}
+
+priv fn val_copy_columns(mut p: ValParser) fails { ValError } {
+    if !(p.dialect is "vertica" | "greenplum") { val_names(mut p)?; return }
+    val_need(mut p, "(")?
+    loop {
+        val_ident(mut p)?
+        if p.dialect == "vertica" {
+            if val_take(mut p, "FORMAT") { val_comment_value(mut p)? }
+            else if val_take(mut p, "FILLER") { val_type(mut p)? }
+            else if val_take(mut p, "AS") { val_expr(mut p)? }
+        }
+        if !val_take(mut p, ",") || (p.dialect == "greenplum" && val_matches(p, ")")) { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_copy_marker(t: [Token], end: u64) -> bool {
+    end > 0 && end <= t.len() && (t[end - 1].kind == "copy_data" ||
+        (end >= 2 && t[end - 2].text == "\\" && t[end - 1].text == "."))
+}
+
+// A psql COPY stream can end with a line containing just backslash-dot.
+// Only that complete line replaces the outer statement delimiter.
+priv fn val_copy_end_line(sql: str, t: [Token], end: u64) -> bool {
+    if !val_copy_marker(t, end) { return false }
+    if t[end - 1].kind == "copy_data" { return true }
+    let begin = t[end - 2].start
+    let after = t[end - 1].end
+    begin > 0 && begin < sql.len() && after < sql.len() && after == begin + 2 &&
+        (sql.byte(begin - 1) is '\n' | '\r') && (sql.byte(after) is '\n' | '\r')
 }
 
 priv fn val_copy_role(mut p: ValParser) fails { ValError } {
@@ -69,6 +192,7 @@ priv fn val_copy_role(mut p: ValParser) fails { ValError } {
 
 priv fn val_copy_char(mut p: ValParser) fails { ValError } {
     let start = p.i
+    if p.dialect == "postgres" && !val_kind(p, "string") { fail val_expected(p, "string literal") }
     val_literal_string(mut p)?
     let token = p.t[start]
     let text = if token.kind == "string" { val_display_literal(token, p.dialect) } else { unquote(token.text) }
@@ -88,6 +212,15 @@ priv fn val_copy_char(mut p: ValParser) fails { ValError } {
     }
 }
 
+priv fn val_copy_options(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    loop {
+        val_copy_option(mut p)?
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
 priv fn val_copy_option(mut p: ValParser) fails { ValError } {
     let key = p.i
     if key >= p.t.len() { fail val_expected(p, "option") }
@@ -95,12 +228,24 @@ priv fn val_copy_option(mut p: ValParser) fails { ValError } {
     match p.t[key].upper {
         "FORMAT" => val_ident(mut p)?,
         "HEADER" | "FREEZE" => {
-            if !val_take(mut p, "TRUE") { let _ = val_take(mut p, "FALSE") }
+            if val_in_family(p, "postgres") {
+                if !p.t[key].word("HEADER") || !val_take(mut p, "MATCH") { let _ = val_pg_boolean(mut p) }
+            } else if !val_take(mut p, "TRUE") { let _ = val_take(mut p, "FALSE") }
+        },
+        "DEFAULT" if val_in_family(p, "postgres") => val_text_literal(mut p)?,
+        "ON_ERROR" if val_in_family(p, "postgres") => {
+            if !val_take(mut p, "STOP") { val_need(mut p, "IGNORE")? }
+        },
+        "REJECT_LIMIT" if val_in_family(p, "postgres") => val_uint(mut p)?,
+        "LOG_VERBOSITY" if val_in_family(p, "postgres") => {
+            if !val_take(mut p, "DEFAULT") && !val_take(mut p, "VERBOSE") { val_need(mut p, "SILENT")? }
         },
         "DELIMITER" | "QUOTE" | "ESCAPE" => val_copy_char(mut p)?,
+        "NULL" | "ENCODING" if p.dialect == "postgres" => val_text_literal(mut p)?,
         "NULL" | "ENCODING" => val_literal_string(mut p)?,
         "FORCE_QUOTE" | "FORCE_NOT_NULL" | "FORCE_NULL" => {
-            if val_key(p) != "(" { fail val_expected(p, "a list of columns in parentheses") }
+            if val_in_family(p, "postgres") && val_take(mut p, "*") { return }
+            if !val_matches(p, "(") { fail val_expected(p, "a list of columns in parentheses") }
             val_names(mut p)?
         },
         _ => {
@@ -116,6 +261,32 @@ priv fn val_legacy_option(mut p: ValParser) fails { ValError } {
     if key >= p.t.len() { fail val_expected(p, "option") }
     p.i += 1
     match p.t[key].upper {
+        "AVRO" if p.dialect == "redshift" => {
+            let _ = val_take(mut p, "AS")
+            if val_kind(p, "string") { p.i += 1 }
+        },
+        "SHAPEFILE" | "LZOP" | "EXPLICIT_IDS" | "FILLRECORD" | "IGNOREBLANKLINES" | "NOLOAD" |
+        "ROUNDEC" | "TRIMBLANKS" if p.dialect == "redshift" => (),
+        "ORC" if p.dialect is "redshift" | "vertica" => (),
+        "KMS_KEY_ID" | "MASTER_SYMMETRIC_KEY" | "CREDENTIALS" | "ACCESS_KEY_ID" |
+        "SECRET_ACCESS_KEY" | "SESSION_TOKEN" if p.dialect == "redshift" => {
+            let _ = val_take(mut p, "AS")
+            val_comment_value(mut p)?
+        },
+        "MAXERROR" | "READRATIO" | "COMPROWS" if p.dialect == "redshift" => {
+            let _ = val_take(mut p, "AS")
+            val_uint(mut p)?
+        },
+        "SIMPLIFY" if p.dialect == "redshift" => {
+            let auto = val_take(mut p, "AUTO")
+            if !auto || val_kind(p, "number") { val_utility_value(mut p, false)? }
+        },
+        "ENCLOSED" if p.dialect == "vertica" => { val_need(mut p, "BY")?; val_copy_char(mut p)? },
+        "ENCODING" if val_in_family(p, "postgres") || p.dialect == "redshift" => {
+            let _ = val_take(mut p, "AS")
+            val_ident(mut p)?
+        },
+        "ESCAPE" if p.dialect == "greenplum" => { val_comment_value(mut p)? },
         "ACCEPTANYDATE" | "ADDQUOTES" | "ALLOWOVERWRITE" | "BINARY" | "BLANKSASNULL" |
         "BZIP2" | "CLEANPATH" | "EMPTYASNULL" | "ESCAPE" | "GZIP" | "HEADER" | "PARQUET" |
         "REMOVEQUOTES" | "TRUNCATECOLUMNS" | "ZSTD" => (),
@@ -141,7 +312,10 @@ priv fn val_legacy_option(mut p: ValParser) fails { ValError } {
             val_copy_char(mut p)?
         },
         "ENCRYPTED" => { let _ = val_take(mut p, "AUTO") },
-        "EXTENSION" | "FIXEDWIDTH" => val_literal_string(mut p)?,
+        "EXTENSION" | "FIXEDWIDTH" => {
+            if p.dialect == "redshift" { let _ = val_take(mut p, "AS") }
+            val_literal_string(mut p)?
+        },
         "IAM_ROLE" => val_copy_role(mut p)?,
         "IGNOREHEADER" => {
             let _ = val_take(mut p, "AS")
@@ -169,12 +343,19 @@ priv fn val_legacy_option(mut p: ValParser) fails { ValError } {
 priv fn val_csv_option(mut p: ValParser) fails { ValError } {
     if val_take(mut p, "HEADER") { return }
     if val_take(mut p, "FORCE") {
-        if !val_pair(mut p, "NOT", "NULL") { val_need(mut p, "QUOTE")? }
+        if !val_pair(mut p, "NOT", "NULL") && !(p.dialect == "postgres" && val_take(mut p, "NULL")) {
+            val_need(mut p, "QUOTE")?
+        }
+        if val_in_family(p, "postgres") {
+            if val_take(mut p, "*") { return }
+            if val_matches(p, "(") { val_names(mut p)?; return }
+        }
         val_ident(mut p)?
         while val_take(mut p, ",") { val_ident(mut p)? }
         return
     }
     p.i += 1
     let _ = val_take(mut p, "AS")
-    val_copy_char(mut p)?
+    if p.dialect == "greenplum" && p.t[p.i - 1].word("ESCAPE") { val_comment_value(mut p)? }
+    else { val_copy_char(mut p)? }
 }

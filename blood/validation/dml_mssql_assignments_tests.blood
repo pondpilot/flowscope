@@ -1,0 +1,55 @@
+namespace flowscope
+
+test "T-SQL captures a written column separately from an ordinary variable assignment" {
+    for dialect in ["mssql", "fabric"] {
+        for sql in [
+            "SET @s ||= N'foo' || 'bar'",
+            "UPDATE t SET @x = a ||= 'X', @v = b += 1, @n = c = DEFAULT",
+            "UPDATE t SET @x = .t.a += 1, @y = db..t.c |= 2, [@z] ^= 5",
+            "UPDATE t SET @x = col + 1, @v = t.f(y), @k = CASE WHEN i=1 THEN 2 END",
+            "UPDATE t SET t.c.WRITE(NULL, 1, 2), x ||= DEFAULT OUTPUT inserted.x",
+            "MERGE d USING s ON d.id=s.id WHEN MATCHED THEN UPDATE SET @v = d.x ||= s.x;",
+            "DELETE t OUTPUT deleted.id INTO .dbo.log(id) FROM dbo.t AS t",
+            "INSERT ..t (c1, a.b.c.d, a...d, .c.d) SELECT 1,2,3,4",
+            r"SELECT t.$node_id, t.$edge_id, t.$from_id, t.$to_id FROM graph_table t",
+            r"UPDATE t SET $identity += 1, $rowguid = DEFAULT",
+            r"INSERT t ($node_id, $from_id) VALUES (1,2)"
+        ] { check_val_accept(sql, dialect) }
+        for sql in [
+            "SET @s || = 'x'", "SET @s ||== 'x'", "SET @s + = 1", "SET @s +/*gap*/= 1",
+            "SET @s ||= DEFAULT", "UPDATE t SET @s = DEFAULT", "UPDATE t SET @s += DEFAULT",
+            "SET @x = @y = 1", "UPDATE t SET a = b = 1", "UPDATE t SET @v = x = y = 1",
+            "UPDATE t SET @x = a ||=", "UPDATE t SET @v = x | = 3", "UPDATE t SET @v = @n += 2",
+            "UPDATE t SET [@v] = col += 1", "UPDATE t SET c.WRITE(1,)", "UPDATE t SET c. += 1",
+            "UPDATE t SET v=1 OUTPUT inserted.v INTO a.b.c.d.e", "INSERT t (a.,b) VALUES(1,2)",
+            r"UPDATE t SET $unknown = 1", r"SELECT t.$unknown FROM t"
+        ] { assert (try parse_sql_with_dialect(sql, dialect)).is_err() }
+    }
+}
+
+test "T-SQL permits output as a column alias before INTO or a source" {
+    for dialect in ["mssql", "fabric"] {
+        let sql = "OUTPUT inserted.id output INTO dbo.log (id) OUTPUT deleted.x output"
+        let t = lex(sql, dialect)
+        let p = ValParser { t: t.view_of(), sql, dialect }
+        let (dest, items) = val_mssql_output_ranges(mut p)?
+        assert p.i == t.len() && dest == .Some(Span { start: 6, end: 9 })
+        assert items == .Some(Span { start: 13, end: 17 })
+        for sql in [
+            "INSERT dbo.dst OUTPUT CASE WHEN 2=2 THEN 1 ELSE 0 END output VALUES (1)",
+            "UPDATE t SET x=1 OUTPUT inserted.x output INTO dst OUTPUT inserted.x output",
+            "DELETE t OUTPUT deleted.k output, deleted.id",
+            "MERGE a USING b ON b.k=a.k WHEN MATCHED THEN DELETE OUTPUT deleted.k output;"
+        ] { check_val_accept(sql, dialect) }
+        for sql in [
+            "UPDATE t SET x=1 OUTPUT inserted.x OUTPUT other", "UPDATE t SET x=1 OUTPUT inserted.x INTO log OUTPUT",
+            "DELETE t OUTPUT deleted.* output", "INSERT t OUTPUT * output VALUES (1)"
+        ] { assert (try parse_sql_with_dialect(sql, dialect)).is_err() }
+    }
+}
+
+test "T-SQL lint retains SQLFluff grouped SET values" {
+    let sql = r#"SET @param1 = ("test", "test"), @param2 = 2"#
+    assert (try parse_sql_with_dialect(sql, "mssql")).is_err()
+    assert !fix_errors(lint_source(sql, "mssql", fix_config(["LINT_LT_001"]), .None), "PARSE_ERROR")
+}

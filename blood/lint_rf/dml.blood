@@ -17,11 +17,7 @@ priv fn rf_assignments(
             }
             let last = std.num.min(qualified_end(tokens, i), stop)
             if update && last > i + 1 {
-                let parts = rf_parts(tokens, i, last - 2)
-                if !parts.is_empty() {
-                    rf_alias(mut block.scope.sources, parts[0])
-                    let _ = block.scope.sources.exact.insert(std.text.join(parts, "."))
-                }
+                rf_register_name(mut block.scope.sources, tokens, i, last - 2, rules.dialect)
             }
             if block.scope.names != .None {
                 for pos in i..last {
@@ -35,6 +31,57 @@ priv fn rf_assignments(
     }
 }
 
+// PostgreSQL RETURNING WITH names the old and new row independently
+// of the output-column aliases. OLD and NEW themselves are grammar.
+priv fn rf_returning(
+    t: Vec<Token>, start: u64, end: u64, role: RfRole, rules: RfOptions, mut block: RfBlock, mut out: RfFindings
+) {
+    if rules.dialect == "oracle" {
+        rf_oracle_returning(t, start, end, role, rules, mut block, mut out)
+        return
+    }
+    let first = start
+    if dialect_family(rules.dialect) == "postgres" && first + 1 < end && t[first].word("WITH") && t[first + 1].text == "(" {
+        let close = rf_close(t, first + 1, end)
+        for i in first + 3..close {
+            if t[i - 1].word("AS") && t[i].ident() { rf_candidate(t[i], .Other, rules, mut out) }
+        }
+        first = std.num.min(close + 1, end)
+    }
+    if rules.dialect != "generic" && first < end {
+        let depth = t[first].depth
+        for i in first + 1..end {
+            if t[i].depth == depth && t[i - 1].word("AS") && rf_alias_token(t[i]) &&
+                (i + 1 == end || t[i + 1].text == ",") {
+                rf_candidate(t[i], .ColumnAlias, rules, mut out)
+            }
+        }
+    }
+    rf_add(mut block, first, end, role)
+}
+
+priv fn rf_delete_target(t: Vec<Token>, first: u64, end: u64, parent: RfScope, dialect: str) -> RfSources {
+    let target = parent.sources.clone()
+    target.pseudo = true
+    if first < end && t[first].ident() {
+        rf_register_name(mut target, t, first, std.num.min(qualified_end(t, first), end), dialect)
+    }
+    move target
+}
+
+// In a DELETE ... USING list, a direct alias is a child of the write
+// statement. A table name or a JOIN inside that item is further nested.
+// Only the direct aliases supplement the separately recorded target.
+priv fn rf_delete_using(t: Vec<Token>, first: u64, end: u64, dialect: str, mut sources: RfSources) {
+    if first >= end { return }
+    for i in first..end {
+        if i > first && (t[i - 1].text != "," || t[i - 1].depth != t[first].depth) { continue }
+        if al_factor(t, i, end, dialect) is .Some(factor) && factor.alias is .Some(alias) {
+            rf_register_name(mut sources, t, alias, alias + 1, dialect)
+        }
+    }
+}
+
 priv fn rf_update_delete(
     doc: LintInput, rules: RfOptions, start: u64, end: u64, parent: RfScope, mut out: RfFindings
 ) {
@@ -43,31 +90,93 @@ priv fn rf_update_delete(
     let depth = tokens[start].depth
     let block = RfBlock { scope: parent.clone() }
     block.scope.check_qualification = false
+    block.scope.mutation = rules.dialect != "generic"
     block.scope.sources.pseudo = true
     let clause = start
+    let targets: Option<RfSources> = .None
+    let family = dialect_family(rules.dialect)
+    let output = end
+    if dialect_family(rules.dialect) == "mssql" && rf_next_keyword(tokens, start + 1, end, depth, "OUTPUT") < end &&
+        lint_mutation_ranges(tokens, start, end, rules.dialect) is .Some(body) {
+        output = std.num.max(body.values.end, body.target.end)
+    }
     for i in start + 1..=end {
         if i != end {
             if tokens[i].depth != depth || tokens[i - 1].text == "." || tokens[i - 1].word("AS") { continue }
             match tokens[i].upper {
+                "FROM" if lint_temporal_from(tokens, start, i, rules.dialect) => continue,
                 "WHERE" | "FROM" | "RETURNING" | "LIMIT" | "ORDER" => (),
                 "SET" if update => (),
-                "USING" if !update => (),
+                "RETURN" if rules.dialect == "oracle" => (),
+                "PREFERRING" if rules.dialect == "exasol" => (),
+                "OPTION" if dialect_family(rules.dialect) == "mssql" && i + 1 < end &&
+                    tokens[i + 1].text == "(" && rf_close(tokens, i + 1, end) == end - 1 => (),
+                "OUTPUT" if i == output => (),
+                "USING" if !update && family != "mssql" => (),
                 _ => continue,
             }
         }
         let first = clause + 1
+        if clause == start && dialect_family(rules.dialect) == "mssql" { first = lint_skip_top(tokens, first, i) }
+        if clause == start && update && rules.dialect == "sqlite" && first + 1 < i && tokens[first].word("OR") &&
+            (tokens[first + 1].upper is "ROLLBACK" | "ABORT" | "REPLACE" | "FAIL" | "IGNORE") { first += 2 }
         match tokens[clause].upper {
-            "UPDATE" | "FROM" | "USING" => rf_tables(tokens, first, i, false, true, rules, mut block, mut out),
+            "UPDATE" | "FROM" | "USING" => rf_tables(doc, first, i, false, true, rules, mut block, mut out),
             "DELETE" if i == end || !tokens[i].word("FROM") =>
-                rf_tables(tokens, first, i, false, true, rules, mut block, mut out),
+                rf_tables(doc, first, i, false, true, rules, mut block, mut out),
+            "DELETE" if (family is "mysql" | "mssql") => {
+                if family == "mysql" {
+                    while first < i && (tokens[first].upper is "LOW_PRIORITY" | "QUICK" | "IGNORE") { first += 1 }
+                    if rules.dialect == "mariadb" && first + 1 == i && tokens[first].word("HISTORY") { first = i }
+                }
+                if first < i {
+                    if block.scope.names != .None { rf_relation_parts(tokens, first, i, rules, mut out) }
+                    targets = .Some(rf_delete_target(tokens, first, i, parent, rules.dialect))
+                }
+            },
             "DELETE" => (),
+            "PREFERRING" => rf_exasol_preferences(doc, first, i, mut block),
             "SET" => rf_assignments(tokens, first, i, true, .Dml, rules, mut block, mut out),
+            "OUTPUT" => rf_mssql_output(tokens, clause, i, rules, mut block, mut out, .Dml),
+            "RETURNING" | "RETURN" => rf_returning(tokens, first, i, .Dml, rules, mut block, mut out),
+            "WHERE" if (dialect_family(rules.dialect) is "postgres" | "mssql" | "oracle") &&
+                am_pair(tokens, first, i, "CURRENT", "OF") => {
+                let cursor = if first + 2 < i && tokens[first + 2].word("GLOBAL") { first + 3 } else { first + 2 }
+                if cursor < i && !tokens[cursor].text.starts_with("@") {
+                    rf_candidate(tokens[cursor], .Other, rules, mut out)
+                }
+            },
+            "OPTION" => (),
             "ORDER" | "LIMIT" if update => rf_add(mut block, first, i, .Candidates),
             _ => rf_add(mut block, first, i, .Dml),
         }
+        if !update && tokens[clause].word("USING") && (family is "postgres" | "duckdb" | "redshift" | "snowflake") &&
+            targets is .Some(names) {
+            let inputs = names.clone()
+            rf_delete_using(tokens, first, i, rules.dialect, mut inputs)
+            targets = .Some(move inputs)
+        }
+        if block.scope.mutation && targets.is_none() && (tokens[clause].word("UPDATE") || tokens[clause].word("FROM")) {
+            // In DELETE the first table name is always visible to a
+            // correlated SELECT. Only a direct target alias (or target
+            // from_expression) is visible beside it. A nested FROM clause
+            // cannot introduce extra source aliases into that scope.
+            if !update && !(family is "postgres" | "redshift" | "duckdb" | "bigquery" | "snowflake" | "exasol") {
+                targets = .Some(rf_delete_target(tokens, first, i, parent, rules.dialect))
+            } else { targets = .Some(block.scope.sources.clone()) }
+        }
         clause = i
     }
+    if targets is .Some(names) { block.scope.sources = names }
     rf_visit_block(doc, rules, start, end, block, mut out)
+}
+
+// MERGE has the same star exclusion list in its UPDATE and INSERT actions.
+priv fn rf_spark_except(t: Vec<Token>, i: u64, end: u64, rules: RfOptions, mut out: RfFindings) -> bool {
+    if i + 2 >= end || t[i].text != "*" || !t[i + 1].word("EXCEPT") ||
+        dialect_family(rules.dialect) != "databricks" { return false }
+    let _ = rf_name_list(t, i + 2, end, rules, mut out)
+    true
 }
 
 priv fn rf_merge(
@@ -75,19 +184,28 @@ priv fn rf_merge(
 ) {
     let tokens = doc.tokens
     let depth = tokens[start].depth
-    let target = start + 1
-    if target < end && tokens[target].word("INTO") { target += 1 }
+    let target = lint_merge_target(tokens, start + 1, end, rules.dialect)
     let using = rf_next_keyword(tokens, target, end, depth, "USING")
     if using >= end { return }
     let on = rf_next_keyword(tokens, using + 1, end, depth, "ON")
+    if rules.dialect == "duckdb" && on >= end {
+        // MERGE ... USING source USING (id, ...) has no ON predicate.
+        on = rf_next_keyword(tokens, using + 1, end, depth, "USING")
+    }
     if on >= end { return }
     let block = RfBlock { scope: parent.clone() }
     block.scope.check_qualification = false
+    block.scope.mutation = rules.dialect != "generic"
     block.scope.sources.pseudo = true
-    rf_tables(tokens, target, using, false, true, rules, mut block, mut out)
-    rf_tables(tokens, using + 1, on, false, true, rules, mut block, mut out)
+    rf_tables(doc, target, using, false, true, rules, mut block, mut out)
+    rf_tables(doc, using + 1, on, false, true, rules, mut block, mut out)
     let output = std.num.min(rf_next_keyword(tokens, on + 1, end, depth, "OUTPUT"),
         rf_next_keyword(tokens, on + 1, end, depth, "RETURNING"))
+    if rules.dialect == "redshift" && output >= on + 3 && am_pair(tokens, output - 2, output, "REMOVE", "DUPLICATES") {
+        rf_add(mut block, on + 1, output - 2, .Dml)
+        rf_visit_block(doc, rules, start, end, block, mut out)
+        return
+    }
     let clause = rf_next_keyword(tokens, on + 1, output, depth, "WHEN")
     rf_add(mut block, on + 1, clause, .Dml)
     while clause < output {
@@ -99,96 +217,113 @@ priv fn rf_merge(
             let action = then + 1
             if tokens[action].word("UPDATE") {
                 let set = rf_next_keyword(tokens, action + 1, next, depth, "SET")
-                rf_assignments(tokens, set + 1, next, false, .Dml, rules, mut block, mut out)
+                if !rf_spark_except(tokens, set + 1, next, rules, mut out) {
+                    let stop = if rules.dialect == "oracle" { rf_next_keyword(tokens, set + 1, next, depth, "DELETE") }
+                        else { next }
+                    rf_assignments(tokens, set + 1, stop, false, .Dml, rules, mut block, mut out)
+                    if stop < next { rf_add(mut block, stop + 2, next, .Dml) }
+                }
             } else if tokens[action].word("INSERT") {
                 let values = rf_next_keyword(tokens, action + 1, next, depth, "VALUES")
-                rf_rows(tokens, values + 1, next, .Dml, mut block)
+                if rules.dialect == "oracle" && action + 1 < values && tokens[action + 1].text == "(" {
+                    rf_add(mut block, action + 2, rf_close(tokens, action + 1, values), .InputValue)
+                } else if rules.dialect != "generic" && !rf_spark_except(tokens, action + 1, next, rules, mut out) {
+                    let _ = rf_name_list(tokens, action + 1, values, rules, mut out)
+                }
+                let condition = rf_next_keyword(tokens, values + 1, next, depth, "WHERE")
+                rf_rows(tokens, values + 1, condition, .Dml, mut block)
+                rf_add(mut block, condition + 1, next, .Dml)
             }
         }
         clause = next
     }
-    let into = rf_next_keyword(tokens, output + 1, end, depth, "INTO")
-    rf_add(mut block, output + 1, into, .Candidates)
+    if output < end && tokens[output].word("OUTPUT") && dialect_family(rules.dialect) == "mssql" {
+        rf_mssql_output(tokens, output, end, rules, mut block, mut out, .Dml)
+    } else {
+        let into = rf_next_keyword(tokens, output + 1, end, depth, "INTO")
+        if output < end && tokens[output].word("RETURNING") {
+            rf_returning(tokens, output + 1, into, .Candidates, rules, mut block, mut out)
+        } else { rf_add(mut block, output + 1, into, .Candidates) }
+    }
     rf_visit_block(doc, rules, start, end, block, mut out)
-}
-
-// PARTITION can be the target table's name, including after INSERT modifiers.
-priv fn rf_insert_target(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
-    let i = start + 1
-    if i + 1 < end && tokens[i].word("OR") { i += 2 }
-    else if i < end && tokens[i].word("REPLACE") { i += 1 }
-    if dialect == "mysql" || dialect == "generic" {
-        if i < end && (tokens[i].upper is "HIGH_PRIORITY" | "LOW_PRIORITY" | "DELAYED") { i += 1 }
-        if i < end && tokens[i].word("IGNORE") { i += 1 }
-    }
-    for keyword in ["OVERWRITE", "INTO", "LOCAL", "TABLE"] {
-        if i < end && tokens[i].word(keyword) { i += 1 }
-    }
-    i
 }
 
 priv fn rf_insert(
     doc: LintInput, rules: RfOptions, start: u64, end: u64, parent: RfScope, mut out: RfFindings
 ) {
     let tokens = doc.tokens
-    // INSERT OVERWRITE DIRECTORY is a separate statement variant. Only
-    // the raw Spark option-key fallback runs for it.
-    if start + 2 < end && tokens[start + 1].word("OVERWRITE") {
-        let path = if tokens[start + 2].word("LOCAL") { start + 3 } else { start + 2 }
-        if path < end && tokens[path].word("DIRECTORY") { return }
-    }
     let depth = tokens[start].depth
-    let source = end
-    let assignments = end
-    let limit = end
-    let returning = end
-    let partition = end
-    for i in start + 1..end {
-        if tokens[i].depth != depth { continue }
-        // Unlike target columns, INSERT PARTITION entries are expressions.
-        if tokens[i].word("PARTITION") && source == end && assignments == end &&
-            i + 1 < end && tokens[i + 1].text == "(" && !(tokens[i - 1].upper is "." | "AS") &&
-            i > rf_insert_target(tokens, start, end, rules.dialect) {
-            partition = i + 1
+    let named = rules.dialect != "generic" && parent.names != .None
+    if lint_special_insert(doc, start, end) is .Some(body) {
+        if named && body.multiple {
+            for name in body.targets { rf_insert_names(tokens, name.start, body.source.start, rules, mut out) }
+            let block = RfBlock { scope: parent.clone() }
+            for i in start + 1..body.source.start {
+                if tokens[i].depth != depth { continue }
+                if tokens[i].word("VALUES") && i + 1 < body.source.start && tokens[i + 1].text == "(" {
+                    rf_add(mut block, i + 2, rf_close(tokens, i + 1, body.source.start), .InputValue)
+                } else if tokens[i].word("WHEN") {
+                    let then = rf_next_keyword(tokens, i + 1, body.source.start, depth, "THEN")
+                    rf_add(mut block, i + 1, then, .Candidates)
+                }
+            }
+            rf_visit_block(doc, rules, start, body.source.start, block, mut out)
         }
-        if source == end && limit == end && assignments == end && (rf_query_at(tokens, i, end) ||
-            (tokens[i].text == "(" && rf_query_at(tokens, i + 1, end))) { source = i }
-        if tokens[i].word("RETURNING") {
-            returning = i
-            limit = std.num.min(limit, i)
+        out.pending.push(RfTask { start: body.source.start, end: body.source.end, scope: parent.clone() })
+        return
+    }
+    let target = lint_insert_target(tokens, start, end, rules.dialect)
+    if target >= end { return }
+    let input = lint_insert_source(doc, start, end)
+    if rules.dialect == "oracle" && tokens[target].text == "(" {
+        // An inline view is an independent query even though the INSERT
+        // writes to it. WITH CHECK OPTION belongs inside this group.
+        out.pending.push(RfTask { start: target + 1, end: rf_close(tokens, target, input.start), scope: parent.clone() })
+    } else if named { rf_insert_names(tokens, target, input.start, rules, mut out) }
+    let block = RfBlock { scope: parent.clone() }
+    let family = dialect_family(rules.dialect)
+    let role: RfRole = if rules.dialect == "generic" { .Candidates } else { .InputValue }
+    for i in target + 1..input.start {
+        if tokens[i].depth != depth || tokens[i - 1].text == "." || tokens[i - 1].word("AS") { continue }
+        if named && tokens[i].word("OUTPUT") && family == "mssql" {
+            block.scope.mutation = true
+            rf_mssql_output(tokens, i, input.start, rules, mut block, mut out, .Dml)
             break
         }
-        if tokens[i].word("ON") && i + 1 < end &&
-            (tokens[i + 1].word("CONFLICT") || tokens[i + 1].word("DUPLICATE")) {
-            limit = i
-            let update = rf_next_keyword(tokens, i + 1, end, depth, "UPDATE")
-            if update < end { assignments = update + 1 }
+        if named && rules.dialect == "clickhouse" && tokens[i].word("SETTINGS") && i + 2 < input.start &&
+            tokens[i + 2].text == "=" {
+            rf_click_settings(doc, i, input.start, rules, mut out)
         }
-        if tokens[i].word("SET") && (source == end || limit < i) { assignments = i + 1 }
+        if named && (rules.dialect is "starrocks" | "doris") && i + 2 < input.start &&
+            am_pair(tokens, i, input.start, "WITH", "LABEL") {
+            rf_candidate(tokens[i + 2], .Other, rules, mut out)
+            let _ = rf_name_list(tokens, i + 3, input.start, rules, mut out)
+        }
+        if tokens[i].word("PARTITION") && i + 1 < input.start && tokens[i + 1].text == "(" {
+            rf_add(mut block, i + 2, rf_close(tokens, i + 1, input.start), role)
+        }
+        if family == "databricks" && tokens[i].word("REPLACE") && i + 1 < input.start &&
+            (tokens[i + 1].upper is "ON" | "WHERE" | "USING") {
+            rf_add(mut block, i + 2, input.start, role)
+            break
+        }
     }
-    if source < limit {
-        out.pending.push(RfTask { start: source, end: limit, scope: parent.clone() })
+    if input.start < input.end {
+        if tokens[input.start].word("SET") {
+            rf_assignments(tokens, input.start + 1, input.end, false, role, rules, mut block, mut out)
+        } else if rules.dialect == "mariadb" && tokens[input.start].word("TABLE") {
+            if named { let _ = rf_relation_path(tokens, input.start + 1, input.end, rules, mut out) }
+        } else {
+            out.pending.push(RfTask { start: input.start, end: input.end, scope: parent.clone() })
+        }
     }
-    if assignments >= end && returning >= end && partition >= end { return }
-    let block = RfBlock { scope: parent.clone() }
-    if partition < end {
-        rf_add(mut block, partition + 1, rf_close(tokens, partition, end), .Candidates)
-    }
-    if assignments < returning {
-        let condition = rf_next_keyword(tokens, assignments, returning, depth, "WHERE")
-        let role: RfRole = if assignments > limit { .Expressions } else { .Candidates }
-        rf_assignments(tokens, assignments, condition, false, role, rules, mut block, mut out)
-        rf_add(mut block, condition + 1, returning, role)
-    }
-    rf_add(mut block, returning + 1, end, .Candidates)
-    rf_visit_block(doc, rules, start, end, block, mut out)
+    rf_insert_tail(doc, input.end, end, rules, mut block, mut out)
+    if !block.expressions.is_empty() { rf_visit_block(doc, rules, start, end, block, mut out) }
 }
 
-// T-SQL puts trigger events after the table name, before AS. Other
-// dialects put them before ON. The body can be a bare statement sequence,
-// a BEGIN/END block, or a routine invocation outside the reference walk.
-priv fn rf_trigger_body(tokens: Vec<Token>, start: u64, end: u64, depth: u64, dialect: str) -> u64 {
-    if dialect == "mssql" { return std.num.min(end, rf_next_keyword(tokens, start, end, depth, "AS") + 1) }
+// A trigger body can be a bare statement sequence, a BEGIN/END
+// block, or a routine invocation outside the reference walk.
+priv fn rf_trigger_body(tokens: Vec<Token>, start: u64, end: u64, depth: u64) -> u64 {
     for i in start..end {
         if tokens[i].depth != depth || (i > start && tokens[i - 1].text == ".") { continue }
         match tokens[i].upper {
@@ -210,16 +345,49 @@ priv fn rf_policy_trigger(
     if on + 1 >= end { return }
     let table_end = std.num.min(qualified_end(tokens, on + 1), end)
     let block = RfBlock { scope: parent.clone() }
-    block.scope.names = .None
-    block.scope.check_qualification = false
-    block.scope.check_style = false
+    if rules.dialect == "generic" { block.scope.names = .None } else {
+        let name = rf_exists_name(tokens, start + 1, on)
+        let stop = rf_relation_path(tokens, name, on, rules, mut out)
+        if trigger && dialect_family(rules.dialect) == "mssql" {
+            rf_mssql_trigger(tokens, on + 1, end, rules, mut out)
+            return
+        }
+        rf_relation_parts(tokens, on + 1, table_end, rules, mut out)
+        if trigger {
+            let of = rf_next_keyword(tokens, stop, on, depth, "OF")
+            if of < on { rf_column_aliases(tokens, of + 1, on, false, rules, mut out) }
+        }
+    }
+    // Transition records and policy columns are not FROM sources.
+    // SELECTs inside the body still have their own ordinary RF02/03
+    // scope and inherit the target names for RF01.
+    if rules.dialect == "generic" {
+        block.scope.check_qualification = false
+        block.scope.check_style = false
+    }
     block.scope.sources.pseudo = true
-    block.scope.sources.trigger = trigger
-    rf_register_name(mut block.scope, tokens, on + 1, table_end)
+    rf_register_name(mut block.scope.sources, tokens, on + 1, table_end, rules.dialect)
     if trigger {
-        let body = rf_trigger_body(tokens, table_end, end, depth, rules.dialect)
+        for event in start + 1..on {
+            if tokens[event].upper is "INSERT" | "UPDATE" { block.scope.sources.trigger_new = true }
+            if tokens[event].upper is "DELETE" | "UPDATE" { block.scope.sources.trigger_old = true }
+        }
+        if dialect_family(rules.dialect) == "mysql" && table_end + 2 < end &&
+            am_pair(tokens, table_end, end, "FOR", "EACH") && tokens[table_end + 2].word("ROW") {
+            let first = table_end + 3
+            if first + 1 < end && (tokens[first].upper is "FOLLOWS" | "PRECEDES") { first += 2 }
+            for input in lint_script_statements(doc, first, end, true) {
+                out.pending.push(RfTask { start: input.start, end: input.end, scope: block.scope.clone() })
+            }
+            return
+        }
+        let body = rf_trigger_body(tokens, table_end, end, depth)
         let condition = rf_next_keyword(tokens, table_end, body, depth, "WHEN")
         rf_add(mut block, condition + 1, body, .Dml)
+        if rules.dialect != "generic" && body + 2 < end && tokens[body].word("EXECUTE") &&
+            (tokens[body + 1].upper is "PROCEDURE" | "FUNCTION") {
+            rf_function_or_type_path(tokens, body + 2, end, false, rules, mut out)
+        }
         let first = body
         let limit = end
         if first < end && tokens[first].word("BEGIN") {

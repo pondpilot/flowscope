@@ -35,6 +35,7 @@ pub struct FixOptions {
 priv struct Replacement {
     code: str
     edits: Vec<IssuePatchEdit>
+    statement: u64 = 0
 }
 
 priv fn fix_intersects(a: Span, b: Span) -> bool {
@@ -51,9 +52,31 @@ priv fn fix_position(spans: Vec<Span>, at: u64) -> u64 {
     lo
 }
 
+priv fn fix_reserve(mut spans: Vec<Span>, span: Span) -> bool {
+    let i = fix_position(spans, span.start)
+    if i == spans.len() { spans.push(span); return true }
+    (try spans.insert(i, span)).is_ok()
+}
+
 priv fn fix_blocked(spans: Vec<Span>, s: Span) -> bool {
     let i = fix_position(spans, s.start)
     (i > 0 && fix_intersects(spans[i - 1], s)) || (i < spans.len() && fix_intersects(spans[i], s))
+}
+
+// Edits may sit at either boundary of a tag. A layout rewrite spanning
+// multiple tags must preserve each tag verbatim and in source order.
+priv fn fix_protects_templates(sql: str, tags: Vec<Span>, span: Span, replacement: str) -> bool {
+    if tags.is_empty() { return true }
+    let first = fix_position(tags, span.start)
+    if first > 0 && tags[first - 1].end > span.start { return false }
+    if first == tags.len() || tags[first].start >= span.end { return true }
+    let pos = first
+    for next in lt_template_spans(replacement, 0, replacement.len()) {
+        if pos == tags.len() || tags[pos].end > span.end ||
+            sql[tags[pos].start..tags[pos].end] != replacement[next.start..next.end] { return false }
+        pos += 1
+    }
+    pos == tags.len() || tags[pos].start >= span.end
 }
 
 priv fn fix_candidate(sql: str, issue: Issue, options: FixOptions, tags: Vec<Span>, mut counts: SkippedFixes) -> Option<Replacement> {
@@ -68,22 +91,15 @@ priv fn fix_candidate(sql: str, issue: Issue, options: FixOptions, tags: Vec<Spa
         counts.display_only += 1
         return .None
     }
-    // AL01/02 are the two legacy rules whose edit positions are relative to
-    // the statement. For both styles the edit ends at the alias's first byte.
-    // Use that known anchor even when comments precede the statement.
-    let offset: u64 = 0
-    if issue.code is "LINT_AL_001" | "LINT_AL_002" {
-        let .Some(alias) = issue.span else { return .None }
-        if alias.start < patch.edits[0].span.end { return .None }
-        offset = alias.start - patch.edits[0].span.end
-    }
+    let .Some(offset) = lint_edit_offset(issue, patch) else { return .None }
     let edits = patch.edits.clone()
     for edit in mut edits {
         let s = edit.span
         if s.start > s.end || offset > sql.len() || s.end > sql.len() - offset { return .None }
         let span = Span { start: s.start + offset, end: s.end + offset }
         if !sql.is_char_boundary(span.start) || !sql.is_char_boundary(span.end) { return .None }
-        if issue.code != "LINT_LT_005" && fix_blocked(tags, span) {
+        if !(options.include_unsafe && issue.code == "LINT_JJ_001") &&
+            !fix_protects_templates(sql, tags, span, edit.replacement) {
             counts.protected_range_blocked += 1
             return .None
         }
@@ -96,34 +112,72 @@ priv fn fix_candidate(sql: str, issue: Issue, options: FixOptions, tags: Vec<Spa
             return .None
         }
     }
-    .Some(Replacement { code: issue.code.clone(), edits })
+    .Some(Replacement { code: issue.code.clone(), edits, statement: issue.statement_index ?? 0 })
+}
+
+// Wrapping a control body moves its header onto a new line, changing
+// the indentation inferred for nested statements. Defer its whole patch
+// until the children are wrapped. Sorted TQ05 siblings never intersect,
+// so only the next TQ05 can be the first child.
+priv fn fix_wraps_child(groups: [Replacement], i: u64) -> bool {
+    for j in i + 1..groups.len() {
+        if groups[j].code != "LINT_TQ_005" { continue }
+        let child = groups[j].edits[0].span
+        return groups[i].edits.any { edit =>
+            edit.span.start < child.start && child.start < edit.span.end && child.end <= edit.span.end
+        }
+    }
+    false
 }
 
 priv fn fix_plan(sql: str, dialect: str, issues: Vec<Issue>, options: FixOptions, mut counts: SkippedFixes) -> Vec<Replacement> {
-    let tags: Vec<Span> = if options.include_unsafe { [] } else { lt_template_spans(sql, 0, sql.len()) }
+    let tags = lt_template_spans(sql, 0, sql.len())
     let candidates: Vec<Replacement> = []
+    let removing_alias: Set<u64> = []
     let right_join = false
     for issue in issues {
         if options.legacy && issue.code == "LINT_CV_008" { right_join = true }
-        if fix_candidate(sql, issue, options, tags, mut counts) is .Some(group) { candidates.push(move group) }
+        if fix_candidate(sql, issue, options, tags, mut counts) is .Some(group) {
+            if group.code is "LINT_AL_005" | "LINT_AL_007" { removing_alias.insert(group.statement) }
+            candidates.push(move group)
+        }
     }
     candidates.sort_by { a, b => a.edits[0].span.start.cmp(b.edits[0].span.start).then(a.code.cmp(b.code)) }
     // Prefer precise patches over the wider rewrite. Overlaps are reconsidered
     // using fresh token ranges on the next pass.
     if right_join { fix_right_joins(sql, dialect, issues, tags, mut candidates) }
     let used: Vec<Span> = []
+    let moved_gaps: Vec<Span> = []
     let accepted: Vec<Replacement> = []
-    for group in candidates {
+    for i in 0..candidates.len() {
+        let group = candidates[i]
+        // A new qualifier can refer to a removed alias even though its
+        // edit never touches the declaration. Recompute column references
+        // and USING expansions against the next pass's surviving names.
+        if (group.code is "LINT_RF_003" | "LINT_ST_007") && removing_alias.contains(group.statement) { continue }
         let blocked = for edit in group.edits {
             if fix_blocked(used, edit.span) { break true }
+            // LT01 can split the gap after a moved terminator into
+            // separate line break and indentation edits. Defer both,
+            // leaving trailing whitespace and other rules independent.
+            if group.code == "LINT_LT_001" && !moved_gaps.is_empty() {
+                let j = moved_gaps.view_of().partition_point { gap => gap.end < edit.span.start }
+                if j < moved_gaps.len() && moved_gaps[j].start <= edit.span.start &&
+                    edit.span.end <= moved_gaps[j].end &&
+                    (lex_at_line_end(sql, edit.span.start) || !lex_at_line_end(sql, edit.span.end)) { break true }
+            }
         } else { false }
-        if blocked {
+        if blocked || (group.code == "LINT_TQ_005" && fix_wraps_child(candidates, i)) {
             counts.overlap_conflict_blocked += 1
             continue
         }
         for edit in group.edits {
-            let i = fix_position(used, edit.span.start)
-            if i == used.len() { used.push(edit.span) } else if (try used.insert(i, edit.span)).is_err() { return [] }
+            if group.code == "LINT_CV_006" && edit.span.start < edit.span.end &&
+                sql.byte(edit.span.end - 1) == ';' && edit.replacement.is_empty() {
+                let end = lex_skip_whitespace(sql, edit.span.end)
+                if end < sql.len() && !fix_reserve(mut moved_gaps, Span { start: edit.span.end, end }) { return [] }
+            }
+            if !fix_reserve(mut used, edit.span) { return [] }
         }
         accepted.push(group.clone())
     }
@@ -132,10 +186,11 @@ priv fn fix_plan(sql: str, dialect: str, issues: Vec<Issue>, options: FixOptions
     accepted
 }
 
-priv fn fix_apply(sql: str, groups: Vec<Replacement>, select: Option<str>) -> str {
+priv fn fix_apply(sql: str, groups: Vec<Replacement>, select: Option<str>, layout_only: bool = false) -> str {
     let edits: Vec<IssuePatchEdit> = []
     for group in groups {
         if select is .Some(code) && group.code != code { continue }
+        if layout_only && !group.code.starts_with("LINT_LT_") { continue }
         for edit in group.edits { edits.push(edit.clone()) }
     }
     edits.sort_by { a, b => a.span.start.cmp(b.span.start) }

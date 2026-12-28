@@ -26,6 +26,7 @@ priv struct TmplToken {
     text: str
     line: u64
     plain_string: bool = false
+    source_start: u64 = 0
 }
 
 priv fn tmpl_trim_end(s: str, start: u64, end: u64) -> u64 {
@@ -219,7 +220,8 @@ priv fn tmpl_operator(s: str, mut pos: u64, line: u64) -> str fails { TmplError 
 }
 
 // A matching close only terminates a tag outside nested brackets and strings.
-priv fn tmpl_lex_tag(s: str, mut pos: u64, mut line: u64, close: str, mut tokens: Vec<TmplToken>) fails { TmplError } {
+priv fn tmpl_lex_tag(s: str, mut pos: u64, mut line: u64, close: str,
+                     mut tokens: Vec<TmplToken>) -> u64 fails { TmplError } {
     let opened: u64 = 0
     let closed: u64 = 0
     while pos < s.len() {
@@ -231,10 +233,10 @@ priv fn tmpl_lex_tag(s: str, mut pos: u64, mut line: u64, close: str, mut tokens
         } else if opened == closed && (s.matches_at(at, close) || (tmpl_control(s, at) && s.matches_at(at + 1, close))) {
             let kind = if close == "}}" { "end of variable block" } else { "end of block" }
             tokens.push(TmplToken { kind, text: close.clone(), line })
-            pos += if tmpl_control(s, at) { 3 } else { 2 }
-            if b == '-' { pos = tmpl_skip_space(s, pos) }
+            let end = at + if tmpl_control(s, at) { 3 } else { 2 }
+            pos = if b == '-' { tmpl_skip_space(s, end) } else { end }
             line = tmpl_next_line(line, s[at..pos])
-            return
+            return end
         } else if b == '\'' || b == '"' {
             // MiniJinja attaches a decoder failure to the last complete
             // token. An unterminated string uses its own end location.
@@ -257,6 +259,8 @@ priv fn tmpl_lex_tag(s: str, mut pos: u64, mut line: u64, close: str, mut tokens
         }
         line = tmpl_next_line(line, s[at..pos])
     }
+    // The parser reports the missing delimiter on the terminal token.
+    0
 }
 
 priv fn tmpl_basic_tag(s: str, start: u64, name: str) -> Option<u64> {
@@ -267,7 +271,7 @@ priv fn tmpl_basic_tag(s: str, start: u64, name: str) -> Option<u64> {
     if s.matches_at(pos, "%}") { .Some(pos + 2) } else { .None }
 }
 
-priv fn tmpl_raw(s: str, start: u64, mut pos: u64, line: u64) -> str fails { TmplError } {
+priv fn tmpl_raw(s: str, start: u64, mut pos: u64, line: u64, record: Span -> ()) -> str fails { TmplError } {
     let body = if s.byte(start - 3) == '-' { tmpl_skip_space(s, start) } else { start }
     pos = body
     while pos < s.len() {
@@ -278,13 +282,14 @@ priv fn tmpl_raw(s: str, start: u64, mut pos: u64, line: u64) -> str fails { Tmp
         if tmpl_basic_tag(s, pos, "endraw") is .Some(end) {
             let stop = if s.byte(at + 2) == '-' { tmpl_trim_end(s, body, at) } else { at }
             pos = if s.byte(end - 3) == '-' { tmpl_skip_space(s, end) } else { end }
+            record(Span { start: at, end })
             return s[body..stop].clone()
         }
     }
     fail tmpl_syntax(tmpl_next_line(line, s[start..s.len()]), "unexpected end of raw block")
 }
 
-priv fn tmpl_tokenize(s: str, mut tokens: Vec<TmplToken>) fails { TmplError } {
+priv fn tmpl_tokenize(s: str, mut tokens: Vec<TmplToken>, record: Span -> ()) fails { TmplError } {
     let pos: u64 = 0
     let line: u64 = 1
     while pos < s.len() {
@@ -301,7 +306,7 @@ priv fn tmpl_tokenize(s: str, mut tokens: Vec<TmplToken>) fails { TmplError } {
         let at = pos
         let trim = at + 2 < s.len() && s.byte(at + 2) == '-'
         let end = if trim { tmpl_trim_end(s, start, at) } else { at }
-        if end > start { tokens.push(TmplToken { kind: "text", text: s[start..end].clone(), line }) }
+        if end > start { tokens.push(TmplToken { kind: "text", text: s[start..end].clone(), line, source_start: start }) }
         line = tmpl_next_line(line, s[start..at])
         if at == s.len() { break }
         pos += 2
@@ -318,23 +323,31 @@ priv fn tmpl_tokenize(s: str, mut tokens: Vec<TmplToken>) fails { TmplError } {
         } else {
             if b == '%' && tmpl_basic_tag(s, pos, "raw") is .Some(body) {
                 let raw_line = tmpl_next_line(line, s[at..body])
-                let text = tmpl_raw(s, body, mut pos, raw_line)?
-                tokens.push(TmplToken { kind: "text", text, line: raw_line })
+                record(Span { start: at, end: body })
+                let text = tmpl_raw(s, body, mut pos, raw_line, record)?
+                let start = if s.byte(body - 3) == '-' { tmpl_skip_space(s, body) } else { body }
+                tokens.push(TmplToken { kind: "text", text, line: raw_line, source_start: start })
                 line = tmpl_next_line(line, s[at..pos])
                 continue
             }
             let close = if b == '%' { "%}" } else { "}}" }
-            tokens.push(TmplToken { kind: "open", text: s[at..at + 2].clone(), line })
-            tmpl_lex_tag(s, mut pos, mut line, close, mut tokens)?
+            tokens.push(TmplToken { kind: "open", text: s[at..at + 2].clone(), line, source_start: at })
+            let first = tokens.len()
+            let end = tmpl_lex_tag(s, mut pos, mut line, close, mut tokens)?
+            // JJ01 checks expressions and block boundaries, including
+            // skipped branches. A branch separator is neither boundary.
+            if end != 0 && (b != '%' || !(tokens[first].text is "else" | "elif")) {
+                record(Span { start: at, end })
+            }
         }
     }
 }
 
 // Keep a lexical error on the terminal token. As with a streaming parser,
 // an earlier syntax error in the already scanned tokens takes precedence.
-priv fn tmpl_lex(s: str) -> Vec<TmplToken> {
+priv fn tmpl_lex_source(s: str, record: Span -> ()) -> Vec<TmplToken> {
     let tokens: Vec<TmplToken> = []
-    let result = try tmpl_tokenize(s, mut tokens)
+    let result = try tmpl_tokenize(s, mut tokens, record)
     let n = tokens.len()
     let line = if n > 0 { tokens[n - 1].line } else { 1 }
     let text = ""
@@ -346,4 +359,8 @@ priv fn tmpl_lex(s: str) -> Vec<TmplToken> {
     }
     tokens.push(TmplToken { kind: "end of input", text, line })
     tokens
+}
+
+priv fn tmpl_lex(s: str) -> Vec<TmplToken> {
+    tmpl_lex_source(s, { _ => () })
 }

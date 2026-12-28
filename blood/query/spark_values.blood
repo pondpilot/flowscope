@@ -1,0 +1,100 @@
+namespace flowscope
+
+priv struct QuerySparkValues {
+    priv fields: Vec<ColumnSchema> = []
+    priv cells: Vec<Span> = []
+    priv alias: Option<u64> = .None
+}
+
+// Spark expands just the outer STRUCT or row constructor. An expression
+// beginning with a group can still be a scalar, e.g. (1 + 2) * 3. A
+// field's own AS label never overrides VALUES' default col1, col2, ...
+priv fn query_spark_cells(t: Vec<Token>, row: Span) -> Vec<Span> {
+    let first = row.start
+    let end = row.end
+    while first + 2 < end && t[first].text == "(" && matching_paren(t, first) == end - 1 {
+        if expr_is_query(t, first + 1, end - 1) || val_scalar_relation(t.view_of()[..end - 1], first + 1, "sparksql") {
+            return [Span { start: first, end }]
+        }
+        first += 1
+        end -= 1
+    }
+    if first + 2 < end && t[first].word("STRUCT") && t[first + 1].text == "(" &&
+        matching_paren(t, first + 1) == end - 1 {
+        first += 2
+        end -= 1
+    } else if row.start == first { return [row] }
+    let cells: Vec<Span> = []
+    while first < end {
+        let stop = projection_item_end(t, first, end, "sparksql")
+        if first < stop { cells.push(Span { start: first, end: expr_spark_field_end(t, first, stop) }) }
+        first = stop + 1
+    }
+    cells
+}
+
+// The row grammar decides where the alias starts. Use the same layout
+// for output ordinals, CTEs, inline table factors and completion.
+priv fn query_spark_value_rows(t: Vec<Token>, start: u64, end: u64, source: bool) -> Option<QuerySparkValues> {
+    let p = ValParser { t: t.view_of()[..end], i: start + 1, sql: "", dialect: "sparksql" }
+    let rows: Vec<Span> = []
+    let .Ok(known) = try val_spark_values(mut p, source, { row => rows.push(row) }) else { return .None }
+    let result = QuerySparkValues {}
+    let first = p.i
+    if (try val_spark_values_alias(mut p, known)).is_err() { return .None }
+    let labels: Vec<str> = []
+    if p.i > first {
+        let at = if first + 1 < p.i { rel_alias_start(t, first, p.i, "sparksql") } else { first }
+        let open = at
+        if t[at].text != "(" {
+            result.alias = .Some(at)
+            open = expr_identifier_end(t, at, p.i, "sparksql", true)
+        }
+        if open + 2 < p.i && t[open].text == "(" {
+            labels = projection_spark_labels(t, Span { start: open + 1, end: p.i - 1 })
+        }
+    }
+    for i in 0..rows.len() {
+        let cells = query_spark_cells(t, rows[i])
+        if i > 0 && cells.len() != result.fields.len() ||
+            known is .Some(width) && cells.len() != width ||
+            !labels.is_empty() && cells.len() != labels.len() { return .None }
+        for j in 0..cells.len() {
+            let cell = cells[j]
+            let kind = infer_expr_type(t, cell.start, cell.end, "sparksql")
+            if i == 0 {
+                let name = if labels.is_empty() { "col${j + 1}" } else { labels[j].clone() }
+                result.fields.push(ColumnSchema { name, data_type: kind })
+            } else if result.fields[j].data_type != kind { result.fields[j].data_type = .None }
+        }
+        result.cells.append_move(move cells)
+    }
+    .Some(move result)
+}
+
+priv fn query_spark_values(mut ctx: Context, t: Vec<Token>, start: u64, end: u64,
+                           target: Option<str>, positions: Vec<str>) -> bool {
+    let sink = if target.is_some() { target.clone() } else { ctx.sink.clone() }
+    // INSERT writes the destination's schema. The temporary VALUES
+    // column names do not declare additional columns on that table.
+    if !ctx.column_lineage || sink.is_none() || ctx.query_depth == 1 && t[0].word("INSERT") { return false }
+    let .Some(rows) = query_spark_value_rows(t, start, end, false) else { return false }
+    let refs: Vec<Vec<ColumnRef>> = []
+    for _ in rows.fields { refs.push([]) }
+    // Constants have no dependency on an adjacent table in FROM.
+    // Scalar queries still see any qualified outer references.
+    push_scope(mut ctx)
+    for i in 0..rows.cells.len() {
+        let cell = rows.cells[i]
+        let inputs = rel_expansion_sources(mut ctx, t, cell.start, cell.end, false)
+        refs[i % rows.fields.len()].append_move(move inputs)
+    }
+    for i in 0..rows.fields.len() {
+        let name = if i < positions.len() { positions[i] } else { rows.fields[i].name }
+        if name.is_empty() { continue }
+        let field = add_output(mut ctx, sink, name, refs[i], .None, rows.fields[i].data_type, .None, false)
+        if positions.is_empty() && field is .Some(column) { ctx.query_columns.push(move column) }
+    }
+    pop_scope(mut ctx)
+    true
+}

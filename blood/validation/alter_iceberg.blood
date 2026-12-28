@@ -1,0 +1,58 @@
+namespace flowscope
+
+// A version tag identifies a snapshot. It is independent of the governance
+// tags accepted by SET TAG and UNSET TAG on ordinary Snowflake objects.
+priv fn val_snow_version_tag(mut p: ValParser) fails { ValError } {
+    let action = p.i
+    p.i += 1
+    let create = val_at(p.t, action) == "CREATE"
+    let replace = create && val_pair(mut p, "OR", "REPLACE")
+    val_need(mut p, "VERSION_TAG")?
+    if create && !replace { val_if_not_exists(mut p) }
+    if val_at(p.t, action) == "DROP" { let _ = val_pair(mut p, "IF", "EXISTS") }
+    if p.i >= p.t.len() || !p.t[p.i].ident() || (val_key(p) is "AS" | "IF") {
+        fail val_expected(p, "version tag name")
+    }
+    p.i += 1
+    if val_at(p.t, action) == "DROP" || (create && !val_matches(p, "AS")) { return }
+    val_need(mut p, "AS")?
+    val_need(mut p, "OF")?
+    if !val_take(mut p, "VERSION") { val_need(mut p, "TIMESTAMP")? }
+    val_uint(mut p)?
+    if val_at(p.t, action) != "ALTER" && val_take(mut p, "RETAIN") {
+        val_uint(mut p)?
+        if !val_take(mut p, "DAYS") && !val_take(mut p, "HOURS") { val_need(mut p, "MINUTES")? }
+    }
+}
+
+priv fn val_snow_iceberg_action(mut p: ValParser) -> bool fails { ValError } {
+    if val_key(p) is "SET" | "UNSET" { val_snow_alter_properties(mut p, "ICEBERG")? }
+    else if val_take(mut p, "REFRESH") {
+        if val_kind(p, "string") { val_comment_value(mut p)? }
+    } else if val_take(mut p, "OPTIMIZE") {
+        val_need(mut p, "(")?
+        val_need(mut p, "REMOVE_POSITION_DELETES")?
+        val_need(mut p, ")")?
+    } else if val_take(mut p, "UPGRADE") {
+        val_need(mut p, "TO")?
+        val_need(mut p, "ICEBERG")?
+        val_need(mut p, "VERSION")?
+        val_need(mut p, "3")?
+    } else if val_take(mut p, "CONVERT") {
+        val_need(mut p, "TO")?
+        val_need(mut p, "MANAGED")?
+        if val_take(mut p, "FILE_PATH") || val_take(mut p, "BASE_LOCATION") {
+            val_need(mut p, "=")?
+            val_comment_value(mut p)?
+        }
+        if val_take(mut p, "DROP_FROM_SOURCE_CATALOG") {
+            val_need(mut p, "=")?
+            val_snow_boolean(mut p)?
+        }
+        if val_take(mut p, "STORAGE_SERIALIZATION_POLICY") { val_snow_property(mut p, p.i - 1)? }
+    } else if (val_key(p) is "CREATE" | "REPLACE") ||
+        ((val_key(p) is "DROP" | "ALTER") && val_next_is(p, "VERSION_TAG")) {
+        val_snow_version_tag(mut p)?
+    } else { return false }
+    true
+}

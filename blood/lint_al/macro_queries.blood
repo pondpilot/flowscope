@@ -1,0 +1,29 @@
+namespace flowscope
+
+// A DuckDB macro can have several signatures. The macro parser identifies
+// each complete body without treating a comma in a SELECT as an overload.
+@derive(Copy)
+priv struct LintDuckMacro {
+    priv parameters: Span
+    priv body: Span
+    priv table: bool
+}
+
+priv fn lint_duck_macros(doc: LintInput, name: u64, end: u64) -> Vec<LintDuckMacro> {
+    let t = doc.tokens
+    let macros: Vec<LintDuckMacro> = []
+    if name >= end || !t[name].ident() { return macros }
+    let p = ValParser { t: t.view_of()[..end], sql: doc.sql, dialect: doc.dialect, i: qualified_end(t, name) }
+    while p.i < end && t[p.i].text == "(" {
+        let open = p.i
+        let .Ok(table) = try val_create_macro(mut p) else { break }
+        let close = matching_paren(t, open)
+        let body = close + if table { 3 } else { 2 }
+        if body >= p.i { break }
+        macros.push(LintDuckMacro {
+            parameters: Span { start: open + 1, end: close }, body: Span { start: body, end: p.i }, table,
+        })
+        if !val_take(mut p, ",") { break }
+    }
+    move macros
+}

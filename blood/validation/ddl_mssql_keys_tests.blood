@@ -1,0 +1,79 @@
+namespace flowscope
+
+test "T-SQL certificate declarations distinguish file, assembly and inline sources" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE CERTIFICATE c AUTHORIZATION dbo FROM EXECUTABLE FILE='pub' WITH PRIVATE KEY (FILE='priv', DECRYPTION BY PASSWORD='example') ACTIVE FOR BEGIN_DIALOG=ON",
+            "CREATE CERTIFICATE c FROM ASSEMBLY a ACTIVE FOR BEGIN_DIALOG=OFF",
+            "CREATE CERTIFICATE c WITH SUBJECT='test', START_DATE='date', EXPIRY_DATE='date'",
+            "ALTER CERTIFICATE c REMOVE PRIVATE KEY",
+            "ALTER CERTIFICATE c WITH ACTIVE FOR BEGIN_DIALOG=OFF",
+            "ALTER CERTIFICATE c ATTESTED BY 'test'",
+            "DROP CERTIFICATE c",
+        ] { check_utility(sql, d)? }
+        for sql in [
+            "CREATE CERTIFICATE c FROM ASSEMBLY a WITH PRIVATE KEY (FILE='k')",
+            "CREATE CERTIFICATE c FROM FILE=@p",
+            "CREATE CERTIFICATE c WITH SUBJECT='s', SUBJECT='t'",
+            "CREATE CERTIFICATE c WITH START_DATE=1",
+            "ALTER CERTIFICATE c WITH PRIVATE KEY ()",
+            "ALTER CERTIFICATE c WITH ACTIVE FOR BEGIN_DIALOG=YES",
+            "DROP CERTIFICATE c REMOVE PROVIDER KEY",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+    }
+}
+
+test "Key definitions validate providers, option sets and referenced objects" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE CRYPTOGRAPHIC PROVIDER cp FROM FILE='provider'",
+            "ALTER CRYPTOGRAPHIC PROVIDER cp DISABLE",
+            "CREATE ASYMMETRIC KEY k FROM PROVIDER p WITH PROVIDER_KEY_NAME='name', CREATION_DISPOSITION=OPEN_EXISTING",
+            "CREATE ASYMMETRIC KEY k FROM ASSEMBLY a ENCRYPTION BY PASSWORD='example'",
+            "CREATE SYMMETRIC KEY k FROM PROVIDER p",
+            "CREATE SYMMETRIC KEY k WITH ALGORITHM=AES_256, IDENTITY_VALUE='v' ENCRYPTION BY CERTIFICATE c, ASYMMETRIC KEY a",
+            "ALTER SYMMETRIC KEY k ADD ENCRYPTION BY CERTIFICATE c",
+            "ALTER ASYMMETRIC KEY k WITH PRIVATE KEY (ENCRYPTION BY PASSWORD='example')",
+            "DROP SYMMETRIC KEY k REMOVE PROVIDER KEY",
+            "CREATE DATABASE ENCRYPTION KEY WITH ALGORITHM=AES_128 ENCRYPTION BY SERVER CERTIFICATE c",
+            "ALTER DATABASE ENCRYPTION KEY REGENERATE WITH ALGORITHM=AES_192",
+            "ALTER SERVICE MASTER KEY FORCE REGENERATE",
+            "DROP DATABASE ENCRYPTION KEY",
+        ] { check_utility(sql, d)? }
+        for sql in [
+            "ALTER CRYPTOGRAPHIC PROVIDER cp WITH FILE='x'",
+            "CREATE ASYMMETRIC KEY k FROM PROVIDER p",
+            "CREATE ASYMMETRIC KEY k WITH ALGORITHM=UNKNOWN",
+            "CREATE ASYMMETRIC KEY k WITH ALGORITHM=AES_128 ENCRYPTION BY CERTIFICATE c",
+            "CREATE SYMMETRIC KEY k WITH ALGORITHM=AES_256",
+            "CREATE SYMMETRIC KEY k FROM PROVIDER p WITH CREATION_DISPOSITION=UNKNOWN",
+            "CREATE SYMMETRIC KEY k WITH ALGORITHM=AES_256, ALGORITHM=AES_256 ENCRYPTION BY CERTIFICATE c",
+            "ALTER ASYMMETRIC KEY k WITH PRIVATE KEY (FILE='k')",
+            "ALTER SYMMETRIC KEY k ADD ENCRYPTION BY CERTIFICATE c,",
+            "DROP SYMMETRIC KEY k REMOVE KEY",
+            "ALTER DATABASE ENCRYPTION KEY REGENERATE WITH ALGORITHM=RSA_2048",
+            "CREATE DATABASE ENCRYPTION KEY WITH ALGORITHM=AES_128 ENCRYPTION BY SYMMETRIC KEY k",
+            "ALTER SERVICE MASTER KEY WITH NEW_ACCOUNT='test', OLD_PASSWORD='example'",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+    }
+}
+
+test "Column key values require distinct properties and binary data" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE COLUMN MASTER KEY mk WITH (KEY_STORE_PROVIDER_NAME='store', KEY_PATH='path', ENCLAVE_COMPUTATIONS(SIGNATURE=0x05))",
+            "CREATE COLUMN ENCRYPTION KEY ck WITH VALUES (COLUMN_MASTER_KEY=mk, ALGORITHM='label', ENCRYPTED_VALUE=0x01), (ALGORITHM='label', ENCRYPTED_VALUE=0x02, COLUMN_MASTER_KEY=mk2)",
+            "ALTER COLUMN ENCRYPTION KEY ck ADD VALUE (COLUMN_MASTER_KEY=mk, ALGORITHM='label', ENCRYPTED_VALUE=0x01)",
+            "ALTER COLUMN ENCRYPTION KEY ck DROP VALUE (COLUMN_MASTER_KEY=mk)",
+            "DROP COLUMN MASTER KEY mk",
+        ] { check_utility(sql, d)? }
+        for sql in [
+            "CREATE COLUMN MASTER KEY mk WITH (KEY_PATH='a')",
+            "CREATE COLUMN MASTER KEY mk WITH (KEY_PATH='a', KEY_PATH='b')",
+            "CREATE COLUMN MASTER KEY mk WITH (KEY_PATH='x', ENCLAVE_COMPUTATIONS(SIGNATURE='value'))",
+            "CREATE COLUMN ENCRYPTION KEY ck WITH VALUES (COLUMN_MASTER_KEY=mk, ALGORITHM='label')",
+            "ALTER COLUMN ENCRYPTION KEY ck ADD VALUE (COLUMN_MASTER_KEY=mk, ALGORITHM='label', ENCRYPTED_VALUE=1)",
+            "ALTER COLUMN ENCRYPTION KEY ck DROP VALUE (ALGORITHM='label')",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+    }
+}

@@ -1,0 +1,156 @@
+namespace flowscope
+
+// A paging keyword can be the last word in a projection or a table
+// alias. Only reconsider it on the lint retry, at a boundary where the
+// word could not take its own argument. Keep a repeated clause invalid.
+priv fn val_lint_label_end(p: ValParser, table: bool) -> bool {
+    let next = val_next(p)
+    if next is "" | ")" | ";" | "," | "WHERE" | "HAVING" | "UNION" | "INTERSECT" | "EXCEPT" { return true }
+    if next is "ORDER" | "GROUP" { return val_at(p.t, p.i + 2) == "BY" }
+    if next == "LIMIT" { return !val_matches(p, "LIMIT") }
+    if !table { return next == "FROM" }
+    next is "JOIN" | "INNER" | "LEFT" | "RIGHT" | "FULL" | "CROSS" | "ON" | "USING"
+}
+
+priv fn val_lint_query_alias(p: ValParser, table: bool, explicit: bool) -> bool {
+    let dialect = p.dialect
+    // BigQuery's single-quoted alias token includes raw and byte
+    // prefixes and triple quotes. Double quotes only introduce values.
+    if dialect == "bigquery" && !table && val_kind(p, "string") && val_bigquery_chunk(p.t[p.i]) &&
+        p.t[p.i].text.ends_with("'") && val_lint_label_end(p, false) {
+        return explicit || p.i > 0 && p.t[p.i - 1].text != "*"
+    }
+    if val_plain_literal(p) && p.t[p.i].text.starts_with("'") {
+        if !table && p.i > 0 && p.t[p.i - 1].text == "*" { return false }
+        // Prefixes such as DATE and DECIMAL have already taken their
+        // own literal. A second AS cannot follow a single-quoted alias.
+        return (dialect is "athena" | "clickhouse" | "databricks" | "duckdb" | "snowflake" | "sparksql" | "trino") &&
+            (val_lint_label_end(p, table) || table && val_next_is(p, "(") &&
+                (dialect is "clickhouse" | "databricks" | "sparksql"))
+    }
+    let key = val_key(p)
+    if explicit {
+        return table && dialect == "duckdb" && (key is "ASOF" | "SEMI" | "ANTI") &&
+            val_lint_join_after(p.t, p.i + 1, dialect)
+    }
+    let next = val_next(p)
+    let tsql = dialect_family(dialect) == "mssql"
+    if table && val_lint_join_label(p) { return true }
+    // DuckDB permits these table names as aliases. A trailing SELECT
+    // also terminates a FROM-first source, even in a mixed list.
+    if table && dialect == "duckdb" && (key is "SORT" | "DISTRIBUTE" | "SETTINGS" | "OPEN" |
+        "FORMAT" | "MATCH_CONDITION" | "MATCH_RECOGNIZE") {
+        return val_lint_label_end(p, true) || (next is "(" | "SELECT" | "QUALIFY" | "OFFSET")
+    }
+    if !table && dialect == "duckdb" && (key is "SORT" | "DISTRIBUTE") {
+        return val_lint_label_end(p, false) || (next is "QUALIFY" | "OFFSET")
+    }
+    if !table && key == "INTO" && (dialect is "ansi" | "databricks" | "db2" | "soql" | "teradata") {
+        // SQLFluff can label a whole-row expression (t.*), but
+        // does not give a bare wildcard a projection alias.
+        return p.i > 0 && (p.t[p.i - 1].text != "*" || p.i >= 3 && p.t[p.i - 2].text == "." &&
+            p.t[p.i - 3].ident()) && val_lint_label_end(p, false)
+    }
+    // In these profiles PREWHERE is an ordinary table label, even
+    // before a JOIN predicate. ClickHouse owns the actual clause.
+    if table && key == "PREWHERE" {
+        return (tsql || (dialect is "ansi" | "athena" | "bigquery" | "databricks" | "db2" | "doris" |
+            "exasol" | "flink" | "greenplum" | "hive" | "impala" | "materialize" | "oracle" |
+            "redshift" | "soql" | "sparksql" | "starrocks" | "teradata" | "vertica")) &&
+            (next == "(" || val_lint_label_end(p, true))
+    }
+    if key == "MINUS" && tsql {
+        return val_lint_label_end(p, table) || table && next == "(" &&
+            !(val_at(p.t, p.i + 2) is "SELECT" | "VALUES" | "WITH" | "(")
+    }
+    if !table && next == "FROM" {
+        if key == "HAVING" && (dialect is "ansi" | "clickhouse" | "databricks" | "db2" |
+            "materialize" | "soql" | "teradata") { return true }
+        if key == "GROUP" && (dialect is "ansi" | "clickhouse" | "databricks" | "db2" |
+            "soql" | "teradata" | "vertica") { return true }
+        if key == "ORDER" && dialect == "databricks" { return true }
+    }
+    if !(key is "TOP" | "RETURNING" | "OFFSET" | "FETCH" | "QUALIFY" | "LIMIT") ||
+        !val_lint_label_end(p, table) { return false }
+    if key == "TOP" || key == "RETURNING" {
+        if key == "RETURNING" && dialect == "snowflake" && ((next is "" | ";" | ")") || !table && next == ",") {
+            return false
+        }
+        if key == "RETURNING" && dialect == "redshift" && (!table || (next is "ORDER" | "LIMIT")) { return false }
+        let mask = rf_dialect_bit(dialect) << 32
+        return (rf_keyword_mask(RF_KEYWORDS, key) & mask) == 0
+    }
+    if key == "QUALIFY" {
+        return !table && (dialect is "bigquery" | "clickhouse" | "hive" | "redshift" | "teradata")
+    }
+    if key == "FETCH" {
+        return if table { dialect == "databricks" } else { dialect is "materialize" | "redshift" | "teradata" }
+    }
+    if key == "OFFSET" {
+        if table { return tsql || (dialect is "databricks" | "exasol" | "sparksql") }
+        return tsql || (dialect is "ansi" | "athena" | "clickhouse" | "databricks" | "db2" | "doris" |
+            "exasol" | "flink" | "hive" | "materialize" | "oracle" | "soql" | "sparksql" | "teradata")
+    }
+    if tsql || (dialect is "athena" | "hive") { return true }
+    if table && (dialect is "materialize" | "oracle") { return true }
+    if !table && (dialect is "databricks" | "sparksql") { return true }
+    if next is "FROM" | "WHERE" { return false }
+    if dialect == "clickhouse" && next == "ORDER" { return false }
+    (dialect is "ansi" | "clickhouse" | "db2" | "soql") || table && dialect == "teradata"
+}
+
+// SELECT DISTINCT ON(k) x can be a call named ON with an implicit
+// alias x. A real DISTINCT ON introduces a separate projection instead.
+// Requiring the SELECT quantifier keeps JOIN predicates out of this path.
+priv fn val_lint_on_call(p: ValParser) -> bool {
+    if !p.lint_extensions || !val_matches(p, "ON") || !val_next_is(p, "(") || p.i < 2 ||
+        val_at(p.t, p.i + 2) == ")" || p.dialect == "generic" || val_in_family(p, "mssql") ||
+        !(p.t[p.i - 2].word("SELECT") || p.dialect == "teradata" && p.t[p.i - 2].word("SEL")) { return false }
+    p.t[p.i - 1].word("ALL") || p.t[p.i - 1].word("DISTINCT") && !lint_distinct_on(p.dialect)
+}
+
+// An expression following a comma can start with a clause word. A
+// following dot or delimiter distinguishes a column from a clause.
+priv fn val_lint_projection_word(p: ValParser) -> bool {
+    if !p.lint_extensions { return false }
+    let key = val_key(p)
+    if key == "ON" { return val_lint_on_call(p) }
+    if val_next_is(p, "(") {
+        if (p.dialect is "snowflake" | "redshift") && (key is "GROUP" | "HAVING" | "ORDER") { return true }
+        return key == "QUALIFY" && (p.dialect is "bigquery" | "snowflake" | "redshift") ||
+            key == "RETURNING" && p.dialect == "snowflake" ||
+            (key is "FETCH" | "OFFSET" | "TOP") && p.dialect == "redshift"
+    }
+    let supported = p.dialect == "bigquery" && key == "QUALIFY" ||
+        p.dialect == "redshift" && (key is "QUALIFY" | "FETCH") ||
+        p.dialect == "snowflake" && key == "RETURNING"
+    if !supported { return false }
+    if val_next(p) is "," | "." | "FROM" | "AS" { return true }
+    if p.dialect == "bigquery" || p.i + 1 >= p.t.len() { return false }
+    if val_next(p) is "+" | "-" { return val_at(p.t, p.i + 3) is "FROM" | "," }
+    p.t[p.i + 1].ident() && (val_at(p.t, p.i + 2) is "FROM" | ",")
+}
+
+// A word such as REGEXP may be an alias at the end of a select item.
+// Do not consume FROM as a pattern or reinterpret NOT REGEXP as a name.
+priv fn val_lint_operator_label(p: ValParser) -> bool {
+    let key = val_key(p)
+    if key is "REGEXP" | "RLIKE" {
+        // The word following RLIKE can be the operand between the
+        // operator and FROM, including a column named HAVING.
+        if key == "RLIKE" && val_next_is(p, "HAVING") && val_at(p.t, p.i + 2) == "FROM" &&
+            (p.dialect is "ansi" | "teradata") { return false }
+        let mask = rf_dialect_bit(p.dialect) << 32
+        if mask == 0 || (rf_keyword_mask(RF_KEYWORDS, key) & mask) != 0 { return false }
+    } else if p.dialect is "ansi" | "oracle" | "redshift" | "snowflake" | "teradata" {
+        match key {
+            "MATCH" | "MEMBER" | "XOR" | "DIV" | "OPERATOR" => (),
+            "ILIKE" if p.dialect is "ansi" | "oracle" | "teradata" => (),
+            "SIMILAR" if p.dialect != "redshift" => (),
+            "MOD" if p.dialect == "oracle" => (),
+            "OVERLAPS" if p.dialect == "snowflake" => (),
+            _ => return false,
+        }
+    } else { return false }
+    !p.lint_predicate && val_lint_label_end(p, false)
+}

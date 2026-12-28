@@ -1,0 +1,276 @@
+namespace flowscope
+
+test "SQLFluff inline rows can appear on either side of a grouped join" {
+    let config = fix_config(["LINT_LT_001"])
+    let right = "(SELECT k FROM q) x"
+    for dialect in ["ansi", "postgres", "sqlite", "oracle", "trino", "hive", "bigquery", "redshift",
+        "mssql", "clickhouse", "athena", "doris", "exasol", "flink", "greenplum", "impala",
+        "materialize", "soql", "starrocks", "teradata", "vertica"] {
+        let source = "VALUES (1), (2) AS z(k)"
+        check_query_lint_only("SELECT * FROM ($source JOIN $right ON x.k=z.k)", dialect)
+        check_query_lint_only("SELECT * FROM ($right JOIN $source ON x.k=z.k)", dialect)
+        for bad in ["VALUES (1,), (2) z", "VALUES (1), (2,) z", "VALUES (1), () z", "VALUES (1), (2) AS",
+            "VALUES (1), (2) z()", "VALUES (1), (2) z(k,)", "VALUES (1), (2) AS z(k) q r",
+            "VALUES (1), (2) AS z(k + 1)", "VALUES (1), (SELECT k FROM) z"] {
+            let sql = "SELECT * FROM ($bad JOIN $right ON x.k=z.k)"
+            assert fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+        }
+        let labelled = "SELECT * FROM (VALUES (1), (2) AS z(k) q JOIN $right ON x.k=z.k)"
+        if dialect is "postgres" | "redshift" | "exasol" | "greenplum" | "materialize" {
+            check_query_lint_only(labelled, dialect)
+        } else { assert fix_errors(lint_source(labelled, dialect, config, .None), "PARSE_ERROR") }
+        let rows = "VALUES ROW(1), ROW(2) AS z(k)"
+        let row_sql = "SELECT * FROM ($rows JOIN $right ON x.k=z.k)"
+        if dialect is "postgres" | "redshift" | "sqlite" | "greenplum" | "impala" | "materialize" {
+            assert fix_errors(lint_source(row_sql, dialect, config, .None), "PARSE_ERROR")
+        } else { check_query_lint_only(row_sql, dialect) }
+        let scalars = "SELECT * FROM (VALUES 1, 2 AS z(k) JOIN $right ON x.k=z.k)"
+        if dialect is "oracle" | "trino" | "athena" | "exasol" { check_query_lint_only(scalars, dialect) }
+        else { assert fix_errors(lint_source(scalars, dialect, config, .None), "PARSE_ERROR") }
+    }
+}
+
+test "SQLFluff VALUES sources retain the alias and the next table boundary" {
+    for dialect in ["postgres", "sqlite"] {
+        check_query_lint_only("SELECT z.k FROM VALUES ((SELECT k FROM a)) AS z(k), b WHERE b.k=z.k", dialect)
+        check_query_lint_only("SELECT u.k FROM u LEFT JOIN ((VALUES ((SELECT 1)) f JOIN (SELECT k FROM q) x ON f.k=x.k)) ON u.k=x.k", dialect)
+        let sql = "VALUES (1), (2) AS z(k), b"
+        let tokens = lex_primary(sql, dialect)
+        let p = ValParser { t: tokens.view_of(), sql, dialect, lint_extensions: true }
+        let sources: Vec<Span> = []
+        val_visit_tables(mut p, { span => sources.push(span) })?
+        assert p.i == tokens.len() && sources.len() == 2
+        assert sources[0].start == 0 && tokens[sources[0].end - 1].text == ")"
+        assert tokens[sources[0].end - 2].text == "k" && tokens[sources[1].start].text == "b"
+    }
+}
+
+test "SQLFluff table function query arguments preserve dialect boundaries" {
+    let config = fix_config(["LINT_LT_001"])
+    for dialect in ["postgres", "sqlite"] {
+        check_query_lint_only("SELECT * FROM f(SELECT k FROM q) x", dialect)
+        for body in ["SELECT 1 FROM", "SELECT 1 WHERE", "SELECT 1 UNION", "SELECT 1;", "UPDATE t SET a=1"] {
+            assert fix_errors(lint_source("SELECT * FROM f($body) x", dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+    check_query_lint_only("SELECT * FROM f(SELECT 1 UNION ALL SELECT 2) x", "postgres")
+    check_query_lint_only("SELECT u.k FROM u LEFT JOIN (LATERAL (SELECT 1) JOIN (SELECT k FROM q) t ON 1=1) ON 1=1", "sqlite")
+    check_query_lint_only("SELECT * FROM f(WITH a AS (SELECT k FROM q) SELECT k FROM a) x", "sqlite")
+    for body in ["SELECT 1 UNION ALL SELECT 2", "VALUES (1)", "SELECT 1 FROM", "SELECT 1 WHERE"] {
+        assert fix_errors(lint_source("SELECT * FROM LATERAL ($body) x", "sqlite", config, .None), "PARSE_ERROR")
+    }
+}
+
+test "SQLFluff row constructors keep scalar subqueries and their sources intact" {
+    let config = fix_config(["LINT_LT_001"])
+    for dialect in ["mysql", "mariadb", "snowflake", "duckdb", "postgres", "sqlite"] {
+        check_query_lint_only("SELECT * FROM VALUES (SELECT k FROM q) v", dialect)
+        for sql in ["SELECT * FROM VALUES (SELECT k FROM) v", "SELECT * FROM VALUES (SELECT k WHERE) v"] {
+            assert fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+    for dialect in ["athena", "trino", "oracle"] {
+        check_query_lint_only("SELECT * FROM VALUES (WITH a AS (SELECT k FROM q) SELECT k FROM a) v", dialect)
+    }
+    for dialect in ["oracle", "hive", "doris", "flink"] {
+        let sql = "SELECT * FROM VALUES ROW(1), ROW z JOIN q ON q.k=z.k"
+        assert fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+    }
+    for sql in ["SELECT * FROM f(SELECT DEFAULT) z", "SELECT * FROM VALUES (SELECT DEFAULT) z"] {
+        assert fix_errors(lint_source(sql, "postgres", config, .None), "PARSE_ERROR")
+    }
+    for sql in ["SELECT x.k FROM a JOIN VALUES (1), src s ON a.k=x.k",
+        "SELECT x.k FROM (VALUES (1), src s JOIN b ON b.k=x.k)"] {
+        assert fix_errors(lint_source(sql, "sqlite", config, .None), "PARSE_ERROR")
+    }
+}
+
+test "Oracle SQLFluff scalar rows can supply a derived table or a set operand" {
+    let config = fix_config(["LINT_LT_001"])
+    for keyword in ["VALUE", "VALUES"] {
+        check_query_lint_only("$keyword 1, 2", "oracle")
+        check_query_lint_only("SELECT * FROM ($keyword 1, 2 UNION ALL SELECT 3 FROM dual)", "oracle")
+        check_query_lint_only("SELECT * FROM ($keyword 1, (SELECT 2 FROM dual UNION ALL SELECT 3 FROM dual))", "oracle")
+        check_query_lint_only("WITH x(k) AS ($keyword 1, 2) SELECT * FROM x", "oracle")
+        for bad in ["1,", "1 +", "(1,)", "(1), ()", "1 UNION ALL", "1, (SELECT k FROM)",
+            "1 ORDER BY k", "1 OFFSET 2 ROWS", "1 FETCH FIRST 2 ROWS ONLY", "1 FOR UPDATE"] {
+            assert fix_errors(lint_source("SELECT * FROM ($keyword $bad)", "oracle", config, .None), "PARSE_ERROR")
+        }
+    }
+}
+
+test "DuckDB trailing commas in inline rows precede the alias even on the lint path" {
+    for input in ["(1)", "(SELECT 1)"] {
+        let sql = "VALUES $input, b"
+        let tokens = lex_primary(sql, "duckdb")
+        let p = ValParser { t: tokens.view_of(), sql, dialect: "duckdb", lint_extensions: true, i: 1 }
+        val_values(mut p, true)?
+        assert val_key(p) == "B" && p.t[p.i - 1].text == ","
+    }
+}
+
+test "Oracle scalar rows allow operators after parentheses and keep names distinct" {
+    for expr in ["x", "\"x\"", "x || y", "DATE '2025-12-25'", "INTERVAL '2' DAY", "CURRENT_DATE",
+        "SYSDATE", "CASE WHEN k=1 THEN 2 END", ":id", "(1 + 2) * 3", "(1) + 2, 3"] {
+        let sql = "SELECT * FROM (VALUE $expr AS v(k) JOIN (SELECT k FROM q) t ON v.k=t.k)"
+        check_query_lint_only(sql, "oracle")
+    }
+    check_query_lint_only("SELECT * FROM (VALUES (1) + 2, 3 UNION ALL SELECT 4 FROM dual)", "oracle")
+    for sql in ["value t", "value AS t", "value x JOIN y ON x.k=y.k", "value AS t(k)",
+        "value JOIN (SELECT k FROM q) ON 1=1"] {
+        let tokens = lex_primary(sql, "oracle")
+        assert !val_lint_values_start(tokens.view_of(), 0, "oracle")
+    }
+}
+
+test "Empty ROW after a comma starts another function source on the lint path" {
+    let sql = "VALUES ROW(1), ROW() z"
+    let tokens = lex_primary(sql, "mssql")
+    let p = ValParser { t: tokens.view_of(), sql, dialect: "mssql", lint_extensions: true }
+    let factors: Vec<Span> = []
+    val_visit_tables(mut p, { span => factors.push(span) })?
+    assert factors.len() == 2 && p.i == tokens.len()
+    assert p.t[factors[0].end].text == "," && p.t[factors[1].start].word("ROW")
+}
+
+test "Trino lint permits a single identifier as an inline row" {
+    let config = fix_config(["LINT_LT_001"])
+    for expr in ["x", "\"x\"", "x WHERE k = 1", "x JOIN y ON y.k = x.k"] {
+        check_query_lint_only("SELECT * FROM VALUES $expr", "trino")
+    }
+    for malformed in ["AS x", "JOIN (SELECT k FROM q) ON 1=1", "x +", "x WHERE", "x,"] {
+        assert fix_errors(lint_source("SELECT * FROM VALUES $malformed", "trino", config, .None), "PARSE_ERROR")
+    }
+    for dialect in ["athena", "exasol", "oracle"] {
+        let tokens = lex_primary("VALUES x", dialect)
+        assert !val_lint_values_start(tokens.view_of(), 0, dialect)
+    }
+}
+
+test "A SQLFluff VALUES call in FROM does not introduce an empty row" {
+    let config = fix_config(["LINT_LT_001"])
+    for dialect in ["postgres", "duckdb", "sqlite", "trino", "snowflake"] {
+        for source in ["VALUES()", "VALUES() AS v(k)", "(VALUES()) x", "VALUES(), t",
+            "VALUES(), (SELECT k FROM q) AS t", "(VALUES() x JOIN (SELECT k FROM q) ON 1=1)"] {
+            check_query_lint_only("SELECT * FROM $source", dialect)
+        }
+        for body in ["VALUES()", "VALUES(), (2)", "VALUES (2), ()"] {
+            assert fix_errors(lint_source(body, dialect, config, .None), "PARSE_ERROR")
+            assert fix_errors(lint_source("INSERT INTO t $body", dialect, config, .None), "PARSE_ERROR")
+        }
+        for source in ["VALUES(), ()", "VALUES(), (2)", "VALUES (2), ()", "VALUES() x()", "VALUES(,)"] {
+            assert fix_errors(lint_source("SELECT * FROM $source", dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+    for dialect in ["mssql", "fabric"] {
+        check_query_lint_only("SELECT * FROM (VALUE() JOIN (SELECT k FROM q) ON 1=1)", dialect)
+        assert fix_errors(lint_source("SELECT * FROM VALUES() v", dialect, config, .None), "PARSE_ERROR")
+    }
+}
+
+test "SQLFluff groups SQLite query operands without admitting arbitrary statements" {
+    for body in ["(VALUES (1))", "((VALUES (1)))", "(VALUES (1) EXCEPT SELECT 2)",
+        "(SELECT k FROM t)", "(WITH q AS (SELECT 1) SELECT * FROM q)"] {
+        for sql in [body.clone(), "$body UNION ALL SELECT 3", "SELECT 2 INTERSECT $body",
+            "SELECT * FROM ($body UNION ALL SELECT 3) v", "SELECT * FROM t JOIN ($body UNION ALL SELECT 3) ON 1=1"] {
+            check_query_lint_only(sql, "sqlite")
+        }
+    }
+    check_query_lint_only("(VALUES (1)) UNION ALL (SELECT 3)", "sqlite")
+    let config = fix_config(["LINT_LT_001"])
+    for sql in ["(VALUES (1)) UNION ALL", "(VALUES (1,)) UNION SELECT 2", "(DELETE FROM t)",
+        "(x) UNION SELECT 2", "(SELECT 1) MINUS SELECT 2", "SELECT * FROM ((VALUES ()) UNION SELECT 3) v",
+        "SELECT 1 UNION (DELETE FROM t)", "SELECT * FROM ((SELECT 1) JOIN t ON)"] {
+        assert fix_errors(lint_source(sql, "sqlite", config, .None), "PARSE_ERROR")
+    }
+}
+
+test "A lint MINUS joins complete query operands and takes no quantifier" {
+    let config = fix_config(["LINT_LT_001"])
+    for dialect in ["mysql", "mariadb", "duckdb"] {
+        for sql in ["SELECT 1 MINUS SELECT 2", "SELECT v FROM t MINUS (SELECT 2)",
+            "SELECT * FROM ((VALUES (1) MINUS SELECT 2) UNION ALL SELECT 3) v"] {
+            check_query_lint_only(sql, dialect)
+        }
+        for sql in ["SELECT 1 MINUS ALL SELECT 2", "SELECT 1 MINUS DISTINCT SELECT 2",
+            "SELECT * FROM (VALUES (1) MINUS ALL SELECT 2)", "SELECT * FROM (VALUES () MINUS SELECT 2)"] {
+            assert fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+    for sql in ["SELECT minus FROM t", "SELECT a minus FROM t",
+        "SELECT minus.x FROM t minus JOIN b ON minus.x=b.x", "SELECT a FROM minus m"] {
+        check_val_accept(sql, "duckdb")
+    }
+}
+
+test "An empty MySQL row can request INSERT defaults but cannot supply a query" {
+    let config = fix_config(["LINT_LT_001"])
+    for (dialect, row) in [("mysql", "ROW"), ("mariadb", "")] {
+        check_val_accept("INSERT INTO t VALUES (), ()", dialect)
+        for sql in ["VALUES ${row}()", "VALUES ${row}(1), ${row}()", "SELECT 1 UNION VALUES ${row}()",
+            "SELECT 1 MINUS VALUES ${row}()", "SELECT * FROM (VALUES (1) MINUS)"] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+            assert fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+        }
+        check_query_lint_only("SELECT * FROM (VALUES ()) v", dialect)
+    }
+}
+
+test "MariaDB INSERT defaults apply only to its direct row list" {
+    for verb in ["INSERT", "REPLACE"] {
+        for values in ["VALUE (), ()", "VALUES () LIMIT 1", "VALUES () UNION SELECT 1", "VALUES () RETURNING id"] {
+            check_utility("$verb INTO t $values", "mariadb")?
+        }
+        for values in ["VALUES (1) UNION VALUES ()", "VALUES ((VALUES ()))", "VALUES () INTO x"] {
+            assert (try parse_sql_with_dialect("$verb INTO t $values", "mariadb")).is_err()
+        }
+    }
+    let config = fix_config(["LINT_LT_001"])
+    for dialect in ["mysql", "mariadb"] {
+        for sql in ["SELECT * FROM (TABLE q MINUS SELECT 2) x", "SELECT 1 MINUS TABLE q"] {
+            assert fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+}
+
+test "SQLFluff distinguishes a VALUES row label from its table alias" {
+    let config = fix_config(["LINT_LT_001"])
+    for d in ["postgres", "redshift", "greenplum", "materialize", "duckdb", "databricks", "sparksql", "exasol"] {
+        for source in ["VALUES (1) x y LIMIT 2", "VALUES (1) AS x AS y(k)", "VALUES (1) x(a) y(k)",
+            "VALUES (1),(2) x y", "VALUES (1) x y JOIN q USING(k)"] {
+            check_query_lint_only("SELECT 1 FROM $source", d)
+        }
+        for source in ["t x y", "VALUES (1) x y z", "VALUES (1) x y()", "VALUES (1) x y(k,)",
+            "(VALUES (1)) x y", "(VALUES (1) x y) z", "VALUES (1) x y JOIN ON 1=1"] {
+            assert fix_errors(lint_source("SELECT 1 FROM $source", d, config, .None), "PARSE_ERROR")
+        }
+    }
+    for d in ["postgres", "redshift", "greenplum", "materialize", "duckdb"] {
+        check_query_lint_only("SELECT 1 FROM (VALUES (1) x) AS y(k)", d)
+    }
+    check_query_lint_only("SELECT 1 FROM VALUES (1) x AS y(k INT)", "postgres")
+    check_query_lint_only("FROM VALUES (1) x y SELECT * LIMIT 2", "duckdb")
+    check_query_lint_only("SELECT 1 FROM (VALUES (1) x) y(k INT)", "postgres")
+    check_query_lint_only("SELECT 1 FROM VALUES (1) x y WINDOW w AS (PARTITION BY k)", "postgres")
+    check_query_lint_only("SELECT 1 FROM VALUES (1) x y SORT BY k", "sparksql")
+    for d in ["databricks", "sparksql"] {
+        for tail in ["x LEFT", "x RIGHT LIMIT 2", "x LEFT CROSS JOIN q", "x y LIMIT 2 OFFSET 1"] {
+            assert fix_errors(lint_source("SELECT 1 FROM VALUES (1) $tail", d, config, .None), "PARSE_ERROR")
+        }
+    }
+    for d in ["sqlite", "trino", "oracle", "ansi", "mysql"] {
+        assert fix_errors(lint_source("SELECT 1 FROM VALUES (1) x y", d, config, .None), "PARSE_ERROR")
+    }
+}
+
+test "SQLite SQLFluff can continue a FROM list after joined inline rows" {
+    let config = fix_config(["LINT_LT_001"])
+    for head in ["t CROSS JOIN VALUES (1) AS x", "t JOIN VALUES (1)", "t LEFT JOIN VALUES (1) x(k)"] {
+        check_query_lint_only("SELECT * FROM $head, c", "sqlite")
+        check_query_lint_only("SELECT * FROM $head, c JOIN d ON c.k=d.k", "sqlite")
+        for tail in ["c ON t.k=c.k", "c USING(k)", "c, d ON t.k=d.k"] {
+            assert fix_errors(lint_source("SELECT * FROM $head, $tail", "sqlite", config, .None), "PARSE_ERROR")
+        }
+    }
+    check_val_accept("SELECT * FROM t, c ON t.k=c.k", "sqlite")
+}

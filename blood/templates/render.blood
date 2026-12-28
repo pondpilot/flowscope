@@ -1,24 +1,95 @@
 namespace flowscope
 
+@derive(Copy)
+priv struct TmplLiteral {
+    rendered: Span
+    source_start: u64
+    repeated: bool = false
+}
+
+// Tags remain in source order even when a block is skipped or repeated.
+// Only the first non-empty output of a tag can extend its SQL token anchor.
+@derive(Copy)
+priv struct TmplTag {
+    source: Span
+    rendered: Span = Span { start: 0, end: 0 }
+    copies: u64 = 0
+}
+
+// Unlike source tags, print occurrences are in rendered order. Multiple
+// iterations may share a tag while emitting entirely different SQL.
+@derive(Copy)
+priv struct TmplOutput {
+    rendered: Span
+    tag: u64
+}
+
+/// Only text copied literally from a template has a direct source location.
+/// Each iteration can emit the same source range at a new rendered offset.
+pub struct TemplateSourceMap {
+    priv track: bool = false
+    priv parameters: bool = false
+    priv literals: Vec<TmplLiteral> = []
+    priv tags: Vec<TmplTag> = []
+    priv outputs: Vec<TmplOutput> = []
+    // Rendered boundary and source endfor position for diagnostics.
+    // A loop nested in a repeating outer loop need not itself repeat.
+    priv loop_jumps: Vec<(u64, u64)> = []
+    // Adjacent parameters have no intervening literal to locate their
+    // shared boundary. These (rendered, source) offsets are diagnostic only.
+    priv parameter_boundaries: Vec<(u64, u64)> = []
+}
+
+priv fn tmpl_record(mut mapping: TemplateSourceMap, start: u64, end: u64, source_start: u64, repeated: bool = false) {
+    if !mapping.track || start == end { return }
+    if mapping.literals.len() >= TMPL_ITEM_LIMIT {
+        mapping.track = false
+        mapping.literals.clear()
+        return
+    }
+    mapping.literals.push(TmplLiteral { rendered: Span { start, end }, source_start, repeated })
+}
+
+priv fn tmpl_record_print(mut mapping: TemplateSourceMap, source: u64, start: u64, end: u64) {
+    if !mapping.track || start == end { return }
+    let i = mapping.tags.view_of().partition_point { tag => tag.source.start < source }
+    if i < mapping.tags.len() && mapping.tags[i].source.start == source {
+        let rendered = Span { start, end }
+        if mapping.tags[i].copies == 0 { mapping.tags[i].rendered = rendered }
+        mapping.tags[i].copies += 1
+        // Keep literal projection even if very large loops exhaust the
+        // diagnostic index. Unindexed output cannot supply an autofix.
+        if mapping.outputs.len() < TMPL_ITEM_LIMIT { mapping.outputs.push(TmplOutput { rendered, tag: i }) }
+    }
+}
+
 // A saved loop variable can be called inside a nested loop. Each frame
 // borrows its original for statement, so aliases require no AST copies.
 @derive(Copy)
 priv struct TmplFrame {
     loop_id: u64
+    scope: u64
     step: view TmplStmt
     outer: Option<view TmplFrame>
 }
 
-priv fn tmpl_scope(mut env: TmplEnv, line: u64) fails { TmplError } {
-    if env.scopes.len() > 100 { fail tmpl_invalid(line, "recursion limit exceeded") }
-    env.scopes.push([])
+@derive(Copy)
+priv struct TmplContext {
+    macros: view Vec<TmplMacro>
+    frame: Option<view TmplFrame> = .None
 }
 
-priv fn tmpl_bind(mut env: TmplEnv, target: TmplExpr, id: u64, parent: Option<view TmplFrame>) fails { TmplError } {
+priv fn tmpl_scope(mut env: TmplEnv, line: u64) fails { TmplError } {
+    if env.scopes.len() > 100 { fail tmpl_invalid(line, "recursion limit exceeded") }
+    let parent = env.scopes.len()
+    env.scopes.push(TmplScope { parent })
+}
+
+priv fn tmpl_bind(mut env: TmplEnv, target: TmplExpr, id: u64, parent: TmplContext) fails { TmplError } {
     let line = target.line
     if target.op == "var" {
         let top = env.scopes.len() - 1
-        env.scopes[top].insert(target.text.clone(), id)
+        env.scopes[top].bindings.insert(target.text.clone(), id)
         return
     }
     if target.op == "attr" {
@@ -39,7 +110,7 @@ priv fn tmpl_bind(mut env: TmplEnv, target: TmplExpr, id: u64, parent: Option<vi
 }
 
 priv fn tmpl_recurse(
-    mut env: TmplEnv, step: TmplStmt, source: Option<u64>, parent: Option<view TmplFrame>, mut out: str,
+    mut env: TmplEnv, step: TmplStmt, source: Option<u64>, parent: TmplContext, mut out: str,
 ) fails { TmplError } {
     if !step.recursive { fail tmpl_invalid(env.line, "cannot recurse outside of recursive loop") }
     let error = "cannot recurse because of non-iterable value"
@@ -55,7 +126,7 @@ priv fn tmpl_recurse(
     tmpl_for_items(mut env, step, items, known, parent, mut out)?
 }
 
-priv fn tmpl_for(mut env: TmplEnv, step: TmplStmt, id: u64, parent: Option<view TmplFrame>, mut out: str) fails { TmplError } {
+priv fn tmpl_for(mut env: TmplEnv, step: TmplStmt, id: u64, parent: TmplContext, mut out: str) fails { TmplError } {
     let items = tmpl_iter(mut env, id, env.line)?
     let outer = env.scopes.len()
     // Filtering is a separate pass. loop.length, loop.index and loop.last
@@ -82,22 +153,28 @@ priv fn tmpl_for(mut env: TmplEnv, step: TmplStmt, id: u64, parent: Option<view 
 }
 
 priv fn tmpl_for_items(
-    mut env: TmplEnv, step: TmplStmt, items: Vec<u64>, known: bool, parent: Option<view TmplFrame>, mut out: str,
+    mut env: TmplEnv, step: TmplStmt, items: Vec<u64>, known: bool, parent: TmplContext, mut out: str,
 ) fails { TmplError } {
     let outer = env.scopes.len()
     tmpl_scope(mut env, step.line)?
     let loop_id = env.loops.len()
-    let level = if parent is .Some(p) && p.step.recursive { env.loops[p.loop_id].depth + 1 } else { 0 }
+    let level = if parent.frame is .Some(p) && p.step.recursive { env.loops[p.loop_id].depth + 1 } else { 0 }
     let length: Option<u64> = if known { .Some(items.len()) } else { .None }
     env.loops.push(TmplLoop { length, depth: level })
-    let frame = TmplFrame { loop_id, step, outer: parent }
+    let frame = TmplFrame { loop_id, scope: env.scopes.len(), step, outer: parent.frame }
+    let nested = TmplContext { macros: parent.macros, frame: .Some(frame) }
     let binding = tmpl_store(mut env, TmplValue { kind: "loop", loop_id })?
-    env.scopes[outer].insert("loop", binding)
+    env.scopes[outer].bindings.insert("loop", binding)
     for i in 0..items.len() {
         tmpl_spend(mut env, 1)?
         env.loops[loop_id].index = i
-        tmpl_bind(mut env, step.target, items[i], .Some(frame))?
-        tmpl_block(mut env, step.body, .Some(frame), mut out)?
+        tmpl_bind(mut env, step.target, items[i], nested)?
+        let start = out.len()
+        tmpl_block(mut env, step.body, nested, mut out)?
+        if env.mapping.track && i + 1 < items.len() && out.len() > start &&
+            env.mapping.loop_jumps.len() < TMPL_ITEM_LIMIT {
+            env.mapping.loop_jumps.push((out.len(), step.loop_close))
+        }
     }
     // An outer loop.changed() may still refer to this loop. Keep its final
     // metadata alive with the value arena, and release its own arguments.
@@ -131,7 +208,7 @@ priv fn tmpl_autoescape(env: TmplEnv, id: u64) -> bool fails { TmplError } {
     tmpl_numeric(env.values[id]) && tmpl_as_float(env.values[id]) == 1.0
 }
 
-priv fn tmpl_block(mut env: TmplEnv, body: Vec<TmplStmt>, parent: Option<view TmplFrame>, mut out: str) fails { TmplError } {
+priv fn tmpl_block(mut env: TmplEnv, body: Vec<TmplStmt>, parent: TmplContext, mut out: str) fails { TmplError } {
     tmpl_enter(mut env, env.line)?
     defer { env.frames -= 1 }
     for step in body {
@@ -140,15 +217,17 @@ priv fn tmpl_block(mut env: TmplEnv, body: Vec<TmplStmt>, parent: Option<view Tm
         match step.kind {
             "text" => {
                 tmpl_spend(mut env, step.expr.text.len() / 32)?
+                let start = out.len()
                 tmpl_append(mut out, step.expr.text, step.line)?
+                tmpl_record(mut env.mapping, start, out.len(), step.source_start, parent.frame.is_some())
             }
             "print" | "do" => {
                 // A directly emitted recursive loop writes into the current
                 // output, without capturing a new copy at each depth.
                 if step.kind == "print" && step.expr.op == "call" && step.expr.args.len() == 2 &&
                     step.expr.args[0].op == "var" && step.expr.args[0].text == "loop" {
-                    let args = tmpl_args(mut env, step.expr, parent)?
-                    let .Some(frame) = parent else { fail tmpl_error(step.expr.line, "unknown function: loop is unknown") }
+                    let (args, _) = tmpl_args(mut env, step.expr, parent)?
+                    let .Some(frame) = parent.frame else { fail tmpl_error(step.expr.line, "unknown function: loop is unknown") }
                     // FastRecurse receives a count for a splatted argument,
                     // which cannot serve as an iterable.
                     let source: Option<u64> = if step.expr.args[1].op == "splat" { .None } else { .Some(args[0]) }
@@ -156,11 +235,24 @@ priv fn tmpl_block(mut env: TmplEnv, body: Vec<TmplStmt>, parent: Option<view Tm
                     continue
                 }
                 let id = tmpl_eval(mut env, step.expr, parent)?
-                if step.kind == "print" { tmpl_print(mut env, id, env.line, mut out)? }
+                if step.kind == "print" {
+                    let start = out.len()
+                    tmpl_print(mut env, id, env.line, mut out)?
+                    tmpl_record_print(mut env.mapping, step.source_start, start, out.len())
+                }
             }
             "if" => {
-                let id = tmpl_eval(mut env, step.expr, parent)?
-                if tmpl_truth(env, id, env.line)? {
+                let take = if env.mapping.track && env.choices.lookup(step.source_start) is .Some(choice) {
+                    choice
+                } else {
+                    let id = tmpl_eval(mut env, step.expr, parent)?
+                    // SQLFluff treats an unbound name as truthy when it only
+                    // selects a branch. Never infer a value for output or lineage.
+                    let unbound = env.lint_only && !env.dbt && id == TMPL_UNDEFINED &&
+                        step.expr.op == "var" && tmpl_lookup(env, step.expr.text).is_none()
+                    unbound || tmpl_truth(env, id, env.line)?
+                }
+                if take {
                     tmpl_block(mut env, step.body, parent, mut out)?
                 } else {
                     tmpl_block(mut env, step.otherwise, parent, mut out)?
@@ -176,13 +268,22 @@ priv fn tmpl_block(mut env: TmplEnv, body: Vec<TmplStmt>, parent: Option<view Tm
                 tmpl_block(mut env, step.body, parent, mut out)?
                 env.scopes.truncate(outer)
             }
+            "macro" => {
+                let binding = TmplMacroBinding { index: step.definition, scope: env.scopes.len() }
+                let id = tmpl_store(mut env, TmplValue { kind: "function", definition: .Some(binding) })?
+                tmpl_bind(mut env, step.target, id, parent)?
+            }
             "set" => {
                 let id = tmpl_eval(mut env, step.expr, parent)?
                 tmpl_bind(mut env, step.target, id, parent)?
             }
             "capture" | "filter" => {
                 let captured = ""
+                // A capture writes into a temporary string, not the emitted SQL.
+                let track = env.mapping.track
+                env.mapping.track = false
                 tmpl_block(mut env, step.body, parent, mut captured)?
+                env.mapping.track = track
                 let safe = env.escape
                 env.capture = tmpl_store(mut env, TmplValue { kind: "string", text: captured, safe })?
                 let id = tmpl_eval(mut env, step.expr, parent)?
@@ -201,21 +302,30 @@ priv fn tmpl_block(mut env: TmplEnv, body: Vec<TmplStmt>, parent: Option<view Tm
     }
 }
 
-priv fn tmpl_run(source: str, config: std.json.Value, dbt: bool) -> str fails { TmplError } {
-    let body = tmpl_parse(source)?
-    let env = tmpl_env(config, dbt)?
+priv fn tmpl_execute(program: TmplProgram, config: std.json.Value, dbt: bool, mut mapping: TemplateSourceMap,
+                     lint: Option<std.json.Value>, lint_only: bool, path: Vec<(u64, bool)>) -> str fails { TmplError } {
+    let context = TmplContext { macros: program.macros }
+    let env = tmpl_env(config, dbt, lint)?
+    env.lint_only = lint_only
+    for (at, choice) in path { env.choices.insert(at, choice) }
+    env.mapping.tags = std.mem.take(mut mapping.tags)
     let out = ""
     // A newly discovered dbt macro can affect earlier references (including
     // 'is defined'). Reuse the parsed program and context, but discard every
     // binding and intermediate value from the unsuccessful render.
     while env.stubs.len() < 50 {
         let saved = env.values.len()
-        let result = try tmpl_block(mut env, body, .None, mut out)
+        env.mapping.track = mapping.track
+        env.mapping.literals.clear()
+        env.mapping.outputs.clear()
+        env.mapping.loop_jumps.clear()
+        let result = try tmpl_block(mut env, program.body, context, mut out)
         if result is .Err(error) {
             if error.unknown.is_empty() || env.stubs.contains(error.unknown) { fail error }
+            for tag in mut env.mapping.tags { tag = TmplTag { source: tag.source } }
             env.values.truncate(saved)
             env.scopes.clear()
-            env.scopes.push([])
+            env.scopes.push(TmplScope {})
             env.loops.clear()
             env.capture = TMPL_NONE
             env.escape = false
@@ -223,6 +333,7 @@ priv fn tmpl_run(source: str, config: std.json.Value, dbt: bool) -> str fails { 
             tmpl_global(mut env, "function", error.unknown)?
             env.stubs.push(error.unknown)
         } else {
+            mapping = move env.mapping
             return out
         }
     }
@@ -231,15 +342,50 @@ priv fn tmpl_run(source: str, config: std.json.Value, dbt: bool) -> str fails { 
     fail TmplError { message: "render error: Too many unknown functions in template (limit: 50). Stubbed: $names" }
 }
 
+priv fn tmpl_run(source: str, config: std.json.Value, dbt: bool, mut mapping: TemplateSourceMap,
+                 lint: Option<std.json.Value>, lint_only: bool, mut variants: TmplVariants) -> str fails { TmplError } {
+    let program = tmpl_parse(source, lint, mapping.track)?
+    mapping.tags = std.mem.take(mut program.tags)
+    let result = tmpl_execute(program, config, dbt, mut mapping, lint, lint_only, [])?
+    if mapping.track && variants.limit > 1 && source.contains("{%") {
+        variants.paths = tmpl_variant_paths(program.body, mapping, variants.limit)
+        if !variants.paths.is_empty() {
+            variants.config = config.clone()
+            variants.program = .Some(move program)
+        }
+    }
+    move result
+}
+
 /// Render a whole source before SQL splitting. A failed render contributes a
 /// single issue and no SQL. The caller associates it with the input filename.
 pub fn render_template(sql: str, config: std.json.Value, mut issues: Vec<Issue>) -> str {
+    let mapping = TemplateSourceMap {}
+    tmpl_render(sql, config, mut issues, mut mapping)
+}
+
+priv fn tmpl_render(sql: str, config: std.json.Value, mut issues: Vec<Issue>, mut mapping: TemplateSourceMap,
+                    lint: Option<std.json.Value> = .None, lint_only: bool = false) -> str {
+    let variants = TmplVariants {}
+    tmpl_render_input(sql, config, mut issues, mut mapping, lint, lint_only, mut variants)
+}
+
+priv fn tmpl_render_input(sql: str, config: std.json.Value, mut issues: Vec<Issue>, mut mapping: TemplateSourceMap,
+                          lint: Option<std.json.Value>, lint_only: bool, mut variants: TmplVariants) -> str {
     let .Some(mode) = config.get_view("mode") else { return sql.clone() }
     let dbt = mode.as_str() == .Some("dbt")
     if !dbt && mode.as_str() != .Some("jinja") { return sql.clone() }
     let source = tmpl_source(sql, dbt)
-    if !source.contains("{{") && !source.contains("{%") && !source.contains("{#") { return source }
-    tmpl_run(source, config, dbt) catch {
+    // Preprocessing dbt test/snapshot blocks can remove bytes before a
+    // literal. Trimming just the trailing newline keeps every offset valid.
+    if mapping.track && (!sql.starts_with(source) || !sql[source.len()..].trim_view().is_empty()) {
+        mapping.track = false
+    }
+    if !source.contains("{{") && !source.contains("{%") && !source.contains("{#") {
+        tmpl_record(mut mapping, 0, source.len(), 0)
+        return source
+    }
+    tmpl_run(source, config, dbt, mut mapping, lint, lint_only, mut variants) catch {
         TmplError { message, .. } => {
             issues.push(Issue { severity: "error", code: "TEMPLATE_ERROR", message: "Template error: $message" })
             return ""

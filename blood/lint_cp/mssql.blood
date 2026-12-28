@@ -1,0 +1,448 @@
+namespace flowscope
+
+// The T-SQL grammar uses keyword tokens for special function syntax.
+// Ordinary built-ins and user-defined functions still belong to CP03.
+priv fn cp_mssql_keyword(key: str, prev: str, next: str) -> bool {
+    if key == "XMLNAMESPACES" { return true }
+    if next != "(" { return false }
+    match key {
+        "CAST" | "CONVERT" | "TRY_CONVERT" | "COALESCE" | "LEFT" | "RIGHT" | "NULLIF" | "REPLICATE" |
+        "DENSE_RANK" | "NTILE" | "RANK" | "ROW_NUMBER" | "STRING_AGG" | "PERCENTILE_CONT" |
+        "PERCENTILE_DISC" | "APPROX_PERCENTILE_CONT" | "APPROX_PERCENTILE_DISC" |
+        "ISJSON" | "JSON_VALUE" | "JSON_QUERY" | "JSON_MODIFY" | "JSON_PATH_EXISTS" |
+        "JSON_ARRAYAGG" | "JSON_OBJECTAGG" | "AI_GENERATE_EMBEDDINGS" | "CONTAINS" | "FREETEXT" |
+        "CONTAINSTABLE" | "FREETEXTTABLE" | "OPENXML" | "OPENROWSET" | "PREDICT" | "WAIT_AT_LOW_PRIORITY" |
+        "OPTION" => true,
+        "ANY" | "ALL" | "SOME" => prev is "=" | "<>" | "!=" | ">" | "<" | ">=" | "<=",
+        "HASH" | "OFF" => prev == "=",
+        "RANGE" => prev is "SPLIT" | "MERGE",
+        "PARTITIONS" => prev == "ON",
+        _ => false,
+    }
+}
+
+// DECLARE allows a comma-separated sequence of variables with individual
+// types and defaults. Procedures use the same syntax without parentheses.
+priv fn cp_mssql_parameters(t: [Token], start: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    if start >= t.len() { return }
+    let i = start
+    let depth = t[start].depth
+    while i < t.len() && t[i].text.starts_with("@") {
+        words.insert(t[i].start, .Protected)
+        i += 1
+        if val_at(t, i) == "AS" { words.insert(t[i].start, .Keyword); i += 1 }
+        if val_at(t, i) == "TABLE" && val_at(t, i + 1) == "(" { return }
+        let first = i
+        i = cp_declared_type(t, i, dialect, mut words)
+        if i == first + 2 && t[first].word("BIT") && t[i - 1].word("VARYING") {
+            words.insert(t[i - 1].start, .Keyword)
+        }
+        if val_at(t, i) == "VARYING" { words.insert(t[i].start, .Keyword); i += 1 }
+        if val_at(t, i) == "NOT" { words.insert(t[i].start, .Keyword); i += 1 }
+        if val_at(t, i) == "NULL" { words.insert(t[i].start, .Keyword); i += 1 }
+        while i < t.len() {
+            if t[i].depth < depth { return }
+            if t[i].depth == depth {
+                if t[i].text == "," { i += 1; break }
+                if t[i].upper is ";" | "AS" | "BEGIN" | "WITH" | "SELECT" | "DECLARE" | "SET" | "EXEC" | "EXECUTE" { return }
+                if t[i].upper is "OUTPUT" | "OUT" | "READONLY" { words.insert(t[i].start, .Keyword) }
+            }
+            i += 1
+        }
+    }
+}
+
+priv fn cp_mssql_declare(t: [Token], at: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    words.insert(t[at].start, .Keyword)
+    let start = at + 1
+    if start >= t.len() { return }
+    let variable = t[start].text.starts_with("@")
+    let i = start + 1
+    // DECLARE @c CURSOR declares a variable. CURSOR ... FOR <query>
+    // declares a named cursor and introduces a set of cursor options.
+    if (val_at(t, i) is "CURSOR" | "INSENSITIVE" | "SCROLL") &&
+        (!variable || !(val_at(t, i + 1) is "" | ";" | "," | "=")) {
+        words.insert(t[start].start, if variable { .Protected } else { .Identifier })
+        cp_mssql_cursor(t, i, dialect, mut words)
+    } else { cp_mssql_parameters(t, start, dialect, mut words) }
+}
+
+// An explicit WITH row schema disambiguates OPENJSON from an ordinary
+// function call. OPENROWSET and PREDICT have additional option names.
+priv fn cp_mssql_rowset(t: [Token], at: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    let end = cp_group_end(t, at + 1)
+    if end <= at + 1 { return }
+    let schema = val_at(t, end) == "WITH" && val_at(t, end + 1) == "("
+    if t[at].word("OPENJSON") && !schema { return }
+    words.insert(t[at].start, .Keyword)
+    if t[at].word("OPENROWSET") || t[at].word("PREDICT") {
+        for i in at + 2..end {
+            if t[i].kind != "word" { continue }
+            if val_at(t, i + 1) == "=" || (t[i].upper is "BULK" | "SINGLE_BLOB" | "SINGLE_CLOB" | "SINGLE_NCLOB") {
+                words.insert(t[i].start, .Keyword)
+            } else if t[i - 1].word("AS") && t[at].word("PREDICT") {
+                words.insert(t[i].start, .Identifier)
+            }
+        }
+    }
+    if schema {
+        words.insert(t[end].start, .Keyword)
+        // Rowset schemas and RESULT SETS describe returned values.
+        // Their names do not alias a column or declare a table column.
+        cp_columns(t, end + 1, dialect, false, mut words, true)
+        if t[at].word("OPENJSON") {
+            for i in end + 2..cp_group_end(t, end + 1) {
+                if t[i - 1].word("AS") && t[i].word("JSON") { words.insert(t[i].start, .Keyword) }
+            }
+        }
+    }
+}
+
+priv fn cp_mssql_result_sets(t: [Token], at: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    cp_mark_words(t[at..at + 2], .Keyword, mut words)
+    let open = at + 2
+    if val_at(t, open) != "(" { return }
+    let end = cp_group_end(t, open)
+    for i in open + 1..end {
+        if t[i].text == "(" && t[i].depth == t[open].depth + 1 {
+            cp_columns(t, i, dialect, false, mut words, true)
+        }
+    }
+}
+
+// A sequence may be created under an IF guard. The validator stops at
+// the next statement even when this one has no explicit terminator.
+priv fn cp_mssql_sequence(t: [Token], at: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    let after = cp_object_name(t, at + 1, .Identifier, mut words)
+    let p = ValParser { t, i: after, sql: "", dialect, lint_extensions: true }
+    if (try val_mssql_sequence(mut p, t[at - 1].word("ALTER"))).is_err() { return }
+    cp_mark_words(t[at - 1..at + 1], .Keyword, mut words)
+    cp_mark_words(t[after..p.i], .Keyword, mut words)
+    for i in after..p.i {
+        if t[i].word("AS") {
+            let _ = cp_declared_type(t, i + 1, dialect, mut words)
+            break
+        }
+    }
+}
+
+priv fn cp_mssql_statement(t: [Token], dialect: str, mut words: Map<u64, CpWord>) {
+    let head = t[0].upper
+    let ddl = head is "CREATE" | "ALTER" | "DROP"
+    let dml = cp_dml(head) || head == "WITH"
+    let execute = head is "EXEC" | "EXECUTE"
+    let kind = val_at(t, 1)
+    if head == "DBCC" {
+        // DBCC's positional arguments are server-specific raw words.
+        for token in t {
+            if token.kind == "word" { words.insert(token.start, if token.depth == 0 { .Keyword } else { .Protected }) }
+        }
+        return
+    }
+    if ddl && kind == "EVENT" && val_at(t, 2) == "SESSION" {
+        cp_mssql_events(t, mut words)
+        return
+    }
+    if ddl { cp_mssql_catalog(t, dialect, mut words) }
+    if ddl && kind == "PARTITION" && val_at(t, 2) == "FUNCTION" {
+        cp_mark_words(t[..3], .Keyword, mut words)
+        let after = cp_object_name(t, 3, .Identifier, mut words)
+        let _ = cp_signature(t, after, dialect, mut words)
+    }
+    if ddl && kind == "SECURITY" && val_at(t, 2) == "POLICY" {
+        cp_mark_words(t[..3], .Keyword, mut words)
+        let _ = cp_object_name(t, 3, .Identifier, mut words)
+    }
+    if ddl && kind == "DATABASE" && val_at(t, 2) == "SCOPED" && val_at(t, 3) == "CREDENTIAL" {
+        cp_mark_words(t[..4], .Keyword, mut words)
+        let _ = cp_object_name(t, 4, .Identifier, mut words)
+    }
+    if ddl && kind == "FULLTEXT" && val_at(t, 2) == "CATALOG" {
+        cp_mark_words(t[..3], .Keyword, mut words)
+        let _ = cp_object_name(t, 3, .Identifier, mut words)
+    }
+    if head == "DROP" && kind == "FUNCTION" {
+        let i: u64 = if val_at(t, 2) == "IF" { 4 } else { 2 }
+        while i < t.len() && t[i].ident() {
+            i = cp_object_name(t, i, .Function, mut words)
+            if val_at(t, i) != "," { break }
+            i += 1
+        }
+    }
+    if head == "UPDATE" && kind == "STATISTICS" {
+        cp_mark_words(t[..2], .Keyword, mut words)
+        let after = cp_object_name(t, 2, .Identifier, mut words)
+        if val_at(t, after) == "(" { let _ = cp_constraint_group(t, after, dialect, mut words) }
+        else if val_at(t, after) != "WITH" { let _ = cp_object_name(t, after, .Identifier, mut words) }
+    }
+    let sources: Vec<u64> = []
+    for i in 0..t.len() {
+        // A comma can start a new table with a legacy hint or a scalar
+        // function in a SELECT list. Keep the enclosing FROM across calls.
+        while !sources.is_empty() && sources[sources.len() - 1] > t[i].depth { sources.truncate(sources.len() - 1) }
+        let in_source = !sources.is_empty() && sources[sources.len() - 1] == t[i].depth
+        if t[i].text == "(" && i > 0 { cp_mssql_hints(t, i, in_source, mut words) }
+        if in_source && (t[i].upper is "SELECT" | "WHERE" | "GROUP" | "HAVING" | "ORDER" | "UNION" |
+            "EXCEPT" | "INTERSECT" | ";" | "SET") { sources.truncate(sources.len() - 1) }
+        // A complete query can be followed by an implicit procedure
+        // invocation in the same batch. Lowercase n before a quoted
+        // argument is a name here. Changing it would merge both tokens.
+        let prefix = t[i].kind == "string" && t[i].text.starts_with("n'")
+        if (head is "SELECT" | "WITH") && (prefix || (t[i].upper is "TRUE" | "FALSE")) &&
+            t[i].depth == 0 && i > 0 && t[i - 1].text != "." && (val_at(t, i + 1) is "" | ";") &&
+            !words.contains(t[i].start) {
+            let p = ValParser { t: t[..i], sql: "", dialect, i: 0, lint_extensions: true }
+            if (try val_query(mut p)).is_ok() && p.i == i {
+                words.insert(t[i].start, if prefix { .ReadOnlyName } else { .Identifier })
+            }
+        }
+        if !t[i].ident() { continue }
+        let key = t[i].upper
+        let prev = if i > 0 { t[i - 1].upper } else { "" }
+        let next = val_at(t, i + 1)
+        if key.starts_with("#") || key.starts_with("@") || key == r"$ACTION" {
+            if !key.starts_with("@") || key.starts_with("@@") || words.lookup(t[i].start) != .Some(CpWord.Type) {
+                words.insert(t[i].start, .Protected)
+            }
+            continue
+        }
+        if prev == "::" && i >= 2 && !(head == "ALTER" && (kind is "SCHEMA" | "AUTHORIZATION")) &&
+            !cp_expression_boundary(t[i - 2].upper) && !(t[i - 2].text is "(" | "=") {
+            cp_mssql_postfix_type(t, i, dialect, mut words)
+            continue
+        }
+        if t[i].kind != "word" || prev == "." { continue }
+        if key == "FROM" && !in_source && prev != "DISTINCT" { sources.push(t[i].depth) }
+        if key == "USING" && next == "(" && i >= 2 && t[i - 1].ident() {
+            // T-SQL has no JOIN ... USING predicate. With no preceding
+            // alias this is the table alias and its column list.
+            let at = cp_mssql_relation_start(t, i - 1)
+            if at > 0 && t[at - 1].word("JOIN") { words.insert(t[i].start, .TableAlias) }
+        }
+        if i > 0 && key == "CREATE" && next == "TABLE" && t[i].depth == 0 {
+            cp_schema_header(t[i..], dialect, mut words)
+        }
+        if key == "TABLE" && prev == "CREATE" && t[i].depth == 0 {
+            cp_mssql_table_options(t, i + 1, mut words)
+        }
+        if key == "SET" || (key == "ATOMIC" && prev == "BEGIN") {
+            cp_mssql_settings(t, i, dialect, mut words)
+        }
+        if key == "FROM" && next == "." { words.insert(t[i].start, .Keyword) }
+        if next == "." && val_at(t, i + 2) == r"$PARTITION" && val_at(t, i + 3) == "." {
+            words.insert(t[i].start, .Protected)
+        }
+        if key == "INTO" && prev == "INSERT" {
+            let open = cp_object_name(t, i + 1, .Identifier, mut words)
+            if val_at(t, open) == "(" && !(val_at(t, open + 1) is "SELECT" | "WITH" | "VALUES") {
+                let _ = cp_name_list(t, open + 1, mut words)
+            }
+        }
+        if (key is "CLUSTERED" | "NONCLUSTERED") && (prev is "KEY" | "UNIQUE") && next == "(" {
+            words.insert(t[i].start, .Keyword)
+            let _ = cp_constraint_group(t, i + 1, dialect, mut words, true)
+        }
+        if next == "(" && (key is "UPDATE" | "OBJECT_ID") {
+            words.insert(t[i].start, .Function)
+        }
+        if (key is "SYMMETRIC" | "ASYMMETRIC") && (prev is "OPEN" | "CLOSE" | "BY") && next == "KEY" {
+            cp_mark_words(t[i..i + 2], .Keyword, mut words)
+            let _ = cp_object_name(t, i + 2, .Identifier, mut words)
+        }
+        if key == "EVENT" && prev == "DROP" && next == "SESSION" {
+            cp_mark_words(t[i..i + 2], .Keyword, mut words)
+            let _ = cp_object_name(t, i + 2, .Identifier, mut words)
+        }
+        if key == "OBJECT" && prev == "RENAME" {
+            words.insert(t[i].start, .Keyword)
+            let _ = cp_object_name(t, i + 1, .Identifier, mut words)
+        }
+        if key == "SELECT" && (prev is ";" | "BEGIN" | "ELSE" | "AS") && t[i].depth == 0 {
+            let p = ValParser { t, i, dialect, sql: "" }
+            if (try val_query(mut p)).is_ok() { cp_query_names(t[i..p.i], dialect, mut words) }
+        }
+        if key == "RETURN" && next == "(" && (val_at(t, i + 2) is "SELECT" | "WITH") {
+            words.insert(t[i].start, .Keyword)
+            let end = cp_group_end(t, i + 1)
+            if end > i + 2 { cp_query_names(t[i + 2..end - 1], dialect, mut words) }
+        }
+        if key == "SEQUENCE" && (prev is "CREATE" | "ALTER") { cp_mssql_sequence(t, i, dialect, mut words) }
+        if key == "OPENQUERY" && next == "(" {
+            words.insert(t[i].start, .Keyword)
+            let _ = cp_object_name(t, i + 2, .Identifier, mut words)
+        }
+        if key == "CONTAINED" && next == "IN" && prev == "SYSTEM_TIME" { words.insert(t[i].start, .Keyword) }
+        if (prev is "(" | "BEGIN" | "THEN" | "ELSE" | ";") &&
+            (key is "INSERT" | "UPDATE" | "DELETE" | "MERGE") && next != "(" {
+            dml = true
+            words.insert(t[i].start, .Keyword)
+        }
+        if (prev is "FROM" | "JOIN") && (key is "INSERTED" | "DELETED") { words.insert(t[i].start, .Identifier) }
+        if key == "IDENTITY" && next == "(" && (prev is "SELECT" | ",") && i + 2 < t.len() && t[i + 2].ident() {
+            words.insert(t[i].start, .Keyword)
+            let _ = cp_declared_type(t, i + 2, dialect, mut words)
+        }
+        if key == "OUTPUT" && dml { cp_mssql_output(t, i, dialect, mut words) }
+        if key == "OPTION" && next == "(" {
+            let p = ValParser { t, i, dialect, sql: "" }
+            if (try val_mssql_query_options(mut p)).is_ok() {
+                for k in i..p.i {
+                    if t[k].kind == "word" && !t[k].text.starts_with("@") &&
+                        !(t[k].upper is "NULL" | "TRUE" | "FALSE") { words.insert(t[k].start, .Keyword) }
+                }
+            }
+        }
+        if key == "BY" && prev == "MATCHED" && (next is "TARGET" | "SOURCE") {
+            cp_mark_words(t[i..i + 2], .Keyword, mut words)
+        }
+        if key == "AS" && prev == ")" && i + 1 < t.len() && t[i + 1].ident() &&
+            !words.contains(t[i + 1].start) && (val_at(t, i + 2) == "(" || (head == "MERGE" && val_at(t, i + 2) == "ON")) {
+            words.insert(t[i + 1].start, .TableAlias)
+            if val_at(t, i + 2) == "(" { let _ = cp_constraint_group(t, i + 2, dialect, mut words) }
+        }
+        if key == "DECLARE" { cp_mssql_declare(t, i, dialect, mut words) }
+        if next == "(" && (key is "OPENJSON" | "OPENROWSET" | "OPENXML" | "PREDICT") {
+            cp_mssql_rowset(t, i, dialect, mut words)
+        } else if key == "RESULT" && next == "SETS" && prev == "WITH" {
+            cp_mssql_result_sets(t, i, dialect, mut words)
+        } else if execute && ((key is "OUTPUT" | "OUT" | "AT") || (key == "NO" && next == "REVERT")) {
+            words.insert(t[i].start, .Keyword)
+        } else if key == "MODEL" && prev == "USE" {
+            words.insert(t[i].start, .Keyword)
+            let _ = cp_object_name(t, i + 1, .Identifier, mut words)
+        } else if (key == "PARAMETERS" && i + 1 < t.len() && t[i].depth > 0 && t[i - 1].ident()) ||
+            (key == "RANGE" && prev == "AS" && (next is "LEFT" | "RIGHT")) ||
+            (key == "NONE" && prev == "=") || (key == "INPUT" && prev == "NULL") ||
+            ((key is "GLOBAL" | "LOCAL") && (prev is "OPEN" | "CLOSE" | "DEALLOCATE" | "FROM")) ||
+            ((key is "ABSOLUTE" | "RELATIVE" | "PRIOR") && prev == "FETCH") ||
+            (kind == "STATISTICS" && (key is "FULLSCAN" | "RESAMPLE" | "SAMPLE" | "NORECOMPUTE")) {
+            words.insert(t[i].start, .Keyword)
+        }
+        if key == "INDEX" && val_at(t, i + 2) == "ON" && t[i + 1].ident() &&
+            (prev is "CLUSTERED" | "NONCLUSTERED" | "UNIQUE" | "CREATE" | "ALTER") {
+            words.insert(t[i].start, .Keyword)
+            words.insert(t[i + 1].start, if t[i + 1].word("ALL") { .Keyword } else { .Identifier })
+            cp_index_target(t, i + 2, dialect, mut words)
+        }
+        if ddl { cp_mssql_ddl_word(t, i, dialect, mut words) }
+    }
+}
+
+priv fn cp_mssql_ddl_word(t: [Token], i: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    let kind = if val_at(t, 1) == "OR" && val_at(t, 2) == "ALTER" { val_at(t, 3) } else { val_at(t, 1) }
+    let key = t[i].upper
+    let prev = if i > 0 { t[i - 1].upper } else { "" }
+    let next = val_at(t, i + 1)
+    if kind == "SCHEMA" && key == "TRANSFER" {
+        let at = i + 1
+        if (next is "TYPE" | "OBJECT") && val_at(t, at + 1) == "::" { at += 2 }
+        else if next == "XML" && val_at(t, at + 3) == "::" { at += 4 }
+        cp_mark_words(t[i..at], .Keyword, mut words)
+        let _ = cp_object_name(t, at, .Identifier, mut words)
+    }
+    if kind == "EXTERNAL" && t[i].depth > 0 {
+        if (key == "PARAMETERS" && next == "=" && val_at(t, 2) == "MODEL") ||
+            (key == "FORMAT_OPTIONS" && next == "(" && val_at(t, 2) == "FILE") ||
+            ((key is "VALUE" | "PERCENTAGE") && prev == "=" && i >= 2 && t[i - 2].word("REJECT_TYPE")) {
+            words.insert(t[i].start, .Keyword)
+        }
+    }
+    if kind == "SECURITY" {
+        if key == "PREDICATE" && next != "ON" {
+            let end = cp_object_name(t, i + 1, .Identifier, mut words)
+            if val_at(t, end) == "(" { let _ = cp_constraint_group(t, end, dialect, mut words) }
+        }
+        if key is "FILTER" | "PREDICATE" | "BLOCK" | "AFTER" | "BEFORE" | "STATE" | "SCHEMABINDING" {
+            words.insert(t[i].start, .Keyword)
+        }
+    }
+    if kind == "FULLTEXT" && t[i].depth == 1 &&
+        (key is "LANGUAGE" | "STATISTICAL_SEMANTICS" | "TYPE" | "COLUMN") && !(prev is "(" | ",") {
+        words.insert(t[i].start, .Keyword)
+    }
+    if kind == "FULLTEXT" && ((key is "CATALOG" | "FILEGROUP" | "PATH") ||
+        (key == "ON" && next == "FILEGROUP") || (key == "NO" && next == "POPULATION") ||
+        (key == "START" && (next is "FULL" | "INCREMENTAL" | "UPDATE")) ||
+        (key == "SYSTEM" && (next == "STOPLIST" || prev == "STOPLIST" ||
+            (prev == "=" && i > 1 && t[i - 2].word("STOPLIST")))) ||
+        (key == "SEARCH" && next == "PROPERTY" && val_at(t, i + 2) == "LIST")) {
+        words.insert(t[i].start, .Keyword)
+    }
+    if kind == "TABLE" {
+        if key == "ROW" && prev == "AS" && (next is "START" | "END") {
+            cp_mark_words(t[i..i + 2], .Keyword, mut words)
+        } else if key == "CONNECTION" && next == "(" && (prev == "ADD" || prev == "," ||
+            prev == "(" || (i > 1 && t[i - 2].word("CONSTRAINT"))) {
+            words.insert(t[i].start, .Keyword)
+            for k in i + 2..cp_group_end(t, i + 1) {
+                if t[k].word("TO") && t[k - 1].text != "." { words.insert(t[k].start, .Keyword) }
+            }
+        } else if (key is "DAY" | "DAYS" | "WEEK" | "WEEKS" | "MONTH" | "MONTHS" | "YEAR" | "YEARS") &&
+            i >= 3 && t[i - 1].kind == "number" && t[i - 2].text == "=" &&
+            (t[i - 3].upper is "HISTORY_RETENTION_PERIOD" | "RETENTION_PERIOD") {
+            words.insert(t[i].start, .Keyword)
+        } else if key == "NO" && next == "ACTION" { cp_mark_words(t[i..i + 2], .Keyword, mut words) }
+        else if (key is "COLUMN_ENCRYPTION_KEY" | "LEDGER_VIEW" | "HISTORY_TABLE") && next == "=" {
+            let _ = cp_object_name(t, i + 2, .Identifier, mut words)
+        } else if key == "NULL" && prev == "=" && i >= 2 && t[i - 2].word("FILTER_PREDICATE") {
+            words.insert(t[i].start, .Keyword)
+        }
+    }
+    if kind == "TRIGGER" && (key is "FOR" | "AFTER") && t[i].depth == 0 {
+        words.insert(t[i].start, .Keyword)
+        if !(next is "UPDATE" | "INSERT" | "DELETE" | "REPLICATION") { let _ = cp_name_list(t, i + 1, mut words) }
+    }
+    if kind is "LOGIN" | "USER" | "ROLE" {
+        if (prev is "FROM" | "FOR") && (key == "CERTIFICATE" || (key == "ASYMMETRIC" && next == "KEY")) {
+            let at = if key == "CERTIFICATE" { i + 1 } else { i + 2 }
+            cp_mark_words(t[i..at], .Keyword, mut words)
+            let _ = cp_object_name(t, at, .Identifier, mut words)
+        } else if (key == "WITHOUT" && next == "LOGIN") || (key == "NO" && next == "CREDENTIAL") {
+            cp_mark_words(t[i..i + 2], .Keyword, mut words)
+        } else if prev == "=" && i > 1 && (t[i - 2].upper is "NAME" | "DEFAULT_DATABASE" | "DEFAULT_LANGUAGE" |
+            "DEFAULT_SCHEMA" | "CREDENTIAL") {
+            let special = key == "NULL" || (key == "NONE" && t[i - 2].word("DEFAULT_LANGUAGE"))
+            words.insert(t[i].start, if special { .Keyword } else { .Identifier })
+        } else if (key is "MEMBER" | "CREDENTIAL") && (prev is "ADD" | "DROP") {
+            words.insert(t[i].start, .Keyword)
+            let _ = cp_object_name(t, i + 1, .Identifier, mut words)
+        }
+    }
+    if kind == "DATABASE" {
+        if (key == "CURRENT" && prev == "DATABASE") || key == "MODIFY" ||
+            (key == "ELASTIC_POOL" && next == "(") || ((key is "IMMEDIATE" | "AFTER") && prev == "ROLLBACK") ||
+            (key == "UNLIMITED" && prev == "=" && i >= 2 && t[i - 2].word("MAXSIZE")) {
+            words.insert(t[i].start, .Keyword)
+        } else if (key is "KB" | "MB" | "GB" | "TB") && i > 0 && t[i - 1].kind == "number" {
+            words.insert(t[i].start, if t[i - 1].end == t[i].start { .Protected } else { .Keyword })
+        } else if (key is "NAME" | "FILENAME" | "SIZE" | "MAXSIZE" | "FILEGROWTH") && next == "=" {
+            words.insert(t[i].start, .Keyword)
+        } else if prev == "FILEGROUP" || (prev == "=" && i > 1 && (t[i - 2].upper is "NAME" | "CATALOG_COLLATION")) {
+            words.insert(t[i].start, .Identifier)
+        }
+    }
+}
+
+priv fn cp_mssql_events(t: [Token], mut words: Map<u64, CpWord>) {
+    cp_mark_words(t[..3], .Keyword, mut words)
+    let start = cp_object_name(t, 3, .Identifier, mut words)
+    let parameters = false
+    for i in start..t.len() {
+        if t[i].depth == 0 { parameters = false }
+        if t[i].kind != "word" || t[i - 1].text == "." { continue }
+        let key = t[i].upper
+        if key == "SET" { parameters = true }
+        if key is "ACTION" | "WHERE" { parameters = false }
+        if (key is "TARGET" | "EVENT") && t[i].depth == 0 {
+            words.insert(t[i].start, .Keyword)
+            let _ = cp_object_name(t, i + 1, .Identifier, mut words)
+        } else if parameters && val_at(t, i + 1) == "=" {
+            words.insert(t[i].start, .Identifier)
+        } else if (key is "ACTION" | "STATE" | "START" | "STOP") || (key == "NONE" && t[i - 1].text == "=") {
+            words.insert(t[i].start, .Keyword)
+        } else if (key is "MB" | "KB" | "SECONDS" | "MINUTES" | "HOURS" | "DAYS") &&
+            t[i - 1].kind == "number" && t[i - 1].end == t[i].start {
+            words.insert(t[i].start, .Protected)
+        }
+    }
+}

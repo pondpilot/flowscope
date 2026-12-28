@@ -1,0 +1,266 @@
+namespace flowscope
+
+test "BigQuery double-quoted typed literals never become labels or references" {
+    let config = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    for value in ["TIME \"12:30:00.45\"", "TIMESTAMP \"2025-02-01 12:30:00\"", "JSON \"{}\"", "BIGNUMERIC \"1.5\""] {
+        for expr in ["$value", "$value = $value"] {
+            let sql = "SELECT $expr, k FROM tab"
+            for code in ["LINT_AL_002", "LINT_RF_005"] {
+                assert lint_test_findings(sql, "bigquery", code)?.is_empty()
+            }
+            let refs = lint_test_findings(sql, "bigquery", "LINT_RF_003", config)?
+            assert refs.len() == 1 && rf_test_fix(sql, refs, "LINT_RF_003") == "SELECT $expr, tab.k FROM tab"
+        }
+    }
+    let sql = "SELECT TIME `label` FROM tab"
+    let labels = lint_test_findings(sql, "bigquery", "LINT_AL_002")?
+    assert labels.len() == 1 && al_test_fix(sql, labels[0]) == "SELECT TIME AS `label` FROM tab"
+}
+
+test "RF02 counts correlated sources until a derived FROM, then resumes in WHERE" {
+    let code = "LINT_RF_002"
+    for dialect in ["ansi", "postgres", "duckdb", "bigquery"] {
+        let expr = "SELECT (SELECT k FROM b) FROM a"
+        assert lint_test_findings(expr, dialect, code)?.len() == 1
+        assert lint_test_findings("SELECT * FROM ($expr) d", dialect, code)?.is_empty()
+        let condition = "SELECT * FROM (SELECT 1 FROM a WHERE 1 = (SELECT k FROM b)) d"
+        let refs = lint_test_findings(condition, dialect, code)?
+        let at = condition.find("k FROM")?
+        assert refs.len() == 1 && refs[0].span == .Some(Span { start: at, end: at + 1 })
+        let ignore = r#"{"RF02":{"subqueries_ignore_external_references":true}}"#
+        assert lint_test_findings(condition, dialect, code, ignore)?.is_empty()
+    }
+}
+
+test "DuckDB FROM clause operands own projections and can see outer table aliases" {
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let offset = "SELECT * FROM src LIMIT FROM t SELECT 1, 2"
+    assert lint_test_findings(offset, "duckdb", "LINT_AL_003")?.is_empty()
+    for clause in ["LIMIT", "OFFSET", "QUALIFY"] {
+        let used = "SELECT * FROM t AS a $clause FROM u SELECT a.x"
+        for code in ["LINT_AL_005", "LINT_RF_001"] { assert lint_test_findings(used, "duckdb", code)?.is_empty() }
+        let shadow = used.replace("FROM u", "FROM u AS a")
+        for code in ["LINT_AL_004", "LINT_AL_005"] {
+            let labels = lint_test_findings(shadow, "duckdb", code)?
+            assert labels.len() == 1 && labels[0].span == .Some(Span { start: 19, end: 20 })
+        }
+        let sql = "SELECT * FROM src $clause FROM t SELECT k"
+        assert lint_test_findings(sql, "duckdb", "LINT_RF_002")?.len() == 1
+        let refs = lint_test_findings(sql, "duckdb", "LINT_RF_003", cfg)?
+        assert refs.len() == 1 && refs[0].autofix.is_none()
+        let local = "SELECT * $clause FROM t SELECT k"
+        let editable = lint_test_findings(local, "duckdb", "LINT_RF_003", cfg)?
+        assert rf_test_fix(local, editable, "LINT_RF_003") == local.replace("SELECT k", "SELECT t.k")
+    }
+}
+
+test "ClickHouse tuple indices are adjacent to their receiver" {
+    let code = "LINT_RF_003"
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    for value in ["x.1", "x.1.2", "top.1"] {
+        let sql = "SELECT $value, k FROM t"
+        let refs = lint_test_findings(sql, "clickhouse", code, cfg)?
+        assert rf_test_fix(sql, refs, code) == "SELECT t.$value, t.k FROM t"
+        assert lint_test_findings(sql, "clickhouse", "LINT_AL_003")?.is_empty()
+    }
+    for value in ["x .1", "x .3e4", "x .3e+4"] {
+        let sql = "SELECT $value, k FROM t"
+        let refs = lint_test_findings(sql, "clickhouse", code, cfg)?
+        assert rf_test_fix(sql, refs, code) == "SELECT $value, t.k FROM t"
+        assert lint_test_findings(sql, "clickhouse", "LINT_AL_003")?.len() == 1
+    }
+    let missing = "SELECT a.x .3e+4, y FROM t"
+    let refs = lint_test_findings(missing, "clickhouse", "LINT_RF_001", r#"{"RF01":{"force_enable":true}}"#)?
+    assert refs.len() == 1 && refs[0].span == .Some(Span { start: 7, end: 8 })
+}
+
+
+test "T-SQL system variables allow a string alias without AS" {
+    let code = "LINT_AL_002"
+    let implicit = r#"{"AL02":{"aliasing":"implicit"}}"#
+    for dialect in ["mssql", "fabric"] {
+        for func in ["@@IDENTITY", "@@ROWCOUNT", "@@PACK_RECEIVED"] {
+            let sql = "SELECT $func AS 'Identity'"
+            let short = sql.replace(" AS", "")
+            let labels = lint_test_findings(sql, dialect, code, implicit)?
+            assert labels.len() == 1 && al_test_fix(sql, labels[0]) == short
+            let bare = lint_test_findings(short, dialect, code)?
+            assert bare.len() == 1 && al_test_fix(short, bare[0]) == sql
+        }
+        assert lint_test_findings("SELECT @x 'Identity'", dialect, code)?.is_empty()
+    }
+}
+
+test "VALUES field labels stay visible independently of the value syntax" {
+    let code = "LINT_RF_006"
+    let config = r#"{"RF06":{"prefer_quoted_identifiers":true}}"#
+    let series = "INSERT INTO t (i) VALUES BETWEEN 1 AND 100 WITH STEP 4"
+    let fields = lint_test_findings(series, "exasol", code, config)?
+    assert fields.len() == 2
+    assert lint_test_findings(series, "exasol", "LINT_RF_004")?.is_empty()
+    let row = "VALUES (DEFAULT AS name, 21 AS age)"
+    let aliases = r#"{"RF06":{"prefer_quoted_identifiers":true,"unquoted_identifiers_policy":"column_aliases"}}"#
+    for sql in ["$row", "INSERT INTO people $row", "SELECT * FROM ($row) v",
+        "SELECT * FROM (VALUES (DEFAULT name, 21 age)) v"] {
+        let names = lint_test_findings(sql, "impala", code, aliases)?
+        assert names.len() == 2
+        assert names[0].span == .Some(Span { start: sql.find("name")?, end: sql.find("name")? + 4 })
+    }
+    assert lint_test_findings(row, "impala", code, config)?.len() == 2
+}
+
+test "INTO can end an alias in a projection or table list without hiding the next clause" {
+    let code = "LINT_RF_006"
+    let config = r#"{"RF06":{"prefer_quoted_identifiers":true}}"#
+    for dialect in ["ansi", "db2", "databricks", "teradata", "soql"] {
+        let sql = "SELECT x into FROM t"
+        let issues = lint_test_findings(sql, dialect, "LINT_AL_002")?
+        assert issues.len() == 1 && al_test_fix(sql, issues[0]) == "SELECT x AS into FROM t"
+        assert lint_test_findings(sql, dialect, code, config)?.len() == 3
+        let table = "SELECT * FROM u into WHERE k=1"
+        let refs = lint_test_findings(table, dialect, code, config)?
+        assert refs.len() == 3 && refs[1].span == .Some(Span { start: 16, end: 20 })
+    }
+    let target = "SELECT x INTO target FROM t"
+    for dialect in ["mssql", "postgres"] {
+        assert lint_test_findings(target, dialect, "LINT_AL_002")?.is_empty()
+    }
+}
+
+test "BigQuery typed values protect angle parameters, named parameters and string prefixes" {
+    let code = "LINT_RF_003"
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    for value in ["STRUCT<INT64, STRING> TRUE", "STRUCT<x INT64, y BOOL> 42", "INT64 @arg",
+                  "STRING(8) \"\"\"text\"\"\"", "INT64 R'42'", "NUMERIC B'7'"] {
+        for expr in ["$value", "f($value)", "($value)"] {
+            let sql = "SELECT $expr AS result, x FROM t"
+            let refs = lint_test_findings(sql, "bigquery", code, cfg)?
+            assert refs.len() == 1 && rf_test_fix(sql, refs, code) == "SELECT $expr AS result, t.x FROM t"
+            assert lint_test_findings(sql, "bigquery", "LINT_AL_003")?.is_empty()
+        }
+        let direct = "SELECT $value FROM t"
+        for name in ["LINT_AL_002", "LINT_RF_005"] {
+            assert lint_test_findings(direct, "bigquery", name)?.is_empty()
+        }
+    }
+}
+
+test "BigQuery raw labels retain their delimiters and adjacent chunks stay together" {
+    let code = "LINT_AL_002"
+    for label in ["R'name'", "'''name'''", "rb'''name'''", "Br'name'"] {
+        let sql = "SELECT x $label FROM t"
+        let issues = lint_test_findings(sql, "bigquery", code)?
+        assert issues.len() == 1 && al_test_fix(sql, issues[0]) == "SELECT x AS $label FROM t"
+        assert lint_test_findings(sql, "bigquery", "LINT_RF_005")?.is_empty()
+    }
+    let special = "SELECT x AS rb'''two words''' FROM t"
+    assert lint_test_findings(special, "bigquery", "LINT_RF_005")?.len() == 1
+    let chunks = "SELECT 'abc' r'd' FROM t"
+    let labels = lint_test_findings(chunks, "bigquery", code)?
+    assert labels.len() == 1 && labels[0].autofix.is_none()
+    let config = r#"{"AL02":{"aliasing":"implicit"}}"#
+    let explicit = lint_test_findings("SELECT 'abc' AS r'd' FROM t", "bigquery", code, config)?
+    assert explicit.len() == 1 && explicit[0].autofix.is_none()
+}
+
+test "Qualified star expressions have independent labels and right operands" {
+    let both = "SELECT c.id, c.* + x FROM c LEFT JOIN u ON u.id=c.id"
+    let at = both.find("x FROM")?
+    let config = r#"{"RF06":{"prefer_quoted_identifiers":true,"unquoted_identifiers_policy":"column_aliases"}}"#
+    for dialect in ["ansi", "postgres", "bigquery", "duckdb", "databricks"] {
+        let refs = lint_test_findings(both, dialect, "LINT_RF_002")?
+        assert refs.len() == 1 && refs[0].span == .Some(Span { start: at, end: at + 1 })
+        assert lint_test_findings(both, dialect, "LINT_AL_003")?.len() == 1
+        assert lint_test_findings("SELECT c.id, c.* FROM c", dialect, "LINT_AL_003")?.is_empty()
+    }
+    for dialect in ["postgres", "bigquery", "duckdb", "databricks", "sparksql"] {
+        let label = "SELECT c.id, c.* z FROM c"
+        let issues = lint_test_findings(label, dialect, "LINT_AL_002")?
+        assert issues.len() == 1 && al_test_fix(label, issues[0]) == "SELECT c.id, c.* AS z FROM c"
+        assert lint_test_findings(label, dialect, "LINT_RF_006", config)?.len() == 1
+    }
+    let ms = lint_test_findings(both, "mssql", "LINT_RF_002")?
+    assert ms.len() == 2
+    assert lint_test_findings("SELECT c.id, z.* + 1 FROM c", "oracle", "LINT_RF_001")?.is_empty()
+}
+
+test "Named row outputs keep their column lists separate from wildcard modifiers" {
+    let config = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let code = "LINT_RF_003"
+    for dialect in ["ansi", "postgres", "bigquery", "databricks", "sparksql"] {
+        let sql = "SELECT k, c.* AS z(a,b) FROM c"
+        assert lint_test_findings(sql, dialect, "LINT_AL_003")?.is_empty()
+        let issues = lint_test_findings(sql, dialect, code, config)?
+        assert rf_test_fix(sql, issues, code) == "SELECT c.k, c.* AS z(a,b) FROM c"
+        rf_write_names(sql, dialect, "k c z a b c")?
+    }
+    let exclude = "SELECT c.* EXCLUDE (x) FROM c"
+    let labels = lint_test_findings(exclude, "ansi", "LINT_AL_002")?
+    assert labels.len() == 1 && al_test_fix(exclude, labels[0]) == "SELECT c.* AS EXCLUDE (x) FROM c"
+    for dialect in ["duckdb", "snowflake"] {
+        assert lint_test_findings(exclude, dialect, "LINT_AL_002")?.is_empty()
+        let refs = lint_test_findings(exclude, dialect, code, config)?
+        if dialect == "duckdb" {
+            assert refs.len() == 1 && rf_test_fix(exclude, refs, code) == "SELECT c.* EXCLUDE (c.x) FROM c"
+        } else { assert refs.is_empty() }
+    }
+    let columns = "SELECT c.id, * COLUMNS('x') FROM c LEFT JOIN u ON c.id=u.id"
+    assert lint_test_findings(columns, "duckdb", "LINT_RF_002")?.is_empty()
+}
+
+test "Row labels can start with a parenthesis or a contextual word" {
+    for dialect in ["databricks", "sparksql", "impala", "hive", "vertica"] {
+        let sql = "SELECT u.k, t.* (x,y) FROM t LEFT JOIN u ON u.k=t.k"
+        let labels = lint_test_findings(sql, dialect, "LINT_AL_002")?
+        let fixed = sql.replace(" (x,y)", " AS (x,y)")
+        assert labels.len() == 1 && al_test_fix(sql, labels[0]) == fixed
+        for text in [sql, fixed] {
+            assert lint_test_findings(text, dialect, "LINT_RF_002")?.is_empty()
+            assert lint_test_findings(text, dialect, "LINT_AL_003")?.is_empty()
+        }
+    }
+    for dialect in ["ansi", "db2", "teradata", "databricks"] {
+        let sql = "SELECT t.* into, t.k FROM t"
+        let labels = lint_test_findings(sql, dialect, "LINT_AL_002")?
+        assert labels.len() == 1 && al_test_fix(sql, labels[0]) == "SELECT t.* AS into, t.k FROM t"
+    }
+}
+
+test "A SELECT argument ends before the next expression in a call" {
+    let code = "LINT_RF_002"
+    let sql = "SELECT f(SELECT id, value) FROM a, b"
+    let at = sql.find("value")?
+    for dialect in ["ansi", "postgres", "duckdb"] {
+        let refs = lint_test_findings(sql, dialect, code)?
+        assert refs.len() == 1 && refs[0].span == .Some(Span { start: at, end: at + 5 })
+        assert lint_test_findings("SELECT (SELECT id) FROM a, b", dialect, code)?.is_empty()
+        let nested = "SELECT * FROM a WHERE EXISTS(SELECT 1 WHERE EXISTS(SELECT k FROM b))"
+        assert lint_test_findings(nested, dialect, code)?.is_empty()
+    }
+}
+
+test "Reference fixes do not turn a predicate's second table into an outer column" {
+    let config = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let code = "LINT_RF_003"
+    for dialect in ["ansi", "postgres", "duckdb"] {
+        for predicate in ["k IN", "k = ANY", "k <> ALL"] {
+            let sql = "SELECT y FROM t WHERE $predicate (SELECT id FROM a, b)"
+            let refs = lint_test_findings(sql, dialect, code, config)?
+            assert rf_test_fix(sql, refs, code) == "SELECT t.y FROM t WHERE t.$predicate (SELECT id FROM a, b)"
+            let inner = lint_test_findings(sql, dialect, "LINT_RF_002")?
+            assert inner.len() == 1 && inner[0].span == .Some(Span { start: sql.find("id")?, end: sql.find("id")? + 2 })
+        }
+        let exists = "SELECT EXISTS(SELECT id FROM a, b) FROM t"
+        assert lint_test_findings(exists, dialect, code, config)?.is_empty()
+    }
+}
+
+test "DuckDB leading sources and paging operands own their table lists" {
+    assert lint_test_findings("FROM c, minus SELECT x", "duckdb", "LINT_RF_002")?.len() == 1
+    assert lint_test_findings("FROM c, d QUALIFY SELECT x", "duckdb", "LINT_RF_002")?.is_empty()
+    assert al_test("FROM c AS u, d AS u", "duckdb", "LINT_AL_004").is_empty()
+    assert al_test("FROM c AS u, d AS u SELECT *", "duckdb", "LINT_AL_004").len() == 1
+    let sql = "SELECT F((SELECT 1, SELECT x FROM y), t.k) FROM t"
+    assert al_test(sql, "ansi", "LINT_AL_002").is_empty()
+    assert al_test(sql, "ansi", "LINT_AL_003").len() == 2
+}

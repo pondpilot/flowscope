@@ -1,0 +1,248 @@
+namespace flowscope
+
+// The cursor starts at the opening parenthesis of IDENTIFIER. DBR 18
+// can coalesce string literals and parameter markers without ||. Only
+// take that path for a complete sequence, leaving general expressions
+// (including older concatenations) to the expression grammar.
+priv fn val_spark_identifier_clause(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    if p.dialect == "databricks" {
+        let start = p.i
+        while val_kind(p, "string") || (val_key(p) is "?" | ":") {
+            if !val_take_value(mut p) { break }
+        }
+        if p.i > start && val_take(mut p, ")") { return }
+        p.i = start
+    }
+    val_expr(mut p)?
+    val_need(mut p, ")")?
+}
+
+// The parentheses enclose a SQL name written as one or more literals.
+// Return its own tokens, including dots and quoted spelling. Their byte
+// offsets are relative to the decoded name, never to the outer document.
+// Lineage only expands unambiguous literals. Grammar validation may also
+// decode double-quoted strings, escapes and comments in the name.
+priv fn val_spark_literal_parts(t: [Token], open: u64, close: u64, dialect: str, grammar: bool = false) -> Vec<Token> {
+    if open >= close || close >= t.len() || t[open].text != "(" || t[close].text != ")" { return [] }
+    let sql = ""
+    for i in open + 1..close {
+        let token = t[i]
+        // Raw Spark strings preserve backslashes even in legacy mode.
+        // A regular escaped string depends on the session configuration.
+        if dialect == "sparksql" && val_spark_string(token) && (grammar || token.upper.starts_with("R")) {
+            sql.push(val_spark_literal_text(token))
+        } else {
+            if !fmt_plain_string(token) || !grammar && (!token.text.starts_with("'") || token.text.contains("\\")) { return [] }
+            sql.push(projection_alias_name(token, dialect))
+        }
+    }
+    let parts = lex_with_comments(sql, dialect)
+    if (try val_lexical(ValParser { t: parts.view_of(), sql, dialect })).is_err() { return [] }
+    if grammar { parts.retain { part => part.kind != "comment" } }
+    if parts.len() % 2 == 0 { return [] }
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if i % 2 == 1 {
+            if part.text != "." { return [] }
+        } else if part.kind == "word" {
+            for j in 0..part.text.len() {
+                let c = part.text.byte(j)
+                if c != '_' && !std.text.is_ascii_alnum(c) { return [] }
+            }
+        } else if part.kind != "quoted" || !part.text.starts_with("`") ||
+            !grammar && part.text.len() == 2 { return [] }
+    }
+    move parts
+}
+
+// Return the closing parenthesis only for an entirely literal clause.
+// A computed identifier expression can stand for a whole Spark object,
+// while its individual parts must be static.
+priv fn val_spark_literal_end(t: [Token], start: u64) -> u64 {
+    if val_at(t, start) != "IDENTIFIER" || val_at(t, start + 1) != "(" { return t.len() }
+    let i = start + 2
+    while i < t.len() && val_spark_string(t[i]) { i += 1 }
+    if i > start + 2 && val_at(t, i) == ")" { i } else { t.len() }
+}
+
+priv fn val_spark_static_part(mut p: ValParser, multipart: bool, quoted: bool = false) fails { ValError } {
+    if !val_matches(p, "IDENTIFIER") || !val_next_is(p, "(") {
+        if val_kind(p, "string") && !(quoted && p.t[p.i].text.starts_with("\"")) {
+            fail val_expected(p, "identifier")
+        }
+        val_ident(mut p)?
+        return
+    }
+    let end = val_spark_literal_end(p.t, p.i)
+    if end == p.t.len() { fail val_expected(p, "a literal identifier") }
+    let parts = val_spark_literal_parts(p.t, p.i + 1, end, p.dialect, true)
+    if parts.is_empty() { fail val_expected(p, "a valid identifier literal") }
+    if !multipart && parts.len() != 1 { fail val_expected(p, "a single identifier") }
+    p.i = end + 1
+}
+
+priv fn val_spark_static_identifier(mut p: ValParser) fails { ValError } {
+    val_spark_static_part(mut p, false)?
+}
+
+priv fn val_spark_static_name(mut p: ValParser) fails { ValError } {
+    val_spark_static_part(mut p, true)?
+    while val_take(mut p, ".") { val_spark_static_part(mut p, true)? }
+}
+
+priv fn val_spark_name_part(mut p: ValParser, insert: bool = false) fails { ValError } {
+    if p.dialect == "sparksql" { val_spark_static_identifier(mut p)?; return }
+    if !val_matches(p, "IDENTIFIER") || !val_next_is(p, "(") { val_ident(mut p)?; return }
+    // An INSERT into a Databricks table named identifier may continue
+    // with a column list or a parenthesized input query.
+    if insert && ((val_at(p.t, p.i + 2) is "SELECT" | "WITH") ||
+        val_at(p.t, p.i + 3) == "," && p.t[p.i + 2].ident()) {
+        p.i += 1
+        return
+    }
+    p.i += 1
+    val_spark_identifier_clause(mut p)?
+}
+
+// IDENTIFIER(a,b) names an ordinary table function. Keep commas inside
+// concat(...), arrays and subqueries in their enclosing expression.
+priv fn val_spark_ordinary_call(p: ValParser) -> bool {
+    let depth = p.t[p.i + 1].depth + 1
+    let multiple = false
+    for i in p.i + 2..p.t.len() {
+        if p.t[i].depth < depth { return multiple && val_at(p.t, i + 1) != "(" }
+        if p.t[i].depth == depth && (p.t[i].text is "," | "=>") { multiple = true }
+    }
+    false
+}
+
+// Databricks accepts computed name components. Spark expands literal
+// components, including dotted paths, but a computed expression replaces
+// the whole object. Function arguments and target columns stay outside.
+priv fn val_spark_relation_name(mut p: ValParser, insert: bool = false, source: bool = false) fails { ValError } {
+    if p.dialect == "databricks" {
+        val_spark_name_part(mut p, insert)?
+        while val_take(mut p, ".") { val_spark_name_part(mut p, insert)? }
+        return
+    }
+    let first = p.i
+    loop {
+        if val_has_pair(p, "IDENTIFIER", "(") {
+            let end = val_spark_literal_end(p.t, p.i)
+            if end == p.t.len() {
+                if source && (p.i != first || val_spark_ordinary_call(p)) {
+                    p.i += 1
+                    return
+                }
+                if p.i == first {
+                    p.i += 1
+                    val_spark_identifier_clause(mut p)?
+                    return
+                }
+            } else if source && val_at(p.t, end + 1) == "(" {
+                // The function name is resolved later, as an expression.
+                p.i = end + 1
+                return
+            }
+        }
+        val_spark_static_part(mut p, true, source)?
+        if !val_take(mut p, ".") { break }
+    }
+}
+
+// TABLE(name) and TABLE(query) supply relations to a table function.
+// TABLE(x + 1), TABLE() and TABLE(a, b) are ordinary scalar calls.
+// Decide by shape so scalar subqueries are still traversed independently.
+priv fn val_spark_table_input(t: [Token], start: u64, dialect: str) -> Option<bool> {
+    if val_at(t, start) != "TABLE" || val_at(t, start + 1) != "(" { return .None }
+    let first = start + 2
+    let i = first
+    while i < t.len() && t[i].ident() {
+        if t[i].word("IDENTIFIER") && val_at(t, i + 1) == "(" {
+            i += 2
+            while i < t.len() && t[i].depth > t[first].depth { i += 1 }
+            if val_at(t, i) != ")" { return .None }
+        }
+        i += 1
+        if val_at(t, i) is ")" | "AS" { return .Some(false) }
+        if val_at(t, i) != "." { break }
+        i += 1
+    }
+    i = first
+    while val_at(t, i) == "(" { i += 1 }
+    if (val_at(t, i) is "SELECT" | "WITH" | "TABLE" | "VALUES" | "FROM") ||
+        dialect == "sparksql" && val_spark_script_start(t, i) { return .Some(true) }
+    .None
+}
+
+// The caller has consumed the function's opening parenthesis. Consume
+// its closing parenthesis and report every TABLE input's half-open inner
+// token range. True marks a query, false an object name. The scalar
+// callback receives other expressions in sequence without their labels.
+priv fn val_spark_table_args(mut p: ValParser, visit: (Span, bool) -> (), scalar: Span -> ()) fails { ValError } {
+    if val_take(mut p, ")") { return }
+    loop {
+        let arg = if p.dialect == "sparksql" { val_spark_arg_start(p.t, p.i) }
+            else if val_next_is(p, "=>") && p.t[p.i].ident() { p.i + 2 } else { p.i }
+        if val_spark_table_input(p.t, arg, p.dialect) is .Some(query) {
+            p.i = arg + 2
+            let start = p.i
+            if query { val_query(mut p, .ReadOnly)? } else { val_spark_relation_name(mut p)? }
+            let source = Span { start, end: p.i }
+            val_need(mut p, ")")?
+            val_spark_table_partition(mut p)?
+            visit(source, query)
+        } else {
+            val_function_arg(mut p)?
+            scalar(Span { start: arg, end: p.i })
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+// An unparenthesized key list must contain one expression. Only a
+// named argument following the comma unambiguously starts a new input.
+priv fn val_spark_table_keys(mut p: ValParser, order: bool) fails { ValError } {
+    val_need(mut p, "BY")?
+    if val_matches(p, "(") && (val_after_group(p) is ")" | "," | "ORDER" | "SORT") {
+        p.i += 1
+        if order { val_order_list(mut p)? } else { val_expr_list(mut p)? }
+        val_need(mut p, ")")?
+        return
+    }
+    val_expr(mut p)?
+    if order { val_order_options(mut p) }
+    if val_matches(p, ",") && val_at(p.t, p.i + 2) != "=>" &&
+        !(p.dialect == "sparksql" && val_spark_arg_start(p.t, p.i + 1) > p.i + 1) {
+        fail val_expected(p, "parentheses around multiple keys")
+    }
+}
+
+priv fn val_spark_table_partition(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "WITH") {
+        val_need(mut p, "SINGLE")?
+        val_need(mut p, "PARTITION")?
+    } else if val_take(mut p, "PARTITION") || val_take(mut p, "DISTRIBUTE") {
+        val_spark_table_keys(mut p, false)?
+    } else { return }
+    if val_take(mut p, "ORDER") || val_take(mut p, "SORT") { val_spark_table_keys(mut p, true)? }
+}
+
+// Without MATCH_CONDITION, Spark can treat ASOF as the alias on
+// the left of a plain JOIN. Skip inner expressions and joined queries.
+priv fn val_spark_asof(p: ValParser) -> bool {
+    if !val_next_is(p, "JOIN") { return false }
+    let values = val_at(p.t, p.i + 2) == "VALUES"
+    let depth = p.t[p.i].depth
+    for i in p.i + 2..p.t.len() {
+        if p.t[i].depth < depth { break }
+        if p.t[i].depth != depth { continue }
+        if p.t[i].word("MATCH_CONDITION") && val_at(p.t, i + 1) == "(" { return true }
+        if values && p.t[i].text == "," { continue }
+        if p.t[i].upper is "JOIN" | "ON" | "USING" | "WHERE" | "GROUP" | "ORDER" |
+            "UNION" | "INTERSECT" | "EXCEPT" | "MINUS" | "LIMIT" | "," | ";" | "|>" { break }
+    }
+    false
+}

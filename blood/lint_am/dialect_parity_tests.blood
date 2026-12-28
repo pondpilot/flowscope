@@ -1,0 +1,399 @@
+namespace flowscope
+
+test "AM01 compares complete DISTINCT ON terms and never removes grouping semantics" {
+    let sql = "SELECT DISTINCT ON (key, coalesce(a, b)) key FROM t GROUP BY "
+    for dialect in ["postgres", "duckdb"] {
+        for terms in ["key", "COALESCE(a, /* keep */ b), key", "Key, coalesce(a,b)"] {
+            let issues = am_test_issues("$sql$terms", dialect, .Null)
+            assert issues.len() == 1 && issues[0].code == "LINT_AM_001"
+            assert issues[0].span == .Some(Span { start: 7, end: 15 })
+            assert issues[0].autofix.is_none()
+        }
+        for terms in ["ALL", "key, b", "coalesce(b,a)", "key + 1"] {
+            assert am_test_issues("$sql$terms", dialect, .Null).is_empty()
+        }
+    }
+    let plain = am_test_issues("SELECT DISTINCT a FROM t GROUP BY a, b", "ansi", .Null)
+    assert plain.len() == 1 && plain[0].autofix.is_none()
+}
+
+test "AM01 checks the MySQL quantifier before optimizer options" {
+    for dialect in ["mysql", "mariadb"] {
+        for head in ["DISTINCT HIGH_PRIORITY x", "DISTINCT DISTINCT(x)", "DISTINCT SQL_NO_CACHE x"] {
+            let sql = "SELECT $head FROM t GROUP BY x"
+            let hits = lint_test_findings(sql, dialect, "LINT_AM_001")?
+            assert hits.len() == 1 && hits[0].span == .Some(Span { start: 7, end: 15 })
+            assert hits[0].autofix.is_none()
+        }
+        for head in ["HIGH_PRIORITY DISTINCT(x)", "DISTINCTROW DISTINCT x", "SQL_CACHE DISTINCT x"] {
+            let sql = "SELECT $head FROM t GROUP BY x"
+            assert lint_test_findings(sql, dialect, "LINT_AM_001")?.is_empty()
+        }
+    }
+    let unique = "SELECT UNIQUE(x) FROM t GROUP BY x"
+    assert lint_test_findings(unique, "mariadb", "LINT_AM_001")?.is_empty()
+}
+
+test "AM02 uses dialect support and preserves nested set operator spelling" {
+    let sql = "SELECT x FROM (SELECT 1 AS x Union SELECT 2) q UNION ALL SELECT 3"
+    for dialect in ["ansi", "db2", "trino", "hive", "databricks", "mysql"] {
+        let issues = am_test_issues(sql, dialect, .Null)
+        assert issues.len() == 1 && issues[0].code == "LINT_AM_002"
+        assert am_test_apply(sql, issues[0]) == sql.replace("Union ", "Union distinct ")
+    }
+    for dialect in ["exasol", "postgres", "oracle", "sqlite", "mssql", "sparksql", "athena"] {
+        assert am_test_issues(sql, dialect, .Null).is_empty()
+    }
+}
+
+test "AM02 anchors UNION BY NAME but edits only the set keyword" {
+    let config = fix_config(["LINT_AM_002"])
+    for (op, expected) in [("Union BY NAME", "Union distinct BY NAME"),
+        ("UNION /* keep */ BY NAME", "UNION DISTINCT /* keep */ BY NAME")] {
+        let sql = "SELECT 'é' AS x $op SELECT 'b' AS y"
+        let hits = lint_test_findings(sql, "snowflake", "LINT_AM_002")?
+        let at = sql.find(op)?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: at, end: at + op.len() })
+        let fixed = sql.replace(op, expected)
+        assert fix_sql(sql, "snowflake", config, FixOptions {}).sql == fixed
+        assert !fix_sql(fixed, "snowflake", config, FixOptions { include_unsafe: true }).changed
+        assert lint_test_findings(sql, "duckdb", "LINT_AM_002")?.is_empty()
+    }
+}
+
+test "AM02 and AM08 dispatch report physical offsets in MySQL version comments" {
+    let sql = "SELECT 'é' /*!50120 UNION SELECT 'a' */"
+    let union = sql.find("UNION")?
+    let hits = lint_test_findings(sql, "mysql", "LINT_AM_002")?
+    assert hits.len() == 1 && hits[0].span == .Some(Span { start: union, end: union + 5 })
+    let config = fix_config(["LINT_AM_002"])
+    let fixed = fix_sql(sql, "mysql", config, FixOptions {})
+    assert fixed.sql == sql.replace("UNION", "UNION DISTINCT")
+    assert !fix_sql(fixed.sql, "mysql", config, FixOptions {}).changed
+    let joins = "SELECT 'é' FROM t /*!50120 LEFT JOIN u */"
+    let issues = lint_test_findings(joins, "mysql", "LINT_AM_008")?
+    assert issues.len() == 1 && issues[0].autofix.is_none()
+    assert issues[0].span == .Some(Span { start: joins.find("LEFT")?, end: joins.find(" */")? })
+}
+
+test "AM04 anchors the actionable star through CTE and set operation resolution" {
+    let sql = "WITH q AS (SELECT * FROM src) SELECT 1 UNION ALL SELECT q.* FROM q"
+    let issues = am_test_issues(sql, "ansi", .Null)
+    let start = sql.find("q.*")? + 2
+    assert issues.len() == 1 && issues[0].code == "LINT_AM_004"
+    assert issues[0].span == .Some(Span { start, end: start + 1 })
+    assert issues[0].autofix.is_none()
+}
+
+test "AM06 classifies grouping expressions by item across dialects" {
+    for dialect in ["exasol", "sparksql", "athena", "trino"] {
+        let grouped = "SELECT x, y FROM t GROUP BY ROLLUP(1, 2) ORDER BY "
+        let issues = am_test_issues("${grouped}x", dialect, .Null)
+        assert issues.len() == 1 && issues[0].code == "LINT_AM_006"
+        assert am_test_issues("${grouped}1", dialect, .Null).is_empty()
+    }
+}
+
+test "AM07 evaluates set anchors using the nearest WITH output widths" {
+    let sql = "WITH q AS (SELECT 1 UNION ALL SELECT 2, 3) SELECT 1 FROM q"
+    assert am_test_issues(sql, "postgres", .Null).is_empty()
+    assert am_test_issues(sql.replace("2, 3", "2"), "postgres", .Null).is_empty()
+    for body in [sql, sql.replace("2, 3", "2")] {
+        let query = "$body UNION ALL SELECT 2, 3 ORDER BY 1"
+        let issues = lint_test_findings(query, "postgres", "LINT_AM_007")?
+        assert issues.len() == 2
+        assert issues[0].span == .Some(Span { start: query.find("SELECT")?, end: query.find(")")? })
+        assert issues[1].span == .Some(Span { start: query.find("SELECT 1 FROM")?, end: query.len() })
+        assert lint_test_findings("$body UNION ALL SELECT 2", "postgres", "LINT_AM_007")?.is_empty()
+    }
+    let nested = "SELECT * FROM (SELECT 1 UNION ALL SELECT 2, 3) q"
+    assert lint_test_findings(nested, "postgres", "LINT_AM_007")?.len() == 1
+}
+
+test "AM08 keeps a missing join predicate diagnostic only" {
+    let issues = am_test_issues("SELECT a.x FROM a LEFT JOIN b", "ansi", .Null)
+    assert issues.len() == 1 && issues[0].code == "LINT_AM_008"
+    assert issues[0].autofix.is_none()
+    assert am_test_issues("SELECT a.x FROM a CROSS JOIN b", "ansi", .Null).is_empty()
+}
+
+test "AM07 leaves a DuckDB FROM-only operand with no explicit projection unresolved" {
+    let sql = "SELECT 1 AS x UNION ALL FROM t"
+    assert am_test_issues(sql, "duckdb", .Null).is_empty()
+    let issues = am_test_issues("$sql SELECT x, y", "duckdb", .Null)
+    assert issues.len() == 1 && issues[0].code == "LINT_AM_007"
+}
+
+test "AM05 and AM08 distinguish array expansion from an ordinary JOIN" {
+    let sql = "SELECT x FROM numbers(3) ARRAY JOIN [1, 2] AS x"
+    assert am_test_issues(sql, "clickhouse", .Null).is_empty()
+    let with_join = "$sql JOIN more ON more.id = x"
+    let issues = am_test_issues(with_join, "clickhouse", .Null)
+    assert issues.len() == 1 && issues[0].code == "LINT_AM_005"
+    assert am_test_apply(with_join, issues[0]) == "$sql INNER JOIN more ON more.id = x"
+}
+
+test "AM03 handles column directions in windows and leaves expressions intact" {
+    let sql = "SELECT sum(x) OVER (ORDER BY a, b desc ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t"
+    let window = am_test_issues(sql, "postgres", .Null)
+    assert window.len() == 1 && window[0].code == "LINT_AM_003"
+    assert am_test_apply(sql, window[0]) == sql.replace("ORDER BY a,", "ORDER BY a ASC,")
+    let expr = "SELECT x FROM t ORDER BY coalesce(a,b), arr[1], z DESC"
+    assert am_test_issues(expr, "postgres", .Null).is_empty()
+    let fill = "SELECT x FROM t ORDER BY x DESC, y WITH FILL"
+    let order = am_test_issues(fill, "clickhouse", .Null)
+    assert order.len() == 1 && am_test_apply(fill, order[0]) == fill.replace("y WITH", "y ASC WITH")
+}
+
+test "AM05 inserts OUTER at the side keyword and preserves comments, spacing and JOIN case" {
+    let sql = "SELECT a.x FROM a LEFT /* side */ Join b ON a.id = b.id"
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"AM05":{"fully_qualify_join_types":"both"}}}"#)?
+    let issues = am_test_issues(sql, "ansi", config)
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: 18, end: 22 })
+    assert am_test_apply(sql, issues[0]) == sql.replace("LEFT", "LEFT outer")
+    let natural = "SELECT a.x FROM a NATURAL LEFT JOIN b"
+    assert am_test_issues(natural, "ansi", config).is_empty()
+}
+
+test "AM06 follows a file-wide precedent and anchors grouping lists at their first item" {
+    let sql = "SELECT a FROM t GROUP BY a; SELECT x, y FROM other GROUP BY ROLLUP(1, 2)"
+    let issues = am_test_issues(sql, "postgres", .Null)
+    let start = sql.find("1, 2")?
+    assert issues.len() == 1 && issues[0].code == "LINT_AM_006"
+    assert issues[0].span == .Some(Span { start, end: start + 4 })
+    let mixed = "SELECT a, b FROM t GROUP BY a, CUBE(1, 2)"
+    let cube = am_test_issues(mixed, "postgres", .Null)
+    assert cube.len() == 1
+    let .Some(span) = cube[0].span else { assert false }
+    assert mixed[span.start..span.end] == "1, 2"
+}
+
+test "AM07 compares the widths of Teradata SEL branches" {
+    let sql = "SEL id, owner FROM stuff UNION ALL SEL 2"
+    let issues = am_test_issues(sql, "teradata", .Null)
+    assert issues.len() == 1 && issues[0].code == "LINT_AM_007"
+    assert am_test_issues("$sql, 3", "teradata", .Null).is_empty()
+}
+
+test "AM09 anchors each unordered SELECT limit while excluding an entire set expression" {
+    let body = "SELECT id FROM items"
+    let sql = "WITH q AS ($body LIMIT ALL) SELECT id FROM q OFFSET 2"
+    let issues = am_test_issues(sql, "postgres", .Null)
+    let limit = sql.find("LIMIT")?
+    let offset = sql.find("OFFSET")?
+    assert issues.len() == 2
+    assert issues[0].code == "LINT_AM_009" && issues[0].span == .Some(Span { start: limit, end: limit + 9 })
+    assert issues[1].code == "LINT_AM_009" && issues[1].span == .Some(Span { start: offset, end: sql.len() })
+    assert am_test_issues("$body UNION ALL $body LIMIT 2", "postgres", .Null).is_empty()
+    assert am_test_issues("$body ORDER BY id LIMIT ALL", "postgres", .Null).is_empty()
+    let nested = am_test_issues("($body LIMIT 2) UNION ALL $body", "postgres", .Null)
+    assert nested.len() == 1 && nested[0].code == "LINT_AM_009"
+}
+
+test "AM01 uses the dialect's distinct modifier grammar" {
+    let sql = "SELECT DISTINCT ON (x) x, y FROM t GROUP BY x, y"
+    for dialect in ["postgres", "duckdb", "clickhouse", "redshift"] {
+        assert am_test_issues(sql, dialect, .Null).is_empty()
+    }
+    for dialect in ["ansi", "bigquery", "mysql", "snowflake"] {
+        let issues = am_test_issues(sql, dialect, .Null)
+        assert issues.len() == 1 && issues[0].code == "LINT_AM_001"
+    }
+    let mysql = "SELECT DISTINCTROW x FROM t GROUP BY x"
+    assert am_test_issues(mysql, "mysql", .Null).is_empty()
+    let bq = "SELECT DISTINCT AS STRUCT x FROM t GROUP BY x"
+    let issues = am_test_issues(bq, "bigquery", .Null)
+    assert issues.len() == 1 && issues[0].code == "LINT_AM_001"
+}
+
+test "AM04 resolves wildcards against the table before PIVOT and UNPIVOT" {
+    for (dialect, expr) in [
+        ("duckdb", "UNPIVOT(revenue FOR mon IN (jan, feb))"),
+        ("bigquery", "PIVOT(sum(jan) FOR feb IN (1, 2))"),
+    ] {
+        let sql = "WITH c AS (SELECT id, jan, feb FROM fact) SELECT piv.* FROM c AS m $expr AS piv"
+        let start = sql.find("*")?
+        let issues = lint_test_findings(sql, dialect, "LINT_AM_004")?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + 1 })
+        assert lint_test_findings(sql.replace("piv.*", "m.*"), dialect, "LINT_AM_004")?.is_empty()
+        let plain = sql.replace(" AS m ", " ").replace("piv.*", "c.*")
+        assert lint_test_findings(plain, dialect, "LINT_AM_004")?.is_empty()
+    }
+}
+
+test "AM07 counts grouped BigQuery set operands before name-aligned prefixes" {
+    let lhs = "(SELECT 1 AS x, 2 AS y LEFT UNION ALL BY NAME SELECT 3 AS x, 4 AS y)"
+    for op in ["INNER", "LEFT", "FULL OUTER"] {
+        let body = "$lhs $op UNION ALL BY NAME ON (x) SELECT 3 AS x"
+        let sql = "SELECT * FROM ($body) AS m"
+        let issues = lint_test_findings(sql, "bigquery", "LINT_AM_007")?
+        let start = sql.find(body)?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + body.len() })
+        let equal = "SELECT * FROM ($body, 4 AS y) AS m"
+        assert lint_test_findings(equal, "bigquery", "LINT_AM_007")?.is_empty()
+    }
+}
+
+test "AM07 counts nested type arguments as one output expression" {
+    for (dialect, expr) in [
+        ("hive", "x::MAP<STRING, ARRAY<INT>>"), ("flink", "x::ROW<a INT, b STRING>"),
+        ("bigquery", "STRUCT<a INT64, b INT64>(1, 2)"),
+    ] {
+        let sql = "SELECT $expr AS v FROM tab UNION ALL SELECT NULL"
+        assert am_test_issues(sql, dialect, .Null).is_empty()
+        let issues = am_test_issues("$sql, NULL", dialect, .Null)
+        assert issues.len() == 1 && issues[0].code == "LINT_AM_007"
+    }
+}
+
+test "AM04 resolves output width in COPY, EXPLAIN, cursor and projection queries" {
+    for (dialect, sql) in [
+        ("greenplum", "COPY (SELECT * FROM src) TO STDOUT"),
+        ("greenplum", "DECLARE c PARALLEL RETRIEVE CURSOR FOR SELECT * FROM src"),
+        ("materialize", "EXPLAIN SELECT * FROM src"),
+        ("vertica", "CREATE PROJECTION p AS SELECT * FROM src ORDER BY id SEGMENTED BY hash(id) ALL NODES"),
+        ("db2", "DECLARE GLOBAL TEMPORARY TABLE tmp AS (SELECT * FROM src) WITH DATA"),
+    ] {
+        let issues = am_test_issues(sql, dialect, .Null)
+        let start = sql.find("*")?
+        assert issues.len() == 1 && issues[0].code == "LINT_AM_004"
+        assert issues[0].span == .Some(Span { start, end: start + 1 })
+        assert am_test_issues(sql.replace("*", "id"), dialect, .Null).is_empty()
+    }
+    let opaque = "CREATE MATERIALIZED VIEW answer AS SELECT * FROM src"
+    assert am_test_issues(opaque, "materialize", .Null).is_empty()
+    assert am_test_issues(opaque.replace("MATERIALIZED ", ""), "materialize", .Null).len() == 1
+    assert am_test_issues("INSERT INTO t VALUES DEFAULT, NULL, 1", "db2", .Null).is_empty()
+}
+
+test "AM05 preserves Vertica join modifiers" {
+    let sql = "SELECT src.id FROM src SEMIALL JOIN other ON src.id = other.id"
+    assert am_test_issues(sql, "vertica", .Null).is_empty()
+    assert am_test_issues(sql.replace("SEMIALL", "NULLAWARE ANTI"), "vertica", .Null).is_empty()
+    let plain = sql.replace("SEMIALL ", "")
+    let issues = am_test_issues(plain, "vertica", .Null)
+    assert issues.len() == 1 && issues[0].code == "LINT_AM_005"
+    assert am_test_apply(plain, issues[0]) == sql.replace("SEMIALL", "INNER")
+}
+
+test "AM06 ignores empty grouping sets when recording the first reference style" {
+    let first = "SELECT a FROM t GROUP BY GROUPING SETS (1, ())"
+    let second = "SELECT b FROM u GROUP BY GROUPING SETS (b, ()) ORDER BY b"
+    let sql = "$first; $second"
+    let hits = lint_test_findings(sql, "bigquery", "LINT_AM_006")?
+    let start = sql.find("b, ()")?
+    assert hits.len() == 2 && hits[0].span == .Some(Span { start, end: start + 5 })
+    assert hits[1].span == .Some(Span { start: sql.find("ORDER BY")?, end: sql.len() })
+    assert lint_test_findings("$first ORDER BY 1", "bigquery", "LINT_AM_006")?.is_empty()
+    for (dialect, query) in [
+        ("postgres", "TABLE t ORDER BY id; TABLE a UNION TABLE b ORDER BY 1"),
+        ("duckdb", "SELECT id FROM a GROUP BY id; SELECT * FROM a UNION SELECT * FROM b USING SAMPLE 10% ORDER BY 1"),
+    ] {
+        let issues = lint_test_findings(query, dialect, "LINT_AM_006")?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: query.rfind("ORDER BY")?, end: query.len() })
+        assert lint_test_findings(query.replace("ORDER BY 1", "ORDER BY id"), dialect, "LINT_AM_006")?.is_empty()
+    }
+}
+
+test "AM09 prefers LIMIT and only diagnoses unordered SELECT clauses" {
+    for (dialect, sql) in [
+        ("duckdb", "SELECT id FROM t OFFSET 2 LIMIT 10%"),
+        ("trino", "SELECT id FROM t OFFSET 2 ROWS LIMIT 5"),
+        ("clickhouse", "SELECT id FROM t SAMPLE 1/2 OFFSET 1/3 LIMIT 4"),
+    ] {
+        let issues = lint_test_findings(sql, dialect, "LINT_AM_009")?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: sql.find("LIMIT")?, end: sql.len() })
+        assert issues[0].autofix.is_none()
+    }
+    for (dialect, sql) in [
+        ("trino", "SELECT id FROM t ORDER BY id OFFSET 2 ROWS LIMIT 5"),
+        ("postgres", "TABLE t OFFSET 2 FETCH FIRST 1 ROW ONLY"),
+        ("postgres", "VALUES (1,2) LIMIT 1"),
+        ("sparksql", "VALUES 1,2 LIMIT 1"),
+        ("clickhouse", "SELECT id FROM t SAMPLE 1/2 OFFSET 1/3"),
+        ("clickhouse", "SELECT id FROM t LIMIT 1 UNION ALL SELECT id FROM u"),
+    ] { assert lint_test_findings(sql, dialect, "LINT_AM_009")?.is_empty() }
+    let grouped = "(SELECT id FROM t LIMIT 1) UNION ALL SELECT id FROM u"
+    assert lint_test_findings(grouped, "clickhouse", "LINT_AM_009")?.len() == 1
+}
+
+test "AM09 uses the dialect paging clause and excludes independent query suffixes" {
+    for (dialect, tail, clause) in [
+        ("postgres", "LIMIT 5 OFFSET 2 FOR UPDATE", "LIMIT 5 OFFSET 2"),
+        ("postgres", "OFFSET 3 FETCH FIRST 3 ROWS ONLY", "OFFSET 3"),
+        ("trino", "OFFSET 3 ROWS FETCH FIRST 3 ROWS ONLY", "OFFSET 3 ROWS"),
+        ("clickhouse", "LIMIT 5 SETTINGS max_threads=2", "LIMIT 5"),
+        ("clickhouse", "LIMIT 1, 2 BY a, b SETTINGS max_threads=2", "LIMIT 1, 2 BY a, b"),
+        ("clickhouse", "LIMIT 2 OFFSET 1 BY a, b FORMAT JSON", "LIMIT 2 OFFSET 1 BY a, b"),
+        ("clickhouse", "LIMIT 3, 4", "LIMIT 3, 4"),
+        ("sqlite", "LIMIT 5, 10", "LIMIT 5, 10"),
+        ("snowflake", "OFFSET 3 FETCH 3", "OFFSET 3 FETCH 3"),
+        ("snowflake", "OFFSET 3 FETCH FIRST 3 ROWS ONLY", "OFFSET 3 FETCH FIRST 3 ROWS ONLY"),
+        ("snowflake", "OFFSET 3 ROWS FETCH FIRST 3 ROWS ONLY", "OFFSET 3 ROWS"),
+        ("snowflake", "OFFSET 3 ROWS FETCH 3", "FETCH 3"),
+        ("snowflake", "LIMIT '5' OFFSET 2", "LIMIT '5' OFFSET 2"),
+        ("snowflake", "OFFSET '5' ROWS FETCH FIRST 1 ROW ONLY", "OFFSET '5' ROWS"),
+        ("snowflake", "FETCH 3", "FETCH 3"),
+    ] {
+        let sql = "SELECT id FROM t $tail"
+        let start = sql.find(clause)?
+        let issues = lint_test_findings(sql, dialect, "LINT_AM_009")?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + clause.len() })
+        assert lint_test_findings("SELECT id FROM t ORDER BY id $tail", dialect, "LINT_AM_009")?.is_empty()
+    }
+    for dialect in ["snowflake", "postgres", "ansi"] {
+        assert lint_test_findings("SELECT id FROM t FETCH FIRST 3 ROWS ONLY", dialect, "LINT_AM_009")?.is_empty()
+    }
+}
+
+test "AM09 separates Snowflake OFFSET expressions from standard and abbreviated FETCH" {
+    for (tail, clause) in [
+        ("OFFSET :n ROWS FETCH FIRST :m ROWS ONLY", "OFFSET :n ROWS"),
+        ("OFFSET x ROWS FETCH NEXT ROWS ONLY", "OFFSET x ROWS"),
+        ("OFFSET x ROWS FETCH NEXT y ROWS ONLY", "OFFSET x ROWS"),
+        ("OFFSET x+1 ROWS FETCH 3", "FETCH 3"),
+    ] {
+        let sql = "SELECT a.id FROM src AS a $tail"
+        let hits = lint_test_findings(sql, "snowflake", "LINT_AM_009")?
+        let start = sql.find(clause)?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + clause.len() })
+        assert lint_test_findings("SELECT a.id FROM src AS a ORDER BY a.id $tail", "snowflake", "LINT_AM_009")?.is_empty()
+    }
+}
+
+test "AM08 and AM09 keep contextual projection and source names separate from paging" {
+    for (dialect, query) in [
+        ("ansi", "SELECT x offset FROM t"),
+        ("mysql", "SELECT x returning FROM t"),
+        ("sqlite", "SELECT x FROM t qualify"),
+        ("trino", "SELECT x FROM t qualify"),
+        ("databricks", "SELECT x FROM t fetch"),
+    ] {
+        let sql = "$query LIMIT 3"
+        let hits = lint_test_findings(sql, dialect, "LINT_AM_009")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: query.len() + 1, end: sql.len() })
+        assert lint_test_findings("$query ORDER BY x LIMIT 3", dialect, "LINT_AM_009")?.is_empty()
+    }
+    for (dialect, name) in [("ansi", "limit"), ("exasol", "offset"), ("sqlite", "fetch"), ("oracle", "returning")] {
+        let sql = "SELECT * FROM t x JOIN b $name ON x.k=$name.k WHERE k=1"
+        assert lint_test_findings(sql, dialect, "LINT_AM_005")?.len() == 1
+        for code in ["LINT_AM_008", "LINT_AM_009"] { assert lint_test_findings(sql, dialect, code)?.is_empty() }
+    }
+    assert lint_test_findings("SELECT x FROM t OFFSET (n)", "sqlite", "LINT_AM_009")?.is_empty()
+    assert lint_test_findings("SELECT x FROM t LIMIT 2 OFFSET (n)", "sqlite", "LINT_AM_009")?.len() == 1
+}
+
+test "AM09 keeps a DuckDB FROM-first count and its own paging in separate scopes" {
+    for keyword in ["LIMIT", "OFFSET"] {
+        let sql = "SELECT c $keyword FROM t LIMIT 3"
+        let hits = lint_test_findings(sql, "duckdb", "LINT_AM_009")?
+        assert hits.len() == 2
+        assert hits[0].span == .Some(Span { start: 9, end: sql.len() })
+        assert hits[1].span == .Some(Span { start: sql.rfind("LIMIT")?, end: sql.len() })
+        let ordered = "SELECT $keyword FROM t ORDER BY k"
+        let outer = lint_test_findings(ordered, "duckdb", "LINT_AM_009")?
+        assert outer.len() == 1 && outer[0].span == .Some(Span { start: 7, end: ordered.len() })
+        let field = "SELECT t.$keyword FROM t"
+        assert lint_test_findings(field, "duckdb", "LINT_AM_009")?.is_empty()
+    }
+}

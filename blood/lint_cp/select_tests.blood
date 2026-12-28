@@ -1,5 +1,87 @@
 namespace flowscope
 
+test "Projection names keep an optional quantifier parser at the first expression" {
+    for dialect in ["ansi", "sparksql"] {
+        assert cp_test_upper("select distinct.name from tbl", dialect)? == "select DISTINCT.NAME from TBL"
+    }
+    for sql in ["select all from t", "select distinct all from t", "select all, x from t"] {
+        assert cp_test_upper(sql, "trino")? == sql.replace("all", "ALL").replace(" x", " X").replace(" t", " T")
+    }
+    assert cp_test_upper("select all x from t", "trino")? == "select all X from T"
+}
+
+test "Capitalization distinguishes standalone projection calls from predicates" {
+    let sql = "select exists(select 1) as found, not(x is null) as present from src where exists(select 1) and not(x=1)"
+    for dialect in ["ansi", "bigquery", "postgres", "duckdb", "mysql"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+            "SELECT exists(SELECT 1) AS found, not(x IS null) AS present FROM src WHERE EXISTS(SELECT 1) AND NOT(x=1)"
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") ==
+            "select EXISTS(select 1) as found, NOT(x is null) as present from src where exists(select 1) and not(x=1)"
+    }
+    assert cp_test_fixed(sql, cp_object_issues(sql, "mssql")?, "LINT_CP_003") == sql
+    let nested = "select not(x) and not(y), f(x, not(y)), not(z) from tab"
+    assert cp_test_fixed(nested, cp_object_issues(nested, "ansi")?, "LINT_CP_003") ==
+        "select not(x) and not(y), F(x, not(y)), NOT(z) from tab"
+}
+
+test "Capitalization separates higher-order calls from FILTER and LIKE clauses" {
+    let sql = "select filter(arr, x -> x > 0), exists(arr, x -> x = 3) from t where exists(arr, x -> x < 0)"
+    for dialect in ["sparksql", "databricks"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("filter", "FILTER").replace("exists", "EXISTS")
+    }
+    let clause = "select filter(data, 1), count(*) filter (where x>0) from t"
+    assert cp_test_fixed(clause, cp_object_issues(clause, "ansi")?, "LINT_CP_003") ==
+        "select FILTER(data, 1), COUNT(*) filter (where x>0) from t"
+    let pattern = "select like(col, 'x'), ilike(col, 'y') from src where col like ('a') and col ilike ('b')"
+    assert cp_test_fixed(pattern, cp_object_issues(pattern, "snowflake")?, "LINT_CP_003") ==
+        "select LIKE(col, 'x'), ILIKE(col, 'y') from src where col like ('a') and col ilike ('b')"
+    let quantified = "select col like all ('x','y') from t"
+    for dialect in ["snowflake", "sparksql"] {
+        assert cp_test_fixed(quantified, cp_object_issues(quantified, dialect)?, "LINT_CP_003") == quantified
+    }
+    assert cp_test_fixed(quantified, cp_object_issues(quantified, "bigquery")?, "LINT_CP_003") == quantified.replace("all", "ALL")
+}
+
+test "Capitalization follows the dialect when VALUES and LOCALTIME serve as names" {
+    let sql = "select localtime, localtimestamp, values from t where values + 1 > x"
+    assert cp_test_upper(sql, "bigquery")? == "select LOCALTIME, LOCALTIMESTAMP, VALUES from T where VALUES + 1 > X"
+    assert cp_test_upper(sql, "postgres")? == "select localtime, localtimestamp, VALUES from T where VALUES + 1 > X"
+    assert cp_test_upper("select localtime", "ansi")? == "select LOCALTIME"
+    assert cp_test_upper("select 1 as values", "postgres")? == "select 1 as VALUES"
+    assert cp_test_upper("with r as (values (1)) select id from r", "postgres")? ==
+        "with R as (values (1)) select ID from R"
+}
+
+test "Capitalization uses the enclosing expression to distinguish VALUES from a row source" {
+    let sql = "select 1 in (values -1), 2 in (values -1, 1 union all select 2), exists(values -1) from (values -1) t where exists(values -1)"
+    for dialect in ["sparksql", "databricks"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+            "SELECT 1 IN (values -1), 2 IN (VALUES -1, 1 UNION ALL SELECT 2), exists(values -1) FROM (VALUES -1) t WHERE EXISTS(VALUES -1)"
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+            "select 1 in (VALUES -1), 2 in (values -1, 1 union all select 2), exists(VALUES -1) from (values -1) T where exists(values -1)"
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace(", exists(", ", EXISTS(")
+    }
+    let rows = "select exists(values (1) union all select 2), array(values (1), (2))"
+    assert cp_test_upper(rows, "postgres")? == rows.replace("array(values", "array(VALUES")
+    assert cp_test_upper("select array(values (1), (2))", "bigquery")? == "select array(values (1), (2))"
+}
+
+test "Capitalization distinguishes TRIM directions, ordinary arguments and typed strings" {
+    let sql = "select trim(leading from s), trim(both lower('X') from s), trim(trailing 'x' from s)"
+    for dialect in ["ansi", "clickhouse", "databricks", "oracle", "postgres", "trino"] {
+        assert cp_test_fixed(sql, cp_object_issues(sql, dialect)?, "LINT_CP_001") ==
+            "SELECT trim(LEADING FROM s), trim(BOTH lower('X') FROM s), trim(TRAILING 'x' FROM s)"
+    }
+    let data = "select trim(both ' x '), normalize(s, nfc) from src"
+    assert cp_test_fixed(data, cp_object_issues(data, "postgres")?, "LINT_CP_005") == data.replace("both", "BOTH")
+    assert cp_test_upper(data, "postgres")? == "select trim(both ' x '), normalize(S, NFC) from SRC"
+    assert cp_test_upper("select trim(leading, x), normalize(s, nfc)", "bigquery")? ==
+        "select trim(LEADING, X), normalize(S, nfc)"
+}
+
 priv fn cp_test_upper(sql: str, dialect: str) -> str fails { std.json.Bad } {
     let config = r#"{"ruleConfigs":{"CP02":{"extended_capitalisation_policy":"upper"}}}"#
     cp_test_fixed(sql, cp_test_identifiers(cp_test_doc(sql, dialect, config)?), "LINT_CP_002")
@@ -28,15 +110,28 @@ test "capitalisation starts each projection after dialect-specific modifiers" {
 }
 
 test "capitalisation detects SQL Server assignment aliases without editing comparisons" {
-    for sql in [
-        "SELECT TOP 1 alias_name=col FROM src",
-        "SELECT TOP 1 @target = id, @full_name = first_name FROM src",
-        "SELECT name = NULL FROM src",
+    for (sql, fixed) in [
+        ("SELECT TOP 1 alias_name=col FROM src", "SELECT TOP 1 ALIAS_NAME=col FROM src"),
+        ("SELECT name = NULL FROM src", "SELECT NAME = NULL FROM src"),
+        ("SELECT a = b AND c = d FROM src", "SELECT A = b AND c = d FROM src"),
+        ("SELECT a = b IS NULL FROM src", "SELECT A = b IS NULL FROM src"),
+        ("SELECT a = b LIKE 'name' FROM src", "SELECT A = b LIKE 'name' FROM src"),
+        ("SELECT a = b + date '2025-01-02' FROM src", "SELECT A = b + date '2025-01-02' FROM src"),
+        ("SELECT a = int '1' FROM src", "SELECT A = int '1' FROM src"),
+        ("SELECT a = b AND c = d AS answer FROM src", "SELECT a = b AND c = d AS ANSWER FROM src"),
+        ("SELECT a = b + c true FROM src", "SELECT a = b + c TRUE FROM src"),
+        ("SELECT a = s._kind false FROM src", "SELECT a = s._kind FALSE FROM src"),
     ] {
         let issues = cp_test_upper_aliases(sql, "mssql")?
-        assert issues.len() == 1 && issues[0].span.is_none() && issues[0].autofix.is_none()
+        assert issues.len() == 1 && issues[0].span.is_some()
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") == fixed
     }
-    assert cp_test_upper_aliases("SELECT a = b AND c = d FROM src", "mssql")?.is_empty()
+    assert cp_test_upper_aliases("SELECT TOP 1 @target = id, @full_name = first_name FROM src", "mssql")?.is_empty()
+    assert cp_test_upper_aliases("SELECT a = b + c 'label' FROM src", "mssql")?.is_empty()
+    assert cp_test_upper_aliases("SELECT label = _kind 'name' FROM src", "mssql")?.is_empty()
+    assert cp_test_upper_aliases("SELECT a = b + _kind /*π*/ 'name' FROM src", "mssql")?.is_empty()
+    assert cp_test_upper_aliases("SELECT a = NOT int 'name' FROM src", "mssql")?.is_empty()
+    assert cp_test_upper_aliases("SELECT a = int \"label\" FROM src", "mssql")?.is_empty()
     assert cp_test_upper_aliases("SELECT a = ANY (SELECT b FROM src) FROM src", "mssql")?.is_empty()
     assert cp_test_upper_aliases("SELECT col1 FROM src WHERE a=b", "mssql")?.is_empty()
     assert cp_test_upper_aliases("SELECT alias_name=col FROM src", "postgres")?.is_empty()
@@ -51,36 +146,47 @@ test "capitalisation keeps BigQuery hyphenated names out of alias checks" {
         assert cp_test_upper_aliases(sql, "bigquery")?.is_empty()
     }
     let sql = "SELECT * FROM project-a.dataset-b.table-c"
-    // The identifier set contains "table-c", so the separate "table"
-    // keyword token remains untouched in the lexical edit pass.
-    assert cp_test_upper(sql, "bigquery")? == "SELECT * FROM PROJECT-A.DATASET-B.table-C"
+    assert cp_test_upper(sql, "bigquery")? == "SELECT * FROM PROJECT-A.DATASET-B.TABLE-C"
     let name = "SELECT id FROM project-1.`RawDataset`.table-a"
-    assert cp_test_upper(name, "bigquery")? == "SELECT ID FROM PROJECT-1.`RawDataset`.table-A"
+    assert cp_test_upper(name, "bigquery")? == "SELECT ID FROM PROJECT-1.`RawDataset`.TABLE-A"
 }
 
-test "capitalisation excludes function argument subqueries and pipe operators from aliases" {
+test "capitalisation visits alias scopes inside function subqueries and pipe operators" {
     for (dialect, sql) in [
         ("bigquery", "SELECT ARRAY(SELECT x AS inner_col FROM tab AS inner_table) AS xs FROM src"),
         ("snowflake", "SELECT f(SELECT x AS inner_col FROM tab AS inner_table) AS xs FROM src"),
-        ("bigquery", "SELECT 1 AS xs |> AS t |> SELECT *, t.xs AS another"),
     ] {
         let issues = cp_test_upper_aliases(sql, dialect)?
-        assert cp_test_fixed(sql, issues, "LINT_CP_002") == sql.replace("AS xs", "AS XS")
+        assert issues.len() == 3
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+            sql.replace("AS xs", "AS XS").replace("inner_col", "INNER_COL").replace("inner_table", "INNER_TABLE")
     }
+    let pipe = "SELECT 1 AS xs |> AS t |> SELECT *, t.xs AS another"
+    let aliases = cp_test_upper_aliases(pipe, "bigquery")?
+    assert cp_test_fixed(pipe, aliases, "LINT_CP_002") == "SELECT 1 AS XS |> AS T |> SELECT *, t.xs AS ANOTHER"
 }
 
 test "capitalisation keeps typed suffixes, parameters and path fields out of identifier detection" {
+    assert cp_test_upper("SELECT @myparam, t.col FROM tbl AS t", "bigquery")? ==
+        "SELECT @myparam, T.COL FROM TBL AS T"
+    assert cp_test_upper("SELECT @@session.sql_mode, @myvar, col FROM t", "mysql")? ==
+        "SELECT @@session.sql_mode, @myvar, COL FROM T"
+    assert cp_test_upper("SELECT t.data:foo.bar[0].baz, val FROM tbl t", "snowflake")? ==
+        "SELECT T.DATA:foo.bar[0].baz, VAL FROM TBL T"
     assert cp_test_upper("SELECT a::double precision FROM my_table", "postgres")? ==
         "SELECT A::double precision FROM MY_TABLE"
     assert cp_test_upper("SELECT @variable FROM table1 WHERE @variable = 1", "sqlite")? ==
         "SELECT @variable FROM TABLE1 WHERE @variable = 1"
     assert cp_test_upper("SELECT messages[0].format FROM src", "redshift")? ==
         "SELECT MESSAGES[0].format FROM SRC"
-    assert cp_test_upper("SELECT list_transform([4, 5, 6], lambda x: x + 1)", "duckdb")? ==
-        "SELECT list_transform([4, 5, 6], lambda X: X + 1)"
+    let lambda = "SELECT list_transform([4, 5, 6], lambda x: x + 1)"
+    let lambda_issues = cp_object_issues(lambda, "duckdb")?
+    assert cp_test_fixed(lambda, lambda_issues, "LINT_CP_002") ==
+        "SELECT list_transform([4, 5, 6], lambda x: X + 1)"
+    assert lambda_issues.any { issue => issue.code == "LINT_CP_002" && issue.span == .Some(Span { start: 43, end: 44 }) }
     let sql = "SELECT value:point:from:latitude::NUMBER(10, 6) AS lat FROM table1"
     let aliases = cp_test_upper_aliases(sql, "snowflake")?
     assert cp_test_fixed(sql, aliases, "LINT_CP_002") == sql.replace("AS lat", "AS LAT")
     assert cp_test_upper("SELECT PARSE_JSON(t.metadata)['names'][0] AS first_name FROM tickets AS t", "snowflake")? ==
-        "SELECT PARSE_JSON(T.metadata)['names'][0] AS FIRST_NAME FROM TICKETS AS T"
+        "SELECT PARSE_JSON(T.METADATA)['names'][0] AS FIRST_NAME FROM TICKETS AS T"
 }

@@ -1,0 +1,70 @@
+namespace flowscope
+
+test "RF03 and RF06 inspect BigQuery ARRAY values and offsets without qualifying type fields" {
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"},"RF06":{"prefer_quoted_identifiers":true}}"#
+    let expr = "SELECT ARRAY<INT64>[qty, cost][OFFSET(i)] FROM t"
+    let refs = rf_test(expr, "bigquery", cfg)?
+    assert rf_test_count(refs, "LINT_RF_006") == 4
+    assert rf_test_fix(expr, refs, "LINT_RF_003") == "SELECT ARRAY<INT64>[t.qty, t.cost][OFFSET(t.i)] FROM t"
+    let complex = "SELECT ARRAY<STRUCT<price INT64,id STRING>>[(qty,id), (t.price,sku)] FROM t"
+    let found = rf_test(complex, "bigquery", cfg)?
+    assert rf_test_count(found, "LINT_RF_006") == 6
+    assert rf_test_fix(complex, found, "LINT_RF_003") ==
+        "SELECT ARRAY<STRUCT<price INT64,id STRING>>[(t.qty,t.id), (t.price,t.sku)] FROM t"
+    let literal = "SELECT ARRAY<INT64>[1, 2] FROM t"
+    assert rf_test_count(rf_test(literal, "bigquery", cfg)?, "LINT_RF_003") == 0
+    let subscript = "SELECT array[price] FROM t"
+    assert rf_test_fix(subscript, rf_test(subscript, "clickhouse", cfg)?, "LINT_RF_003") ==
+        "SELECT t.array[t.price] FROM t"
+    let multiset = "SELECT MULTISET[x, y] FROM t"
+    assert rf_test_fix(multiset, rf_test(multiset, "flink", cfg)?, "LINT_RF_003") ==
+        "SELECT MULTISET[t.x, t.y] FROM t"
+}
+
+test "BigQuery WITH declarations and bound names participate only in identifier checks" {
+    let cfg = r#"{"RF01":{"force_enable":true},"RF03":{"force_enable":true,"single_table_references":"qualified"},"RF06":{"prefer_quoted_identifiers":true}}"#
+    let sql = "SELECT WITH(a AS t.id, b AS a.val, b + a.price) FROM t, s"
+    let refs = rf_test(sql, "bigquery", cfg)?
+    assert rf_test_count(refs, "LINT_RF_006") == 11
+    assert rf_test_count(refs, "LINT_RF_001") == 0 && rf_test_count(refs, "LINT_RF_002") == 0
+    let child = "SELECT WITH(a AS id, (SELECT f.a+a FROM f)) FROM t"
+    let found = rf_test(child, "bigquery", cfg)?
+    assert rf_test_count(found, "LINT_RF_006") == 7
+    assert rf_test_fix(child, found, "LINT_RF_003") == child.replace("AS id", "AS t.id")
+    let spaced = "SELECT WITH(`display name` AS id, `display name` + x) FROM t"
+    assert rf_test_count(rf_test(spaced, "bigquery", cfg)?, "LINT_RF_005") == 2
+}
+
+test "STRUCT field labels follow the dialect's alias grammar and ignore nested queries and cast types" {
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"},"RF06":{"prefer_quoted_identifiers":true}}"#
+    for dialect in ["bigquery", "sparksql", "hive"] {
+        let sql = "SELECT STRUCT(id AS id, price AS price) FROM t"
+        let refs = rf_test(sql, dialect, cfg)?
+        assert rf_test_count(refs, "LINT_RF_006") == 5
+        assert rf_test_fix(sql, refs, "LINT_RF_003") == "SELECT STRUCT(id AS id, t.price AS price) FROM t"
+        let labels = "SELECT STRUCT(t.id AS first_col, t.cost AS amt), first_col, amt FROM t, s"
+        assert rf_test_count(rf_test(labels, dialect, cfg)?, "LINT_RF_002") == 1
+    }
+    let cast = "SELECT STRUCT(CAST(id AS INT64) AS id, cost AS price) FROM t"
+    assert rf_test_fix(cast, rf_test(cast, "bigquery", cfg)?, "LINT_RF_003") == cast.replace("cost", "t.cost")
+    let nested = "SELECT (SELECT STRUCT(q.id AS label) FROM q), label FROM t"
+    assert rf_test_fix(nested, rf_test(nested, "bigquery", cfg)?, "LINT_RF_003") == nested.replace(", label", ", t.label")
+    let ordinary = "SELECT STRUCT(id AS id, price AS price) FROM t"
+    assert rf_test_fix(ordinary, rf_test(ordinary, "databricks", cfg)?, "LINT_RF_003") ==
+        "SELECT STRUCT(t.id AS id, t.price AS price) FROM t"
+}
+
+test "Athena and Spark check lambda parameter names but never qualify the declarations" {
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"},"RF06":{"prefer_quoted_identifiers":true}}"#
+    for dialect in ["athena", "sparksql", "databricks", "trino"] {
+        let sql = "SELECT zip_with(lft, rgt, (x,y) -> x+y+n) FROM t"
+        let refs = rf_test(sql, dialect, cfg)?
+        let names: u64 = if dialect == "trino" { 6 } else { 8 }
+        assert rf_test_count(refs, "LINT_RF_006") == names
+        assert rf_test_fix(sql, refs, "LINT_RF_003") == "SELECT zip_with(t.lft, t.rgt, (x,y) -> x+y+t.n) FROM t"
+    }
+    let sub = "SELECT transform(arr, x -> (SELECT x+u FROM s)) FROM t"
+    let issues = rf_test(sub, "athena", cfg)?
+    assert rf_test_count(issues, "LINT_RF_006") == 6
+    assert rf_test_fix(sub, issues, "LINT_RF_003") == sub.replace("(arr", "(t.arr")
+}

@@ -1,0 +1,133 @@
+namespace flowscope
+
+test "RF03 distinguishes date parts from expressions in date function arguments" {
+    let code = "LINT_RF_003"
+    let config = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    for (dialect, expr) in [
+        ("mssql", "DATEPART(dw, t.dt)"),
+        ("mssql", "DATEADD(yy, 2, t.dt)"),
+        ("mssql", "DATETRUNC(YEAR, t.dt)"),
+        ("mysql", "TIMESTAMPADD(SECOND, 1, t.dt)"),
+        ("mariadb", "TIMESTAMPDIFF(MINUTE, t.start_at, t.end_at)"),
+        ("redshift", "DATEDIFF(hr, t.start_at, t.end_at)"),
+    ] {
+        let sql = "SELECT $expr FROM t"
+        assert !statement_spans(sql, dialect).is_empty()
+        assert rf_test_count(rf_test(sql, dialect, config)?, code) == 0
+    }
+    let single = "SELECT DATEADD(day, days, t.dt) FROM t"
+    assert rf_test_count(rf_test(single, "mssql", config)?, code) == 0
+    let sql = "SELECT DATEADD(day, days + 1, t.dt) FROM t"
+    assert rf_test_fix(sql, rf_test(sql, "mssql", config)?, code) ==
+        "SELECT DATEADD(day, t.days + 1, t.dt) FROM t"
+    let ordinary = "SELECT coalesce(yy, t.fallback) FROM t"
+    assert rf_test_fix(ordinary, rf_test(ordinary, "mssql", config)?, code) ==
+        "SELECT coalesce(t.yy, t.fallback) FROM t"
+}
+
+test "RF03 qualifies inputs without touching JSON predicate or LOCAL syntax" {
+    let json = "SELECT t.key_id, doc IS NOT JSON ARRAY WITH UNIQUE KEYS FROM t"
+    assert rf_test_fix(json, rf_test(json, "postgres", "{}")?, "LINT_RF_003") ==
+        "SELECT t.key_id, t.doc IS NOT JSON ARRAY WITH UNIQUE KEYS FROM t"
+    let local = "SELECT id AS ref FROM src ORDER BY LOCAL.ref"
+    assert rf_test(local, "exasol", "{}")?.is_empty()
+    let missing = local.replace("LOCAL.", "missing.")
+    assert rf_test_count(rf_test(missing, "exasol", "{}")?, "LINT_RF_001") == 1
+}
+
+test "RF06 leaves concatenated literals, prefixed values and Unicode escapes intact" {
+    for dialect in ["mysql", "mariadb"] {
+        for expr in ["_latin1'abc'", "_utf8mb4 \"def\"", "'foo' /* join */ 'bar'", "\"foo\" \"bar\""] {
+            let sql = "SELECT $expr FROM data_source"
+            assert !statement_spans(sql, dialect).is_empty()
+            assert rf_test_count(rf_test(sql, dialect, "{}")?, "LINT_RF_006") == 0
+        }
+        let alias = "SELECT _utf8mb4'abc' AS `label` FROM data_source"
+        assert rf_test_fix(alias, rf_test(alias, dialect, "{}")?, "LINT_RF_006") ==
+            "SELECT _utf8mb4'abc' AS label FROM data_source"
+    }
+    let unicode = r#"SELECT U&"id", "item" FROM t"#
+    let names = rf_test(unicode, "postgres", "{}")?
+    assert rf_test_count(names, "LINT_RF_005") == 1
+    assert rf_test_fix(unicode, names, "LINT_RF_006") == r#"SELECT U&"id", item FROM t"#
+}
+
+test "RF01 never reads pattern variables as unbound table qualifiers" {
+    let sql = "SELECT * FROM Ticker MATCH_RECOGNIZE (ORDER BY rowtime MEASURES A.price AS price PATTERN (A) DEFINE A AS true) matches"
+    assert !statement_spans(sql, "flink").is_empty()
+    assert rf_test_count(rf_test(sql, "flink", "{}")?, "LINT_RF_001") == 0
+}
+
+
+test "RF01 and RF02 distinguish bare boolean literals from qualified names and UNKNOWN" {
+    let base = "SELECT p.id FROM p LEFT JOIN t ON p.id=t.id WHERE p.active"
+    for dialect in ["mssql", "oracle", "postgres"] {
+        for expr in ["= TRUE", "= FALSE", "IS TRUE", "IS NOT FALSE", "= p.TRUE", "= p.FALSE"] {
+            let result = rf_test("$base $expr", dialect, "{}")?
+            assert rf_test_count(result, "LINT_RF_001") == 0
+            assert rf_test_count(result, "LINT_RF_002") == 0
+        }
+        let unknown = "$base = UNKNOWN"
+        let found = rf_test(unknown, dialect, "{}")?
+        assert rf_test_count(found, "LINT_RF_002") == 1
+        assert found[0].span == .Some(Span { start: unknown.len() - 7, end: unknown.len() })
+        assert rf_test_count(rf_test("$base = missing.FALSE", dialect, "{}")?, "LINT_RF_001") == 1
+    }
+    assert rf_test_count(rf_test("$base IS NOT UNKNOWN", "postgres", "{}")?, "LINT_RF_002") == 0
+}
+
+test "RF01 and RF03 distinguish dialect-specific function signatures from user functions" {
+    let options = r#"{"RF01":{"force_enable":true},"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let code = "LINT_RF_003"
+    let bq = "SELECT SAFE.DATE_TRUNC(day, WEEK(MONDAY)), NORMALIZE(x, NFKC), udf.DATE_TRUNC(t.dt, MONTH) FROM t"
+    let refs = rf_test(bq, "bigquery", options)?
+    assert rf_test_count(refs, "LINT_RF_001") == 3 && rf_test_count(refs, code) == 3
+    assert rf_test_fix(bq, refs, code) ==
+        "SELECT SAFE.DATE_TRUNC(t.day, WEEK(MONDAY)), NORMALIZE(t.x, NFKC), udf.DATE_TRUNC(t.dt, t.MONTH) FROM t"
+    let snow = "SELECT LAST_DAY(day, year), TRUNC(month, DAY), EXTRACT(day, fieldname) FROM t"
+    assert rf_test_fix(snow, rf_test(snow, "snowflake", options)?, code) ==
+        "SELECT LAST_DAY(t.day, year), TRUNC(t.month, DAY), EXTRACT(day, t.fieldname) FROM t"
+    let udf = "SELECT udf.DATEADD(day, days, t.dt) FROM t"
+    assert rf_test_fix(udf, rf_test(udf, "mssql", options)?, code) ==
+        "SELECT udf.DATEADD(t.day, t.days, t.dt) FROM t"
+}
+
+test "PRIOR distinguishes unary operands, references, labels and calls" {
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let code = "LINT_RF_003"
+    let sql = "SELECT PRIOR label, other FROM tab AS t"
+    for d in ["ansi", "postgres", "mysql"] {
+        rf_write_names(sql, d, "label other tab t")?
+        assert lint_test_findings(sql, d, "LINT_AL_002")?.is_empty()
+        assert lint_test_findings(sql, d, "LINT_AL_003")?.len() == 1
+        let issues = lint_test_findings(sql, d, code, cfg)?
+        assert issues.len() == 2 && issues[0].autofix.is_none()
+        assert rf_test_fix(sql, issues, code) == "SELECT PRIOR label, t.other FROM tab AS t"
+        let clause = "SELECT t.id FROM tab AS t WHERE PRIOR other = t.id"
+        rf_write_names(clause, d, "t id tab t other t id")?
+        let refs = lint_test_findings(clause, d, code, cfg)?
+        assert rf_test_fix(clause, refs, code) == "SELECT t.id FROM tab AS t WHERE PRIOR t.other = t.id"
+    }
+    rf_write_names("SELECT PRIOR, prior AS label, prior.value, t.prior, PRIOR(k), PRIOR + id FROM t", "ansi",
+        "PRIOR prior label prior value t prior k id t")?
+    for d in ["sqlite", "trino", "sparksql", "databricks"] {
+        assert lint_test_findings(sql, d, "LINT_AL_002")?.len() == 1
+        assert lint_test_findings(sql, d, "LINT_AL_003")?.is_empty()
+    }
+}
+
+test "Snowflake hierarchy columns keep their names independently of AL03" {
+    for op in ["PRIOR", "CONNECT_BY_ROOT"] {
+        let sql = "SELECT $op t.id, t.y AS id FROM tab AS t"
+        rf_write_names(sql, "snowflake", "t id t y id tab t")?
+        assert lint_test_findings(sql, "snowflake", "LINT_AL_003")?.len() == 1
+        assert lint_test_findings(sql, "snowflake", "LINT_AL_008")?.len() == 1
+        let redundant = "SELECT $op t.id AS id FROM tab AS t"
+        let issues = lint_test_findings(redundant, "snowflake", "LINT_AL_009")?
+        assert issues.len() == 1 && al_test_fix(redundant, issues[0]) == "SELECT $op t.id FROM tab AS t"
+        let root = "SELECT $op id, t.y AS id FROM tab AS t"
+        assert lint_test_findings(root, "oracle", "LINT_AL_002")?.is_empty()
+        assert lint_test_findings(root, "oracle", "LINT_AL_003")?.len() == 1
+        assert lint_test_findings(root, "oracle", "LINT_AL_008")?.is_empty()
+    }
+}

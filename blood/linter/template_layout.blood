@@ -1,0 +1,201 @@
+namespace flowscope
+
+// Inline spacing can remove a line break, for example between
+// a function name and its argument list. The adjoining space then
+// belongs to the token pair, not to the physical line ending.
+priv fn lint_template_joins(sql: str, issues: [Issue]) -> Set<u64> {
+    let joins: Set<u64> = []
+    for issue in issues {
+        if issue.code != "LINT_LT_001" { continue }
+        let .Some(patch) = issue.autofix else { continue }
+        for edit in patch.edits {
+            let span = edit.span
+            if edit.replacement.is_empty() && span.start < span.end && span.end <= sql.len() &&
+                (sql[span.start..span.end] is "\n" | "\r\n") { let _ = joins.insert(span.start) }
+        }
+    }
+    move joins
+}
+
+// SQLFluff splits whitespace after literal bytes even when the lexer sees
+// a single run. Neither portion can be rewritten independently of the tag.
+priv fn lint_template_whitespace(doc: LintInput, raw: str, issue: Issue, joins: Set<u64>,
+                                 ignore: bool, mut projected: Vec<Issue>) -> bool {
+    let map = doc.source_map
+    if !map.track || map.parameters || doc.dialect == "generic" { return false }
+    let .Some(span) = issue.span else { return false }
+    if span.start >= span.end || span.end > doc.sql.len() || lt_skip_inline(doc.sql, span.start) < span.end {
+        return false
+    }
+    let i = lint_literal_index(map, span.start)
+    if i >= map.literals.len() { return false }
+    let literal = map.literals[i]
+    // A run beginning in generated output remains a single token,
+    // anchored on the emitting tag instead of the following literal.
+    if literal.rendered.start > span.start {
+        if lt_padding_source(map, raw, span) is .Some(source) {
+            let mixed = issue.clone()
+            mixed.span = .Some(source)
+            mixed.autofix = .None
+            projected.push(move mixed)
+            return true
+        }
+        if span.end <= literal.rendered.start || span.end > literal.rendered.end { return false }
+        let .Some(first) = lint_contiguous_source(map, Span { start: span.start, end: literal.rendered.start })
+            else { return false }
+        if first.end > literal.source_start { return false }
+        let mixed = issue.clone()
+        let end = literal.source_start + (span.end - literal.rendered.start)
+        mixed.span = .Some(Span { start: first.start, end })
+        mixed.autofix = .None
+        projected.push(move mixed)
+        return true
+    }
+    if literal.rendered.end >= span.end { return false }
+    let prefix = Span { start: span.start, end: literal.rendered.end }
+    let source = lint_source_span(literal, prefix)
+    // One source tag can emit a different run in each loop iteration.
+    let .Some(output) = lint_output_at(map, prefix.end) else { return false }
+    let tag = map.tags[output.tag]
+    if tag.source.start != source.end || output.rendered.start != prefix.end || tag.source.end > raw.len() {
+        return false
+    }
+    let eof = span.end == doc.sql.len()
+    let newline = if eof { raw.ends_with("\n") } else {
+        (doc.sql.byte(span.end) is '\r' | '\n') && !joins.contains(span.end)
+    }
+    // Preserve the gap's original requirement before dropping the patch.
+    // A single literal space is still unexpected beside tight punctuation.
+    let expected = " "
+    if issue.autofix is .Some(patch) {
+        for edit in patch.edits {
+            if edit.span == span {
+                expected = edit.replacement.clone()
+                break
+            }
+        }
+    }
+    let extra = issue.clone()
+    extra.autofix = .None
+    if newline || eof || doc.sql[prefix.start..prefix.end] != expected {
+        let first = extra.clone()
+        first.span = .Some(source)
+        if newline { first.message = "Unnecessary trailing whitespace." }
+        else if !eof && !expected.is_empty() {
+            let index = doc.tokens.view_of().partition_point { token => token.start < span.end }
+            first.message = lt_gap_message(doc, lt_gap(prefix.start, prefix.end, expected), index)
+        }
+        projected.push(move first)
+    }
+    if ignore { return true }
+    extra.span = .Some(lt_printed_segment(map, raw, output, prefix, span.end) ?? tag.source)
+    extra.message = if newline { "Unnecessary trailing whitespace." } else { "Removing duplicate whitespace." }
+    projected.push(move extra)
+    true
+}
+
+// Record the source edge while the rendered correction is available.
+// Projection withholds edits to repeated bytes, even when a different
+// iteration of the same gap would have made the same change.
+priv fn lint_loop_target(doc: LintInput, size: u64, issue: Issue) -> u64 {
+    let .Some(span) = issue.span else { return 0 }
+    if span.start > span.end || span.end > doc.sql.len() { return 0 }
+    if issue.code == "LINT_LT_001" {
+        // A split whitespace token and a literal gap can have
+        // identical anchors but different rendered corrections.
+        if span.start > 0 && span.start < span.end && (doc.sql.byte(span.start) is '\r' | '\n') &&
+            lint_source_byte(doc.source_map, span.start - 1, size) is .Some(previous) { return previous.end }
+        if issue.autofix.is_some() && lint_literal_at(doc.source_map, span) is .Some(literal) {
+            // Padding on the opening side of a loop can join the
+            // first iteration's trailing gap, but not later copies.
+            if span.start == literal.rendered.start && span.start > 0 && span.start < span.end &&
+                lt_inline(doc.sql.byte(span.start)) && lt_inline(doc.sql.byte(span.start - 1)) &&
+                lint_source_byte(doc.source_map, span.start - 1, size) is .Some(previous) &&
+                previous.end < literal.source_start { return 0 }
+            return lint_source_span(literal, span).end
+        }
+        return 0
+    }
+    if !(issue.code is "LINT_LT_003" | "LINT_LT_011" | "LINT_LT_014") { return 0 }
+    // A new break belongs to the preceding operand. An existing
+    // break already separates that operand from this move.
+    let tokens = doc.tokens.view_of()
+    let i = tokens.partition_point { token => token.start < span.start }
+    if i == 0 || i == tokens.len() || tokens[i].start != span.start { return 0 }
+    let prev = tokens[i - 1].end
+    if prev == 0 || lt_newline(doc.sql[prev..span.start]) { return 0 }
+    // Moving a trailing operator also needs a literal right operand.
+    let j = tokens.partition_point { token => token.start < span.end }
+    if issue.code == "LINT_LT_003" && j < tokens.len() &&
+        lint_contiguous_source(doc.source_map, Span { start: span.start, end: tokens[j].start + 1 }).is_none() {
+        return 0
+    }
+    let last = Span { start: prev - 1, end: prev }
+    let .Some(literal) = lint_literal_at(doc.source_map, last) else { return 0 }
+    lint_source_span(literal, last).end
+}
+
+// Repeated gaps may project to the same statement and source span
+// with different edit destinations. Distinguish them before sorting,
+// while the rendered target still belongs to its original finding.
+priv fn lint_loop_layout(dialect: str, targets: Map<u64, u64>, mut issues: Vec<Issue>) {
+    let seen: Set<(((str, str), (u64, u64)), u64)> = []
+    let layout: Vec<Issue> = []
+    let i: u64 = 0
+    for issue in move std.mem.take(mut issues) {
+        let at = i
+        i += 1
+        let repeated = dialect != "generic" && issue.code.starts_with("LINT_LT_") &&
+            !(issue.code is "LINT_LT_002" | "LINT_LT_005" | "LINT_LT_012" | "LINT_LT_013")
+        if (repeated || issue.code == "LINT_LT_015") && issue.autofix.is_none() && issue.span is .Some(span) {
+            if seen.insert((lint_variant_key(issue, span), targets.lookup(at) ?? 0)) { layout.push(move issue) }
+        } else { issues.push(move issue) }
+    }
+    lint_normalize(mut issues)
+    if !layout.is_empty() {
+        issues.append_move(move layout)
+        issues.sort_by(lint_issue_order)
+    }
+}
+
+// One source comma may move to a different expression in each iteration.
+// Deduplicate by both source positions. A fix is safe only when every
+// occurrence has the same destination and the source visitor allows it.
+priv fn lint_template_commas(doc: LintInput, mut issues: Vec<Issue>) {
+    let counts: Map<u64, u64> = []
+    for issue in issues {
+        if issue.code == "LINT_LT_004" && issue.span is .Some(span) { counts.insert(span.start, 0) }
+    }
+    if counts.is_empty() { return }
+    let seen: Set<(u64, u64)> = []
+    for i in 0..doc.tokens.len() {
+        let token = doc.tokens[i]
+        if token.text != "," { continue }
+        let .Some(literal) = lint_literal_at(doc.source_map, token.span()) else { continue }
+        let source = lint_source_span(literal, token.span()).start
+        let .Some(count) = counts.lookup(source) else { continue }
+        let target = std.u64.MAX
+        if literal.repeated && i > 0 && i + 1 < doc.tokens.len() && doc.tokens[i - 1].end > 0 {
+            let prev = doc.tokens[i - 1].end
+            // A hidden control tag can make the insertion point ambiguous.
+            // Use the adjacent token byte only to distinguish destinations.
+            let at = if lt_newline(doc.sql[prev..token.start]) { prev - 1 } else { doc.tokens[i + 1].start }
+            let point = Span { start: at, end: at + 1 }
+            if lint_literal_at(doc.source_map, point) is .Some(anchor) {
+                target = lint_source_span(anchor, point).start
+            }
+        }
+        if seen.insert((source, target)) { counts.insert(source, count + 1) }
+    }
+    for issue in move std.mem.take(mut issues) {
+        if issue.code == "LINT_LT_004" && issue.span is .Some(span) {
+            let count = counts.get(span.start) ?? 1
+            if count == 0 { continue }
+            if count > 1 {
+                issue.autofix = .None
+                for _ in 1..count { issues.push(issue.clone()) }
+            }
+        }
+        issues.push(move issue)
+    }
+}

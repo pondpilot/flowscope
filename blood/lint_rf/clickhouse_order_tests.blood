@@ -1,0 +1,45 @@
+namespace flowscope
+
+test "RF03 follows expression-valued ClickHouse sort bounds and preserves interpolation targets" {
+    let options = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"},"RF06":{"prefer_quoted_identifiers":true}}"#
+    let plain = "SELECT x FROM t ORDER BY t.id WITH FILL FROM 1 TO 10 STEP 2"
+    let issues = rf_test(plain, "clickhouse", options)?
+    assert rf_test_count(issues, "LINT_RF_006") == 4
+    assert rf_test_fix(plain, issues, "LINT_RF_003") == plain.replace("SELECT x", "SELECT t.x")
+    let interpolate = "SELECT a, b FROM t ORDER BY a WITH FILL INTERPOLATE (b AS b+1)"
+    let refs = rf_test(interpolate, "clickhouse", options)?
+    assert rf_test_count(refs, "LINT_RF_003") == 5
+    assert rf_test_count(refs, "LINT_RF_006") == 6
+    assert rf_test_fix(interpolate, refs, "LINT_RF_003") ==
+        "SELECT t.a, t.b FROM t ORDER BY t.a WITH FILL INTERPOLATE (b AS t.b+1)"
+}
+
+test "ClickHouse parameters and sets are not references to the query table" {
+    let config = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"},"RF06":{"prefer_quoted_identifiers":true}}"#
+    let code = "LINT_RF_003"
+    let sql = "SELECT a ? b : c FROM t WHERE x GLOBAL NOT IN vals"
+    assert rf_test_fix(sql, rf_test(sql, "clickhouse", config)?, code) ==
+        "SELECT t.a ? t.b : t.c FROM t WHERE t.x GLOBAL NOT IN vals"
+    let tuple = "SELECT x FROM t WHERE x IN (a,b)"
+    assert rf_test_fix(tuple, rf_test(tuple, "clickhouse", config)?, code) ==
+        "SELECT t.x FROM t WHERE t.x IN (t.a,t.b)"
+    let params = "SELECT {value:Int64} FROM t"
+    let issues = rf_test(params, "clickhouse", config)?
+    assert rf_test_count(issues, code) == 0 && rf_test_count(issues, "LINT_RF_006") == 1
+    let op = "SELECT * APPLY(sum) FROM tbl"
+    let sum = rf_test(op, "clickhouse", config)?
+    assert rf_test_count(sum, code) == 1 && rf_test_fix(op, sum, code) == op
+}
+
+test "ClickHouse WITH keeps unnamed expressions intact and only exposes static labels" {
+    let config = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"},"RF06":{"prefer_quoted_identifiers":true}}"#
+    for (suffix, count) in [("", 3u64), (" AS {label:Identifier}", 3u64), (" AS label", 4u64)] {
+        let sql = "WITH a + b$suffix SELECT * FROM t"
+        let refs = rf_test(sql, "clickhouse", config)?
+        assert rf_test_count(refs, "LINT_RF_006") == count
+        assert rf_test_count(refs, "LINT_RF_003") == 0
+        let subquery = "WITH (SELECT x FROM data)$suffix SELECT * FROM src"
+        let nested = rf_test(subquery, "clickhouse", config)?
+        assert rf_test_fix(subquery, nested, "LINT_RF_003") == subquery.replace("SELECT x", "SELECT data.x")
+    }
+}

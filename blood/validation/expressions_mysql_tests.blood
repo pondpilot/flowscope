@@ -1,0 +1,249 @@
+namespace flowscope
+
+test "MySQL operators require operands and argument keywords can qualify fields" {
+    for dialect in ["mysql", "mariadb"] {
+        for word in ["BINARY", "NOT", "CASE"] {
+            check_val_error("SELECT ($word) FROM t", dialect, "sql parser error")
+            check_val_error("SELECT f($word, 0) FROM t", dialect, "sql parser error")
+        }
+        check_val_accept("SELECT NOT (k = 1), BINARY(a), CASE (a) WHEN 1 THEN 2 END FROM t", dialect)
+        for expr in ["BINARY(1)", "BINARY (1) AS mark", "BINARY(1) + k", "BINARY(1) IS NULL"] {
+            assert extract_tables(parse_sql_with_dialect("SELECT $expr FROM t", dialect)?) == ["t"]
+        }
+        for word in ["ALL", "DISTINCT", "RETURNING"] {
+            check_val_accept("SELECT COALESCE($word.k, 0) FROM t", dialect)
+            assert expr_test_refs("COALESCE($word.k, 0)", dialect) == ["$word.k"]
+        }
+    }
+}
+
+test "MySQL interval units leave the next temporal bound to the table" {
+    for dialect in ["mysql", "mariadb"] {
+        check_val_accept("SELECT INTERVAL 1 + 1 DAYS", dialect)
+        for unit in ["DAY", "SQL_TSI_MONTH", "SECOND_MICROSECOND", "MICROSECOND"] {
+            check_val_accept("SELECT ts + INTERVAL n $unit FROM t", dialect)
+        }
+        for unit in ["DAYS", "MILLISECOND", "SQL_TSI_FRAC_SECOND", "HOUR TO SECOND", "SECOND(1)"] {
+            check_val_error("SELECT ts + INTERVAL n $unit FROM t", dialect, "sql parser error")
+        }
+        assert expr_test_refs("ts + INTERVAL 2 SQL_TSI_MONTH", dialect) == ["ts"]
+        assert expr_test_refs("ts + INTERVAL n SQL_TSI_MONTH", dialect) == expr_test_refs("ts + INTERVAL n MONTH", dialect)
+    }
+    check_val_accept("SELECT * FROM t FOR SYSTEM_TIME FROM CURRENT_TIMESTAMP - INTERVAL 2 DAY TO NOW()", "mariadb")
+}
+
+test "MySQL reserved words distinguish operands, qualified fields and calls" {
+    for dialect in ["mysql", "mariadb"] {
+        for sql in [
+            "SELECT t.select, db.tbl.order, `key`, ``.k FROM t",
+            "SELECT CASE.x, MATCH.title, null.x, WHERE.id FROM t",
+            "SELECT CURRENT_TIME, UTC_TIMESTAMP(6), IF(1, LEFT(code, 2), RIGHT(code, 1)) FROM t",
+            "SELECT db.`default`(42), db.values(1), db.insert(1) FROM t",
+        ] { check_val_accept(sql, dialect) }
+        for sql in [
+            "SELECT INT", "SELECT (SELECT) FROM t", "SELECT 1 + WHERE FROM t", "SELECT (ORDER) FROM t",
+            "SELECT k. select FROM t", "SELECT db.schema.t.col FROM t", "SELECT k[1] FROM t",
+            "SET @a=[1,2]", "SET @a=ARRAY[1]", "SET sql_mode=SELECT", "SET sql_mode=1+DEFAULT",
+        ] { check_val_error(sql, dialect, "sql parser error") }
+    }
+    check_val_error("SELECT OF FROM t", "mysql", "an expression")
+    check_val_accept("SELECT OF FROM t", "mariadb")
+}
+
+test "MySQL DEFAULT and inserted values have separate expression and row contexts" {
+    for dialect in ["mysql", "mariadb"] {
+        for sql in [
+            "INSERT INTO t VALUES (DEFAULT,DEFAULT(k))", "INSERT INTO t SET k=DEFAULT, v=DEFAULT(v)+1",
+            "UPDATE t SET x=DEFAULT WHERE k=DEFAULT(k)", "SET sql_mode=DEFAULT",
+            "SELECT DEFAULT(db.t.k) + 1", "INSERT INTO t VALUES(1) ON DUPLICATE KEY UPDATE x=VALUES(x)",
+        ] { check_val_accept(sql, dialect) }
+        for sql in [
+            "SELECT DEFAULT", "UPDATE t SET k=DEFAULT+1", "INSERT INTO t VALUES (1+DEFAULT)",
+            "SELECT DEFAULT()", "SELECT DEFAULT(1)", "SELECT DEFAULT(t.k + 1)", "SELECT DEFAULT(a,b)",
+            "SELECT VALUE(1)", "SELECT VALUES(1)", "SELECT VALUES(k + 1)",
+        ] { check_val_error(sql, dialect, "sql parser error") }
+    }
+    check_val_accept("SELECT VALUES(t.k), `value`(1)", "mysql")
+    check_val_error("SELECT VALUE(k)", "mysql", "an expression")
+    check_val_accept("SELECT VALUE(t.k), DEFAULT(.t.x)", "mariadb")
+    check_val_error("SELECT VALUES(k)", "mariadb", "an expression")
+    check_val_error("INSERT INTO t VALUES(1) ON DUPLICATE KEY UPDATE k=VALUES(k); SELECT VALUES(k)", "mariadb", "an expression")
+    check_val_accept("UPDATE t SET x=IGNORE, y=DEFAULT", "mariadb")
+    check_val_accept("REPLACE INTO t VALUES (IGNORE, DEFAULT)", "mariadb")
+    check_val_error("UPDATE t SET x=IGNORE + 1", "mariadb", "sql parser error")
+    check_val_error("UPDATE t SET x=IGNORE", "mysql", "an expression")
+}
+
+test "MySQL partition keys stop at ungrouped predicates" {
+    let prefix = "CREATE TABLE t (a int, b int) PARTITION BY"
+    for dialect in ["mysql", "mariadb"] {
+        check_val_accept("$prefix LIST (VALUES(a) DIV 1) (PARTITION p0 VALUES IN (0))", dialect)
+        check_val_accept("$prefix HASH ((a=b)) PARTITIONS 2", dialect)
+        check_val_error("$prefix HASH (a=b) PARTITIONS 2", dialect, "Expected: )")
+        check_val_error("$prefix LIST (a AND b) (PARTITION p0 VALUES IN (0))", dialect, "Expected: )")
+    }
+    check_val_error("$prefix HASH (VALUES(a)) PARTITIONS 2", "mariadb", "an expression")
+    check_val_error("$prefix LIST (a) (PARTITION p VALUES IN (VALUES(a)))", "mariadb", "an expression")
+}
+
+test "MySQL MAXVALUE is a range bound instead of an arbitrary expression" {
+    for dialect in ["mysql", "mariadb"] {
+        let prefix = "CREATE TABLE t (a INT, b INT) PARTITION BY RANGE COLUMNS(a,b)"
+        check_val_accept("$prefix (PARTITION p VALUES LESS THAN (10, MAXVALUE))", dialect)
+        check_val_accept("ALTER TABLE t ADD PARTITION (PARTITION p VALUES LESS THAN (MAXVALUE))", dialect)
+        check_val_error("$prefix (PARTITION p VALUES LESS THAN (MAXVALUE + 1))", dialect, "Expected: )")
+        check_val_error("SELECT MAXVALUE", dialect, "an expression")
+    }
+}
+
+test "MySQL and MariaDB LIKE escape expressions preserve value and predicate boundaries" {
+    for dialect in ["mysql", "mariadb"] {
+        for expr in ["@e", "?", "s", "f(s)", "(a + 1)", "(SELECT glyph FROM escapes)", "3 IS FALSE"] {
+            check_val_accept("SELECT k LIKE pattern ESCAPE $expr FROM t", dialect)
+        }
+        check_val_error("SELECT s LIKE t ESCAPE SELECT FROM t", dialect, "sql parser error")
+        assert expr_test_refs("k LIKE pat ESCAPE f(esc)", dialect) == ["k", "pat", "esc"]
+    }
+    check_val_accept("SELECT k LIKE (pat + 1) ESCAPE (x + 1) FROM t", "mysql")
+    check_val_error("SELECT k LIKE pat + 1 FROM t", "mysql", "simple LIKE")
+    check_val_error("SELECT k LIKE pat ESCAPE x + 1 FROM t", "mysql", "simple ESCAPE")
+    check_val_accept("SELECT k LIKE pat + 1 ESCAPE x + 1 FROM t", "mariadb")
+}
+
+test "MySQL full text predicates own optional column groups and search modes" {
+    for dialect in ["mysql", "mariadb"] {
+        for expr in [
+            "MATCH a,b AGAINST (? IN BOOLEAN MODE)", "MATCH t.a,db.books.title AGAINST (UPPER(@q))",
+            "MATCH (a,b) AGAINST ('word' IN NATURAL LANGUAGE MODE WITH QUERY EXPANSION)",
+            "MATCH (a) AGAINST ((SELECT q FROM params) WITH QUERY EXPANSION)",
+            "MATCH a AGAINST (weight + 1 IN BOOLEAN MODE) + 0.5", "COALESCE(MATCH a,b AGAINST ('q'), 0)",
+        ] { check_val_accept("SELECT $expr AS score, k FROM books", dialect) }
+        for expr in [
+            "MATCH(t.a+1) AGAINST ('q')", "MATCH t.* AGAINST ('q')", "MATCH a, AGAINST (?)",
+            "MATCH (a)", "MATCH () AGAINST (?)", "MATCH(a) AGAINST (a=b)",
+            "MATCH(a) AGAINST (IN BOOLEAN MODE)", "MATCH a AGAINST (? IN BOOLEAN MODE WITH QUERY EXPANSION)",
+            "MATCH a AGAINST ('abc' WITH QUERY)", "MATCH a AGAINST (? IN NATURAL MODE)",
+        ] { check_val_error("SELECT $expr", dialect, "sql parser error") }
+    }
+    check_val_accept("SELECT MATCH .docs.title AGAINST (?)", "mariadb")
+    check_val_error("SELECT MATCH .docs.title AGAINST (?)", "mysql", "identifier")
+}
+
+test "MySQL JSON membership is a predicate with an optional OF" {
+    check_val_accept("SELECT 1 MEMBER (json_array(1,2))", "mysql")
+    check_val_accept("SELECT (id MEMBER OF (arr)) + 1, id MEMBER (arr) IS TRUE FROM t", "mysql")
+    check_val_accept("SELECT * FROM t WHERE id MEMBER OF (arr) AND k MEMBER (arr) <=> flag", "mysql")
+    for tail in ["+ n", "DIV 2", "MEMBER (arr)", "BETWEEN 1 AND 2", "NOT IN (0, 1)", "LIKE 'x'"] {
+        check_val_error("SELECT id MEMBER OF (arr) $tail FROM t", "mysql", "MEMBER predicate")
+    }
+    check_val_error("SELECT id MEMBER OF (arr) FROM t", "mariadb", "sql parser error")
+    check_val_accept("SELECT k MEMBER FROM t", "mariadb")
+    assert expr_test_refs("(id MEMBER OF (arr)) + SUM(z)", "mysql") == ["id", "arr", "z"]
+    assert expr_test_refs("id MEMBER (arr) AND flag", "mysql") == ["id", "arr", "flag"]
+}
+
+test "MySQL interval search functions and cast targets keep dialect specific boundaries" {
+    for dialect in ["mysql", "mariadb"] {
+        for expr in [
+            "INTERVAL(1,2)", "INTERVAL (g(2, 3), 3, 7 * n) + 1", "ts + INTERVAL (f(a,b)) DAY",
+            "CAST(x AS SIGNED INT)", "CAST(x AS UNSIGNED INTEGER)", "CONVERT(x, SIGNED INT)",
+            "CAST(n AS CHAR(8) BINARY CHARACTER SET latin1)", "CAST(n AS CHAR CHARSET utf8mb4 BINARY)",
+            "CAST(n AS CHAR BYTE)", "CAST(n AS NCHAR(3))",
+        ] { check_val_accept("SELECT $expr", dialect) }
+        for expr in [
+            "INTERVAL(1)", "INTERVAL(1,)", "INTERVAL(2,,3)", "CAST(x AS SIGNED BIGINT)",
+            "CAST(x AS CHAR BINARY BINARY)", "CAST(x AS CHAR CHARACTER SET)", "CAST(x AS DECIMAL(1,2,3))",
+        ] { check_val_error("SELECT $expr", dialect, "sql parser error") }
+    }
+    check_val_accept("SELECT CAST(v AS NATIONAL CHAR(3)), CAST(v AS DOUBLE PRECISION)", "mysql")
+    check_val_accept("SELECT CAST(v AS DOUBLE(5,2)), CAST(v AS INTERVAL DAY_SECOND(3))", "mariadb")
+    check_val_error("SELECT CAST(v AS DOUBLE(5,2))", "mysql", "Expected: )")
+    check_val_error("SELECT CAST(v AS DOUBLE(5))", "mariadb", "Expected: ,")
+}
+
+test "MySQL and MariaDB use cast targets independently of column definitions" {
+    for dialect in ["mysql", "mariadb"] {
+        for target in ["SIGNED INT4", "UNSIGNED INT4", "FLOAT4", "FLOAT8", "DEC(4,1)"] {
+            check_val_accept("SELECT CAST(x AS $target), CONVERT(x, $target) FROM t", dialect)
+        }
+        for target in ["BOOL", "BIT", "TINYINT", "INT8", "MEDIUMINT", "BIGINT", "NUMERIC", "TIMESTAMP",
+            "TIMESTAMP(4)", "TEXT", "TINYTEXT", "BLOB", "VARBINARY(7)", "VARCHAR(8) UNSIGNED"] {
+            for sql in ["SELECT CAST(x AS $target)", "SELECT CONVERT(x, $target)"] {
+                assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+            }
+        }
+        check_val_accept("CREATE TABLE t (a BIGINT, b BIT, c TEXT, d TIMESTAMP, e VARBINARY(7))", dialect)
+    }
+    for target in ["INT4", "FLOAT8(5,2)", "VARCHARACTER(16) BINARY", "INTERVAL DAY_SECOND(4.2)",
+        "TIME(4.2)", "DATETIME(4.2)", "TIME(2147483648)",
+        "UUID", "INET4", "INET6", "`plugin`"] {
+        check_val_accept("SELECT CAST(x AS $target), CONVERT(x, $target), COLUMN_GET(b,1 AS $target)", "mariadb")
+        assert (try parse_sql_with_dialect("SELECT CAST(x AS $target)", "mysql")).is_err()
+    }
+    for target in ["FLOAT4(6)", "FLOAT8 PRECISION", "SQL_TSI_YEAR", "REAL", "YEAR", "JSON", "NATIONAL CHAR(8)"] {
+        check_val_accept("SELECT CAST(x AS $target), CONVERT(x, $target), JSON_VALUE(x,'$.v' RETURNING $target)", "mysql")
+        for sql in ["SELECT CAST(x AS $target)", "SELECT CONVERT(x, $target)", "SELECT COLUMN_GET(b,1 AS $target)"] {
+            assert (try parse_sql_with_dialect(sql, "mariadb")).is_err()
+        }
+    }
+    for target in ["BIT", "NUMBER", "FIXED", "SERIAL", "ROW", "TIMESTAMP", "JSON", "TEXT",
+        "VARCHAR2(4)", "UUID(2)", "INET6(4)", "schema_name.my_type"] {
+        assert (try parse_sql_with_dialect("SELECT COLUMN_GET(b, 1 AS $target)", "mariadb")).is_err()
+    }
+    for target in ["INT4", "UNSIGNED INT4", "FLOAT4", "FLOAT8", "TIME(4.2)"] {
+        check_val_accept("SELECT COLUMN_CREATE(k, x AS $target), COLUMN_ADD(b, k, x AS $target)", "mariadb")
+    }
+    for dialect in ["mysql", "mariadb"] {
+        check_val_accept("SELECT CAST(v AS TIME(3)), CAST(v AS DATETIME(6)), CAST(v AS BINARY(4.2))", dialect)
+        for target in ["TIME()", "DATETIME(1e2)", "TIME(0x3)", "DECIMAL(2147483648,4)"] {
+            assert (try parse_sql_with_dialect("SELECT CAST(x AS $target)", dialect)).is_err()
+        }
+    }
+}
+
+test "MariaDB dynamic column routines distinguish read casts and write types" {
+    for expr in [
+        "COLUMN_GET(blob_col, 1 AS INT)", "COLUMN_GET(blob_col, key_name AS UNSIGNED INT)",
+        "COLUMN_GET(blob_col, id AS VARCHAR(16) BINARY)", "COLUMN_GET(blob_col, 4 AS UUID)",
+        "COLUMN_CREATE('id', i AS UNSIGNED INTEGER, 'name', n AS CHAR CHARACTER SET utf8mb4)",
+        "COLUMN_ADD(blob_col, 1, n AS DECIMAL(5,2), 2, ts AS DATETIME(6), 'flag', 1)",
+        "COLUMN_DELETE(blob_col, 1, 2)", "db.column_get(blob_col, 1)", "`COLUMN_GET`(x, 42)",
+    ] { check_val_accept("SELECT $expr", "mariadb") }
+    for expr in [
+        "COLUMN_GET(b,1)", "COLUMN_GET(b,1 AS INT(3))", "COLUMN_GET(b,1 AS BIGINT)",
+        "COLUMN_GET(b,1 AS)", "COLUMN_GET(b,1 AS DATE,2)", "COLUMN_CREATE()", "COLUMN_ADD(b,1)",
+        "COLUMN_DELETE(b)", "COLUMN_CREATE(1,n AS UNSIGNED)", "COLUMN_CREATE(1,n AS CHAR(2))",
+        "COLUMN_CREATE(1,n AS BINARY)", "COLUMN_ADD(b, 'k', n AS DOUBLE, 'orphan')",
+    ] { check_val_error("SELECT $expr", "mariadb", "sql parser error") }
+    check_val_error("SELECT COLUMN_GET(b,1 AS INT)", "mysql", "Expected: )")
+}
+
+test "MySQL character set introducers distinguish text and bit literals from column names" {
+    for dialect in ["mysql", "mariadb"] {
+        check_val_accept("SELECT CONCAT(_latin1'a' 'b', _utf8mb4 0b011, _binary 0x41, _ascii X'41')", dialect)
+        check_val_accept("SELECT s LIKE _utf8mb4'abc%' ESCAPE _utf8mb4'!'", dialect)
+        check_val_accept("SELECT _user_name 'label' FROM t", dialect)
+        check_val_error("SELECT LENGTH(_utf8mb4 12)", dialect, "Expected: )")
+    }
+    check_val_accept("SELECT MD5(_filename 'a')", "mariadb")
+    check_val_accept("SELECT LENGTH(_gb18030 'hello')", "mysql")
+}
+
+test "MySQL search terms and dynamic columns expose value expressions without type names" {
+    assert expr_test_refs("MATCH a,t.b AGAINST (needle IN BOOLEAN MODE)", "mysql") == ["a", "t.b", "needle"]
+    assert expr_test_refs("MATCH (a,b) AGAINST ('abc' WITH QUERY EXPANSION)+bonus", "mariadb") == ["a", "b", "bonus"]
+    assert expr_test_refs("f(MATCH a,b AGAINST (needle), cost)", "mysql") == ["a", "b", "needle", "cost"]
+    assert expr_test_refs("INTERVAL(t.v, lower_bound, upper_bound)", "mysql") == ["t.v", "lower_bound", "upper_bound"]
+    assert expr_test_refs("t.id MEMBER OF (t.arr)", "mysql") == ["t.id", "t.arr"]
+    assert expr_test_refs("COLUMN_GET(t.blob_col, t.k AS UNSIGNED INT)", "mariadb") == ["t.blob_col", "t.k"]
+    assert expr_test_refs("COLUMN_ADD(t.b, 1, t.v AS CHAR CHARSET utf8mb4, 'n', price AS DECIMAL(9,2))", "mariadb") ==
+        ["t.b", "t.v", "price"]
+    let tokens = lex("MATCH a,b AGAINST ((SELECT query_text FROM terms))", "mysql")
+    assert expr_scan(tokens, 0, tokens.len(), "mysql", .Subqueries).queries.len() == 1
+    let items = lex("MATCH a,b AGAINST (?) AS score, n", "mysql")
+    assert projection_item_end(items, 0, items.len(), "mysql") == items.len() - 2
+    let context = completion_test_enrich(
+        "SELECT r.| FROM (SELECT MATCH a,b AGAINST ('term') AS score, n FROM books) r", "mysql", false,
+    )
+    assert context.columns_in_scope.len() == 2 && context.columns_in_scope[0].name == "score"
+}

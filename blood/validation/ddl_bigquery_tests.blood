@@ -1,0 +1,146 @@
+namespace flowscope
+
+test "BigQuery object and column identifiers distinguish keywords, quoted names and values" {
+    check_val_accept("CREATE TABLE project-id.ds.select (`order` INT64, _name STRING)", "bigquery")
+    check_utility("CREATE SEARCH INDEX `where` ON ds.t(ALL COLUMNS)", "bigquery")?
+    check_utility("ALTER VIEW v ALTER COLUMN `group` SET OPTIONS(description='x')", "bigquery")?
+    check_val_error("CREATE TABLE t (select INT64)", "bigquery", "identifier, found: select")
+    check_val_error("CREATE TABLE t (`` INT64)", "bigquery", "identifier, found: ``")
+    check_val_error("CREATE TABLE t (@name INT64)", "bigquery", "identifier, found: @name")
+    check_val_error("DROP SEARCH INDEX 'idx' ON t", "bigquery", "identifier, found:")
+    check_val_error("DROP ROW ACCESS POLICY \"p\" ON t", "bigquery", "identifier, found:")
+    check_val_error("ALTER VIEW v ALTER COLUMN QUALIFY SET OPTIONS(description='x')", "bigquery", "identifier, found: QUALIFY")
+}
+
+test "BigQuery CTAS, snapshots, copies and external tables use distinct query boundaries" {
+    let query = "CREATE TABLE p.ds.t LIKE p.ds.src DEFAULT COLLATE 'und:ci' PARTITION BY d CLUSTER BY a,b WITH CONNECTION `us.conn` OPTIONS(description='new') AS SELECT * FROM p.ds.src"
+    check_val_accept(query, "bigquery")
+    assert val_statement_type(lex(query, "bigquery"), "bigquery") == "CREATE_TABLE_AS"
+    let snapshot = "CREATE SNAPSHOT TABLE p.ds.snap CLONE p.ds.t FOR SYSTEM_TIME AS OF CURRENT_TIMESTAMP() OPTIONS(description='latest')"
+    assert parse_sql_with_dialect(snapshot, "bigquery")?.len() == 1
+    assert val_statement_type(lex(snapshot, "bigquery"), "bigquery") == "CREATE_TABLE"
+    check_val_accept("CREATE OR REPLACE TABLE t COPY project-id.ds.source", "bigquery")
+    check_val_accept("CREATE EXTERNAL TABLE t (a STRING) WITH PARTITION COLUMNS (d DATE) OPTIONS(format='CSV', uris=['gs://bucket/*'])", "bigquery")
+    check_val_error("CREATE SNAPSHOT TABLE t COPY src", "bigquery", "CLONE, found: COPY")
+    check_val_error("CREATE TABLE t CLONE", "bigquery", "identifier, found: EOF")
+    check_val_error("CREATE TABLE t COPY src AS SELECT 1", "bigquery", "end of statement, found: AS")
+    check_val_error("CREATE TABLE t CLONE src FOR SYSTEM_TIME AS OF", "bigquery", "found: EOF")
+    check_val_error("CREATE EXTERNAL TABLE t WITH CONNECTION c", "bigquery", "OPTIONS, found: EOF")
+    check_val_error("CREATE EXTERNAL TABLE t OPTIONS(format=)", "bigquery", "an expression, found: )")
+}
+
+test "BigQuery table functions parse nested schemas and aggregate functions require an expression" {
+    let sql = "CREATE TABLE FUNCTION f(input TABLE<ids ARRAY<INT64>>, k INT64) RETURNS TABLE<ids ARRAY<INT64>> AS SELECT ids FROM input"
+    check_utility(sql, "bigquery")?
+    assert val_statement_type(lex(sql, "bigquery"), "bigquery") == "CREATE_FUNCTION"
+    check_utility("CREATE AGGREGATE FUNCTION q(v FLOAT64, n INT64 NOT AGGREGATE) RETURNS FLOAT64 AS (SUM(v) / n)", "bigquery")?
+    check_utility("DROP TABLE FUNCTION IF EXISTS dataset.fn", "bigquery")?
+    check_val_error("CREATE TABLE FUNCTION f(t TABLE<x INT64,>) AS SELECT 1", "bigquery", "a field name, found: >")
+    check_val_error("CREATE TABLE FUNCTION f() RETURNS TABLE<x INT64 AS SELECT 1", "bigquery", "Expected: >, found: AS")
+    check_val_error("CREATE AGGREGATE FUNCTION f(x INT64 NOT) AS (SUM(x))", "bigquery", "Expected: ), found: NOT")
+    check_val_error("CREATE AGGREGATE FUNCTION f(x INT64) AS (x + )", "bigquery", "an expression, found: )")
+}
+
+test "BigQuery resource, view and column operations require their named options" {
+    check_utility("CREATE RESERVATION `p.us.r` OPTIONS(slot_capacity=12)", "bigquery")?
+    check_utility("ALTER ORGANIZATION SET OPTIONS (`region-us.default_time_zone`='UTC')", "bigquery")?
+    check_utility("ALTER VIEW IF EXISTS v ALTER COLUMN IF EXISTS c SET OPTIONS(description='id')", "bigquery")?
+    check_utility("ALTER TABLE t RENAME COLUMN IF EXISTS a TO b, ALTER COLUMN IF EXISTS b SET DATA TYPE STRING, DROP PRIMARY KEY IF EXISTS", "bigquery")?
+    check_utility("CREATE MATERIALIZED VIEW v PARTITION BY DATE(d) CLUSTER BY a AS SELECT d, a FROM t", "bigquery")?
+    check_utility("CREATE MATERIALIZED VIEW mv AS REPLICA OF my-project.ds.mv", "bigquery")?
+    check_utility("DROP ASSIGNMENT IF EXISTS `project.us.res.task`", "bigquery")?
+    check_val_error("ALTER MATERIALIZED VIEW mv SET OPTIONS ()", "bigquery", "identifier, found: )")
+    check_val_error("CREATE MATERIALIZED VIEW v AS REPLICA OF", "bigquery", "identifier, found: EOF")
+    check_val_error("ALTER TABLE t SET DEFAULT COLLATE", "bigquery", "string literal, found: EOF")
+    check_val_error("ALTER VIEW v ALTER COLUMN IF EXISTS a SET OPTIONS(desc=)", "bigquery", "identifier, found: desc")
+    check_val_error("ALTER VIEW v ALTER COLUMN IF EXISTS a SET OPTIONS(description=)", "bigquery", "an expression, found: )")
+}
+
+test "BigQuery vector indexes, search indexes and row access policies keep their table target" {
+    check_utility("CREATE VECTOR INDEX i ON ds.t(embedding) STORING(id) OPTIONS(index_type='IVF')", "bigquery")?
+    check_utility("CREATE SEARCH INDEX i ON ds.t(ALL COLUMNS)", "bigquery")?
+    check_utility("CREATE ROW ACCESS POLICY p ON ds.t GRANT TO ('allUsers') FILTER USING (flag = TRUE)", "bigquery")?
+    check_utility("CREATE ROW ACCESS POLICY p ON t GRANT TO ('group:' 'team', @user, @@error.foo, ?) FILTER USING (TRUE)", "bigquery")?
+    for value in ["b'abc'", "`user`", "@", "@@", "@user.name", "?17", "1", "'user',"] {
+        let sql = "CREATE ROW ACCESS POLICY p ON t GRANT TO ($value) FILTER USING (TRUE)"
+        assert (try parse_sql_with_dialect(sql, "bigquery")).is_err()
+    }
+    check_utility("DROP ROW ACCESS POLICY IF EXISTS p ON ds.t", "bigquery")?
+    check_val_error("CREATE VECTOR INDEX i ON t(v) STORING(id)", "bigquery", "OPTIONS, found: EOF")
+    check_val_error("DROP SEARCH INDEX i", "bigquery", "ON, found: EOF")
+    check_val_error("CREATE ROW ACCESS POLICY p ON t GRANT TO (user) FILTER USING (TRUE)", "bigquery", "string literal, found: user")
+    check_val_error("CREATE ROW ACCESS POLICY p ON t FILTER USING (x = )", "bigquery", "an expression, found: )")
+}
+
+test "BigQuery inline connections require a list of property assignments" {
+    check_val_accept("CREATE TABLE t WITH CONNECTION (key=1, k2='p') AS SELECT 1", "bigquery")
+    check_val_accept("CREATE EXTERNAL TABLE t WITH CONNECTION (`select`=@cfg) OPTIONS(format='CSV')", "bigquery")
+    check_utility("CREATE FUNCTION f() RETURNS INT64 REMOTE WITH CONNECTION (key=a+1) OPTIONS(endpoint='url')", "bigquery")?
+    check_utility("LOAD DATA INTO t FROM FILES(format='CSV') WITH CONNECTION (key=1, key=2)", "bigquery")?
+    for properties in ["()", "(key=)", "(key=1,)", "(key+=1)", "(key-=2)", "(select=1)", "(x.y=1)"] {
+        let sql = "CREATE TABLE t WITH CONNECTION $properties"
+        assert (try parse_sql_with_dialect(sql, "bigquery")).is_err()
+        assert (try parse_sql_input(sql, "bigquery", true)).is_err()
+    }
+}
+
+test "BigQuery connections, federated schemas and data policies retain their targets" {
+    check_utility("CREATE EXTERNAL SCHEMA IF NOT EXISTS ds WITH CONNECTION proj.`aws-us-east-1`.c OPTIONS(location='aws-us-east-1')", "bigquery")?
+    check_utility("DROP EXTERNAL SCHEMA IF EXISTS proj.ds CASCADE", "bigquery")?
+    check_utility("CREATE CONNECTION IF NOT EXISTS `us.conn` OPTIONS(connection_type='CLOUD_RESOURCE')", "bigquery")?
+    check_utility("ALTER CONNECTION IF EXISTS `us.conn` SET OPTIONS(description='Updated')", "bigquery")?
+    check_utility("DROP CONNECTION IF EXISTS `us.conn`", "bigquery")?
+    check_utility("CREATE OR REPLACE DATA_POLICY `p.region-us.mask` OPTIONS(masking_expression='SHA256')", "bigquery")?
+    check_utility("ALTER DATA_POLICY IF EXISTS `p.region-us.mask` SET OPTIONS(masking_expression='DEFAULT_MASKING_VALUE')", "bigquery")?
+    check_utility("DROP DATA_POLICY IF EXISTS p.us.mask", "bigquery")?
+    check_utility("ALTER ASSIGNMENT `p.us.r.task` SET OPTIONS(precedence=30, condition=NULL)", "bigquery")?
+    check_utility("CREATE EXTERNAL TABLE src WITH CONNECTION DEFAULT OPTIONS(format='CSV')", "bigquery")?
+    check_val_error("CREATE TEMP CONNECTION c OPTIONS(location='us')", "bigquery", "a temporary table")
+    check_val_error("CREATE EXTERNAL SCHEMA s WITH CONNECTION", "bigquery", "identifier, found: EOF")
+    check_val_error("CREATE CONNECTION c", "bigquery", "OPTIONS, found: EOF")
+    check_val_error("ALTER ASSIGNMENT a SET OPTIONS()", "bigquery", "identifier, found: )")
+    check_val_error("DROP DATA_POLICY IF EXISTS", "bigquery", "identifier, found: EOF")
+    check_val_error("DROP TABLE t ON u", "bigquery", "end of statement, found: ON")
+    check_val_error("DROP TABLE FUNCTION", "bigquery", "identifier, found: EOF")
+    check_val_error("DROP PROCEDURE p()", "bigquery", "end of statement, found: (")
+}
+
+test "BigQuery option assignment operators must be contiguous and have a value" {
+    check_utility("ALTER TABLE t ALTER COLUMN k SET OPTIONS(data_policies += ['p'], description='key')", "bigquery")?
+    check_utility("ALTER TABLE t SET OPTIONS(labels -= [('label', 'value')])", "bigquery")?
+    check_val_error("ALTER TABLE t SET OPTIONS(labels + = ['x'])", "bigquery", "Expected: =, found: +")
+    check_val_error("ALTER TABLE t SET OPTIONS(labels -/**/= ['x'])", "bigquery", "Expected: =, found: -")
+    check_val_error("ALTER TABLE t SET OPTIONS('x'=1)", "bigquery", "identifier, found: 'x'")
+    check_val_error("ALTER TABLE t SET OPTIONS(x +=)", "bigquery", "an expression, found: )")
+    let sql = "ALTER VIEW v ALTER COLUMN c SET OPTIONS(desc='value')"
+    let ranges: Vec<Span> = []
+    assert (try val_parse_ranges_with_dialect(sql, lex(sql, "bigquery"), "bigquery", mut ranges)).is_err()
+    let _ = val_parse_ranges_with_dialect(sql, lex(sql, "bigquery"), "bigquery", mut ranges, true)?
+    assert ranges.len() == 1
+    let bad = "ALTER VIEW v ALTER COLUMN c SET OPTIONS(desc=)"
+    assert (try val_parse_ranges_with_dialect(bad, lex(bad, "bigquery"), "bigquery", mut ranges, true)).is_err()
+}
+
+test "BigQuery collation specifications belong to the nested field or array element" {
+    check_val_accept("CREATE TABLE t(c ARRAY<STRING COLLATE 'und:ci'>, s STRUCT<name STRING COLLATE 'und:ci' NOT NULL>)", "bigquery")
+    check_val_accept("CREATE TABLE t(c ARRAY<STRING COLLATE 'und:ci' NOT NULL>, s STRUCT<STRING COLLATE 'und:ci', INT64 NOT NULL>)", "bigquery")
+    check_utility("ALTER TABLE t SET DEFAULT COLLATE @@dataset_project_id", "bigquery")?
+    check_utility("ALTER TABLE t ALTER COLUMN c SET DATA TYPE ARRAY<STRING COLLATE @collation>", "bigquery")?
+    check_val_error("CREATE TABLE t (a ARRAY<STRING COLLATE>)", "bigquery", "string literal, found: >")
+    check_val_error("CREATE TABLE t (s STRUCT<k STRING COLLATE bare>)", "bigquery", "string literal, found: bare")
+    check_val_error("CREATE TABLE t (s STRUCT<STRING COLLATE>)", "bigquery", "string literal, found: >")
+    check_val_error("CREATE TABLE t (s ARRAY<STRING NOT>)", "bigquery", "NULL, found: >")
+    check_val_error("CREATE TABLE t (s ARRAY<STRING NOT NULL>)", "generic", "Expected: >, found: NOT")
+    check_val_error("CREATE TABLE t (a ARRAY<STRING COLLATE b'bytes'>)", "bigquery", "string literal, found:")
+    check_val_error("CREATE TABLE t (a ARRAY<STRING COLLATE 'und:ci'>)", "generic", "Expected: >, found: COLLATE")
+}
+
+test "BigQuery model training projections differ from remote model signatures" {
+    check_utility("CREATE MODEL m AS SELECT 1", "ansi")?
+    check_val_error("CREATE MODEL m", "ansi", "AS, found: EOF")
+    check_val_error("CREATE MODEL m AS SELECT 1", "bigquery", "OPTIONS, found: AS")
+    check_utility("CREATE MODEL m TRANSFORM(LOWER(x) AS x, label) OPTIONS(model_type='linear_reg') AS SELECT * FROM t", "bigquery")?
+    check_utility("CREATE MODEL m INPUT(x INT64) OUTPUT(y STRING) REMOTE WITH CONNECTION proj.us.conn OPTIONS(endpoint='url')", "bigquery")?
+    check_val_error("CREATE MODEL m INPUT(x INT64) REMOTE WITH CONNECTION conn OPTIONS(endpoint='url')", "bigquery", "OUTPUT, found: REMOTE")
+    check_val_error("CREATE MODEL m TRANSFORM(x + ) OPTIONS(model_type='linear_reg') AS SELECT * FROM t", "bigquery", "an expression, found: )")
+}

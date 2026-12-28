@@ -20,6 +20,8 @@ priv struct LintGroup {
     priv original: str = ""
     priv spans: Vec<Span> = []
     priv originals: Vec<Option<Span>> = []
+    priv mapping: TemplateSourceMap = TemplateSourceMap {}
+    priv variants: TmplVariants = TmplVariants {}
     priv recovered: bool = false
 }
 
@@ -29,6 +31,8 @@ priv struct Workload {
     priv lint: Vec<Issue> = []
     priv pending: LintGroup = LintGroup {}
     priv mode: str = "raw"
+    priv lint_only: bool = false
+    priv recovered: bool = false
 }
 
 // A document is a contiguous run of statements with the same source name
@@ -40,8 +44,7 @@ priv fn flush_lint(mut work: Workload, dialect: str, config: std.json.Value) {
     let issues = if work.mode == "raw" {
         lint_document(group.sql, dialect, config, group.spans, 0, .None, group.recovered)
     } else {
-        lint_template_document(group.sql, dialect, config, group.spans, 0, .None, group.original,
-            group.originals, group.recovered)
+        lint_template_group(group, dialect, config, work.mode == "dbt", work.lint_only)
     }
     work.lint.append_move(move issues)
     work.pending = LintGroup {}
@@ -90,26 +93,111 @@ priv fn input_name_issue(mut issue: Issue, name: Option<str>, prefix: str) {
     }
 }
 
-priv fn input_render(mut work: Workload, original: str, name: Option<str>, config: std.json.Value) -> str {
+priv fn input_render(mut work: Workload, original: str, name: Option<str>, template: Option<std.json.Value>,
+                     mut mapping: TemplateSourceMap, lint: Option<std.json.Value>, mut variants: TmplVariants) -> str {
     let diagnostics: Vec<Issue> = []
-    let sql = render_template(original, config, mut diagnostics)
+    if mapping.track && lint is .Some(config) && original.contains("{%") {
+        variants.limit = tmpl_variant_limit(config)
+    }
+    let sql = if template is .Some(config) {
+        if mapping.track { tmpl_render_input(original, config, mut diagnostics, mut mapping, lint, work.lint_only, mut variants) }
+        else { render_template(original, config, mut diagnostics) }
+    } else if work.mode == "jinja" {
+        tmpl_render_input(original, tmpl_mode_config("jinja"), mut diagnostics, mut mapping, lint, work.lint_only, mut variants)
+    } else if lint is .Some(config) {
+        tmpl_substitute(original, work.mode, config, mut mapping) catch {
+            TmplError { message, .. } => {
+                diagnostics.push(Issue { severity: "error", code: "TEMPLATE_ERROR", message: "Template error: $message" })
+                ""
+            }
+        }
+    } else { original.clone() }
     for issue in mut diagnostics { input_name_issue(mut issue, name, "Template error") }
     work.issues.append_move(move diagnostics)
     sql
 }
 
-priv fn input_aligned_spans(sql: str, dialect: str, count: u64) -> Vec<Span> fails { RangeAlignmentError } {
+priv fn input_aligned_spans(sql: str, dialect: str, count: u64, lint_only: bool = false) -> Vec<Span> fails { RangeAlignmentError } {
     align_statement_ranges(sql, dialect, count) { span =>
-        (parse_sql_with_dialect(sql[span.start..span.end], dialect) ?? []).len() == 1
+        (parse_sql_input(sql[span.start..span.end], dialect, lint_only) ?? []).len() == 1
     }?
 }
 
+// Raw template tags often aren't SQL, so prefer the direct editor ranges
+// when they agree. For a compound script, try the original grammar once.
+// Extending and reparsing each prefix is quadratic in the size of a body.
+priv fn input_template_spans(sql: str, dialect: str, count: u64, lint_only: bool = false) -> Vec<Span> {
+    let ranges = statement_spans(sql, dialect)
+    if ranges.len() == count { return move ranges }
+    let original = parse_sql_input(sql, dialect, lint_only) ?? []
+    if original.len() != count { return [] }
+    original.map { stmt => stmt.span }
+}
+
+// Only the T-SQL grammar can tell whether a semicolon belongs to IF ...
+// ELSE or adjacent statements have no delimiter. SQLFluff's BigQuery
+// grammar also admits adjacent statements. Preserve their parser ranges
+// in both complete documents and recovered slices.
+priv fn input_keep_statement_spans(sql: str, dialect: str, rows: Vec<ParsedStatement>, lint_only: bool) -> bool {
+    if dialect_family(dialect) == "mssql" { return true }
+    if !lint_only || dialect != "bigquery" { return false }
+    for i in 1..rows.len() {
+        let end = rows[i - 1].span.end
+        let start = rows[i].span.start
+        if end <= start && !sql[end..start].contains(";") { return true }
+    }
+    false
+}
+
 // A valid file is parsed as a unit, so procedures can contain semicolons.
-// An invalid file is split first and each slice succeeds or fails as a unit.
-// Several SQL statements can share one such slice (e.g. T-SQL #temp).
-priv fn parse_document(sql: str, dialect: str, name: Option<str>, mut issues: Vec<Issue>) -> (Vec<ParsedStatement>, bool) {
-    if (try parse_sql_with_dialect(sql, dialect)) is .Ok(statements) {
-        match try input_aligned_spans(sql, dialect, statements.len()) {
+// Recover SQL Server, SQL*Plus and psql scripts one batch at a time. Split
+// failed batches into individual slices so valid routines stay intact.
+priv fn parse_document(sql: str, dialect: str, name: Option<str>, mut issues: Vec<Issue>,
+                       lint_only: bool = false) -> (Vec<ParsedStatement>, bool) {
+    let primary: Option<ParseError> = .None
+    let statements = parse_sql_input(sql, dialect, lint_only) catch {
+        error => { primary = .Some(error); [] }
+    }
+    if primary.is_none() {
+        if input_keep_statement_spans(sql, dialect, statements, lint_only) {
+            return (move statements, false)
+        }
+        // SQL*Plus and psql commands end at a newline, or at a psql
+        // command separator, even without an SQL statement delimiter.
+        if dialect_family(dialect) is "oracle" | "postgres" {
+            for stmt in statements {
+                if val_client_start(stmt.tokens, 0, dialect) || stmt.tokens[0].text == "\\" {
+                    return (move statements, false)
+                }
+                // A psql query-buffer command replaces the semicolon and
+                // stays outside the preceding query's token range.
+                if dialect_family(dialect) == "postgres" {
+                    let next = stmt.span.end
+                    while next < sql.len() && lex_trim_byte(sql.byte(next)) { next += 1 }
+                    if next < sql.len() && sql.byte(next) == '\\' { return (move statements, false) }
+                }
+            }
+        }
+        // Re-parsing every semicolon-delimited prefix of a script is
+        // quadratic. A standalone EXCEPTION section can also have several
+        // independently valid prefixes. Use the grammar's outer boundaries.
+        let script = val_script_dialect(dialect) || dialect == "flink"
+        for stmt in statements {
+            if !script && !(stmt.kind is "CREATE_PROCEDURE" | "CREATE_FUNCTION" | "CREATE_TRIGGER") { continue }
+            for token in stmt.tokens {
+                if token.upper == ";" { return (move statements, false) }
+            }
+        }
+        // The legacy same-line COPY form has no standalone marker line.
+        // Preserve its grammar range alongside ordinary multiline streams.
+        if dialect_family(dialect) == "postgres" {
+            for stmt in statements {
+                if stmt.kind == "COPY" && val_copy_marker(stmt.tokens, stmt.tokens.len()) {
+                    return (move statements, false)
+                }
+            }
+        }
+        match try input_aligned_spans(sql, dialect, statements.len(), lint_only) {
             .Ok(spans) => {
                 for i in 0..statements.len() { statements[i].span = spans[i] }
                 return (move statements, false)
@@ -124,11 +212,148 @@ priv fn parse_document(sql: str, dialect: str, name: Option<str>, mut issues: Ve
         }
     }
     let recovered: Vec<ParsedStatement> = []
-    for span in statement_spans(sql, dialect) {
-        match try parse_sql_with_dialect(sql[span.start..span.end], dialect) {
+    if dialect_family(dialect) == "postgres" && sql.contains("\\") &&
+        input_psql_batches(sql, dialect, name, mut recovered, mut issues, lint_only) { return (move recovered, true) }
+    if dialect_family(dialect) == "mssql" && lex_possible_go(sql) {
+        let lines = lex_batch_lines(sql)
+        if !lines.is_empty() {
+            let start: u64 = 0
+            for line in lines {
+                input_recover_batch(sql, dialect, name, Span { start, end: line.start }, mut recovered, mut issues, .None, lint_only)
+                start = line.end
+            }
+            input_recover_batch(sql, dialect, name, Span { start, end: sql.len() }, mut recovered, mut issues, .None, lint_only)
+            return (move recovered, true)
+        }
+    }
+    if dialect == "oracle" && sql.contains("/") {
+        // A slash in a comment, string or division expression is not a
+        // SQL*Plus command. Reuse the lexer's decision on batch boundaries.
+        let t = lex(sql, dialect)
+        let first: u64 = 0
+        for i in 0..t.len() {
+            if t[i].kind != "batch" || t[i].text != "/" { continue }
+            if first < i {
+                let range = Span { start: t[first].start, end: t[i].start }
+                input_recover_batch(sql, dialect, name, range, mut recovered, mut issues, input_oracle_unit(t[first..i]))
+            }
+            first = i + 1
+        }
+        if first > 0 {
+            let range = Span { start: t[first - 1].end, end: sql.len() }
+            input_recover_batch(sql, dialect, name, range, mut recovered, mut issues)
+            return (move recovered, true)
+        }
+    }
+    input_recover_slices(sql, dialect, name, Span { start: 0, end: sql.len() }, mut recovered, mut issues, lint_only, primary)
+    (move recovered, true)
+}
+
+// Submission commands belong to the preceding query but not its source
+// range. Isolate the query before recovery so a later error cannot turn
+// it into part of a failed semicolon-delimited slice.
+priv fn input_psql_batches(sql: str, dialect: str, name: Option<str>,
+                           mut recovered: Vec<ParsedStatement>, mut issues: Vec<Issue>, lint_only: bool) -> bool {
+    let t = lex(sql, dialect)
+    let p = ValParser { t: t.view_of(), sql, dialect }
+    let start: u64 = 0
+    let statement: u64 = 0
+    while p.i < t.len() {
+        if t[p.i].text == ";" || t[p.i].kind == "copy_data" { statement = t[p.i].end }
+        if t[p.i].text != "\\" { p.i += 1; continue }
+        let resume = val_psql_resume(p)
+        if resume == p.i { p.i += 1; continue }
+        // A message or display command can interrupt pending SQL but
+        // cannot terminate it. Splitting here would silently accept
+        // SELECT 1 \echo hello followed by another SELECT without \g.
+        if p.i > 0 && t[p.i - 1].end > statement && !val_psql_buffer(p) &&
+            resume < t.len() && val_at(t, resume) != ";" {
+            p.i = resume
+            continue
+        }
+        let end = t[resume - 1].end
+        input_recover_batch(sql, dialect, name, Span { start, end: statement }, mut recovered, mut issues, .None, lint_only)
+        input_recover_batch(sql, dialect, name, Span { start: statement, end }, mut recovered, mut issues, .None, lint_only)
+        start = end
+        statement = end
+        p.i = resume
+    }
+    if start == 0 { return false }
+    input_recover_batch(sql, dialect, name, Span { start, end: sql.len() }, mut recovered, mut issues, .None, lint_only)
+    true
+}
+
+// A slash-delimited PL/SQL unit can contain many SQL statements. If
+// validation fails, report its error once, without treating statements
+// inside the failed body as independent sources of lineage.
+priv fn input_oracle_unit(t: [Token]) -> Option<Span> {
+    let end = t.len()
+    if end > 0 && t[end - 1].text == ";" { end -= 1 }
+    if end < 2 || (!t[end - 1].word("END") && !(t[end - 2].word("END") && t[end - 1].ident())) {
+        return .None
+    }
+    if t[0].word("CREATE") {
+        let p = ValParser { t, dialect: "oracle", sql: "", i: 1 }
+        if (try val_create_prefix(mut p)).is_err() { return .None }
+        if !(val_key(p) is "FUNCTION" | "PROCEDURE" | "TRIGGER" | "PACKAGE") &&
+            !(val_key(p) == "TYPE" && val_next(p) == "BODY") { return .None }
+    } else if !(val_at(t, 0) is "BEGIN" | "DECLARE" | "FUNCTION" | "PROCEDURE") { return .None }
+    .Some(Span { start: t[0].start, end: t[end - 1].end })
+}
+
+priv fn input_recover_batch(sql: str, dialect: str, name: Option<str>, range: Span,
+                            mut recovered: Vec<ParsedStatement>, mut issues: Vec<Issue>,
+                            unit: Option<Span> = .None, lint_only: bool = false) {
+    if range.start >= range.end { return }
+    let batch = parse_sql_input(sql[range.start..range.end], dialect, lint_only) catch {
+        error => {
+            if unit is .Some(span) { input_recover_error(error, name, span, mut issues) }
+            else { input_recover_slices(sql, dialect, name, range, mut recovered, mut issues, lint_only, .Some(error)) }
+            return
+        }
+    }
+    for stmt in mut batch {
+        stmt.span.start += range.start
+        stmt.span.end += range.start
+        for token in mut stmt.tokens {
+            token.start += range.start
+            token.end += range.start
+        }
+    }
+    recovered.append_move(move batch)
+}
+
+priv fn input_recover_error(error: ParseError, name: Option<str>, span: Span, mut issues: Vec<Issue>) {
+    let issue = Issue {
+        severity: "error", code: "PARSE_ERROR", span: .Some(span)
+        message: error.legacy_message()
+    }
+    input_name_issue(mut issue, name, "Parse error")
+    issues.push(move issue)
+}
+
+// Several statements can share one recovered slice (e.g. executable comments).
+priv fn input_recover_slices(sql: str, dialect: str, name: Option<str>, range: Span,
+                             mut recovered: Vec<ParsedStatement>, mut issues: Vec<Issue>, lint_only: bool,
+                             primary: Option<ParseError>) {
+    let before = issues.len()
+    let first = recovered.len()
+    for local in statement_spans(sql[range.start..range.end], dialect) {
+        let span = Span { start: range.start + local.start, end: range.start + local.end }
+        // In ClickHouse 1e and 0x1p are names only at EOF. Preserve one
+        // separator for tokenization without extending the reported span.
+        let end = span.end
+        if dialect == "clickhouse" && end < range.end && (sql.byte(end) == ';' || lex_trim_byte(sql.byte(end))) {
+            end += 1
+        }
+        match try parse_sql_input(sql[span.start..end], dialect, lint_only) {
             .Ok(batch) => {
+                let keep = input_keep_statement_spans(sql[span.start..end], dialect, batch, lint_only)
                 for stmt in mut batch {
-                    stmt.span = span
+                    if keep {
+                        stmt.span.start += span.start
+                        stmt.span.end += span.start
+                    } else { stmt.span = span }
                     for token in mut stmt.tokens {
                         token.start += span.start
                         token.end += span.start
@@ -136,17 +361,17 @@ priv fn parse_document(sql: str, dialect: str, name: Option<str>, mut issues: Ve
                 }
                 recovered.append_move(move batch)
             }
-            .Err(error) => {
-                let issue = Issue {
-                    severity: "error", code: "PARSE_ERROR", span: .Some(span)
-                    message: error.legacy_message()
-                }
-                input_name_issue(mut issue, name, "Parse error")
-                issues.push(move issue)
-            }
+            .Err(error) => input_recover_error(error, name, span, mut issues),
         }
     }
-    (move recovered, true)
+    // USE FEDERATION must stand alone and only the first statement can
+    // omit EXEC. Splitting on semicolons can make every slice valid even
+    // though the batch is not. Prefer a more precise slice error if any.
+    if dialect_family(dialect) == "mssql" && issues.len() == before && first < recovered.len() &&
+        primary is .Some(error) {
+        let span = Span { start: recovered[first].span.start, end: recovered[recovered.len() - 1].span.end }
+        input_recover_error(error, name, span, mut issues)
+    }
 }
 
 // Most positions can be indexed directly from parsed tokens. Rust's name
@@ -186,21 +411,46 @@ priv fn input_needs_source(source: str, tokens: [Token]) -> bool {
 priv fn prepare_document(mut work: Workload, request: AnalyzeRequest, options: AnalysisOptions,
                          original: str, name: Option<str>) {
     let templated = work.mode != "raw"
-    let sql = if templated && request.template_config is .Some(config) {
-        input_render(mut work, original, name, config)
+    let mapping = TemplateSourceMap { track: templated && options.lint.is_some() }
+    let variants = TmplVariants {}
+    let prior = work.issues.len()
+    let sql = if templated {
+        input_render(mut work, original, name, request.template_config, mut mapping, options.lint, mut variants)
     } else { original.clone() }
-    if sql.is_empty() { return }
-    let (statements, recovered) = parse_document(sql, request.dialect, name, mut work.issues)
-    if statements.is_empty() { return }
+    // Jinja comments produce neither SQL nor a printable tag. A successful,
+    // tracked render still has physical file boundaries for layout checks.
+    if sql.is_empty() {
+        if work.issues.len() != prior { return }
+        let comment = mapping.track && (work.mode is "jinja" | "dbt") && original.contains("{#")
+        if mapping.tags.is_empty() && !comment { return }
+    }
+    let (statements, recovered) = parse_document(sql, request.dialect, name, mut work.issues, work.lint_only)
+    work.recovered = work.recovered || recovered
+    if statements.is_empty() {
+        // A skipped block may emit no SQL. Preserve source tag locations
+        // and protect parameter names even if every statement fails parsing.
+        if templated && options.lint is .Some(config) {
+            flush_lint(mut work, request.dialect, config)
+            let group = LintGroup {
+                sql: move sql, original: original.clone(), recovered, mapping: move mapping, variants: move variants
+            }
+            work.lint.append_move(lint_template_group(group, request.dialect, config, work.mode == "dbt", work.lint_only))
+        }
+        return
+    }
     let count = statements.len()
-    let raw: Vec<Span> = if templated && !recovered {
-        input_aligned_spans(original, request.dialect, count) ?? []
+    // When rendering left every byte unchanged, the parser has already
+    // aligned the ranges, including client commands and compound bodies.
+    let same_source = templated && !recovered && original == sql
+    let raw: Vec<Span> = if templated && !recovered && !same_source {
+        input_template_spans(original, request.dialect, count, work.lint_only)
     } else { [] }
     let parsed: Vec<Span> = []
     let originals: Vec<Option<Span>> = []
     for stmt in mut statements {
         let index = work.statements.len()
-        let original_span: Option<Span> = if raw.len() == count { .Some(raw[parsed.len()]) } else { .None }
+        let original_span: Option<Span> = if same_source { .Some(stmt.span) }
+            else if raw.len() == count { .Some(raw[parsed.len()]) } else { .None }
         let materialization = if work.mode == "dbt" && original_span is .Some(range) {
             dbt_materialization(original[range.start..range.end])
         } else { "" }
@@ -232,7 +482,7 @@ priv fn prepare_document(mut work: Workload, request: AnalyzeRequest, options: A
             flush_lint(mut work, request.dialect, config)
             work.pending = LintGroup {
                 name: name.clone(), sql: move sql, spans: move parsed, originals: move originals
-                original: if templated { original.clone() } else { "" }, recovered
+                original: if templated { original.clone() } else { "" }, recovered, mapping: move mapping, variants: move variants
             }
         } else {
             work.pending.spans.append_move(move parsed)
@@ -241,10 +491,41 @@ priv fn prepare_document(mut work: Workload, request: AnalyzeRequest, options: A
     }
 }
 
-priv fn prepare_workload(request: AnalyzeRequest, options: AnalysisOptions) -> Workload {
-    let work = Workload {}
+priv struct LintPass {
+    issues: Vec<Issue>
+    raw_spans: Vec<Span> = []
+    active_template: Option<std.json.Value> = .None
+}
+
+// Finish at the same diagnostics boundary on both strict and retry passes.
+// Expanding lineage for repeated SELECT l.*, r.* joins can double the
+// number of output columns at each level of an otherwise small input.
+priv fn lint_workload(request: AnalyzeRequest, extensions: bool) -> LintPass {
+    if check_input_size(request) is .Some(issue) { return LintPass { issues: [issue] } }
+    let work = prepare_workload(request, request.options ?? AnalysisOptions {}, extensions)
+    // Raw lint consumes the source and its statement spans. Keep those spans
+    // for the fixer's final comparison only after a complete native parse.
+    let spans: Vec<Span> = []
+    if !extensions && work.mode == "raw" && !work.recovered && work.issues.is_empty() && request.files.is_none() {
+        for stmt in work.statements {
+            if stmt.meta.span is .Some(span) { spans.push(span) }
+        }
+    }
+    work.issues.append_move(move work.lint)
+    LintPass { issues: move work.issues, raw_spans: move spans }
+}
+
+priv fn prepare_workload(request: AnalyzeRequest, configured: AnalysisOptions, lint_only: bool = false) -> Workload {
+    // Disabled lint must not install templater settings into ordinary analysis.
+    let options = configured
+    if options.lint is .Some(config) && config.get_view("enabled") is .Some(toggle) &&
+        toggle.as_bool() == .Some(false) { options.lint = .None }
+    let work = Workload { lint_only }
     if request.template_config is .Some(config) && config.get_view("mode") is .Some(value) {
         work.mode = value.as_str() ?? "raw"
+    } else if request.template_config.is_none() && options.lint is .Some(config) {
+        let mode = tmpl_lint_templater(config)
+        if mode is "placeholder" | "python" | "jinja" { work.mode = mode }
     }
     let has_files = false
     if request.files is .Some(files) {
@@ -262,7 +543,7 @@ priv fn prepare_workload(request: AnalyzeRequest, options: AnalysisOptions) -> W
         })
     }
     if options.lint is .Some(config) {
-        if !work.statements.is_empty() {
+        if !work.statements.is_empty() || work.mode != "raw" {
             flush_lint(mut work, request.dialect, config)
         } else if request.files is .Some(files) {
             for file in files {
@@ -270,6 +551,10 @@ priv fn prepare_workload(request: AnalyzeRequest, options: AnalysisOptions) -> W
             }
         } else if !request.sql.is_empty() {
             work.lint = lint_document(request.sql, request.dialect, config, [], 0, .None)
+        }
+        // With an explicit raw templater, delimiter-like text is ordinary SQL.
+        if work.mode == "raw" && (request.template_config.is_some() || tmpl_lint_templater(config) == "raw") {
+            work.lint.retain { issue => issue.code != "LINT_JJ_001" }
         }
     }
     work

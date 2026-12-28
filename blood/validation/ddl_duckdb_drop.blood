@@ -1,0 +1,71 @@
+namespace flowscope
+
+// DuckDB 2.0.1 separates column keywords from unqualified routine and
+// type names. The same spelling can still be a qualified suffix.
+priv fn val_duck_drop_catalog_name(mut p: ValParser, routine: bool, table: bool) fails { ValError } {
+    if routine && val_matches(p, "TABLE") { fail val_expected(p, "macro name") }
+    if val_next_is(p, ".") {
+        val_duck_qualified(mut p, if table { .TableMacro } else { .Identifier })?
+        return
+    }
+    if val_duck_standard_type(val_key(p)) || val_duck_column_word(val_key(p)) ||
+        !routine && (val_key(p) is "GENERATED" | "MAP" | "STRUCT" | "TUPLE") {
+        fail val_expected(p, "a type or routine name")
+    }
+    val_duck_ident(mut p)?
+}
+
+// Multiple objects, COLLATION and MATERIALIZED VIEW are recognized by
+// the grammar even where DuckDB subsequently reports Not implemented.
+priv fn val_duck_drop(mut p: ValParser, conflicting: bool) -> bool fails { ValError } {
+    let prefix = p.i - 1
+    if val_take(mut p, "SECRET") {
+        let temporary = p.t[prefix].upper is "TEMP" | "TEMPORARY"
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        if val_matches(p, "FROM") { fail val_expected(p, "secret name") }
+        val_duck_command_name(mut p)?
+        if !temporary && val_take(mut p, "FROM") { val_duck_command_name(mut p)? }
+        if conflicting { fail val_expected(p, "TEMPORARY or PERSISTENT") }
+        return true
+    }
+    if p.t[prefix].upper is "TEMPORARY" | "PERSISTENT" { fail val_expected(p, "SECRET") }
+    if val_take(mut p, "EXTENSION") {
+        val_need(mut p, "REPOSITORY")?
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        val_duck_provider(mut p)?
+        return true
+    }
+    // Preserve the existing routine-signature and FUNCTION TABLE forms.
+    if val_matches(p, "PROCEDURE") || p.lint_extensions && (val_key(p) is "USER" | "ROLE" | "DOMAIN" | "POLICY") {
+        return false
+    }
+    if val_take(mut p, "MATERIALIZED") && !val_matches(p, "VIEW") { fail val_expected(p, "VIEW") }
+    let obj = p.i
+    if !(val_key(p) is "TABLE" | "VIEW" | "INDEX" | "SEQUENCE" | "SCHEMA" | "COLLATION" |
+        "TYPE" | "MACRO" | "FUNCTION" | "TRIGGER") { fail val_expected(p, "a DuckDB object type") }
+    p.i += 1
+    let routine = p.t[obj].upper is "FUNCTION" | "MACRO"
+    let table = routine && val_take(mut p, "TABLE")
+    let _ = val_pair(mut p, "IF", "EXISTS")
+    loop {
+        match p.t[obj].upper {
+            "TABLE" | "VIEW" => val_duck_qualified(mut p, .Relation)?,
+            "INDEX" => val_duck_qualified(mut p, .Identifier)?,
+            "SCHEMA" => val_duck_qualified(mut p)?,
+            "SEQUENCE" => val_duck_qualified(mut p, .Path)?,
+            "COLLATION" => val_duck_command_name(mut p)?,
+            "TRIGGER" => {
+                val_duck_command_name(mut p)?
+                val_duck_trigger_table(mut p)?
+                break
+            },
+            _ => {
+                val_duck_drop_catalog_name(mut p, routine, table)?
+                if !table && p.t[obj].word("FUNCTION") && val_matches(p, "(") { val_function_params(mut p, false)? }
+            },
+        }
+        if !val_take(mut p, ",") || (val_key(p) is "" | ";") { break }
+    }
+    if !val_take(mut p, "CASCADE") { let _ = val_take(mut p, "RESTRICT") }
+    true
+}

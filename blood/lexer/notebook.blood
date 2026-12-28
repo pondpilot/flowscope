@@ -1,0 +1,73 @@
+namespace flowscope
+
+priv const NOTEBOOK_SEPARATOR: str = "-- COMMAND ----------"
+
+// Databricks exports use a line of their own to separate cells. This is
+// also the only boundary inside a foreign-language cell, where SQL quoting
+// and comment rules do not apply.
+priv fn lex_notebook_separator(sql: str, at: u64) -> bool {
+    if !sql[at..].starts_with(NOTEBOOK_SEPARATOR) { return false }
+    let tail = lex_batch_space(sql, at + NOTEBOOK_SEPARATOR.len())
+    lex_at_line_end(sql, tail) && lex_batch_start(sql, at).is_some()
+}
+
+priv fn lex_notebook_command_end(sql: str, at: u64) -> u64 {
+    let i = at + 1
+    if i < sql.len() && sql.byte(i) == '%' { i += 1 }
+    let end = lex_word_tail(sql, i, "databricks")
+    let command = sql[at..end]
+    if command == "%sql" { return end }
+    if command == "%uv" {
+        let sub = lex_batch_space(sql, end)
+        if sub == end || sql[sub..lex_word_tail(sql, sub, "databricks")] != "pip" { return at }
+    } else if !(command is "%python" | "%scala" | "%r" | "%sh" | "%md" | "%run" | "%fs" |
+        "%pip" | "%conda" | "%tensorboard" | "%set_cell_max_output_size_in_mb" | "%skip" |
+        "%%profile" | "%%oprofile") { return at }
+    let pos = end
+    while pos < sql.len() {
+        let marker = sql.find_from(NOTEBOOK_SEPARATOR, pos) ?? break
+        if lex_notebook_separator(sql, marker) { return marker }
+        pos = marker + NOTEBOOK_SEPARATOR.len()
+    }
+    sql.len()
+}
+
+priv fn lex_notebook(sql: str, at: u64, prev: u8, primary: bool, mut state: LexClient) -> (u64, str) {
+    if sql.byte(at) == '-' && sql[at..].starts_with("--") {
+        if lex_notebook_separator(sql, at) {
+            state.ready = true
+            return (lex_line_end(sql, at), "batch")
+        }
+        if state.ready && sql[at..].starts_with("-- Databricks notebook source") &&
+            sql[at..lex_line_end(sql, at)].trim_view() == "-- Databricks notebook source" {
+            return (lex_line_end(sql, at), "comment")
+        }
+        // In commented notebook exports the wrapper on every line is
+        // significant, including trailing markdown whitespace.
+        if state.ready && sql[at..].starts_with("-- MAGIC") {
+            let end = at
+            loop {
+                let line = lex_line_end(sql, end)
+                if !sql[end..line].starts_with("-- MAGIC ") && sql[end..line] != "-- MAGIC" { break }
+                end = lex_after_newline(sql, line)
+                if !sql[end..].starts_with("-- MAGIC") { break }
+            }
+            if end > at {
+                state.ready = false
+                return (end, "batch")
+            }
+        }
+    }
+    // A leading %md in a continued expression is modulo. A semicolon on
+    // the previous line does not start a new cell either.
+    if state.ready && sql.byte(at) == '%' {
+        let end = lex_notebook_command_end(sql, at)
+        if end > at {
+            state.ready = false
+            return (end, "batch")
+        }
+    }
+    let (end, kind) = lex_scan(sql, at, "databricks", prev, primary)
+    if kind != "space" { state.ready = false }
+    (end, move kind)
+}

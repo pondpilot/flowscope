@@ -1,0 +1,83 @@
+namespace flowscope
+
+test "ClickHouse key clauses and table overrides distinguish allowed elements" {
+    check_val_accept("CREATE TABLE t (id Int32, ts DateTime) ENGINE=MergeTree UNIQUE KEY (id) PARTITION BY () ORDER BY ts DESC", "clickhouse")
+    check_val_accept("CREATE DATABASE d TABLE OVERRIDE events (PARTITION BY id COLUMNS (id UInt32) ORDER BY ()), TABLE OVERRIDE users (TTL now() DELETE)", "clickhouse")
+    check_val_error("CREATE TABLE t (id Int32) UNIQUE KEY id UNIQUE KEY id", "clickhouse", "end of statement, found: UNIQUE")
+    check_val_error("CREATE DATABASE d TABLE OVERRIDE events (COLUMNS ())", "clickhouse", "non-empty override columns")
+    check_val_error("CREATE DATABASE d TABLE OVERRIDE events (ORDER BY x COLUMNS (x Int8) COLUMNS (y Int8))", "clickhouse", "Expected: ), found: COLUMNS")
+    check_val_error("CREATE DATABASE d TABLE OVERRIDE events (ORDER BY x UNIQUE KEY x)", "clickhouse", "Expected: ), found: UNIQUE")
+    check_val_error("CREATE DATABASE d TABLE OVERRIDE events (ORDER BY ()),", "clickhouse", "TABLE OVERRIDE, found: EOF")
+}
+
+test "ClickHouse security modes support explicit definers on views and ALTER" {
+    check_utility("CREATE VIEW v SQL SECURITY DEFINER DEFINER='alice' AS SELECT 1", "clickhouse")?
+    check_utility("CREATE MATERIALIZED VIEW v TO db.dst SQL SECURITY NONE AS SELECT 1", "clickhouse")?
+    check_utility("ALTER TABLE v MODIFY SQL SECURITY DEFINER DEFINER=CURRENT_USER", "clickhouse")?
+    check_utility("CREATE FUNCTION parity AS n -> CASE WHEN n % 2 THEN 'odd' ELSE 'even' END", "clickhouse")?
+    check_val_error("CREATE VIEW v SQL SECURITY bad AS SELECT 1", "clickhouse", "DEFINER, INVOKER or NONE, found: bad")
+    check_val_error("ALTER TABLE v MODIFY SQL SECURITY DEFINER DEFINER=", "clickhouse", "identifier, found: EOF")
+    check_val_error("CREATE VIEW v DEFINER=a SQL SECURITY DEFINER DEFINER=b AS SELECT 1", "clickhouse", "AS, found: DEFINER")
+    check_val_error("CREATE FUNCTION f AS a, b -> a + b", "clickhouse", "Expected: ->, found: ,")
+}
+
+test "ClickHouse refresh schedules end before the target table or typed columns" {
+    check_utility("CREATE MATERIALIZED VIEW v ON CLUSTER 'prod' REFRESH EVERY 1 MONTH OFFSET 5 DAY 2 HOUR RANDOMIZE FOR 1 HOUR DEPENDS ON db.x, db.y SETTINGS refresh_retries = 5 APPEND TO db.t AS SELECT 1", "clickhouse")?
+    check_utility("CREATE MATERIALIZED VIEW v REFRESH DEPENDS ON dep (id UInt64) AS SELECT 1 AS id", "clickhouse")?
+    check_utility("ALTER TABLE v MODIFY REFRESH AFTER 5 MINUTE", "clickhouse")?
+    check_val_error("CREATE MATERIALIZED VIEW v REFRESH AS SELECT 1", "clickhouse", "EVERY, AFTER or DEPENDS ON, found: AS")
+    check_val_error("CREATE MATERIALIZED VIEW v REFRESH EVERY 1 AS SELECT 1", "clickhouse", "refresh interval unit, found: AS")
+    check_val_error("CREATE MATERIALIZED VIEW v REFRESH AFTER 5 MINUTE OFFSET 1 MINUTE AS SELECT 1", "clickhouse", "AS, found: OFFSET")
+    check_val_error("CREATE MATERIALIZED VIEW v REFRESH EVERY 2 DAY RANDOMIZE FOR AS SELECT 1", "clickhouse", "literal int, found: AS")
+    check_val_error("CREATE MATERIALIZED VIEW v REFRESH DEPENDS ON x, (id INT) AS SELECT 1", "clickhouse", "identifier, found: (")
+}
+
+test "ClickHouse CLONE AS accepts a table, a table function or a query" {
+    let clone = "CREATE OR REPLACE TEMPORARY TABLE dst CLONE AS db.src ENGINE=MergeTree"
+    check_utility(clone, "clickhouse")?
+    assert val_statement_type(lex(clone, "clickhouse"), "clickhouse") == "CREATE_TABLE"
+    check_val_error("CREATE TABLE dst CLONE src", "clickhouse", "AS, found: src")
+    check_val_error("CREATE TABLE dst CLONE AS", "clickhouse", "identifier, found: EOF")
+    check_val_accept("CREATE TABLE dst CLONE AS SELECT a FROM src", "clickhouse")
+    check_val_accept("CREATE TABLE dst CLONE AS numbers(10)", "clickhouse")
+    check_val_error("CREATE TABLE dst CLONE AS SELECT a FROM", "clickhouse", "found: EOF")
+    check_val_error("CREATE TABLE dst CLONE AS src ENGINE =", "clickhouse", "function name, found: EOF")
+    check_val_error("CREATE DATABASE db ENGINE=MaterializedMySQL('host','db','user','pass') TABLE OVERRIDE t (a Int32) TABLE OVERRIDE", "clickhouse", "identifier, found: EOF")
+}
+
+test "ClickHouse CREATE TABLE treats values as a table function or source name after AS" {
+    for sql in [
+        "CREATE TABLE dst AS values('n Int32', 1, 2)",
+        "CREATE TABLE dst AS VALUES('a UInt64, s String', (1, 'one'), (2, 'two'))",
+        "CREATE TABLE dst (a Int32) AS values('a Int32', 1)",
+        "CREATE TEMPORARY TABLE dst AS VaLuEs(1)",
+        "CREATE TABLE dst CLONE AS values(1, 2) COMMENT 'data'",
+        "CREATE TABLE dst AS values",
+        "CREATE TABLE dst ENGINE=Memory AS values.src",
+    ] {
+        let statements = parse_sql_with_dialect(sql, "clickhouse")?
+        assert statements.len() == 1 && statements[0].kind == "CREATE_TABLE"
+        assert statements[0].span == Span { start: 0, end: sql.len() }
+    }
+    for sql in ["CREATE TABLE dst AS (VALUES (1))", "CREATE TABLE dst AS SELECT * FROM values(1)"] {
+        let rows = parse_sql_with_dialect(sql, "clickhouse")?
+        assert rows.len() == 1 && rows[0].kind == "CREATE_TABLE_AS"
+    }
+    for sql in [
+        "CREATE TABLE dst AS values(1), (2)",
+        "CREATE TABLE dst AS values(1) UNION ALL SELECT 2",
+        "CREATE TABLE dst ENGINE=Memory AS values(1)",
+        "CREATE TABLE dst (x Int32 PRIMARY KEY) AS values(1)",
+        "CREATE TABLE dst AS values(,1)", "CREATE TABLE dst AS values(1 +)",
+        "CREATE VIEW v AS values(1)", "VALUES (1)",
+    ] { assert (try parse_sql_with_dialect(sql, "clickhouse")).is_err() }
+    for sql in ["CREATE TABLE dst AS VALUES (1),(2)", "CREATE TABLE dst AS values(SELECT 1)",
+        "CREATE TABLE dst (x UInt8) AS values(SELECT 1)"] {
+        assert (try parse_sql_input(sql, "clickhouse", true)).is_err()
+    }
+    for sql in ["CREATE VIEW v AS VALUES (1)", "CREATE TEMPORARY TABLE dst AS VALUES (1),(2)",
+        "CREATE TABLE dst ENGINE=Memory AS VALUE (1),(2)", "CREATE TABLE dst (x UInt8) ENGINE=Memory AS VALUES (1)"] {
+        assert (try parse_sql_with_dialect(sql, "clickhouse")).is_err()
+        assert parse_sql_input(sql, "clickhouse", true)?.len() == 1
+    }
+}

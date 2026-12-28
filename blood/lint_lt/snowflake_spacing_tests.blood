@@ -1,0 +1,126 @@
+namespace flowscope
+
+test "LT01 and LT06 distinguish Snowflake policy functions and EXISTS subqueries" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT01","LT06"]}"#)?
+    let sql = "ALTER ROW ACCESS POLICY p SET BODY->EXISTS(region)"
+    let issues = lt_test_rule(sql, "snowflake", cfg, "LINT_LT_001")
+    assert issues.len() == 2
+    assert issues[0].message == "Expected single whitespace between 'BODY' keyword and function assigner '->'."
+    assert issues[1].message == "Expected single whitespace between function assigner '->' and function name identifier."
+    for (input, expected) in [
+        (sql, "ALTER ROW ACCESS POLICY p SET BODY -> EXISTS(region)"),
+        ("ALTER ROW ACCESS POLICY p SET BODY -> EXISTS (region)", "ALTER ROW ACCESS POLICY p SET BODY -> EXISTS(region)"),
+        ("ALTER ROW ACCESS POLICY p SET BODY -> EXISTS(SELECT 1)", "ALTER ROW ACCESS POLICY p SET BODY -> EXISTS (SELECT 1)"),
+        ("ALTER ROW ACCESS POLICY p SET BODY -> IFF (region='EU', EXISTS (SELECT region FROM x), FALSE)",
+            "ALTER ROW ACCESS POLICY p SET BODY -> IFF(region = 'EU', EXISTS (SELECT region FROM x), FALSE)"),
+        ("CREATE MASKING POLICY m AS(v VARCHAR) RETURNS VARCHAR(56)->UPPER (v) COMMENT='test'",
+            "CREATE MASKING POLICY m AS(v VARCHAR) RETURNS VARCHAR(56) -> UPPER(v) COMMENT = 'test'"),
+        ("SELECT x, EXISTS (SELECT 1) FROM t WHERE EXISTS(SELECT 1)",
+            "SELECT x, EXISTS(SELECT 1) FROM t WHERE EXISTS (SELECT 1)")
+    ] {
+        for unsafe in [false, true] {
+            let options = FixOptions { include_unsafe: unsafe }
+            assert fix_sql(input, "snowflake", cfg, options).sql == expected
+            assert !fix_sql(expected, "snowflake", cfg, options).changed
+        }
+    }
+    let comment = "ALTER ROW ACCESS POLICY p SET BODY -> EXISTS /* verify */ (region)"
+    let notes = lt_test_rule(comment, "snowflake", cfg, "LINT_LT_006")
+    assert notes.len() == 1 && notes[0].autofix.is_none()
+    assert !fix_sql(comment, "snowflake", cfg, FixOptions {}).changed
+}
+
+test "LT01 and LT06 distinguish Snowflake result set SELECT clauses from expression initializers" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01","LT06"]}"#)?
+    for body in ["SELECT 1", "SELECT a IS DISTINCT FROM b", "SELECT (SELECT a FROM t)"] {
+        let clause = "DECLARE r RESULTSET DEFAULT ASYNC ($body);"
+        for issue in lint_source(clause, "snowflake", config, .None) { assert issue.code == "UNSUPPORTED_SYNTAX" }
+        assert lt_test_rule(clause, "snowflake", config, "LINT_LT_006").is_empty()
+        lt_check_reflow("DECLARE r RESULTSET DEFAULT ASYNC($body);", clause, "snowflake", config, "LINT_LT_001")
+    }
+    let query = "DECLARE r RESULTSET := ASYNC (SELECT sum (k) FROM t);"
+    let calls = lt_test_rule(query, "snowflake", config, "LINT_LT_006")
+    assert calls.len() == 2 && calls[0].span == .Some(Span { start: 28, end: 29 })
+    for (sql, fixed) in [
+        (query, "DECLARE r RESULTSET := ASYNC(SELECT sum(k) FROM t);"),
+        ("DECLARE c CURSOR FOR SELECT upper (v) FROM t;", "DECLARE c CURSOR FOR SELECT upper(v) FROM t;"),
+        ("BEGIN LET r RESULTSET := ASYNC (SELECT 1); RETURN TABLE (r); END;",
+            "BEGIN LET r RESULTSET := ASYNC(SELECT 1); RETURN TABLE(r); END;"),
+        ("DECLARE v INT := ASYNC (SELECT (SELECT k FROM t));", "DECLARE v INT := ASYNC(SELECT(SELECT k FROM t));"),
+        ("BEGIN CALL p (1); RETURN (v); END;", "BEGIN CALL p(1); RETURN (v); END;")
+    ] {
+        for unsafe in [false, true] {
+            let options = FixOptions { include_unsafe: unsafe }
+            assert fix_sql(sql, "snowflake", config, options).sql == fixed
+            assert !fix_sql(fixed, "snowflake", config, options).changed
+        }
+    }
+    let comment = "DECLARE r RESULTSET DEFAULT ASYNC /* keep */ (SELECT k FROM t);"
+    let notes = lt_test_rule(comment, "snowflake", config, "LINT_LT_006")
+    assert notes.len() == 1 && notes[0].autofix.is_none()
+    assert !fix_sql(comment, "snowflake", config, FixOptions {}).changed
+    for issue in lint_source("DECLARE err EXCEPTION (-20001, 'bad');", "snowflake", config, .None) {
+        assert issue.code == "UNSUPPORTED_SYNTAX"
+    }
+}
+
+test "LT01 labels Snowflake declaration slots separately from expressions and procedure bodies" {
+    let code = "LINT_LT_001"
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01"]}"#)?
+    for (sql, role) in [
+        ("DECLARE x INT;  r  RESULTSET  DEFAULT  ASYNC (SELECT 1); BEGIN RETURN 1; END;", "'RESULTSET' keyword"),
+        ("DECLARE  r  RESULTSET  DEFAULT  ASYNC (SELECT k FROM t);", "data type identifier"),
+        ("BEGIN LET  r  RESULTSET  DEFAULT  ASYNC (SELECT 1); END;", "data type identifier")
+    ] {
+        // The parser keeps a DECLARE section together across semicolons.
+        let findings = lint_source(sql, "snowflake", config, .None)
+        let issues = findings.filter { issue => issue.code == code }
+        assert issues.len() == (if role == "data type identifier" { 5 } else { 4 })
+        assert issues[0].message == "Expected only single space before variable. Found '  '."
+        assert issues[1].message == "Expected only single space before $role. Found '  '."
+        assert issues[2].message == "Expected only single space before 'DEFAULT' keyword. Found '  '."
+        let name = if role == "data type identifier" { "function name identifier" } else { "'ASYNC' keyword" }
+        assert issues[3].message == "Expected only single space before $name. Found '  '."
+    }
+    let body = lt_test_rule("BEGIN x:=y; END;", "snowflake", .Null, code)
+    assert body.len() == 2
+    assert body[0].message == "Expected single whitespace between variable and assignment operator ':='."
+    let signature = "DROP DATA METRIC FUNCTION db.schema.f(TABLE(NUMBER))"
+    lt_check_reflow(signature, "DROP DATA METRIC FUNCTION db.schema.f(TABLE (NUMBER))", "snowflake", .Null, code)
+    assert lt_test_rule("DROP DATA METRIC FUNCTION db.schema.f(TABLE (NUMBER))", "snowflake", .Null, "LINT_LT_006").is_empty()
+}
+
+test "LT01 labels Snowflake properties, tags and partition predicates by their enclosing clause" {
+    let sql = "ALTER EXTERNAL TABLE ext ADD PARTITION(foo='a', \"bar\"='b')  LOCATION 'path/'"
+    let code = "LINT_LT_001"
+    let issues = lt_test_rule(sql, "snowflake", .Null, code)
+    assert issues.len() == 6
+    assert issues[1].message == "Expected single whitespace between naked identifier and raw comparison operator '='."
+    assert issues[3].message == "Expected single whitespace between quoted identifier and raw comparison operator '='."
+    assert issues[5].message == "Expected only single space before 'LOCATION' keyword. Found '  '."
+    assert lt_fixed(sql, issues) == "ALTER EXTERNAL TABLE ext ADD PARTITION (foo = 'a', \"bar\" = 'b') LOCATION 'path/'"
+    let tags = lt_test_rule("ALTER TABLE t SET TAG tags.cost='a',tags.region='b'", "snowflake", .Null, code)
+    assert tags.len() == 5 && tags[0].message == issues[1].message && tags[3].message == issues[1].message
+    let set = lt_test_rule("ALTER TABLE t SET DATA_RETENTION_TIME_IN_DAYS=5, COMMENT='hi'", "snowflake", .Null, code)
+    assert set.len() == 4 && set[0].message == "Expected single whitespace between parameter and raw comparison operator '='."
+    assert set[0].message == set[2].message
+    let external = lt_test_rule("ALTER EXTERNAL TABLE t SET AUTO_REFRESH=true", "snowflake", .Null, code)
+    assert external.len() == 2 && external[0].message ==
+        "Expected single whitespace between 'AUTO_REFRESH' keyword and raw comparison operator '='."
+}
+
+test "LT06 visits nested table functions and LT03 leaves a policy's function assigner in place" {
+    lt_check_reflow("SELECT * FROM TABLE (FLATTEN (INPUT => PARSE_JSON ('[1]')))",
+        "SELECT * FROM TABLE(FLATTEN(INPUT => PARSE_JSON('[1]')))", "snowflake", .Null, "LINT_LT_006")
+    lt_check_reflow("SELECT FILTER (xs, x -> x = 1)", "SELECT FILTER(xs, x -> x = 1)", "snowflake", .Null, "LINT_LT_006")
+    let cfg = std.json.Value.parse(r#"{"ruleConfigs":{"layout":{"type":{
+        "function_assigner":{"spacing_before":"touch","spacing_after":"touch"},
+        "binary_operator":{"line_position":"leading:strict"}
+    }}}}"#)?
+    let sql = "ALTER ROW ACCESS POLICY p SET BODY -> IS_ROLE_IN_SESSION('admin')"
+    lt_check_reflow(sql, "ALTER ROW ACCESS POLICY p SET BODY->IS_ROLE_IN_SESSION('admin')", "snowflake", cfg, "LINT_LT_001")
+    assert lt_test_rule(sql, "snowflake", cfg, "LINT_LT_003").is_empty()
+    assert lt_test_rule("CREATE MASKING POLICY m AS(v VARCHAR) RETURNS VARCHAR(56) -> UPPER(v)",
+        "snowflake", cfg, "LINT_LT_003").is_empty()
+    assert lt_test_rule("SELECT FILTER(xs, x -> x = 1)", "snowflake", cfg, "LINT_LT_001").is_empty()
+}

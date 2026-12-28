@@ -1,0 +1,81 @@
+namespace flowscope
+
+test "RF03 and RF06 follow the members of grouping sets including nested aggregates" {
+    let config = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"},"RF06":{"prefer_quoted_identifiers":true}}"#
+    let sql = "SELECT * FROM t GROUP BY GROUPING SETS ((a,b), (a), ())"
+    for dialect in ["duckdb", "postgres", "bigquery", "databricks", "snowflake"] {
+        let issues = rf_test(sql, dialect, config)?
+        assert rf_test_count(issues, "LINT_RF_006") == 4
+        assert rf_test_fix(sql, issues, "LINT_RF_003") ==
+            "SELECT * FROM t GROUP BY GROUPING SETS ((t.a,t.b), (t.a), ())"
+    }
+    let mixed = "SELECT * FROM t GROUP BY a, GROUPING SETS (ROLLUP(a,b), CUBE(b,c), d, ())"
+    assert rf_test_fix(mixed, rf_test(mixed, "databricks", config)?, "LINT_RF_003") ==
+        "SELECT * FROM t GROUP BY t.a, GROUPING SETS (ROLLUP(t.a,t.b), CUBE(t.b,t.c), t.d, ())"
+    let modifier = "SELECT * FROM t GROUP BY a,b WITH ROLLUP"
+    assert rf_test_fix(modifier, rf_test(modifier, "mysql", config)?, "LINT_RF_003") ==
+        "SELECT * FROM t GROUP BY t.a,t.b WITH ROLLUP"
+}
+
+test "RF03 leaves window names and frame syntax alone while RF06 visits the complete declaration" {
+    let config = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"},"RF06":{"prefer_quoted_identifiers":true}}"#
+    let code = "LINT_RF_003"
+    let sql = "SELECT sum(x) OVER win FROM t WINDOW win AS (PARTITION BY a ORDER BY b)"
+    let frame = "SELECT sum(x) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t"
+    for dialect in ["bigquery", "duckdb", "postgres", "sqlite"] {
+        let refs = rf_test(sql, dialect, config)?
+        assert rf_test_count(refs, "LINT_RF_006") == 6 && rf_test_fix(sql, refs, code) == sql.replace("sum(x)", "sum(t.x)")
+        let bounds = rf_test(frame, dialect, config)?
+        assert rf_test_count(bounds, "LINT_RF_006") == 2
+        assert rf_test_fix(frame, bounds, code) == frame.replace("sum(x)", "sum(t.x)")
+    }
+    let inherited = "SELECT sum(x) OVER (w ORDER BY y ROWS CURRENT ROW) FROM t WINDOW w AS (PARTITION BY dept)"
+    let refs = rf_test(inherited, "postgres", config)?
+    assert rf_test_count(refs, "LINT_RF_006") == 6
+    assert rf_test_fix(inherited, refs, code) ==
+        "SELECT sum(t.x) OVER (w ORDER BY t.y ROWS CURRENT ROW) FROM t WINDOW w AS (PARTITION BY dept)"
+}
+
+test "RF03 excludes aggregate modes, overflow controls and hierarchy conditions" {
+    let q = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let code = "LINT_RF_003"
+    let sql = "SELECT LISTAGG(x, ',' ON OVERFLOW ERROR) WITHIN GROUP (ORDER BY y) FROM t"
+    for dialect in ["oracle", "trino", "athena"] {
+        assert rf_test_fix(sql, rf_test(sql, dialect, q)?, code) ==
+            "SELECT LISTAGG(t.x, ',' ON OVERFLOW ERROR) WITHIN GROUP (ORDER BY t.y) FROM t"
+    }
+    let keep = "SELECT MIN(salary) KEEP (DENSE_RANK FIRST ORDER BY hire_date) FROM t"
+    assert rf_test_fix(keep, rf_test(keep, "oracle", q)?, code) ==
+        "SELECT MIN(t.salary) KEEP (DENSE_RANK FIRST ORDER BY t.hire_date) FROM t"
+    let tree = "SELECT id, LEVEL FROM t CONNECT BY PRIOR id=parent START WITH id=2 ORDER SIBLINGS BY name"
+    assert rf_test_fix(tree, rf_test(tree, "oracle", q)?, code) ==
+        "SELECT t.id, LEVEL FROM t CONNECT BY PRIOR id=parent START WITH id=2 ORDER SIBLINGS BY t.name"
+    let restricted = "SELECT * FROM (SELECT id FROM t WHERE dept IS NOT EMPTY WITH CHECK OPTION) a"
+    assert rf_test_fix(restricted, rf_test(restricted, "oracle", q)?, code) ==
+        "SELECT * FROM (SELECT t.id FROM t WHERE t.dept IS NOT EMPTY WITH CHECK OPTION) a"
+}
+
+test "RF03 preserves the other qualifiers when a BigQuery field path needs its root" {
+    let config = r#"{"RF03":{"force_enable":true,"single_table_references":"unqualified"}}"#
+    let sql = "SELECT t.x.y, t.current.col FROM t"
+    let issues = rf_test(sql, "bigquery", config)?
+    assert rf_test_count(issues, "LINT_RF_003") == 2 && rf_test_fix(sql, issues, "LINT_RF_003") == sql
+}
+
+test "RF03 visits DISTINCT ON inputs and the expression inside an interval" {
+    let q = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let code = "LINT_RF_003"
+    let distinct = "SELECT DISTINCT ON (lower(name), id) * FROM t"
+    for dialect in ["clickhouse", "postgres", "duckdb", "redshift"] {
+        assert rf_test_fix(distinct, rf_test(distinct, dialect, q)?, code) ==
+            "SELECT DISTINCT ON (lower(t.name), t.id) * FROM t"
+    }
+    let interval = "SELECT INTERVAL x + y HOUR FROM t"
+    for dialect in ["clickhouse", "bigquery", "mysql", "mariadb"] {
+        assert rf_test_fix(interval, rf_test(interval, dialect, q)?, code) == "SELECT INTERVAL t.x + t.y HOUR FROM t"
+    }
+    let literal = "SELECT INTERVAL '1' DAY FROM t"
+    assert rf_test_count(rf_test(literal, "bigquery", q)?, code) == 0
+    let parens = "SELECT INTERVAL (x + y) MONTH FROM t"
+    assert rf_test_fix(parens, rf_test(parens, "duckdb", q)?, code) == "SELECT INTERVAL (t.x + t.y) MONTH FROM t"
+}

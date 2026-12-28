@@ -1,0 +1,80 @@
+namespace flowscope
+
+test "AL03 and AL09 distinguish spaced field access from a direct column" {
+    let query = "SELECT u /* first */ .n, u.id FROM tab AS u"
+    let alias = "SELECT u. n AS n FROM tab AS u"
+    for d in ["athena", "bigquery", "databricks", "duckdb", "greenplum", "materialize",
+              "postgres", "redshift", "snowflake", "sparksql", "trino"] {
+        let missing = al_test(query, d, "LINT_AL_003")
+        assert missing.len() == 1 && missing[0].span == .Some(Span { start: 7, end: 23 })
+        assert al_test(query.replace(" /* first */ ", ""), d, "LINT_AL_003").is_empty()
+        assert al_test(alias, d, "LINT_AL_009").is_empty()
+        assert al_test(alias.replace(". ", "."), d, "LINT_AL_009").len() == 1
+    }
+    for d in ["oracle", "mssql"] {
+        assert al_test(query, d, "LINT_AL_003").is_empty()
+        assert al_test(alias, d, "LINT_AL_009").len() == 1
+    }
+}
+
+test "RF02 and AL05 apply whole row exemptions only to the dialect and binding that owns them" {
+    let joined = "SELECT u . name FROM tab AS u, prices"
+    let single = "SELECT u . name FROM tab AS u"
+    for d in ["postgres", "redshift", "bigquery"] {
+        assert rf_test_count(rf_test(joined, d, "{}")?, "LINT_RF_002") == 0
+        assert al_test(single, d, "LINT_AL_005").is_empty()
+    }
+    for d in ["greenplum", "materialize", "duckdb", "trino", "snowflake", "sparksql", "databricks"] {
+        assert rf_test_count(rf_test(joined, d, "{}")?, "LINT_RF_002") == 1
+        let unused = al_test(single, d, "LINT_AL_005")
+        assert unused.len() == 1 && unused[0].autofix.is_none()
+    }
+    for d in ["greenplum", "materialize"] {
+        let row = al_test("SELECT to_json(u) FROM tab AS u", d, "LINT_AL_005")
+        assert row.len() == 1 && row[0].autofix.is_none()
+    }
+    let implicit = "SELECT u FROM u, prices"
+    assert rf_test_count(rf_test(implicit, "postgres", "{}")?, "LINT_RF_002") == 0
+    assert rf_test_count(rf_test(implicit, "bigquery", "{}")?, "LINT_RF_002") == 1
+    let parent = "SELECT * FROM u WHERE EXISTS (SELECT q.id FROM other AS q)"
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"unqualified"}}"#
+    assert rf_test_count(rf_test(parent, "bigquery", cfg)?, "LINT_RF_003") == 0
+}
+
+test "RF06 visits spaced accessor identifiers independently of their role in qualification" {
+    let sql = "SELECT src . payload.key, src.obj . leaf FROM tab AS src"
+    for d in ["duckdb", "athena", "trino", "bigquery", "postgres", "materialize", "greenplum", "redshift"] {
+        rf_write_names(sql, d, "src payload key src obj leaf tab src")?
+    }
+    for d in ["databricks", "sparksql", "snowflake"] {
+        rf_write_names(sql, d, "src src obj tab src")?
+    }
+    let pair = "SELECT u . name FROM tab AS u, prices"
+    assert rf_test_count(rf_test(pair, "athena", "{}")?, "LINT_RF_002") == 2
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    for d in ["athena", "postgres", "duckdb", "bigquery", "trino"] {
+        let field = "SELECT obj . label FROM tab AS src"
+        let result = rf_test(field, d, cfg)?
+        assert rf_test_count(result, "LINT_RF_003") == (if d == "athena" { 2 } else { 1 })
+        assert rf_test_fix(field, result, "LINT_RF_003") == field
+    }
+}
+
+test "A wildcard keeps its own comment and spacing when a qualifier can be dropped" {
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"unqualified"}}"#
+    let rule = "LINT_RF_003"
+    for d in ["ansi", "postgres", "bigquery", "duckdb"] {
+        let blocked = "SELECT u.id, u . * FROM tab AS u"
+        let reports = rf_test(blocked, d, cfg)?
+        assert rf_test_count(reports, rule) == 2 && rf_test_fix(blocked, reports, rule) == blocked
+        assert al_test(blocked, d, "LINT_AL_003").len() == 1
+        let star = "SELECT u. /* fields */ * FROM tab AS u"
+        assert rf_test_fix(star, rf_test(star, d, cfg)?, rule) == "SELECT  /* fields */ * FROM tab AS u"
+    }
+    let oracle = "SELECT u. * FROM tab u"
+    assert rf_test_count(rf_test(oracle, "oracle", cfg)?, rule) == 0
+    let unused = al_test(oracle, "oracle", "LINT_AL_005")
+    assert unused.len() == 1 && unused[0].autofix.is_none()
+    let mssql = "SELECT u. /* retained */ name FROM tab AS u"
+    assert rf_test_fix(mssql, rf_test(mssql, "mssql", cfg)?, rule) == "SELECT  /* retained */ name FROM tab AS u"
+}

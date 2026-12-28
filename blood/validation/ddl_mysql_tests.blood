@@ -1,0 +1,75 @@
+namespace flowscope
+
+test "MySQL CHAR SET is a synonym of CHARACTER SET in columns and options" {
+    check_val_accept("CREATE TABLE t (a VARCHAR(5) CHAR SET utf8mb4 COLLATE utf8mb4_bin) CHARSET=utf8mb4 ENGINE=InnoDB", "mysql")
+    check_val_accept("ALTER TABLE t ADD COLUMN a VARCHAR(5) CHARSET utf8mb4, DEFAULT CHAR SET=utf8mb4 ENGINE=InnoDB", "mysql")
+    check_val_accept("CREATE TABLE t (s CHAR(5) CHAR SET latin1) CHAR SET utf8mb4", "mariadb")
+    check_val_error("CREATE TABLE t (a VARCHAR(10) CHAR SET)", "mysql", "identifier, found: )")
+    check_val_error("ALTER TABLE t DEFAULT CHAR SET=", "mysql", "identifier, found: EOF")
+}
+
+test "MySQL columns and indexes distinguish prefix lengths, expressions and storage options" {
+    check_val_accept("CREATE TABLE t (id INT UNSIGNED ZEROFILL KEY AUTO_INCREMENT, c VARCHAR(16) CHARACTER SET utf8mb4 BINARY, UNIQUE KEY uq(c(8) DESC) USING BTREE KEY_BLOCK_SIZE=8 COMMENT 'u' VISIBLE)", "mysql")
+    check_val_accept("CREATE TABLE t (id BIGINT SIGNED, price DECIMAL(8,2) SIGNED, c VARCHAR(16) UNICODE BINARY, v VARCHAR(16) BINARY ASCII)", "mysql")
+    check_utility("CREATE FULLTEXT INDEX idx ON t (notes) WITH PARSER ngram ALGORITHM=INPLACE LOCK=NONE", "mysql")?
+    check_val_accept("CREATE INDEX idx ON t ((x + y), label(5)) INVISIBLE ENGINE_ATTRIBUTE = '{}'", "mysql")
+    check_val_accept("ALTER TABLE t ADD UNIQUE INDEX uq (a) USING HASH COMMENT 'why' INVISIBLE, DROP CHECK ck", "mysql")
+    check_val_accept("ALTER TABLE t ALTER INDEX i VISIBLE, ALTER COLUMN c SET INVISIBLE, RENAME KEY old TO new_key", "mysql")
+    check_val_accept("ALTER TABLE t MODIFY n INT ZEROFILL UNSIGNED NOT NULL, ADD COLUMN name VARCHAR(8) ASCII AFTER n", "mysql")
+    check_val_error("CREATE TABLE t (id INT, INDEX ix (id(abc)))", "mysql", "literal int, found: abc")
+    check_val_error("CREATE INDEX ix ON t (x) WITH PARSER", "mysql", "identifier, found: EOF")
+    check_val_error("CREATE INDEX ix ON t (x) USING mystery", "mysql", "BTREE or HASH, found: mystery")
+    check_val_error("ALTER TABLE t ADD PRIMARY KEY (x) KEY_BLOCK_SIZE = 'small'", "mysql", "literal int, found: 'small'")
+    check_val_error("ALTER TABLE t ALTER INDEX i UNUSABLE", "mysql", "INVISIBLE, found: UNUSABLE")
+    check_val_error("ALTER TABLE t RENAME KEY k TO", "mysql", "identifier, found: EOF")
+    check_val_error("CREATE TABLE t (x INT ZEROFILL)", "postgres", "after column definition, found: ZEROFILL")
+    check_val_error("CREATE TABLE t (x INT BINARY)", "mysql", "after column definition, found: BINARY")
+}
+
+test "MySQL partition keys determine the allowed bounds and nested partitions" {
+    check_val_accept("CREATE TABLE events (dt DATE) ENGINE=InnoDB PARTITION BY RANGE (YEAR(dt)) (PARTITION p0 VALUES LESS THAN (2024), PARTITION p1 VALUES LESS THAN MAXVALUE)", "mysql")
+    check_val_accept("ALTER TABLE t ENGINE=InnoDB PARTITION BY LIST COLUMNS (a) (PARTITION p0 VALUES IN ('a','b') COMMENT='one')", "mysql")
+    check_val_accept("CREATE TABLE t (a INT, b INT) PARTITION BY RANGE COLUMNS(a,b) SUBPARTITION BY KEY(b) SUBPARTITIONS 2 (PARTITION p0 VALUES LESS THAN (2,3) (SUBPARTITION a1, SUBPARTITION a2))", "mysql")
+    check_val_accept("ALTER TABLE t REORGANIZE PARTITION p0,p1 INTO (PARTITION p3 VALUES LESS THAN (30))", "mysql")
+    check_val_accept("ALTER TABLE t EXCHANGE PARTITION p WITH TABLE u WITHOUT VALIDATION", "mysql")
+    check_val_accept("ALTER TABLE t ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=8 COMMENT='ok'", "mysql")
+    check_val_error("CREATE TABLE t (a INT) PARTITION BY RANGE(a) (PARTITION p VALUES IN (1))", "mysql", "LESS, found: IN")
+    check_val_error("ALTER TABLE t PARTITION BY LIST(a) (PARTITION p VALUES IN ())", "mysql", "an expression, found: )")
+    check_val_error("CREATE TABLE t (a INT) PARTITION BY HASH(a) PARTITIONS many", "mysql", "literal int, found: many")
+    check_val_error("ALTER TABLE t EXCHANGE PARTITION p WITH TABLE u WITHOUT", "mysql", "VALIDATION, found: EOF")
+    check_val_error("ALTER TABLE t ROW_FORMAT=UNKNOWN", "mysql", "row format, found: UNKNOWN")
+}
+
+test "MariaDB periods, generated columns and conditional schema changes are dialect specific" {
+    check_val_accept("CREATE TABLE t (a DATE, b DATE, PERIOD FOR span(a,b), UNIQUE (id, span WITHOUT OVERLAPS))", "mariadb")
+    check_val_accept("CREATE TABLE t (ts TIMESTAMP GENERATED ALWAYS AS ROW START, end_ts TIMESTAMP GENERATED ALWAYS AS ROW END, PERIOD FOR SYSTEM_TIME(ts,end_ts)) WITH SYSTEM VERSIONING PARTITION BY SYSTEM_TIME INTERVAL 1 MONTH AUTO (PARTITION hist HISTORY, PARTITION now_part CURRENT)", "mariadb")
+    check_val_accept("ALTER TABLE t ADD KEY IF NOT EXISTS k(id), DROP FOREIGN KEY IF EXISTS fk, ALTER KEY k NOT IGNORED", "mariadb")
+    check_val_accept("ALTER TABLE t ADD x INT AS (a+b) PERSISTENT, RENAME COLUMN IF EXISTS prev TO current_x", "mariadb")
+    check_val_accept("ALTER TABLE t ADD PERIOD IF NOT EXISTS FOR span(a,b)", "mariadb")
+    check_val_accept("ALTER TABLE t DROP PARTITION IF EXISTS p0, p1", "mariadb")
+    check_val_accept("CREATE SEQUENCE IF NOT EXISTS s START WITH 100 INCREMENT BY 2 NOCYCLE", "mariadb")
+    check_utility("ALTER SEQUENCE IF EXISTS s RESTART WITH 10 INCREMENT BY 3", "mariadb")?
+    check_val_error("CREATE TABLE t (a DATE, PERIOD FOR p(a))", "mariadb", ",, found: )")
+    check_val_error("ALTER TABLE t ALTER KEY idx NOT", "mariadb", "IGNORED, found: EOF")
+    check_val_error("ALTER TABLE t ADD x INT AS (a+b) PERSISTENT", "mysql", "end of statement, found: PERSISTENT")
+    check_val_error("ALTER SEQUENCE IF EXISTS s INCREMENT BY", "mariadb", "found: EOF")
+    check_val_accept("CREATE TABLE t (points INT, score AS (points * 2) PERSISTED AUTO NOT NULL)", "singlestore")
+    check_val_accept("ALTER TABLE t CHANGE old_name new_name", "singlestore")
+    check_val_error("ALTER TABLE t CHANGE old_name new_name", "mysql", "data type name, found: EOF")
+}
+
+test "MySQL schema settings, timed events and MariaDB routine defaults consume complete values" {
+    check_val_accept("CREATE DATABASE db DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT ENCRYPTION='N'", "mysql")
+    check_utility("ALTER DATABASE READ ONLY DEFAULT", "mysql")?
+    check_val_accept("CREATE ROLE IF NOT EXISTS 'app'@'localhost', app_write", "mysql")
+    check_val_accept("DROP ROLE app_write, 'app'@'%'", "mysql")
+    check_val_accept("ALTER VIEW v AS SELECT id FROM t WITH CHECK OPTION", "mysql")
+    check_utility("ALTER EVENT e ON SCHEDULE EVERY 12 HOUR STARTS CURRENT_TIMESTAMP + INTERVAL 4 HOUR DISABLE", "mysql")?
+    check_utility("CREATE EVENT e ON SCHEDULE EVERY '2:3' DAY_HOUR DO SELECT 1", "mysql")?
+    check_val_accept("CREATE FUNCTION f(IN x INT DEFAULT 5, y INT DEFAULT 2) RETURNS INT RETURN x + y", "mariadb")
+    check_val_error("CREATE FUNCTION f(IN x INT) RETURNS INT RETURN x", "mysql", "identifier, found: IN")
+    check_val_error("CREATE DATABASE d DEFAULT ENCRYPTION", "mysql", "string literal, found: EOF")
+    check_val_error("ALTER DATABASE d READ ONLY 2", "mysql", "0, 1 or DEFAULT, found: 2")
+    check_val_error("CREATE EVENT e ON SCHEDULE EVERY 3 DAY", "mysql", "DO, found: EOF")
+    check_val_error("ALTER EVENT e ON SCHEDULE EVERY 4 INVALID", "mysql", "event interval unit, found: INVALID")
+}

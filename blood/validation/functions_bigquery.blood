@@ -1,0 +1,79 @@
+namespace flowscope
+
+// Scalar functions accept aliased expressions and resources. TABLE
+// arguments and connection specifications belong to table functions
+// and CALL. A named argument can instead refer to the implicit input.
+priv fn val_bigquery_scalar_arg(mut p: ValParser) fails { ValError } {
+    if p.lint_extensions && val_lint_call_argument(mut p)? { return }
+    let named = val_next_is(p, "=>")
+    if named {
+        if !val_take(mut p, "PROTO") { val_bigquery_identifier(mut p)? }
+        p.i += 1
+        if val_pair(mut p, "INPUT", "TABLE") { return }
+        if val_pair(mut p, "COLUMNS", "(") {
+            val_expr(mut p)?
+            val_need(mut p, ")")?
+            return
+        }
+    }
+    if (val_key(p) is "MODEL" | "SEQUENCE" | "FUNCTION") && val_bigquery_object_arg(mut p, true) {
+        val_bigquery_path(mut p)?
+        return
+    }
+    let start = p.i
+    val_bigquery_lambda_prefix(mut p)?
+    let lambda = p.i != start
+    val_expr(mut p)?
+    if !named && !lambda && val_matches(p, "AS") {
+        // AS inside a scalar call belongs to GoogleSQL. SQLFluff's
+        // additional argument forms cannot take a GoogleSQL alias.
+        if p.lint_extensions {
+            let native = ValParser { t: p.t[0..p.i], sql: p.sql, dialect: p.dialect, i: start, level: p.level }
+            val_expr(mut native)?
+            if native.i != p.i { fail val_expected(native, "a complete argument before AS") }
+        }
+        p.i += 1
+        val_bigquery_identifier(mut p)?
+    }
+}
+
+// These clauses can follow an empty argument list. CLAMPED BETWEEN
+// needs a value, as does a comma. WITH(expr AS ...) remains a call.
+priv fn val_bigquery_scalar_args(mut p: ValParser, first_parsed: bool = false) -> (bool, u64) fails { ValError } {
+    let count: u64 = 0
+    if first_parsed { count = 1 }
+    else {
+        if !val_take(mut p, "DISTINCT") && p.editing { let _ = val_take(mut p, "ALL") }
+        if val_take(mut p, "*") { count = 1 }
+        else if !(val_key(p) is ")" | "IGNORE" | "RESPECT" | "WHERE" | "HAVING" | "GROUP" | "ORDER" | "LIMIT") &&
+            !(val_has_pair(p, "WITH", "REPORT")) {
+            val_bigquery_scalar_arg(mut p)?
+            count = 1
+        }
+    }
+    while count > 0 && val_take(mut p, ",") {
+        val_bigquery_scalar_arg(mut p)?
+        count += 1
+    }
+    let nulls = val_null_treatment(mut p)?
+    if val_take(mut p, "WHERE") { val_expr(mut p)? }
+    if val_take(mut p, "HAVING") { val_arg_having(mut p)? }
+    if val_hinted_by(mut p, "GROUP")? {
+        if val_matches(p, "ALL") { fail val_expected(p, "a grouping expression") }
+        val_group_by(mut p)?
+        if val_take(mut p, "HAVING") { val_expr(mut p)? }
+    }
+    if count > 0 && val_pair(mut p, "CLAMPED", "BETWEEN") {
+        val_subexpr(mut p, 10)?
+        val_need(mut p, "AND")?
+        val_expr(mut p)?
+    }
+    if val_pair(mut p, "WITH", "REPORT") && val_matches(p, "(") { val_sql_options(mut p)? }
+    if val_hinted_by(mut p, "ORDER")? { val_order_list(mut p)? }
+    if val_take(mut p, "LIMIT") {
+        val_expr(mut p)?
+        if val_take(mut p, "OFFSET") { val_expr(mut p)? }
+    }
+    val_need(mut p, ")")?
+    (nulls, count)
+}

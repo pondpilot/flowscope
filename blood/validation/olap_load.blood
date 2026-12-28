@@ -1,0 +1,90 @@
+namespace flowscope
+
+// Kafka properties, broker parameters and index options take quoted pairs.
+// Unlike an SQL WITH clause the values here are not SQL expressions.
+priv fn val_olap_properties(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    loop {
+        val_ddl_quoted(mut p)?
+        val_need(mut p, "=")?
+        val_ddl_quoted(mut p)?
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_olap_routine_load(mut p: ValParser) fails { ValError } {
+    val_name(mut p)?
+    val_need(mut p, "ON")?
+    if val_key(p) is "FROM" | "PROPERTIES" | "COLUMNS" { fail val_expected(p, "table name") }
+    val_name(mut p)?
+    if val_pair(mut p, "COLUMNS", "TERMINATED") {
+        val_need(mut p, "BY")?
+        val_ddl_quoted(mut p)?
+        let _ = val_take(mut p, ",")
+    }
+    if val_take(mut p, "COLUMNS") {
+        val_need(mut p, "(")?
+        loop {
+            val_ident(mut p)?
+            if val_take(mut p, "=") { val_expr(mut p)? }
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+    }
+    if val_matches(p, ",") && (val_next(p) is "WHERE" | "PARTITION") { p.i += 1 }
+    if val_take(mut p, "WHERE") { val_expr(mut p)? }
+    if val_pair(mut p, ",", "PARTITION") || val_take(mut p, "PARTITION") { val_names(mut p)? }
+    if val_take(mut p, "PROPERTIES") { val_olap_properties(mut p)? }
+    val_need(mut p, "FROM")?
+    if p.dialect != "starrocks" || !val_take(mut p, "PULSAR") { val_need(mut p, "KAFKA")? }
+    val_olap_properties(mut p)?
+}
+
+priv fn val_olap_load(mut p: ValParser) fails { ValError } {
+    p.i += 2
+    val_name(mut p)?
+    val_need(mut p, "(")?
+    loop {
+        val_need(mut p, "DATA")?
+        val_need(mut p, "INFILE")?
+        val_need(mut p, "(")?
+        val_ddl_quoted(mut p)?
+        while val_take(mut p, ",") { val_ddl_quoted(mut p)? }
+        val_need(mut p, ")")?
+        let _ = val_take(mut p, "NEGATIVE")
+        val_need(mut p, "INTO")?
+        val_need(mut p, "TABLE")?
+        val_name(mut p)?
+        if val_take(mut p, "PARTITION") { val_names(mut p)? }
+        if val_pair(mut p, "COLUMNS", "TERMINATED") {
+            val_need(mut p, "BY")?
+            val_ddl_quoted(mut p)?
+        }
+        if val_pair(mut p, "ROWS", "TERMINATED") {
+            val_need(mut p, "BY")?
+            val_ddl_quoted(mut p)?
+        }
+        if val_take(mut p, "FORMAT") {
+            val_need(mut p, "AS")?
+            val_ddl_quoted(mut p)?
+        }
+        if val_matches(p, "(") { val_names(mut p)? }
+        if val_take(mut p, "SET") {
+            val_need(mut p, "(")?
+            val_assignments(mut p)?
+            val_need(mut p, ")")?
+        }
+        if val_take(mut p, "WHERE") { val_expr(mut p)? }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+    val_need(mut p, "WITH")?
+    if val_take(mut p, "BROKER") {
+        if !val_matches(p, "(") { val_ddl_quoted(mut p)? }
+    } else if p.dialect != "doris" || !(val_take(mut p, "S3") || val_take(mut p, "HDFS")) {
+        fail val_expected(p, "BROKER")
+    }
+    val_olap_properties(mut p)?
+    if val_take(mut p, "PROPERTIES") { val_olap_properties(mut p)? }
+}

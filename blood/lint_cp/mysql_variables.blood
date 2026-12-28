@@ -1,0 +1,59 @@
+namespace flowscope
+
+// A standalone SET uses variable segments. In a trigger SET NEW.x,
+// NEW is syntax and x is a variable. The expression on the right,
+// including OLD.x or NEW.x, is ordinary SQL.
+priv fn cp_mysql_set(t: [Token], at: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    let p = ValParser { t, sql: "", dialect, i: at + 1 }
+    if val_key(p) == "NAMES" && !(val_next(p) is "=" | ":=") {
+        cp_mark_words(t[at..at + 2], .Keyword, mut words)
+        if at + 2 < t.len() && t[at + 2].kind == "word" {
+            words.insert(t[at + 2].start, if t[at + 2].word("DEFAULT") { .Keyword } else { .Identifier })
+        }
+        return
+    }
+    loop {
+        let scope = p.i
+        if (val_key(p) is "GLOBAL" | "LOCAL" | "SESSION" | "PERSIST" | "PERSIST_ONLY") &&
+            !(val_next(p) is "=" | ":=" | ".") { p.i += 1 }
+        let name = p.i
+        if (try val_name(mut p)).is_err() || !(val_key(p) is "=" | ":=") { return }
+        words.insert(t[at].start, .Keyword)
+        cp_mark_words(t[scope..name], .Keyword, mut words)
+        cp_mark_words(t[name..p.i], .Protected, mut words)
+        if p.i > name + 1 && !t[name].text.starts_with("@") {
+            let prefix: CpWord = if t[name].upper is "NEW" | "OLD" { .Keyword } else { .ReadOnlyName }
+            words.insert(t[name].start, prefix)
+        }
+        p.i += 1
+        let start = p.i
+        while p.i < t.len() && !(t[p.i].depth == t[at].depth && (val_key(p) is "," | ";")) { p.i += 1 }
+        if p.i == start + 1 && t[start].kind == "word" {
+            // A complete boolean value is a dynamic setting. Literals
+            // inside a compound expression belong to CP04 instead.
+            let toggle = t[start].upper is "TRUE" | "FALSE" | "ON" | "OFF"
+            words.insert(t[start].start, if toggle { .Keyword } else { .Protected })
+        } else if val_at(t, start) == "(" && (val_at(t, start + 1) is "SELECT" | "WITH") {
+            let end = cp_group_end(t, start)
+            if end > start { cp_query_names(t[start + 1..end - 1], dialect, mut words) }
+        } else { cp_expression_names(t, start, p.i, dialect, mut words) }
+        if !val_take(mut p, ",") { return }
+    }
+}
+
+priv fn cp_mysql_reset(t: [Token], at: u64, mut words: Map<u64, CpWord>) {
+    let i = at + 2
+    if val_at(t, i) == "IF" && val_at(t, i + 1) == "EXISTS" { i += 2 }
+    if val_at(t, i) == "DEFAULT" && val_at(t, i + 1) == "." { i += 2 }
+    cp_mark_words(t[at..i], .Keyword, mut words)
+    let _ = cp_object_name(t, i, .Identifier, mut words)
+}
+
+priv fn cp_mysql_diagnostics(t: [Token], at: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    let p = ValParser { t, sql: "", dialect, i: at, lint_extensions: true }
+    if (try val_mysql_diagnostics(mut p)).is_err() { return }
+    cp_mark_words(t[at..p.i], .Keyword, mut words)
+    for i in at + 1..p.i {
+        if t[i - 1].word("CONDITION") || val_at(t, i + 1) == "=" { words.insert(t[i].start, .Protected) }
+    }
+}

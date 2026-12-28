@@ -1,0 +1,152 @@
+namespace flowscope
+
+test "PostgreSQL severity names cannot absorb a PL/pgSQL message in SQL context" {
+    check_val_error("RAISE NOTICE 'msg'", "postgres", "end of statement, found: 'msg'")
+    check_val_error("RAISE WARNING 'problem'", "greenplum", "end of statement, found: 'problem'")
+    check_utility(r"DO $$BEGIN RAISE EXCEPTION 'err'; END$$", "postgres")?
+}
+
+test "PostgreSQL two-phase transactions keep their own wire kind and quoted ID" {
+    let sql = "BEGIN; PREPARE TRANSACTION 'x'; COMMIT PREPARED 'x'; ROLLBACK PREPARED 'y'; ABORT WORK AND NO CHAIN"
+    let statements = parse_sql_with_dialect(sql, "postgres")?
+    assert statements.len() == 5
+    for stmt in statements { assert stmt.kind == "TRANSACTION" }
+    check_utility("PREPARE transaction AS SELECT 1; RESET SESSION AUTHORIZATION", "postgres")?
+    check_utility("ABORT; LOCK TABLE t, s.u", "redshift")?
+    check_val_error("PREPARE TRANSACTION", "postgres", "string literal, found: EOF")
+    check_val_error("COMMIT PREPARED x", "postgres", "string literal, found: x")
+    check_val_error("ROLLBACK PREPARED 'x'", "generic", "end of statement, found: PREPARED")
+}
+
+test "PostgreSQL SET and RESET distinguish compound parameters and role assignments" {
+    check_utility("SET ROLE TO reader; SET SESSION ROLE TO DEFAULT; SET ROLE NONE", "postgres")?
+    check_utility("SET XML OPTION DOCUMENT; SET LOCAL XML OPTION CONTENT; SET xml TO content", "postgres")?
+    check_utility("SET NAMES; SET app.setting FROM CURRENT; RESET TIME ZONE; RESET TRANSACTION ISOLATION LEVEL", "postgres")?
+    check_utility("SET value = on, off, auto; SET LOCAL enable_seqscan TO ON; SET jit = OFF", "postgres")?
+    check_utility("SET value = ON; EXPLAIN (ANALYZE ON, VERBOSE OFF) SELECT id FROM t", "greenplum")?
+    check_val_error("SET value = ON,", "postgres", "variable value, found: EOF")
+    check_val_error("SET value = ON OFF", "postgres", "end of statement, found: OFF")
+    check_val_error("SET ROLE TO", "postgres", "variable value, found: EOF")
+    check_val_error("SET XML OPTION other", "postgres", "CONTENT, found: other")
+    check_val_error("SET statement_timeout FROM DEFAULT", "postgres", "CURRENT, found: DEFAULT")
+    check_val_error("RESET TRANSACTION ISOLATION", "postgres", "end of statement, found: ISOLATION")
+    check_val_error("RESET TIME ZONE", "generic", "end of statement, found: ZONE")
+}
+
+test "PostgreSQL maintenance commands validate the option, object and owner lists" {
+    check_utility("REINDEX SYSTEM; REINDEX DATABASE CONCURRENTLY; REINDEX INDEX s.i", "postgres")?
+    check_utility("COMMENT ON AGGREGATE public.count_all(*) IS 'rows'; COMMENT ON AGGREGATE percentile(float8 ORDER BY real) IS NULL", "postgres")?
+    check_val_error("COMMENT ON AGGREGATE f(*, text) IS NULL", "postgres", "), found: ,")
+    check_val_error("REINDEX SCHEMA", "postgres", "identifier, found: EOF")
+    check_val_error("REINDEX DATABASE db.schema", "postgres", "end of statement, found: .")
+    check_utility("CLUSTER (VERBOSE OFF) s.t USING idx; CLUSTER idx ON s.t; CLUSTER VERBOSE", "postgres")?
+    check_utility("EXPLAIN ANALYSE VERBOSE SELECT id FROM t; REASSIGN OWNED BY old1, old2 TO current_user", "postgres")?
+    check_utility("SECURITY LABEL FOR provider ON COLUMN s.t.c IS 'red'; SECURITY LABEL ON FUNCTION f(int) IS NULL", "postgres")?
+    check_utility(r"DO LANGUAGE plpgsql $$BEGIN RAISE NOTICE 'x'; END$$; DO 'print(1)' LANGUAGE plpython3u", "postgres")?
+    check_val_error("DO LANGUAGE sql", "postgres", "string literal, found: EOF")
+    check_val_error("CLUSTER (VERBOSE maybe) t", "postgres", "), found: maybe")
+    check_val_error("CLUSTER USING idx", "postgres", "table name, found: USING")
+    check_val_error("REASSIGN OWNED BY alice TO", "postgres", "identifier, found: EOF")
+    check_val_error("SECURITY LABEL ON INDEX ix IS 'red'", "postgres", "security label object, found: INDEX")
+    check_val_error("SECURITY LABEL ON TABLE t IS label", "postgres", "string literal, found: label")
+    check_val_error("CLUSTER t", "mysql", "an SQL statement, found: CLUSTER")
+}
+
+test "PostgreSQL maintenance targets allow keyword labels after a qualifier" {
+    check_utility("REINDEX INDEX CONCURRENTLY app.select; REINDEX TABLE db.public.join", "postgres")?
+    check_utility(r#"REINDEX SCHEMA "user"; REFRESH MATERIALIZED VIEW CONCURRENTLY "select".from WITH DATA"#, "postgres")?
+    check_utility("REFRESH MATERIALIZED VIEW catalog.app.mv", "trino")?
+    check_utility("REINDEX TABLE verbose; ANALYZE ROOTPARTITION orders", "greenplum")?
+    check_val_error("REINDEX INDEX SELECT", "postgres", "identifier, found: SELECT")
+    check_val_error("REINDEX SCHEMA 'name'", "postgres", "identifier, found: 'name'")
+    check_val_error("REINDEX SYSTEM VERBOSE", "postgres", "identifier, found: VERBOSE")
+    check_val_error("REINDEX DATABASE CONCURRENTLY JOIN", "postgres", "identifier, found: JOIN")
+    check_val_error(r#"REINDEX TABLE app."""#, "postgres", r#"identifier, found: """#)
+    check_val_error("REFRESH MATERIALIZED VIEW a.b.c.d", "postgres", "at most three relation name components, found: d")
+    check_val_error("REFRESH MATERIALIZED VIEW CONCURRENTLY SELECT", "postgres", "identifier, found: SELECT")
+}
+
+test "PostgreSQL utilities distinguish empty Unicode names from escaped double quotes" {
+    check_utility(r#"REINDEX INDEX app.U&""""; VACUUM ONLY (U&"""") (id)"#, "postgres")?
+    check_utility(r#"REINDEX (TABLESPACE u&"""") TABLE app.orders"#, "postgres")?
+    for sql in [r#"REINDEX INDEX app.U&"""#, r#"VACUUM ONLY (u&"")"#, r#"REINDEX (TABLESPACE U&"") INDEX i"#] {
+        check_val_error(sql, "postgres", "Zero-length delimited identifier")
+        assert (try parse_sql_input(sql, "postgres", true)).is_err()
+    }
+}
+
+test "PostgreSQL maintenance distinguishes relation expressions from simple names" {
+    check_utility("VACUUM ANALYZE ONLY (app.order) (id), app.data *; ANALYZE ONLY (t) (x, y)", "postgres")?
+    check_utility("LOCK TABLE ONLY (app.select), t * IN ACCESS SHARE MODE NOWAIT", "postgres")?
+    check_utility("CLUSTER VERBOSE idx ON s.table; CLUSTER (VERBOSE) s.join USING idx", "postgres")?
+    check_utility(r#"CLUSTER U&"idx" UESCAPE '!' ON s.t"#, "postgres")?
+    check_utility("ANALYZE VERBOSE off(id); ANALYZE skip_locked.t(id); ANALYZE buffer_usage_limit(id)", "postgres")?
+    check_utility("ANALYZE VERBOSE skip_locked * (id); ANALYSE buffer_usage_limit * (a, b), t", "postgres")?
+    check_val_error("ANALYZE skip_locked * *", "postgres", "end of statement, found: *")
+    // SQLFluff can read the last word as a relation. The SQLGlot form
+    // without parentheses requires a number after the option.
+    check_val_error("ANALYZE BUFFER_USAGE_LIMIT", "postgres", "literal int, found: EOF")
+    assert parse_sql_input("ANALYZE BUFFER_USAGE_LIMIT", "postgres", true)?.len() == 1
+    check_val_error("VACUUM ONLY (t) *", "postgres", "end of statement, found: *")
+    check_val_error("ANALYZE t(x, WHERE)", "postgres", "identifier, found: WHERE")
+    check_val_error("ANALYZE TABLE.id", "postgres", "identifier, found: TABLE")
+    check_val_error("ANALYZE VERBOSE ON accounts", "postgres", "identifier, found: ON")
+    check_val_error("LOCK TABLE ONLY (SELECT)", "postgres", "identifier, found: SELECT")
+    check_val_error("CLUSTER s.idx ON t", "postgres", "end of statement, found: ON")
+    check_val_error(r#"CLUSTER U&"s" UESCAPE '!'.idx ON t"#, "postgres", "end of statement, found: ON")
+    check_val_error("CLUSTER (VERBOSE) idx ON t", "postgres", "end of statement, found: ON")
+    assert parse_sql_input("CLUSTER (VERBOSE TRUE) idx ON app.t", "postgres", true)?.len() == 1
+    assert (try parse_sql_input("CLUSTER (VERBOSE) s.idx ON t", "postgres", true)).is_err()
+    assert (try parse_sql_input("CLUSTER (VERBOSE) idx ON", "postgres", true)).is_err()
+    check_val_error("CLUSTER s.t USING JOIN", "postgres", "identifier, found: JOIN")
+}
+
+test "PostgreSQL ANALYZE keeps SQLGlot's extra bare options with named table lists" {
+    check_utility("ANALYZE VERBOSE; ANALYZE VERBOSE ONLY (t); ANALYZE SKIP_LOCKED app.t(id), other", "postgres")?
+    check_utility(r#"ANALYZE SKIP_LOCKED "skip_locked"(id); ANALYZE (BUFFER_USAGE_LIMIT '2MB') ONLY (t)"#, "postgres")?
+    check_val_error("ANALYZE VERBOSE VERBOSE", "postgres", "identifier, found: EOF")
+    check_val_error("ANALYZE SKIP_LOCKED SKIP_LOCKED", "postgres", "identifier, found: EOF")
+    check_val_error("ANALYZE BUFFER_USAGE_LIMIT 1337", "postgres", "identifier, found: EOF")
+    check_val_error("ANALYZE BUFFER_USAGE_LIMIT '2MB' t", "postgres", "literal int, found: '2MB'")
+    check_val_error("ANALYZE SKIP_LOCKED ONLY (t)", "postgres", "identifier, found: ONLY")
+    check_val_error("ANALYZE SKIP_LOCKED t *", "postgres", "end of statement, found: *")
+    assert (try parse_sql_input("ANALYZE SKIP_LOCKED app.t, ONLY (u)", "postgres", true)).is_err()
+}
+
+test "PostgreSQL REINDEX option arguments distinguish boolean flags from tablespace names" {
+    check_utility("REINDEX (TABLESPACE 'fast space', VERBOSE 'Off') TABLE s.t", "postgres")?
+    check_utility("REINDEX (TABLESPACE JOIN, CONCURRENTLY 0x1) INDEX i", "postgres")?
+    check_utility(r#"REINDEX (TABLESPACE -1, CONCURRENTLY "on") TABLE t"#, "postgres")?
+    check_utility(r"REINDEX (VERBOSE $word$true$word$, CONCURRENTLY -0) TABLE t", "postgres")?
+    check_utility(r"REINDEX (VERBOSE E'\x6Fn', CONCURRENTLY U&'\006fff') INDEX i", "postgres")?
+    check_val_error("REINDEX (TABLESPACE SELECT) TABLE t", "postgres", "identifier, found: SELECT")
+    check_val_error("REINDEX (TABLESPACE 1+1) TABLE t", "postgres", "), found: +")
+    check_val_error("REINDEX (VERBOSE '1') INDEX i", "postgres", "), found: '1'")
+    check_val_error("REINDEX (CONCURRENTLY -1) TABLE t", "postgres", "), found: -")
+    check_val_error("REINDEX (VERBOSE 1.0) TABLE t", "postgres", "), found: 1.0")
+    check_val_error("REINDEX (VERBOSE 0x10000000000000000) TABLE t", "postgres", "), found: X'10000000000000000'")
+    check_val_error("REINDEX (VERBOSE 'true') TABLE t", "greenplum", "), found: 'true'")
+}
+
+test "PostgreSQL maintenance option lists preserve case and integer bounds" {
+    check_utility(r#"REINDEX ("verbose" ON, "tablespace" fast) TABLE t; ANALYZE VERBOSE "on"(x)"#, "postgres")?
+    check_utility("VACUUM (INDEX_CLEANUP, PARALLEL +0x2) ONLY (t); VACUUM (INDEX_CLEANUP 'auto', PARALLEL -0) t", "postgres")?
+    check_utility("VACUUM (PARALLEL 1_024) t; CLUSTER (VERBOSE 'true', VERBOSE false) t", "postgres")?
+    check_val_error(r#"REINDEX ("VERBOSE" ON) TABLE t"#, "postgres", r#"maintenance option, found: "VERBOSE""#)
+    check_val_error("VACUUM (PARALLEL -1) t", "postgres", "a worker count from 0 to 1024, found: 1")
+    check_val_error("VACUUM (PARALLEL 1025) t", "postgres", "a worker count from 0 to 1024, found: 1025")
+    check_val_error("VACUUM (INDEX_CLEANUP 'yes') t", "postgres", "AUTO, ON or OFF, found: 'yes'")
+}
+
+test "PostgreSQL cursor options, counts and optional direction keywords are unambiguous" {
+    check_utility("DECLARE c SCROLL BINARY ASENSITIVE CURSOR WITH HOLD FOR SELECT x FROM t", "postgres")?
+    check_utility("DECLARE c PARALLEL RETRIEVE CURSOR FOR SELECT id FROM t", "greenplum")?
+    check_utility("FETCH next; FETCH next next; FETCH FROM c; FETCH ALL c; FETCH FORWARD c; FETCH -2 IN c", "postgres")?
+    check_utility("MOVE LAST FROM c; MOVE ABSOLUTE -2 c; MOVE RELATIVE +2 IN c; MOVE BACKWARD ALL c", "postgres")?
+    check_val_error("DECLARE c SCROLL NO SCROLL CURSOR FOR SELECT 1", "postgres", "CURSOR, found: NO")
+    check_val_error("DECLARE c PARALLEL RETRIEVE CURSOR FOR SELECT 1", "postgres", "CURSOR, found: PARALLEL")
+    check_val_error("FETCH ABSOLUTE FROM c", "postgres", "cursor count, found: FROM")
+    check_val_error("MOVE BACKWARD - IN c", "postgres", "cursor count, found: IN")
+    check_val_error("MOVE 3 FROM c INTO x", "postgres", "end of statement, found: INTO")
+    check_val_error("MOVE NEXT FROM c", "mysql", "an SQL statement, found: MOVE")
+}

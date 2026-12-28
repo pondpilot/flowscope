@@ -1,0 +1,28 @@
+namespace flowscope
+
+test "RisingWave sources validate wildcard columns, watermarks and metadata" {
+    check_utility("CREATE SOURCE incoming (*, id INT AS raw_id + 2, WATERMARK FOR ts AS ts - INTERVAL '5 SECOND') INCLUDE header foo VARCHAR AS h INCLUDE key AS msg_key WITH (connector='kafka', topic='events', properties.bootstrap.server='host') FORMAT PLAIN ENCODE PROTOBUF (message='Item', schema.location='file') KEY ENCODE PROTOBUF (A=3, B=4)", "risingwave")?
+    check_utility("CREATE TABLE events (id INT PRIMARY KEY, d DATE, WATERMARK FOR d AS d) APPEND ONLY WITH (connector='kafka', topic='events') FORMAT UPSERT ENCODE JSON", "risingwave")?
+    check_utility("CREATE TABLE local_events (id INTEGER PRIMARY KEY) WITH (retention_seconds=3600)", "risingwave")?
+    check_utility("DROP SOURCE IF EXISTS incoming CASCADE", "risingwave")?
+    check_val_error("CREATE SOURCE s (*,*) WITH (connector='kafka') FORMAT PLAIN ENCODE JSON", "risingwave", "identifier, found: *")
+    check_val_error("CREATE SOURCE s (id INT AS n + ) WITH (connector='kafka')", "risingwave", "an expression, found: )")
+    check_val_error("CREATE SOURCE s (ts TIMESTAMP, WATERMARK FOR ts) WITH (connector='kafka')", "risingwave", "AS, found: )")
+    check_val_error("CREATE SOURCE s INCLUDE HEADER AS h WITH (connector='kafka')", "risingwave", "header name, found: AS")
+    check_val_error("CREATE SOURCE s INCLUDE mystery WITH (connector='kafka')", "risingwave", "source metadata column, found: mystery")
+    check_val_error("CREATE TABLE t (*)", "risingwave", "WITH, found: EOF")
+    check_val_error("CREATE SOURCE s WITH (connector='kafka') FORMAT PLAIN ENCODE JSON", "postgres", "an object type after CREATE, found: SOURCE")
+}
+
+test "RisingWave sink options follow the query and stay separate from table hints" {
+    check_utility("CREATE SINK my_sink AS SELECT * FROM a WITH (connector='kafka', topic='events') FORMAT PLAIN ENCODE PROTOBUF (a=1, b=2) KEY ENCODE PROTOBUF (a=3,b=4)", "risingwave")?
+    check_utility("CREATE SINK IF NOT EXISTS s FROM mv WITH (connector='kafka', topic='events') FORMAT UPSERT ENCODE JSON", "risingwave")?
+    check_utility("CREATE SINK s INTO target AS SELECT id FROM events", "risingwave")?
+    check_utility("DROP SINK s", "risingwave")?
+    check_val_error("CREATE SINK s AS SELECT * FROM a WITH (connector='kafka', topic=)", "risingwave", "found: )")
+    check_val_error("CREATE SINK s AS SELECT * FROM a WITH (topic='events')", "risingwave", "connector setting, found: )")
+    check_val_error("CREATE SINK s FROM mv WITH (connector='kafka') FORMAT PLAIN JSON", "risingwave", "ENCODE, found: JSON")
+    check_val_error("CREATE SINK s FROM mv WITH (connector='kafka') FORMAT PLAIN ENCODE JSON KEY ENCODE", "risingwave", "encoding, found: EOF")
+    check_val_error("CREATE SINK s FROM mv WITH (connector='kafka') FORMAT PLAIN ENCODE AVRO (schema.location 'file')", "risingwave", "Expected: =, found: 'file'")
+    check_val_error("CREATE SINK s FROM mv WITH (connector='kafka', connector='kafka')", "risingwave", "a single connector, found: connector")
+}

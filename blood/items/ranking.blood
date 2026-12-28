@@ -41,9 +41,11 @@ priv fn items_category_score(order: Vec<str>, category: str) -> i32 {
     score
 }
 
-priv fn items_has_group_by(tokens: Vec<Token>) -> bool {
-    for i in 1..tokens.len() {
-        if tokens[i - 1].word("GROUP") && tokens[i].word("BY") { return true }
+priv fn items_has_group_by(tokens: Vec<Token>, range: Span) -> bool {
+    if range.start == range.end { return false }
+    for i in range.start + 1..range.end {
+        if tokens[i].depth == tokens[range.start].depth && tokens[i - 1].word("GROUP") &&
+            tokens[i].word("BY") { return true }
     }
     false
 }
@@ -77,7 +79,7 @@ priv fn items_function_adjustment(
     item: CompletionItem, clause: str, grouped: bool, window: bool,
 ) -> i32 {
     if item.category == "aggregate" {
-        let adjustment: i32 = if grouped { 200 } else { -100 }
+        let adjustment: i32 = if grouped && clause != "groupBy" { 200 } else { -100 }
         if clause == "where" { adjustment -= 300 }
         if clause == "having" { adjustment += 200 }
         return adjustment
@@ -95,7 +97,25 @@ priv fn items_prefix_score(label: str, token: str) -> i32 {
 
 priv fn items_match_score(item: CompletionItem, label: str, token: str) -> i32 {
     let prefix = items_prefix_score(label, token)
-    if item.category != "column" { return prefix }
+    if item.category != "column" {
+        let score = if item.category == "schemaTable" {
+            let parts = label.split(".")
+            std.num.max(prefix, items_prefix_score(parts[parts.len() - 1], token))
+        } else { prefix }
+        // A specific prefix should outrank unrelated high-priority categories.
+        // Prefer a shorter completion when otherwise tied (arrayMap vs arrayReverse).
+        if score >= 200 && (token.len() >= 2 || item.category == "schemaTable") {
+            let short = std.num.min(label.len(), 40).to_i32()
+            // An explicitly typed aggregate deserves the same prefix score
+            // as a scalar in an ungrouped SELECT.
+            let adjustment: i32 = if item.category == "aggregate" { 200 } else { 0 }
+            // Keep partial function names below matching columns. Short
+            // prefixes such as "co" can match dozens of built-in calls.
+            let bonus: i32 = if score == 200 && item.kind == "function" { 100 } else { 500 }
+            return score + bonus + adjustment - short
+        }
+        return score
+    }
     // Disambiguation adds a table prefix. Keep the original column searchable
     // and favor a name match over a match on the table.
     let dot = item.label.rfind(".") ?? item.label.len()
@@ -115,7 +135,7 @@ priv fn items_from_adjustment(item: CompletionItem, label: str) -> i32 {
 
 priv fn items_rank(mut items: Vec<CompletionItem>, clause: str, token: str, expected: Option<str>) {
     let order = items_category_order(clause)
-    let prefer_from = clause == "select" && token.starts_with("f")
+    let prefer_from = clause == "select" && "from".starts_with(token)
     for item in mut items {
         let score = item.score.saturating_add(items_category_score(order, item.category))
         let special: i32 = 0

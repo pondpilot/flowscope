@@ -1,0 +1,118 @@
+namespace flowscope
+
+test "DuckDB predicates include pattern, escape and zone expressions as column inputs" {
+    for op in ["LIKE", "NOT LIKE", "ILIKE", "NOT ILIKE", "GLOB", "NOT GLOB", "~~", "~~*", "!~~", "!~~*", "~~~"] {
+        let expr = "x $op y ESCAPE esc"
+        let sql = "SELECT $expr AS result FROM t"
+        assert extract_tables(parse_sql_with_dialect(sql, "duckdb")?) == ["t"]
+        assert expr_test_refs(expr, "duckdb") == ["x", "y", "esc"]
+        let ctx = query_test_context("duckdb")
+        let _ = query_test_sql(mut ctx, sql)
+        for name in ["x", "y", "esc"] { assert query_source_flow(ctx, "t", name, "result") }
+    }
+    for op in ["SIMILAR TO", "NOT SIMILAR TO", "IS DISTINCT FROM", "IS NOT DISTINCT FROM", "AT TIME ZONE"] {
+        let _ = parse_sql_with_dialect("SELECT x $op y AS flag FROM t", "duckdb")?
+        assert expr_test_refs("x $op y", "duckdb") == ["x", "y"]
+    }
+    assert expr_test_refs("x IS NOT UNKNOWN", "duckdb") == ["x"]
+    assert expr_test_refs("x LIKE y ESCAPE chr(t.code) AND z", "duckdb") == ["x", "y", "t.code", "z"]
+    assert expr_test_refs("x LIKE (y SIMILAR TO p) ESCAPE t.escape", "duckdb") == ["x", "y", "p", "t.escape"]
+}
+
+test "DuckDB collection accesses visit the input, each bound and every computed index" {
+    for (expr, expected) in [
+        ("t.x[i:j:step]", "t.x i j step"),
+        ("arr[i].field[j]", "arr i j"),
+        ("arr[i:-:-step]", "arr i step"),
+        ("arr[:j]", "arr j"),
+        ("arr[i:]", "arr i"),
+        ("arr[i::INT]", "arr i"),
+        ("arr[coalesce(i,j):k]", "arr i j k"),
+        ("(x::INT[])[i]", "x i"),
+        ("x::INT[]", "x"),
+        ("[x,y][i]", "x y i"),
+        ("MAP {k:val}[i]", "k val i"),
+        ("MAP {date:v}", "date v"),
+        ("MAP {x+date:v}", "x date v"),
+        ("MAP {t.date:v}", "t.date v"),
+        ("x ! .field", "x"),
+        ("x ! [i]", "x i"),
+        ("x ! .foo(y)", "x y"),
+        ("x ! [i] .foo(y)", "x i y"),
+        ("{field:val}.field", "val"),
+        ("(x+y).cos()", "x y"),
+        ("x = ANY ys[i]", "x ys i"),
+    ] {
+        let _ = parse_sql_with_dialect("SELECT $expr AS result FROM t", "duckdb")?
+        assert expr_test_refs(expr, "duckdb") == expected.split(" ")
+    }
+}
+
+test "DuckDB lambda bindings are local and JSON arrows retain both operands" {
+    for (expr, expected) in [
+        ("list_filter(ys,lambda a,i: a+i>z)", "ys z"),
+        ("list_transform(ys,lambda a: a*z)[i]", "ys z i"),
+        ("list_transform(ys,lambda a: list_filter(a,lambda i: i>z))", "ys z"),
+        ("list_filter(ys,lambda a: a > t.a)", "ys t.a"),
+        ("list_reduce(ys,lambda a,b: a+b+z,x)", "ys z x"),
+        ("list_filter(ys,a -> a>z)", "ys z"),
+        ("array_transform(ys,(a,i) -> a+i+z)", "ys z"),
+        ("invoke(a -> a+z,x)", "z x"),
+        ("x -> y", "x y"),
+        ("x ->> y", "x y"),
+        ("(x -> y) = z", "x y z"),
+        ("f(x, payload -> path)", "x payload path"),
+        ("x = ANY list_filter(ys,lambda a: a>z)", "x ys z"),
+    ] {
+        let _ = parse_sql_with_dialect("SELECT $expr AS result FROM t", "duckdb")?
+        assert expr_test_refs(expr, "duckdb") == expected.split(" ")
+    }
+    let ctx = query_test_context("duckdb")
+    let _ = query_test_sql(mut ctx, "SELECT list_filter(ys,lambda a,i: a+i>z) AS chosen FROM t")
+    assert query_source_flow(ctx, "t", "ys", "chosen") && query_source_flow(ctx, "t", "z", "chosen")
+    for local in ["a", "i", "lambda"] { assert !query_source_flow(ctx, "t", local, "chosen") }
+}
+
+test "DuckDB expression subqueries under pattern operands and subscripts have independent scopes" {
+    for expr in ["x LIKE y ESCAPE (SELECT v FROM u)", "x SIMILAR TO (SELECT v FROM u)",
+        "x[(SELECT v FROM u)]", "x + INTERVAL ((SELECT v FROM u)) DAY"] {
+        let sql = "SELECT $expr AS result FROM t"
+        assert extract_tables(parse_sql_with_dialect(sql, "duckdb")?) == ["t"]
+        for enabled in [true, false] {
+            let ctx = query_test_context("duckdb")
+            ctx.column_lineage = enabled
+            let fields = query_test_sql(mut ctx, sql)
+            assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["t", "u"]
+            if enabled {
+                assert query_source_flow(ctx, "t", "x", "result")
+                assert !query_source_flow(ctx, "t", "v", "result")
+                assert ctx.nodes.any { n => n.label == "v" && ctx.edge_ids.contains(edge_id(n.id, fields[0].node_id)) }
+            }
+        }
+    }
+}
+
+test "DuckDB interval expressions trace their magnitude and array literals skip type dimensions" {
+    for (expression, refs) in [
+        ("INTERVAL (x) DAY", "x"),
+        ("INTERVAL (month - 1) MONTH + INTERVAL (t.y) DAY", "month t.y"),
+        ("INTERVAL (x + y)", "x y"),
+        ("x + INTERVAL (sum(y)) WEEK", "x y"),
+        ("INTERVAL (x::INT) DECADES * y", "x y"),
+        ("INTERVAL[x]", "INTERVAL x"),
+        ("INTERVAL - y", "INTERVAL y"),
+        ("INT[2] '[1,2]'[i]", "i"),
+        ("INTERVAL[] '[2]'[i]", "i"),
+        ("(DATE[][] '[]')[i][j]", "i j"),
+    ] {
+        let _ = parse_sql_with_dialect("SELECT $expression AS d FROM t", "duckdb")?
+        assert expr_test_refs(expression, "duckdb") == refs.split(" ")
+    }
+    for literal in ["INTERVAL[] '[2]'", "INTERVAL WEEK[] '[1]'", "INT[2] '[1,2]'", "DATE[] '[]'"] {
+        assert expr_test_refs(literal, "duckdb").is_empty()
+    }
+    let ctx = query_test_context("duckdb")
+    let _ = query_test_sql(mut ctx, "SELECT INTERVAL (x) DAY + INTERVAL (t.y) MONTH AS d FROM t")
+    assert query_source_flow(ctx, "t", "x", "d") && query_source_flow(ctx, "t", "y", "d")
+    assert !query_source_flow(ctx, "t", "day", "d") && !query_source_flow(ctx, "t", "month", "d")
+}

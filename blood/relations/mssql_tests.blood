@@ -1,0 +1,447 @@
+namespace flowscope
+
+test "SQL Server PIVOT binds the completed join before an outer predicate or later join" {
+    for dialect in ["mssql", "fabric"] {
+        let op = "PIVOT (SUM(s.b) FOR s.a IN ([east],[west])) p"
+        let inner = "src s INNER JOIN side r ON s.a=r.x"
+        for (source, names) in [
+            ("$inner $op", "src,side"),
+            ("($inner) $op", "src,side"),
+            ("src s CROSS JOIN side r $op", "src,side"),
+            ("$inner $op JOIN outer_rows o ON o.y=p.east", "src,side,outer_rows"),
+            ("outer_rows o JOIN $inner $op ON o.y=p.east", "outer_rows,src,side"),
+            ("outer_rows o, $inner $op", "outer_rows,src,side"),
+        ] {
+            let sql = "SELECT p.* FROM $source"
+            assert std.text.join(extract_tables(parse_sql_with_dialect(sql, dialect)?), ",") == names
+            let ctx = query_test_context(dialect)
+            let schema = SchemaMetadata { tables: [
+                SchemaTable { name: "src", columns: [ColumnSchema { name: "a" }, ColumnSchema { name: "b" }] },
+                SchemaTable { name: "side", columns: [ColumnSchema { name: "x" }] },
+                SchemaTable { name: "outer_rows", columns: [ColumnSchema { name: "y" }] },
+            ] }
+            ctx.reg = schema_new(.Some(schema), dialect, mut ctx.issues)
+            let fields = query_test_sql(mut ctx, sql)
+            assert fields.map { f => f.name.clone() } == ["x", "east", "west"]
+            assert ctx.issues.is_empty()
+            let pivot = for n in ctx.nodes {
+                if n.node_type == "cte" && n.label == "p" { break n.id.clone() }
+            } else { "" }
+            assert ctx.edges.any { e => e.source == node_id("table", "side") && e.target == pivot }
+            assert !ctx.edges.any { e => e.source == node_id("table", "outer_rows") && e.target == pivot }
+            for name in ["a", "b"] {
+                assert ctx.edges.any { e => e.source == column_id(.Some(node_id("table", "src")), name) &&
+                    e.target == column_id(.Some(pivot.clone()), "east") }
+            }
+        }
+    }
+}
+
+test "SQL Server ODBC joins retain member aliases, join type and nested inputs" {
+    for dialect in ["mssql", "fabric"] {
+        let joined = "{OJ src s LEFT JOIN side r ON s.a=r.id}"
+        for from in [joined.clone(), "{OJ $joined}"] {
+            let sql = "SELECT s.a, r.x FROM $from"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["src", "side"]
+            let ctx = query_test_context(dialect)
+            let _ = query_test_sql(mut ctx, sql)
+            assert query_source_flow(ctx, "src", "a", "a") && query_source_flow(ctx, "side", "x", "x")
+            assert ctx.joins.lookup(node_id("table", "side")) == .Some("LEFT")
+            assert ctx.issues.is_empty()
+        }
+        for source in ["users u", "(SELECT email FROM users) u"] {
+            let sql = "SELECT u.| FROM {OJ $source LEFT JOIN orders o ON o.id=1}"
+            let expected: Vec<str> = if source == "users u" { ["email", "id"] } else { ["email"] }
+            assert items_scoped_names(dialect, sql) == expected
+        }
+    }
+}
+
+test "SQL Server join hints control physical strategy without hiding aliases" {
+    for (dialect, hint, kind) in [
+        ("mssql", "INNER LOCAL HASH", "INNER"), ("mssql", "LEFT OUTER LOOP", "LEFT"),
+        ("fabric", "INNER REDISTRIBUTE(2)", "INNER"), ("fabric", "LEFT REPLICATE", "LEFT"),
+    ] {
+        let sql = "SELECT s.a, r.x FROM src s $hint JOIN side r ON r.id=s.a"
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["src", "side"]
+        let ctx = query_test_context(dialect)
+        let _ = query_test_sql(mut ctx, sql)
+        assert query_source_flow(ctx, "src", "a", "a") && query_source_flow(ctx, "side", "x", "x")
+        assert ctx.joins.lookup(node_id("table", "side")) == .Some(kind.clone())
+        assert ctx.issues.is_empty()
+    }
+    let ctx = query_test_context("mssql")
+    let sql = "SELECT hash.a FROM src hash JOIN side r ON r.id=hash.a"
+    assert extract_tables(parse_sql_with_dialect(sql, "mssql")?) == ["src", "side"]
+    let _ = query_test_sql(mut ctx, sql)
+    assert query_source_flow(ctx, "src", "a", "a") && ctx.issues.is_empty()
+}
+
+test "SQL Server graph aliases follow FOR PATH on temporal inputs and self joins" {
+    for dialect in ["mssql", "fabric"] {
+        for suffix in ["FOR PATH n", "FOR PATH AS n WITH (NOLOCK)", "FOR PATH (NOLOCK) n",
+            "FOR SYSTEM_TIME ALL FOR PATH AS n"] {
+            let sql = "SELECT n.a AS first_a, e.b AS other_b FROM src $suffix, src e"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["src", "src"]
+            let ctx = rel_alias_context(dialect)
+            let _ = query_test_sql(mut ctx, sql)
+            assert query_source_flow(ctx, "src", "a", "first_a")
+            assert query_source_flow(ctx, "src::e::scope_0", "b", "other_b")
+            assert ctx.issues.is_empty()
+            assert items_scoped_names(dialect, "SELECT n.| FROM main.public.users $suffix") == ["email", "id"]
+        }
+    }
+}
+
+test "SQL Server graph derived aliases preserve their byte positions" {
+    for dialect in ["mssql", "fabric"] {
+        let prefix = "SELECT 'λ'; SELECT n.k FROM (SELECT a FROM src) FOR PATH AS ["
+        let sql = "${prefix}n](k)"
+        let result = analyze_at(AnalyzeRequest { dialect: dialect.clone(), sql, schema: .Some(rel_alias_schema()) }, 0)
+        let span = Span { start: prefix.len(), end: prefix.len() + 1 }
+        assert result.nodes.any { n => n.node_type == "cte" && n.label == "[n]" && n.name_spans == [span] &&
+            result.edges.any { e => e.source == column_id(.Some(n.id.clone()), "a") &&
+                e.target == column_id(.Some(output_id(1)), "k") } }
+        assert result.issues.is_empty()
+    }
+}
+
+test "SQL Server graph derived aliases name SELECT and VALUES outputs" {
+    for dialect in ["mssql", "fabric"] {
+        for source in ["(SELECT 1 AS id)", "(VALUES (1), (2))"] {
+            let sql = "SELECT n.* FROM $source FOR PATH AS n(k)"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?).is_empty()
+            let ctx = query_test_context(dialect)
+            let columns = query_test_sql(mut ctx, sql)
+            assert columns.map { c => c.name.clone() } == ["k"] && ctx.issues.is_empty()
+            assert items_scoped_names(dialect, "SELECT n.| FROM $source FOR PATH AS n(k)") == ["k"]
+        }
+    }
+}
+
+test "SQL Server change tracking exposes only metadata and the tracked primary key" {
+    for dialect in ["mssql", "fabric"] {
+        let sql = "SELECT c.* FROM CHANGETABLE(CHANGES db..docs, @v, FORCESEEK) AS c"
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["db..docs"]
+        let ctx = query_test_context(dialect)
+        ctx.reg = schema_new(.Some(SchemaMetadata { default_schema: .Some("dbo"), tables: [
+            SchemaTable { name: "db.dbo.docs", columns: [
+                ColumnSchema { name: "id", data_type: .Some("INT"), is_primary_key: .Some(true) },
+                ColumnSchema { name: "body", data_type: .Some("TEXT") },
+            ] }
+        ] }), dialect, mut ctx.issues)
+        let columns = query_test_sql(mut ctx, sql)
+        let expected: Vec<str> = [
+            "SYS_CHANGE_VERSION", "SYS_CHANGE_CREATION_VERSION", "SYS_CHANGE_OPERATION",
+            "SYS_CHANGE_COLUMNS", "SYS_CHANGE_CONTEXT", "id",
+        ]
+        assert columns.map { c => c.name.clone() } == expected.map { label => normalize_identifier(ctx.reg, label) }
+        assert columns[0].data_type == .Some("BIGINT") && columns[5].data_type == .Some("INT")
+        assert query_source_flow(ctx, "db.dbo.docs", "id", "id")
+        assert !ctx.nodes.any { n => n.qualified_name is .Some(name) && upper(name) == "DB.DBO.DOCS.SYS_CHANGE_VERSION" }
+        assert ctx.issues.is_empty()
+        let named = query_test_context(dialect)
+        let _ = query_test_sql(mut named, "SELECT c.id FROM CHANGETABLE(CHANGES docs, NULL) c")
+        assert query_source_flow(named, "docs", "id", "id") && named.issues.is_empty()
+    }
+}
+
+test "CHANGETABLE VERSION tracks key sources separately from scalar subqueries and position aliases" {
+    for dialect in ["mssql", "fabric"] {
+        let sql = "SELECT c.* FROM CHANGETABLE(VERSION docs, (id, [k]), ((SELECT n FROM limits), @v)) AS c(ver, info, a, b)"
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["docs"]
+        let ctx = query_test_context(dialect)
+        let columns = query_test_sql(mut ctx, sql)
+        assert columns.map { c => c.name.clone() } == ["ver", "info", "a", "b"]
+        assert ctx.tracker.consumed.map { input => input.canonical.clone() } == ["docs", "limits"]
+        assert query_source_flow(ctx, "docs", "id", "a") && query_source_flow(ctx, "docs", "k", "b")
+        assert !ctx.nodes.any { n => n.qualified_name == .Some("docs.ver") || n.label == "@v" }
+        assert ctx.issues.is_empty()
+    }
+}
+
+test "SQL Server built-in rowsets and derived VALUES do not introduce physical objects" {
+    for dialect in ["mssql", "fabric"] {
+        for input in ["::fn(1) f", "::fn(nolock) f", "(VALUES (1), (2)) AS f(x)"] {
+            let sql = "SELECT f.x FROM $input"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?).is_empty()
+            let ctx = query_test_context(dialect)
+            let fields = query_test_sql(mut ctx, sql)
+            assert fields.map { c => c.name.clone() } == ["x"]
+            assert ctx.tracker.consumed.is_empty() && !ctx.nodes.any { n => n.node_type == "table" }
+        }
+        let sql = "SELECT f.x FROM ::fn((SELECT n FROM s)) f"
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["s"]
+        let ctx = query_test_context(dialect)
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.tracker.consumed.map { input => input.canonical.clone() } == ["s"]
+    }
+}
+
+test "T-SQL field paths retain omitted qualifiers and only the final field supplies the output label" {
+    for dialect in ["mssql", "fabric"] {
+        for path in [".t", "..t", ".dbo.t", "db..t", "srv...t", "srv.db..t", "srv..dbo.t"] {
+            let text = "$path.[id]"
+            let tokens = lex(text, dialect)
+            assert derive_column_name(tokens, 0, tokens.len(), 0, dialect) == "id"
+            assert column_refs(tokens, 0, tokens.len(), dialect) ==
+                [ColumnRef { table: .Some(path.clone()), column: "id" }]
+            let sql = "SELECT $text FROM $path"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == [path.clone()]
+            let ctx = query_test_context(dialect)
+            let outputs = query_test_sql(mut ctx, sql)
+            assert outputs.map { c => c.name.clone() } == ["id"]
+            assert query_source_flow(ctx, path, "id", "id")
+        }
+        for function in [".f", "..f", ".t.f", "db..f", "srv...f"] {
+            let tokens = lex("$function(src.a)", dialect)
+            assert column_refs(tokens, 0, tokens.len(), dialect) ==
+                [ColumnRef { table: .Some("src"), column: "a" }]
+            let sql = "SELECT $function(src.a) AS calculated FROM src"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["src"]
+            let ctx = query_test_context(dialect)
+            let _ = query_test_sql(mut ctx, sql)
+            assert query_source_flow(ctx, "src", "a", "calculated")
+        }
+        let sql = "SELECT db..t.a AS first_a, other..t.a+1 AS second_a FROM db..t JOIN other..t ON db..t.id=other..t.id"
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["db..t", "other..t"]
+        let known = query_test_context(dialect)
+        let _ = query_test_sql(mut known, sql)
+        assert query_source_flow(known, "db..t", "a", "first_a")
+        assert query_source_flow(known, "other..t", "a", "second_a")
+        assert !query_source_flow(known, "db..t", "a", "second_a")
+    }
+}
+
+test "SQL Server qualified stars use the same omitted slots as the source with schema defaults" {
+    for dialect in ["mssql", "fabric"] {
+        for (path, full) in [(".t", "main.dbo.t"), ("..t", "main.dbo.t"), (".dbo.t", "main.dbo.t"), ("db..t", "db.dbo.t")] {
+            let sql = "SELECT $path.* FROM $path"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == [path.clone()]
+            let ctx = query_test_context(dialect)
+            ctx.reg = schema_new(.Some(SchemaMetadata {
+                default_catalog: .Some("main"), default_schema: .Some("dbo"),
+                tables: [SchemaTable { name: full.clone(), columns: [ColumnSchema { name: "id" }] }],
+            }), dialect, mut ctx.issues)
+            let fields = query_test_sql(mut ctx, sql)
+            assert fields.map { c => c.name.clone() } == ["id"]
+            assert query_source_flow(ctx, full, "id", "id") && ctx.issues.is_empty()
+        }
+    }
+}
+
+test "Full-text and semantic rowsets expose search results instead of the indexed columns" {
+    for dialect in ["mssql", "fabric"] {
+        let schema = SchemaMetadata { tables: [SchemaTable {
+            name: "docs", columns: [ColumnSchema { name: "id" }, ColumnSchema { name: "body" }]
+        }] }
+        for (call, labels) in [
+            ("CONTAINSTABLE(docs, body, @q)", "KEY,RANK"),
+            ("FREETEXTTABLE(docs, *, N'word', LANGUAGE 1033, 5)", "KEY,RANK"),
+            ("SEMANTICKEYPHRASETABLE(docs, body)", "column_id,document_key,keyphrase,score"),
+            ("SEMANTICSIMILARITYTABLE(docs, *, 1)", "source_column_id,matched_column_id,matched_document_key,score"),
+            ("SEMANTICSIMILARITYDETAILSTABLE(docs, body, 1, body, 2)", "keyphrase,score"),
+        ] {
+            let sql = "SELECT f.* FROM $call AS f"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["docs"]
+            let result = analyze_at(AnalyzeRequest { sql, dialect: dialect.clone(), schema: .Some(schema.clone()) }, 0)
+            assert !result.summary.has_errors && !result.issues.any { i => i.code == "UNKNOWN_COLUMN" }
+            let columns = result.nodes.filter { n => n.node_type == "column" }
+            let names = if dialect == "fabric" { labels.split(",") } else { lower(labels).split(",") }
+            assert columns.map { n => n.label.clone() } == names
+            for c in columns {
+                assert result.edges.any { e => e.source == node_id("table", "docs") && e.target == c.id }
+            }
+        }
+        let sql = "SELECT f.[KEY], f.[RANK] FROM CONTAINSTABLE(srv.db..docs, PROPERTY(body, 'Title'), @term) f"
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["srv.db..docs"]
+        let result = analyze_at(AnalyzeRequest { sql, dialect: dialect.clone() }, 0)
+        assert !result.summary.has_errors && result.nodes.count { n => n.node_type == "column" } == 2
+        assert result.nodes.any { n => n.qualified_name == .Some("srv.db..docs") && n.name_spans.len() == 1 }
+    }
+}
+
+test "Full-text aliases do not change another instance of the same input" {
+    let sql = "SELECT d.body, f.[RANK] FROM docs d JOIN CONTAINSTABLE(docs, body, @q) f ON d.id=f.[KEY]"
+    let ctx = query_test_context("mssql")
+    let columns = query_test_sql(mut ctx, sql)
+    assert columns.map { c => c.name.clone() } == ["body", "rank"]
+    assert query_source_flow(ctx, "docs", "body", "body")
+    assert !ctx.nodes.any { n => n.qualified_name == .Some("docs.rank") || n.qualified_name == .Some("docs.key") }
+    assert ctx.edges.any { e => e.target == columns[1].node_id && e.edge_type == "data_flow" &&
+        e.source != node_id("table", "docs") }
+}
+
+test "OPENROWSET keeps the named remote source and skips pass-through strings and BULK" {
+    for dialect in ["mssql", "fabric"] {
+        for name in ["t", "db..t", "..t", ".dbo.t", "db.dbo.t"] {
+            let input = "OPENROWSET('p', 'server';'user';'pw', $name)"
+            let sql = "SELECT r.id FROM $input AS r JOIN local_dim d ON d.id=r.id"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == [name.clone(), "local_dim"]
+            let ctx = query_test_context(dialect)
+            let _ = query_test_sql(mut ctx, sql)
+            assert query_source_flow(ctx, name, "id", "id")
+            assert ctx.tracker.consumed.map { s => s.canonical.clone() } == [name.clone(), "local_dim"]
+        }
+        for input in ["OPENQUERY(OracleSvr, 'SELECT id FROM hidden')", "OPENROWSET('p', 'i', 'SELECT * FROM hidden')",
+            "OPENDATASOURCE('p', 'i').'SELECT id FROM hidden'",
+            "OPENROWSET(BULK 'a.csv', FORMAT='CSV') WITH (id INT)"] {
+            let sql = "SELECT r.id FROM $input AS r"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?).is_empty()
+            let ctx = query_test_context(dialect)
+            let _ = query_test_sql(mut ctx, sql)
+            assert ctx.tracker.consumed.is_empty() && !ctx.nodes.any { n => n.node_type == "table" }
+            let joined = "SELECT d.id FROM $input AS r JOIN local_dim d ON d.id=r.id"
+            assert extract_tables(parse_sql_with_dialect(joined, dialect)?) == ["local_dim"]
+            let known = query_test_context(dialect)
+            let _ = query_test_sql(mut known, joined)
+            assert known.tracker.consumed.map { s => s.canonical.clone() } == ["local_dim"]
+            assert query_source_flow(known, "local_dim", "id", "id")
+        }
+        let sql = "WITH t AS (SELECT id FROM other) SELECT r.id FROM OPENROWSET('p', 'i', t) r"
+        let ctx = query_test_context(dialect)
+        let _ = query_test_sql(mut ctx, sql)
+        assert query_source_flow(ctx, "t", "id", "id")
+        let source = "OPENROWSET('p', 'i', main..users)"
+        assert items_scoped_names(dialect, "SELECT u.| FROM $source AS u") == ["email", "id"]
+    }
+}
+
+test "OPENROWSET byte offsets select the remote name inside the provider call" {
+    let prefix = "SELECT 'λ'; SELECT r.id FROM OPENROWSET('表', 'db..[表]', "
+    let path = "db..[表]"
+    let sql = "$prefix$path) AS r"
+    let result = analyze_at(AnalyzeRequest { dialect: "mssql", sql, schema: .Some(rel_alias_schema()) }, 0)
+    let tail = Span { start: prefix.len() + 5, end: prefix.len() + path.len() - 1 }
+    let full = Span { start: prefix.len(), end: prefix.len() + path.len() }
+    assert result.nodes.any { n => n.node_type == "table" && n.qualified_name == .Some("db..表") && n.name_spans == [tail] }
+    assert result.issues.any { i => i.code == "UNRESOLVED_REFERENCE" && i.span == .Some(full) }
+}
+
+test "T-SQL physical hints leave named table ownership and function arguments separate" {
+    for dialect in ["mssql", "fabric"] {
+        for suffix in ["(NOLOCK) n", "(TABLOCKX) AS n", "n (INDEX(ix))", "AS n WITH (NOLOCK)",
+            "FOR SYSTEM_TIME AS OF @ts (INDEX(ix)) n", "n HOLDLOCK (1)", "n TABLESAMPLE (5 ROWS)"] {
+            let sql = "SELECT n.id FROM dbo.t $suffix JOIN dim d ON d.id=n.id"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["dbo.t", "dim"]
+            let ctx = query_test_context(dialect)
+            let _ = query_test_sql(mut ctx, sql)
+            assert query_source_flow(ctx, "dbo.t", "id", "id")
+        }
+        for args in ["NOLOCK, id", "FORCESEEK(ix(id))", "READCOMMITTEDLOCK", "[NOLOCK]", "1"] {
+            let sql = "SELECT * FROM dbo.t($args) AS n"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?).is_empty()
+            let ctx = query_test_context(dialect)
+            let _ = query_test_sql(mut ctx, sql)
+            assert ctx.tracker.consumed.is_empty()
+        }
+        for (qualifier, suffix) in [("t", "HOLDLOCK"), ("NOLOCK", "NOLOCK")] {
+            let sql = "SELECT $qualifier.id FROM dbo.t $suffix JOIN dim d ON d.id=$qualifier.id"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["dbo.t", "dim"]
+            let ctx = query_test_context(dialect)
+            let _ = query_test_sql(mut ctx, sql)
+            assert query_source_flow(ctx, "dbo.t", "id", "id")
+        }
+    }
+}
+
+test "OPENDATASOURCE omits provider arguments while preserving remote path positions and aliases" {
+    let source = "OPENDATASOURCE(N'provider', 'connection')"
+    for dialect in ["mssql", "fabric"] {
+        for (path, key) in [
+            ("db.dbo.t", "db.dbo.t"), ("db..t", "db..t"), (".dbo.t", ".dbo.t"),
+            ("..[my t]", "..my t"), ("dbo.t", "dbo.t"), ("t", "t"), ("[d.b]..t", "[d.b]..t"),
+        ] {
+            let sql = "SELECT r.id FROM $source.$path AS r JOIN dim d ON d.id=r.id"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == [path.clone(), "dim"]
+            let ctx = query_test_context(dialect)
+            let _ = query_test_sql(mut ctx, sql)
+            assert ctx.tracker.consumed.map { s => s.canonical.clone() } == [key.clone(), "dim"]
+            assert query_source_flow(ctx, key, "id", "id")
+        }
+        let cte = "WITH t AS (SELECT id FROM other) SELECT r.id FROM $source.t AS r"
+        let remote = query_test_context(dialect)
+        let _ = query_test_sql(mut remote, cte)
+        assert query_source_flow(remote, "t", "id", "id")
+        let star = query_test_context(dialect)
+        let columns = query_test_sql(mut star, "WITH t AS (SELECT id FROM other) SELECT r.* FROM $source.t AS r")
+        assert columns.is_empty() && star.issues.any { i => i.code == "APPROXIMATE_LINEAGE" }
+        for input in ["$source.db.dbo.t", "dbo.t (NOLOCK)"] {
+            let sql = "SELECT p.score FROM $input CROSS APPLY PREDICT(MODEL=@m, DATA=t AS d, RUNTIME=ONNX) WITH (score FLOAT) AS p"
+            let expected = if input.starts_with("OPEN") { "db.dbo.t" } else { "dbo.t" }
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == [expected.clone()]
+            let ctx = query_test_context(dialect)
+            let _ = query_test_sql(mut ctx, sql)
+            assert ctx.tracker.consumed.map { s => s.canonical.clone() } == [expected.clone()]
+        }
+    }
+}
+
+test "SQL Server omitted schema positions stay distinct in spans, graph keys, diagnostics and completion" {
+    let prefix = "SELECT 'λ'; SELECT d.id FROM OPENDATASOURCE('db..[表]', '表')."
+    let path = "db..[表]"
+    let sql = "$prefix$path AS d"
+    let result = analyze_at(AnalyzeRequest { dialect: "mssql", sql, schema: .Some(rel_alias_schema()) }, 0)
+    let tail = Span { start: prefix.len() + 5, end: prefix.len() + path.len() - 1 }
+    let full = Span { start: prefix.len(), end: prefix.len() + path.len() }
+    assert result.nodes.any { n => n.node_type == "table" && n.qualified_name == .Some("db..表") &&
+        n.name_spans == [tail] && n.canonical_name == .Some(CanonicalName { catalog: .Some("db"), name: "表" }) }
+    assert result.issues.any { i => i.code == "UNRESOLVED_REFERENCE" && i.span == .Some(full) }
+    for source in ["main..users", "OPENDATASOURCE('p','i').main..users", "OPENDATASOURCE('p','i')...users",
+        "OPENDATASOURCE('p','i')..[public].users", "main.public.users(NOLOCK)"] {
+        assert (try parse_sql_with_dialect("SELECT u.id FROM $source AS u", "mssql")).is_ok()
+        assert items_scoped_names("mssql", "SELECT u.| FROM $source AS u") == ["email", "id"]
+    }
+    assert items_scoped_names("mssql", "SELECT u.| FROM main.public.users(NOLOCK, id) AS u").is_empty()
+}
+
+test "SQL Server and Fabric retain every supplied slot of local and linked names" {
+    for dialect in ["mssql", "fabric"] {
+        for (path, full) in [
+            ("srv.db..t", "srv.db.dbo.t"), ("srv..dbo.t", "srv.main.dbo.t"),
+            ("srv...t", "srv.main.dbo.t"), (".db..t", ".db.dbo.t"),
+            ("..dbo.t", ".main.dbo.t"), ("...t", ".main.dbo.t"), ("db..t", "db.dbo.t"),
+        ] {
+            let sql = "SELECT a.id FROM $path AS a JOIN other b ON a.id=b.id"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == [path.clone(),"other"]
+            let ctx = query_test_context(dialect)
+            let _ = query_test_sql(mut ctx, sql)
+            assert query_source_flow(ctx, path, "id", "id")
+            let known = query_test_context(dialect)
+            known.reg = schema_new(.Some(SchemaMetadata {
+                default_catalog: .Some("main"), default_schema: .Some("dbo"),
+                tables: [SchemaTable { name: full.clone(), columns: [ColumnSchema { name: "id" }] }],
+            }), dialect, mut known.issues)
+            let fields = query_test_sql(mut known, "SELECT a.* FROM $path AS a")
+            assert fields.map { c => c.name.clone() } == ["id"]
+            assert query_source_flow(known, full, "id", "id") && known.issues.is_empty()
+        }
+        for method in ["@x.nodes('/r') AS x(c)", "s...f(1) AS x(c)", "db..f('x') AS x"] {
+            let sql = "SELECT x.c FROM $method"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?).is_empty()
+            let ctx = query_test_context(dialect)
+            let _ = query_test_sql(mut ctx, sql)
+            assert ctx.tracker.consumed.is_empty()
+        }
+    }
+}
+
+test "T-SQL repeated linked tables keep separate absolute tail spans across comments" {
+    let prefix = "SELECT 'π'; SELECT a.id FROM [srv] /*gap*/ . [d.b] . /* λ */ . ["
+    let between = "表] AS a JOIN [srv].[d.b]..["
+    let sql = "$prefix${between}表] AS b ON a.id=b.id"
+    let second = prefix.len() + between.len()
+    for dialect in ["mssql", "fabric"] {
+        let tables = extract_tables(parse_sql_with_dialect(sql, dialect)?)
+        assert tables == ["[srv].[d.b]..[表]", "[srv].[d.b]..[表]"]
+        let result = analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: dialect.clone() }, 0)
+        let spans: Vec<Span> = []
+        for node in result.nodes {
+            if node.node_type == "table" && node.qualified_name == .Some("srv.[d.b]..表") {
+                for span in node.name_spans { spans.push(span) }
+            }
+        }
+        assert spans == [Span { start: prefix.len(), end: prefix.len() + "表".len() },
+                         Span { start: second, end: second + "表".len() }]
+    }
+}

@@ -16,19 +16,20 @@ priv fn val_procedure_params(mut p: ValParser) fails { ValError } {
 }
 
 priv fn val_create_function(mut p: ValParser) fails { ValError } {
-    let macro = val_key(p) == "MACRO" || p.dialect == "duckdb"
-    if (macro && !(p.dialect is "duckdb" | "generic")) ||
-        (!macro && !(p.dialect is "generic" | "postgres" | "hive" | "bigquery" | "mssql")) {
+    let macro = val_matches(p, "MACRO")
+    if (macro && p.dialect != "generic") ||
+        (!macro && !(dialect_family(p.dialect) is "generic" | "ansi" | "postgres" | "hive" | "mssql")) {
         fail val_expected(p, "an object type after CREATE")
     }
     p.i += 1
-    if p.dialect == "bigquery" { val_if_not_exists(mut p) }
+    if val_in_family(p, "mssql") { val_mssql_function(mut p)?; return }
     val_name(mut p)?
     if macro {
-        val_create_macro(mut p)?
-    } else if p.dialect == "hive" {
+        let _ = val_create_macro(mut p)?
+    } else if val_in_family(p, "hive") || (p.dialect == "generic" && val_matches(p, "AS")) {
         val_need(mut p, "AS")?
-        val_function_string(mut p)?
+        if p.dialect == "generic" { val_comment_value(mut p)? }
+        else { val_function_string(mut p)? }
         if val_take(mut p, "USING") {
             if !val_take(mut p, "JAR") && !val_take(mut p, "FILE") && !val_take(mut p, "ARCHIVE") {
                 fail val_expected(p, "one of JAR or FILE or ARCHIVE")
@@ -36,25 +37,29 @@ priv fn val_create_function(mut p: ValParser) fails { ValError } {
             val_literal_string(mut p)?
         }
     } else {
-        val_function_params(mut p, p.dialect == "bigquery" || p.dialect == "mssql")?
-        if p.dialect == "mssql" {
-            val_mssql_function(mut p)?
-            return
-        }
-        if val_take(mut p, "RETURNS") { val_type(mut p)? }
-        if p.dialect == "bigquery" { val_bigquery_function(mut p)? }
-        else { val_postgres_function(mut p)? }
+        val_function_params(mut p, false)?
+        let returns = val_take(mut p, "RETURNS")
+        if returns {
+            if val_in_family(p, "postgres") { let _ = val_take(mut p, "SETOF") }
+            val_type(mut p)?
+            if p.dialect == "postgres" { val_pg_column_type(mut p)? }
+        } else if p.dialect == "ansi" { fail val_expected(p, "RETURNS") }
+        val_postgres_function(mut p, false, returns)?
     }
 }
 
-// DROP FUNCTION, DROP PROCEDURE and EXECUTE in a trigger take a name
-// with an optional signature. CREATE FUNCTION requires parentheses.
+// References identify routine overloads using argument types. In Snowflake
+// a TABLE signature lists types only, unlike a declaration with named columns.
 priv fn val_function_desc(mut p: ValParser) fails { ValError } {
     val_name(mut p)?
-    if val_key(p) == "(" { val_function_params(mut p, false)? }
+    if val_matches(p, "(") { val_function_params(mut p, false)? }
 }
 
 priv fn val_function_params(mut p: ValParser, named: bool) fails { ValError } {
+    if !named && p.dialect == "snowflake" && val_next_is(p, "TABLE") && val_at(p.t, p.i + 2) == "(" {
+        val_grant_signature(mut p)?
+        return
+    }
     val_need(mut p, "(")?
     if val_take(mut p, ")") { return }
     loop {
@@ -62,11 +67,22 @@ priv fn val_function_params(mut p: ValParser, named: bool) fails { ValError } {
             val_ident(mut p)?
             if !val_pair(mut p, "ANY", "TYPE") { val_type(mut p)? }
         } else {
-            if !val_take(mut p, "IN") && !val_take(mut p, "OUT") { let _ = val_take(mut p, "INOUT") }
+            let postgres = val_in_family(p, "postgres")
+            // PostgreSQL also accepts the SQL-standard name-before-mode
+            // spelling. A mode commits to a type, even before a comma.
+            let name_first = (postgres || p.dialect == "redshift") && val_ident_at(p) &&
+                !(val_key(p) is "IN" | "OUT" | "INOUT" | "VARIADIC") &&
+                (val_next(p) is "IN" | "OUT" | "INOUT" | "VARIADIC")
+            if name_first { p.i += 1 }
+            let mode = val_take(mut p, "IN") || val_take(mut p, "OUT") || val_take(mut p, "INOUT") ||
+                (postgres && val_take(mut p, "VARIADIC"))
+            if postgres && mode && (val_key(p) is "IN" | "OUT" | "INOUT" | "VARIADIC") {
+                fail val_expected(p, "a name or type")
+            }
             // With optional names, the first token can be the complete type.
             // A second type disambiguates the first as an argument name.
             val_type(mut p)?
-            if val_key(p) != "DEFAULT" && (val_kind(p, "word") || val_kind(p, "quoted")) {
+            if !name_first && !val_matches(p, "DEFAULT") && (val_kind(p, "word") || val_kind(p, "quoted")) {
                 let start = p.i
                 if (try val_type(mut p)) is .Err(e) {
                     if e.text == "recursion limit exceeded" { fail e }
@@ -77,26 +93,54 @@ priv fn val_function_params(mut p: ValParser, named: bool) fails { ValError } {
                     fail val_expected(p, "a name or type")
                 }
             }
+            if p.dialect == "postgres" { val_pg_column_type(mut p)? }
+            else if postgres && val_take(mut p, "%") { val_need(mut p, "TYPE")? }
         }
-        if (!named && val_take(mut p, "DEFAULT")) || val_take(mut p, "=") { val_expr(mut p)? }
+        if (!named && val_take(mut p, "DEFAULT")) || val_take(mut p, "=") {
+            val_expr(mut p)?
+        }
         if !val_take(mut p, ",") || (p.dialect == "duckdb" && val_list_end(p)) { break }
     }
     val_need(mut p, ")")?
 }
 
-priv fn val_create_macro(mut p: ValParser) fails { ValError } {
+// A PostgreSQL %TYPE reference needs both a relation and a column.
+priv fn val_pg_column_type(mut p: ValParser) fails { ValError } {
+    if !val_matches(p, "%") { return }
+    if p.i < 3 || p.t[p.i - 2].text != "." || !p.t[p.i - 1].ident() {
+        fail val_expected(p, "a qualified column before %TYPE")
+    }
+    p.i += 1
+    val_need(mut p, "TYPE")?
+}
+
+// Return the body kind so a dialect supporting overloads can check
+// every definition against the first one.
+priv fn val_create_macro(mut p: ValParser) -> bool fails { ValError } {
     val_need(mut p, "(")?
     if !val_take(mut p, ")") {
-        loop {
-            val_ident(mut p)?
-            if val_take(mut p, ":=") || val_take(mut p, "=>") { val_expr(mut p)? }
-            if !val_take(mut p, ",") || (p.dialect == "duckdb" && val_list_end(p)) { break }
+        if p.dialect == "duckdb" { val_duck_macro_parameters(mut p)? }
+        else {
+            loop {
+                val_ident(mut p)?
+                if val_take(mut p, ":=") || val_take(mut p, "=>") { val_expr(mut p)? }
+                if !val_take(mut p, ",") { break }
+            }
         }
         val_need(mut p, ")")?
     }
     val_need(mut p, "AS")?
-    if val_take(mut p, "TABLE") { val_query(mut p)? }
-    else { val_expr(mut p)? }
+    let table = val_take(mut p, "TABLE")
+    if table { val_query(mut p)? }
+    else {
+        // VALUES can name a scalar parameter, including a list being sliced.
+        if p.dialect == "duckdb" && ((val_key(p) is "SELECT" | "WITH" | "FROM") ||
+            (val_has_pair(p, "VALUES", "("))) {
+            fail val_expected(p, "a scalar expression or TABLE query")
+        }
+        val_expr(mut p)?
+    }
+    table
 }
 
 priv fn val_function_string(mut p: ValParser) fails { ValError } {
@@ -114,28 +158,62 @@ priv fn val_function_literal(mut p: ValParser) fails { ValError } {
     }
 }
 
-priv fn val_postgres_function(mut p: ValParser) fails { ValError } {
+priv fn val_postgres_function(mut p: ValParser, alter: bool = false, has_return_type: bool = false) fails { ValError } {
+    let start = p.i
     let body = false
     let language = false
     let behavior = false
     let on_null = false
     let parallel = false
     let security = false
+    let data_access = false
+    let transform = false
+    let returns = has_return_type
     loop {
-        if val_take(mut p, "AS") {
+        if !alter && val_take(mut p, "AS") {
             if body { fail ValError { text: "AS specified more than once" } }
-            val_function_string(mut p)?
+            if p.dialect == "generic" && val_take(mut p, "RETURN") { val_expr(mut p)? }
+            else { val_function_string(mut p)? }
             body = true
-        } else if val_take(mut p, "RETURN") {
+        } else if !alter && val_take(mut p, "RETURN") {
             if body { fail ValError { text: "RETURN specified more than once" } }
             val_expr(mut p)?
             body = true
-        } else if val_take(mut p, "LANGUAGE") {
+        } else if !alter && val_pair(mut p, "BEGIN", "ATOMIC") {
+            if body { fail val_error(p, "function body specified more than once") }
+            while !val_take(mut p, "END") {
+                if p.dialect == "postgres" && val_take(mut p, ";") { continue }
+                val_statement(mut p)?
+                val_need(mut p, ";")?
+            }
+            body = true
+        } else if !alter && p.dialect == "postgres" && val_take(mut p, "TRANSFORM") {
+            if transform { fail val_error(p, "TRANSFORM specified more than once") }
+            transform = true
+            loop {
+                val_need(mut p, "FOR")?
+                val_need(mut p, "TYPE")?
+                val_standalone_type(mut p)?
+                if !val_take(mut p, ",") { break }
+            }
+        } else if !alter && val_take(mut p, "LANGUAGE") {
             if language { fail ValError { text: "LANGUAGE specified more than once" } }
             val_ident(mut p)?
             language = true
+        } else if p.dialect == "generic" && !body && !returns && !val_next_is(p, "NULL") && val_take(mut p, "RETURNS") {
+            val_type(mut p)?
+            returns = true
+        } else if p.dialect == "generic" && !body && (val_key(p) is "CONTAINS" | "NO" | "READS" | "MODIFIES") {
+            if data_access { fail val_expected(p, "a single SQL data access clause") }
+            let data = val_key(p) is "READS" | "MODIFIES"
+            p.i += 1
+            val_need(mut p, "SQL")?
+            if data { val_need(mut p, "DATA")? }
+            data_access = true
         } else if val_take(mut p, "IMMUTABLE") || val_take(mut p, "STABLE") || val_take(mut p, "VOLATILE") {
-            if behavior { fail ValError { text: "IMMUTABLE | STABLE | VOLATILE specified more than once" } }
+            if behavior && !(p.dialect == "postgres" && p.lint_extensions && !alter) {
+                fail ValError { text: "IMMUTABLE | STABLE | VOLATILE specified more than once" }
+            }
             behavior = true
         } else if val_function_on_null(mut p) {
             if on_null {
@@ -148,19 +226,31 @@ priv fn val_postgres_function(mut p: ValParser) fails { ValError } {
                 fail val_expected(p, "one of UNSAFE | RESTRICTED | SAFE")
             }
             parallel = true
-        } else if val_take(mut p, "SECURITY") {
+        } else if val_take(mut p, "SECURITY") || val_pair(mut p, "EXTERNAL", "SECURITY") {
             if security { fail ValError { text: "SECURITY { DEFINER | INVOKER } specified more than once" } }
             if !val_take(mut p, "DEFINER") && !val_take(mut p, "INVOKER") {
                 fail val_expected(p, "DEFINER or INVOKER")
             }
             security = true
-        } else if val_take(mut p, "SET") {
-            val_ident(mut p)?
-            if val_pair(mut p, "FROM", "CURRENT") { continue }
-            if !val_take(mut p, "=") && !val_take(mut p, "TO") { fail val_expected(p, "= or TO") }
-            val_expr_list(mut p)?
+        } else if val_take(mut p, "COST") || val_take(mut p, "ROWS") {
+            val_ddl_number(mut p, false)?
+        } else if val_take(mut p, "SUPPORT") {
+            val_name(mut p)?
+        } else if val_take(mut p, "LEAKPROOF") || val_pair(mut p, "NOT", "LEAKPROOF") ||
+            (!alter && val_take(mut p, "WINDOW")) {
+            continue
+        } else if (alter || val_matches(p, "SET")) && val_pg_config_action(mut p)? {
+            continue
         } else { break }
     }
+    // The SQLFluff function grammar includes the legacy WITH attribute list.
+    if p.dialect == "postgres" && p.lint_extensions && !alter && val_take(mut p, "WITH") {
+        val_names(mut p)?
+    }
+    if alter {
+        if p.i == start { fail val_expected(p, "function attribute") }
+        let _ = val_take(mut p, "RESTRICT")
+    } else if p.dialect == "ansi" && !body { fail val_expected(p, "function body") }
 }
 
 priv fn val_function_on_null(mut p: ValParser) -> bool {
@@ -170,36 +260,4 @@ priv fn val_function_on_null(mut p: ValParser) -> bool {
         val_pair(mut p, "ON", "NULL") && val_take(mut p, "INPUT") { return true }
     p.i = start
     false
-}
-
-priv fn val_bigquery_function(mut p: ValParser) fails { ValError } {
-    if !val_take(mut p, "DETERMINISTIC") { let _ = val_pair(mut p, "NOT", "DETERMINISTIC") }
-    if val_take(mut p, "LANGUAGE") { val_ident(mut p)? }
-    let remote = val_key(p) == "REMOTE" && val_next(p) == "WITH" && val_at(p.t, p.i + 2) == "CONNECTION"
-    if remote {
-        p.i += 3
-        val_name(mut p)?
-    }
-    let options = val_take(mut p, "OPTIONS")
-    if options { val_sql_options(mut p)? }
-    if remote { return }
-    val_need(mut p, "AS")?
-    val_expr(mut p)?
-    if !options && val_take(mut p, "OPTIONS") { val_sql_options(mut p)? }
-}
-
-priv fn val_mssql_function(mut p: ValParser) fails { ValError } {
-    val_need(mut p, "RETURNS")?
-    if val_ident_at(p) && val_next(p) == "TABLE" && val_at(p.t, p.i + 2) == "(" {
-        p.i += 1
-    }
-    val_type(mut p)?
-    let _ = val_take(mut p, "AS")
-    if val_key(p) == "BEGIN" {
-        val_body(mut p)?
-    } else if val_take(mut p, "RETURN") {
-        if val_key(p) == "(" { val_expr(mut p)? }
-        else if val_take(mut p, "SELECT") { val_select(mut p, false)? }
-        else { fail val_error(p, "Expected a subquery (or bare SELECT statement) after RETURN") }
-    } else { fail val_error(p, "Unparsable function body") }
 }

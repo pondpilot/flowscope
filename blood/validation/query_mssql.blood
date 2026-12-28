@@ -1,0 +1,130 @@
+namespace flowscope
+
+// The SQL Server SELECT destination has at most three parts. The
+// optional filegroup is separate from the physical target range.
+priv fn val_mssql_into(mut p: ValParser) -> Span fails { ValError } {
+    let start = p.i
+    if p.lint_extensions && val_key(p).starts_with("@") { val_ident(mut p)? }
+    else { val_mssql_object_name(mut p, if p.lint_extensions { 4 } else { 3 })? }
+    let target = Span { start, end: p.i }
+    if val_take(mut p, "ON") { val_mssql_source_ident(mut p)? }
+    target
+}
+
+// SELECT allows a bare numeric constant. DML always requires
+// parentheses, including for integer counts, and has no WITH TIES.
+priv fn val_mssql_top(mut p: ValParser, select: bool = true) -> bool fails { ValError } {
+    let start = p.i
+    if val_take(mut p, "(") {
+        if val_matches(p, "SELECT") || val_scalar_relation(p.t, p.i, p.dialect) { val_query(mut p)? }
+        else {
+            // A bracketed expression list is a lint SELECT modifier.
+            // UPDATE, INSERT, DELETE and MERGE still take one scalar.
+            let list = false
+            loop {
+                if val_matches(p, "DEFAULT") { fail val_expected(p, "a TOP expression") }
+                val_mssql_scalar(mut p)?
+                if !select || !p.lint_extensions || !val_take(mut p, ",") { break }
+                list = true
+            }
+            if list && (val_next(p) is "+" | "-") { fail val_expected(p, "a single TOP expression before arithmetic") }
+        }
+        val_need(mut p, ")")?
+    } else if p.lint_extensions && (val_kind(p, "number") || val_key(p).starts_with("@")) {
+        p.i += 1
+    } else if select { val_mssql_numeric(mut p, true)? }
+    else { fail val_expected(p, "(") }
+    if val_matches(p, "PERCENT") {
+        if select && !p.lint_extensions { val_mssql_top_percent(p, start)? }
+        p.i += 1
+    }
+    if val_matches(p, "WITH") && (val_next(p) is "APPROX" | "APPROXIMATE") {
+        if !select || p.dialect != "mssql" { fail val_expected(p, "a SQL Server SELECT TOP clause") }
+        p.i += 2
+        return true
+    }
+    if !select && val_has_pair(p, "WITH", "TIES") {
+        fail val_expected(p, "a DML target")
+    }
+    let _ = val_pair(mut p, "WITH", "TIES")
+    false
+}
+
+// Check only constants. An expression such as (200 / 4) is left for
+// the server to evaluate, even when the first number exceeds 100.
+priv fn val_mssql_top_percent(p: ValParser, start: u64) fails { ValError } {
+    let first = start
+    let end = p.i
+    while first + 1 < end && p.t[first].text == "(" && p.t[end - 1].text == ")" {
+        first += 1
+        end -= 1
+    }
+    if first < end && p.t[first].text == "+" { first += 1 }
+    // Money and binary values can occur in an expression. Percentage
+    // bounds apply only to integer, decimal and real constants.
+    let literal = first + 1 == end && p.t[first].kind == "number" && !p.t[first].upper.starts_with("0X") &&
+        !lex_currency(std.text.decode_char(p.t[first].text, 0).c)
+    if (first + 2 == end && p.t[first].text == "-") ||
+        literal && (std.num.parse_f64(p.t[first].text) ?? 101.0) > 100.0 {
+        fail val_expected(p, "a TOP percentage from 0 through 100")
+    }
+}
+
+priv fn val_mssql_lint_count(mut p: ValParser) fails { ValError } {
+    if val_key(p) is "?" | "ALL" | "DISTINCT" | "TOP" | "PERCENT" | "WITH" | "FROM" {
+        fail val_expected(p, "a TOP expression")
+    }
+    // A parameter cannot be called. Its following parentheses belong
+    // to the first projection, even without intervening whitespace.
+    if val_key(p).starts_with("@") && val_next_is(p, "(") { p.i += 1; return }
+    val_lint_top_count(mut p)?
+}
+
+// Start just after SELECT. The lint rules use the same boundaries
+// to avoid moving or removing DISTINCT as a projection expression.
+priv fn val_mssql_lint_modifiers(mut p: ValParser) -> Option<u64> fails { ValError } {
+    let distinct: Option<u64> = .None
+    loop {
+        if val_take(mut p, "DISTINCT") {
+            if distinct.is_none() { distinct = .Some(p.i - 1) }
+        } else if val_take(mut p, "TOP") {
+            if val_matches(p, "(") { let _ = val_mssql_top(mut p)? }
+            else {
+                val_mssql_lint_count(mut p)?
+                let _ = val_take(mut p, "PERCENT")
+                let _ = val_pair(mut p, "WITH", "TIES")
+            }
+        } else if !val_take(mut p, "ALL") { break }
+    }
+    distinct
+}
+
+// A reserved word cannot substitute for a missing operand. Some
+// keywords are values in their own right or introduce special calls.
+priv fn val_mssql_reserved_operand(p: ValParser) -> bool {
+    if !val_kind(p, "word") || !val_mssql_source_reserved(val_key(p)) { return false }
+    match val_key(p) {
+        "CURRENT_DATE" | "CURRENT_TIMESTAMP" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER" |
+        "USER" | "IDENTITYCOL" | "ROWGUIDCOL" | "NULL" | "CASE" | "NOT" => false,
+        "COALESCE" | "NULLIF" | "CONVERT" | "TRY_CONVERT" | "IDENTITY" | "LEFT" | "RIGHT" |
+        "CONTAINS" | "FREETEXT" | "EXISTS" | "UPDATE" | "TSEQUAL" | "PIVOT" => !val_next_is(p, "("),
+        "CURRENT_TIME" | "STOPLIST" | "DEFAULT" => !p.lint_extensions,
+        _ => true,
+    }
+}
+
+// Only projections accept qualified stars. A T-SQL wildcard can use
+// the same omitted qualifiers as a full-text column. Check for the
+// star first so ordinary paths and method calls are parsed just once.
+priv fn val_mssql_star(mut p: ValParser) -> bool fails { ValError } {
+    let i = p.i
+    for _ in 0..3 {
+        if val_at(p.t, i) != "." {
+            if i >= p.t.len() || !p.t[i].ident() || val_at(p.t, i + 1) != "." { return false }
+            i += 1
+        }
+        i += 1
+        if val_at(p.t, i) == "*" { return val_mssql_search_column(mut p, true, true)? }
+    }
+    false
+}

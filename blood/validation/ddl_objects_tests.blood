@@ -7,9 +7,14 @@ test "operator names accept punctuation and qualified names in signatures and op
         "ALTER OPERATOR FAMILY cmp USING btree ADD OPERATOR 1 < (int, int), FUNCTION 1 compare(int, int)",
         "ALTER OPERATOR app.>= (int, int) SET (RESTRICT=NONE, HASHES)",
         "DROP OPERATOR IF EXISTS app.+ (NONE, int), >= (int, int) CASCADE",
+        "CREATE OPERATOR === (FUNCTION = cmp)",
+        "DROP OPERATOR public.=== (box, box)",
     ]
     for sql in valid { assert parse_completion_statement(sql, lex(sql, "postgres"), "postgres") }
-    check_val_error("CREATE OPERATOR === (FUNCTION = cmp)", "postgres", "Expected: (, found: =")
+    check_val_error("CREATE OPERATOR == = (FUNCTION = cmp)", "postgres", "Expected: (, found: =")
+    check_val_error("CREATE OPERATOR ==/*gap*/= (FUNCTION = cmp)", "postgres", "Expected: (, found: =")
+    check_val_error("CREATE OPERATOR (FUNCTION = cmp)", "postgres", "operator name, found: (")
+    check_val_error("DROP OPERATOR public. (int, int)", "postgres", "operator name, found: (")
     check_val_error("CREATE OPERATOR + (FUNCTION = add, PROCEDURE = add)", "postgres", "Duplicate or unexpected keyword PROCEDURE")
     check_val_error("CREATE OPERATOR >= (LEFTARG = int, RIGHTARG = int)", "postgres", "requires FUNCTION parameter")
     check_val_error("DROP OPERATOR + (int)", "postgres", "Expected: ,, found: )")
@@ -37,10 +42,13 @@ test "policy and domain expressions stop at their own clause boundaries" {
     for sql in valid { assert parse_completion_statement(sql, lex(sql, "postgres"), "postgres") }
     check_val_error("CREATE POLICY p ON t FOR TRUNCATE", "postgres", "one of ALL or SELECT or INSERT or UPDATE or DELETE")
     check_val_error("ALTER POLICY p ON t USING (a,b)", "postgres", "Expected: ), found: ,")
-    check_val_error("CREATE DOMAIN d AS INT NOT NULL", "postgres", "end of statement, found: NOT")
+    assert (try parse_sql_with_dialect("CREATE DOMAIN d AS INT NOT NULL DEFAULT 1 CONSTRAINT positive CHECK (VALUE > 0)", "postgres")).is_ok()
+    check_val_error("CREATE DOMAIN d AS INT NOT", "postgres", "end of statement, found: NOT")
     check_val_error("DROP POLICY p", "postgres", "Expected: ON, found: EOF")
     check_val_error("DROP EXTENSION app.ext", "postgres", "end of statement, found: .")
-    check_val_error("DROP DOMAIN a, b", "postgres", "end of statement, found: ,")
+    check_utility("DROP DOMAIN a, b", "postgres")?
+    check_val_error("DROP DOMAIN a,", "postgres", "identifier, found: EOF")
+    check_val_error("DROP DOMAIN a, b CASCADE RESTRICT", "postgres", "end of statement, found: RESTRICT")
 }
 
 test "secret and connector properties use object-specific syntax" {

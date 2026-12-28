@@ -1,0 +1,346 @@
+namespace flowscope
+
+test "LT02 an inline WHERE can share two ON levels with a child query" {
+    let sql = "SELECT x FROM a JOIN b ON a.k =\nb.k WHERE x IN (\nSELECT x FROM q\n);"
+    let fixed = "SELECT x FROM a JOIN b ON\n    a.k =\n    b.k WHERE x IN (\n    SELECT x FROM q\n);"
+    let issues = indent_run(sql, "ansi", .Null)
+    assert issues.len() == 3 && issues[0].message == "Expected line break and indent of 4 spaces before 'a'."
+    assert issues[2].message == "Expected indent of 8 spaces."
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "ansi", .Null).is_empty()
+
+    let allow = std.json.Value.parse(r#"{"ruleConfigs":{"indentation":{"implicit_indents":"allow"}}}"#)?
+    indent_check_reflow(sql, "SELECT x FROM a JOIN b ON a.k =\n    b.k WHERE x IN (\n        SELECT x FROM q\n    );",
+        "ansi", allow)
+    indent_check_reflow("SELECT x FROM a JOIN b ON\na.x = b.y WHERE f(a,\nb);",
+        "SELECT x FROM a JOIN b ON\n    a.x = b.y WHERE f(a,\nb);", "ansi")
+}
+
+test "LT02 an explicit ORDER BY closes a shared ON and WHERE in one fix" {
+    let sql = "SELECT x FROM t JOIN\n    u ON\n    x = y WHERE z IN (\nSELECT y FROM t\n)\nORDER BY a"
+    let fixed = "SELECT x FROM t JOIN\n    u\n    ON\n        x = y\nWHERE\n    z IN (\n        SELECT y FROM t\n    )\nORDER BY a"
+    let issues = indent_run(sql, "ansi", .Null)
+    assert issues.len() == 3 && issues[0].message == "Expected line break and indent of 4 spaces before 'z'."
+    assert issues[0].autofix is .Some(patch) && patch.edits.len() == 4
+    assert issues[1].message == "Expected indent of 8 spaces." && issues[2].message == "Expected indent of 4 spaces."
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "ansi", .Null).is_empty()
+}
+
+test "LT02 a closing inline condition can expose the preceding table alias" {
+    let sql = "SELECT x FROM a JOIN b AS u ON a.x =\nu.y WHERE flag;"
+    let fixed = "SELECT x FROM a JOIN\n    b\n        AS u\n    ON\n        a.x =\n        u.y\nWHERE flag;"
+    let issues = indent_run(sql, "ansi", .Null)
+    assert issues.len() == 3 && issues[0].message == "Expected line break and indent of 4 spaces before 'AS'."
+    assert issues[0].autofix is .Some(patch) && patch.edits.len() == 4
+    assert issues[2].message == "Expected line break and no indent before 'WHERE'."
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "ansi", .Null).is_empty()
+}
+
+test "LT02 JOIN and table indentation open different levels before the same ON" {
+    let sql = "SELECT r.x FROM r JOIN t ON r.k =\nt.id ORDER BY r.q;"
+    let nested = std.json.Value.parse(r#"{"ruleConfigs":{"indentation":{"indented_joins":true}}}"#)?
+    let newline = std.json.Value.parse(r#"{"ruleConfigs":{"indentation":{"indented_using_on_newline":true}}}"#)?
+    let ending = "\n        ON\n            r.k =\n            t.id\nORDER BY r.q;"
+    for (config, prefix) in [(nested, "SELECT r.x FROM r\n    JOIN t"), (newline, "SELECT r.x FROM r JOIN\n    t")] {
+        let issues = indent_run(sql, "ansi", config)
+        assert issues.len() == 3 && issues[0].message == "Expected line break and indent of 4 spaces before 'r'."
+        assert issues[1].message == "Expected indent of 4 spaces."
+        assert issues[2].message == "Expected line break and no indent before 'ORDER'."
+        let fixed = "$prefix$ending"
+        assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "ansi", config).is_empty()
+    }
+}
+
+test "LT02 disabling the ON margin still permits a hanging USING list" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"indentation":{"indented_using_on":false}}}"#)?
+    let sql = "SELECT x FROM a JOIN b ON a.id =\nb.id;"
+    let fixed = "SELECT\n    x FROM a JOIN b ON a.id =\nb.id;"
+    let issues = indent_run(sql, "ansi", config)
+    assert issues.len() == 2 && issues[0].message == "Expected line break and indent of 4 spaces before 'x'."
+    assert issues[1].message == "Expected indent of 4 spaces." && issues[1].autofix.is_none()
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "ansi", config).is_empty()
+    indent_check_reflow("SELECT x FROM a JOIN\nb USING (x,\ny);",
+        "SELECT x FROM a JOIN\n    b USING (\n    x,\n    y\n);", "ansi", config)
+}
+
+test "LT02 a derived table retains its bracket margin under a separate ON" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"indentation":{"indented_using_on_newline":true,"indented_using_on":false}}}"#)?
+    indent_check_reflow("SELECT x FROM a JOIN (\nSELECT y FROM t\n)\nAS u ON x = u.y ORDER BY k;",
+        "SELECT x FROM a JOIN (\n    SELECT y FROM t\n)\n    AS u\nON x = u.y ORDER BY k;", "ansi", config)
+}
+
+test "LT02 required implicit FROM joins table lists and respects a clause exemption" {
+    let required = std.json.Value.parse(r#"{"ruleConfigs":{"indentation":{"implicit_indents":"require"}}}"#)?
+    let sql = "SELECT x\r\nFROM\r\n  a,\r\n    b;"
+    let issues = indent_run(sql, "ansi", required)
+    assert issues.len() == 2
+    for issue in issues {
+        assert issue.message == "Removed line break in favor of implicit indentation."
+        let .Some(span) = issue.span else { assert false }
+        assert sql[span.start..span.end] == "\r\n"
+    }
+    assert issues[0].autofix is .Some(first) && first.edits == [lt_edit(14, 18, " ")]
+    assert issues[1].autofix is .Some(second) && second.edits == [lt_edit(20, 26, " ")]
+    let fixed = "SELECT x\r\nFROM a, b;"
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "ansi", required).is_empty()
+    let skip = std.json.Value.parse(r#"{"ruleConfigs":{"indentation":{"implicit_indents":"require","skip_implicit_indents_in":"from_clause"}}}"#)?
+    indent_check_reflow("SELECT x\nFROM\na,\nb\nJOIN u ON\nu.x = a.x;",
+        "SELECT x\nFROM\n    a,\n    b\nJOIN u ON\n    u.x = a.x;", "ansi", skip)
+}
+
+test "LT02 implicit JOIN conditions preserve line comments while closing a relation" {
+    let required = std.json.Value.parse(r#"{"ruleConfigs":{"indentation":{"implicit_indents":"require"}}}"#)?
+    let sql = "SELECT fn(x,\ny) AS total FROM a\nAS s JOIN b ON -- note\nx OR y;"
+    let fixed = "SELECT fn(\n    x,\n    y) AS total FROM a\n        AS s JOIN b ON -- note\n    x OR y;"
+    let issues = indent_run(sql, "ansi", required)
+    assert issues.len() == 4 && issues[2].message == "Expected indent of 12 spaces."
+    assert issues[3].message == "Expected indent of 8 spaces."
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "ansi", required).is_empty()
+    indent_check_reflow("SELECT x FROM a JOIN b ON\na.x = b.y WHERE flag;",
+        "SELECT x FROM a JOIN b ON a.x = b.y\nWHERE flag;", "ansi", required)
+}
+
+test "LT02 a window releases its projection before a hanging implicit JOIN condition" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"indentation":{"implicit_indents":"allow"}}}"#)?
+    let sql = "SELECT SUM(x) OVER (\nORDER BY y) AS v FROM t AS s JOIN u ON s.x =\nu.x;"
+    let fixed = "SELECT\n    SUM(x) OVER (\n        ORDER BY y\n    ) AS v\nFROM t AS s\nJOIN u ON s.x =\n    u.x;"
+    let issues = indent_run(sql, "ansi", config)
+    assert issues.len() == 4 && issues[0].message == "Expected indent of 4 spaces."
+    assert issues[2].message == "Expected line break and no indent before 'JOIN'."
+    assert issues[2].autofix is .Some(patch) && patch.edits.len() == 3
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "ansi", config).is_empty()
+}
+
+test "LT02 an alias can carry a function argument up to an explicit JOIN" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"indentation":{"implicit_indents":"allow"}}}"#)?
+    let sql = "SELECT f(\nx) AS v FROM a\nAS s\nJOIN b ON 1=1;"
+    let fixed = "SELECT\n    f(\n        x) AS v FROM a\n        AS s\nJOIN b ON 1=1;"
+    let issues = indent_run(sql, "ansi", config)
+    assert issues.len() == 3 && issues[1].message == "Expected indent of 8 spaces."
+    assert issues[2].message == "Expected indent of 12 spaces."
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "ansi", config).is_empty()
+    indent_check_reflow("SELECT f(\nx) AS v FROM a AS s\nJOIN b ON 1=1;",
+        "SELECT\n    f(\n        x\n    ) AS v\nFROM a AS s\nJOIN b ON 1=1;", "ansi", config)
+}
+
+test "LT02 a hanging JOIN alias carries the final predicate through the first pass" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"indentation":{"indented_joins":true}}}"#)?
+    let sql = "SELECT * FROM src LEFT JOIN lookup AS b ON z\nAND b.x;"
+    let fixed = "SELECT * FROM src LEFT JOIN lookup\n    AS b ON z\n    AND b.x;"
+    let issues = indent_run(sql, "ansi", config)
+    assert issues.len() == 2 && issues[0].message == "Expected line break and indent of 4 spaces before 'AS'."
+    assert issues[1].message == "Expected indent of 8 spaces."
+    indent_check_reflow(sql, fixed, "ansi", config)
+    indent_check_reflow("SELECT * FROM src LEFT JOIN lookup AS b ON f(\nx\n) = b.x;",
+        "SELECT * FROM src LEFT JOIN lookup AS b ON f(\n        x\n    ) = b.x;", "ansi", config)
+}
+
+test "LT02 a derived table keeps its own margin when moving ON after the alias" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"indentation":{"indented_using_on_newline":true}}}"#)?
+    let sql = "SELECT * FROM a JOIN (\nSELECT x\nFROM t\n) AS b ON x =\nb.id\nWHERE x;"
+    let fixed = "SELECT * FROM a JOIN (\n    SELECT x\n    FROM t\n) AS b\n    ON\n        x =\n        b.id\nWHERE x;"
+    let issues = indent_run(sql, "ansi", config)
+    assert issues.len() == 5 && issues[2].message == "Expected line break and no indent before 'ON'."
+    assert issues[3].message == "Expected line break and indent of 8 spaces before 'x'."
+    indent_check_reflow(sql, fixed, "ansi", config)
+}
+
+test "LT02 a closing WHERE group shares its first correction with the preceding ON" {
+    let sql = "SELECT x FROM t JOIN\n    u ON\n    x = y WHERE a AND (x\nOR y)\nORDER BY a"
+    let fixed = "SELECT x FROM t JOIN\n    u\n    ON\n        x = y\nWHERE\n    a AND (\n        x\n        OR y\n    )\nORDER BY a"
+    let issues = indent_run(sql, "ansi", .Null)
+    assert issues.len() == 2 && issues[0].message == "Expected line break and indent of 4 spaces before 'a'."
+    assert issues[0].autofix is .Some(patch) && patch.edits.len() == 6
+    assert issues[1].message == "Expected indent of 4 spaces."
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "ansi", .Null).is_empty()
+}
+
+test "LT02 implicit WHERE releases an inline ON at an explicit ORDER BY" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"indentation":{"implicit_indents":"allow"}}}"#)?
+    let sql = "SELECT x FROM a JOIN b ON a.id =\nb.id WHERE x IN (\nSELECT x FROM t\n)\nORDER BY y;"
+    let fixed = "SELECT x FROM a JOIN b\n    ON a.id =\n        b.id WHERE x IN (\n        SELECT x FROM t\n    )\nORDER BY y;"
+    let issues = indent_run(sql, "ansi", config)
+    assert issues.len() == 4 && issues[0].message == "Expected line break and no indent before 'ON'."
+    assert issues[2].message == "Expected indent of 12 spaces." && issues[3].message == "Expected indent of 8 spaces."
+    indent_check_reflow(sql, fixed, "ansi", config)
+}
+
+test "LT02 nested projection breaks share their closing margin before an explicit JOIN" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"indentation":{"implicit_indents":"allow"}}}"#)?
+    let sql = "SELECT g(\nf(a,\nb)) AS v FROM a AS s\nJOIN b ON 1=1;"
+    let fixed = "SELECT\n    g(\n        f(\n            a,\n            b\n        )\n    ) AS v\nFROM a AS s\nJOIN b ON 1=1;"
+    let issues = indent_run(sql, "ansi", config)
+    assert issues.len() == 7 && issues[2].message == "Expected line break and indent of 8 spaces before 'a'."
+    assert issues[4].message == "Expected line break and indent of 8 spaces before ')'."
+    assert issues[5].message == issues[4].message
+    indent_check_reflow(sql, fixed, "ansi", config)
+    let explicit = "SELECT g(\nf(\na,\nb)) AS v FROM a AS s\nJOIN b ON 1=1;"
+    assert indent_run(explicit, "ansi", config)[5].message == "Expected line break and indent of 4 spaces before ')'."
+    indent_check_reflow(explicit, fixed, "ansi", config)
+}
+
+test "LT02 a separate aliased table can supply the only enabled ON margin" {
+    let flat = std.json.Value.parse(r#"{"ruleConfigs":{"indentation":{"indented_on_contents":false}}}"#)?
+    let contents = std.json.Value.parse(r#"{"ruleConfigs":{"indentation":{"indented_using_on":false}}}"#)?
+    for config in [flat, contents] {
+        indent_check_reflow("SELECT * FROM src JOIN\nb AS u ON x =\ny;",
+            "SELECT * FROM src JOIN\n    b AS u ON x =\ny;", "ansi", config)
+        let sql = "SELECT * FROM src\nJOIN b AS u ON x =\ny;"
+        let fixed = "SELECT * FROM src\nJOIN\n    b AS u ON x =\ny;"
+        let issues = indent_run(sql, "ansi", config)
+        assert issues.len() == 2 && issues[0].message == "Expected line break and indent of 4 spaces before 'b'."
+        assert issues[1].message == "Expected indent of 4 spaces." && issues[1].autofix.is_none()
+        assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "ansi", config).is_empty()
+    }
+}
+
+test "LT02 an inline WHERE owns the delayed JOIN and ON breaks after a multiline condition" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"indentation":{"indented_using_on_newline":true}}}"#)?
+    let sql = "SELECT x FROM a JOIN b ON\nz\nAND y WHERE x;"
+    let fixed = "SELECT x FROM a JOIN\n    b\n        ON\n            z\n            AND y\nWHERE x;"
+    let issues = indent_run(sql, "ansi", config)
+    assert issues.len() == 3 && issues[0].message == "Expected indent of 4 spaces."
+    assert issues[1].message == issues[0].message
+    assert issues[2].message == "Expected line break and no indent before 'WHERE'."
+    assert issues[2].autofix is .Some(patch) && patch.edits.len() == 3
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "ansi", config).is_empty()
+    indent_check_reflow("SELECT x FROM a JOIN b ON\nz\nAND y\nWHERE x;", fixed, "ansi", config)
+}
+
+test "LT02 an open FROM relation contributes to the first JOIN margin" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"indentation":{"indented_joins":true}}}"#)?
+    let sql = "SELECT\nx FROM\na\nAS s JOIN\nb ON\nx\nAND y\nWHERE z;"
+    let fixed = "SELECT\n    x FROM\n    a\n        AS s\n    JOIN\n        b\n        ON\n            x\n            AND y\nWHERE z;"
+    let issues = indent_run(sql, "ansi", config)
+    assert issues.len() == 8 && issues[3].message == "Expected line break and indent of 4 spaces before 'JOIN'."
+    assert issues[5].message == "Expected line break and indent of 4 spaces before 'ON'."
+    indent_check_reflow(sql, fixed, "ansi", config)
+}
+
+test "LT02 a CTE closing bracket preserves the wrapped ON margin" {
+    let sql = "WITH q AS (\nSELECT x FROM a JOIN b ON a.id =\nb.id WHERE id IN (\nSELECT id FROM t\n))\nSELECT * FROM q;"
+    let fixed = "WITH q AS (\n    SELECT x FROM a JOIN b ON\n        a.id =\n        b.id WHERE id IN (\n        SELECT id FROM t\n    )\n)\nSELECT * FROM q;"
+    let issues = indent_run(sql, "ansi", .Null)
+    assert issues.len() == 6 && issues[3].message == "Expected indent of 12 spaces."
+    assert issues[5].message == "Expected line break and no indent before ')'."
+    indent_check_reflow(sql, fixed, "ansi")
+    indent_check_reflow("SELECT * FROM (SELECT x FROM a JOIN b ON a.id =\nb.id WHERE id IN (\nSELECT id FROM t\n)) AS q;",
+        "SELECT * FROM (SELECT x FROM a JOIN b ON\n    a.id =\n    b.id WHERE id IN (\n    SELECT id FROM t\n)) AS q;", "ansi")
+}
+
+test "LT02 splitting WHERE also releases a derived query surrounding the JOIN" {
+    let sql = "SELECT * FROM (SELECT x FROM a JOIN b ON\na.id = b.id WHERE flag =\ny) AS q;"
+    let fixed = "SELECT * FROM (\n    SELECT x FROM a JOIN b\n        ON\n            a.id = b.id\n    WHERE\n        flag =\n        y\n) AS q;"
+    let issues = indent_run(sql, "ansi", .Null)
+    assert issues.len() == 2 && issues[0].message == "Expected indent of 4 spaces."
+    assert issues[1].message == "Expected line break and no indent before 'WHERE'."
+    assert issues[1].autofix is .Some(patch) && patch.edits.len() == 6
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "ansi", .Null).is_empty()
+}
+
+test "LT02 a later ORDER BY remains inside the CTE closed by a JOIN continuation" {
+    let sql = "WITH sub AS (SELECT x FROM a LEFT JOIN b ON\nx\nAND y WHERE id IN (\nSELECT k FROM t\n)\nORDER BY z)\nSELECT * FROM sub;"
+    let fixed = "WITH sub AS (\n    SELECT x FROM a LEFT JOIN b\n        ON\n            x\n            AND y\n    WHERE\n        id IN (\n            SELECT k FROM t\n        )\n    ORDER BY z\n)\nSELECT * FROM sub;"
+    let issues = indent_run(sql, "ansi", .Null)
+    assert issues.len() == 5 && issues[2].message == "Expected line break and indent of 4 spaces before 'id'."
+    assert issues[2].autofix is .Some(patch) && patch.edits.len() == 6
+    assert issues[3].message == "Expected indent of 8 spaces."
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "ansi", .Null).is_empty()
+}
+
+test "LT02 an implicit table alias can keep an inline derived query open" {
+    let sql = "SELECT e FROM m JOIN (SELECT x FROM a s JOIN b ON a.x =\nb.x WHERE (\nx\nOR y)) AS d ON m.id = d.id;"
+    let fixed = "SELECT e FROM m JOIN (SELECT x FROM a\n    s JOIN b ON a.x =\nb.x WHERE (\n    x\n    OR y\n)) AS d ON m.id = d.id;"
+    let issues = indent_run(sql, "ansi", .Null)
+    assert issues.len() == 5 && issues[0].message == "Expected line break and indent of 4 spaces before 's'."
+    assert issues[1].autofix.is_none() && issues[4].message == "Expected line break and indent of 4 spaces before ')'."
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "ansi", .Null).is_empty()
+}
+
+test "LT02 a shared single ON margin leaves the parent EXISTS break intact" {
+    let sql = "SELECT id FROM t WHERE EXISTS (\nSELECT x FROM a JOIN b ON a.id =\nb.id WHERE flag =\ny);"
+    let fixed = "SELECT id FROM t WHERE EXISTS (\n    SELECT\n        x FROM a JOIN b ON a.id =\n    b.id WHERE flag =\n    y\n);"
+    let flat = std.json.Value.parse(r#"{"ruleConfigs":{"indentation":{"indented_on_contents":false}}}"#)?
+    let contents = std.json.Value.parse(r#"{"ruleConfigs":{"indentation":{"indented_using_on":false}}}"#)?
+    for config in [flat, contents] {
+        let issues = indent_run(sql, "ansi", config)
+        assert issues.len() == 5 && issues[2].message == "Expected indent of 8 spaces."
+        assert issues[3].message == issues[2].message
+        assert issues[4].message == "Expected line break and no indent before ')'."
+        indent_check_reflow(sql, fixed, "ansi", config)
+    }
+}
+
+test "LT02 a carried projection keeps the nested WHERE at its query margin" {
+    let sql = "WITH q AS (\nSELECT x,\ny FROM a JOIN b ON -- note\nx AND y WHERE y\n)\nSELECT * FROM q;"
+    let fixed = "WITH q AS (\n    SELECT\n        x,\n        y FROM a JOIN b\n        ON -- note\n            x AND y\n    WHERE y\n)\nSELECT * FROM q;"
+    let issues = indent_run(sql, "ansi", .Null)
+    assert issues.len() == 5 && issues[3].message == "Expected indent of 12 spaces."
+    assert issues[4].message == "Expected line break and indent of 4 spaces before 'WHERE'."
+    assert issues[4].autofix is .Some(patch) && patch.edits.len() == 2
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "ansi", .Null).is_empty()
+}
+
+test "LT02 a single ON margin closes with a newly split CTE" {
+    let sql = "WITH sub AS (SELECT x,\ny FROM a LEFT JOIN b\nON x =\ny WHERE x\nAND y)\nSELECT * FROM sub;"
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"indentation":{"indented_on_contents":false}}}"#)?
+    let fixed = "WITH sub AS (\n    SELECT\n        x,\n        y FROM a LEFT JOIN b\n        ON x =\n        y WHERE\n        x\n        AND y\n)\nSELECT * FROM sub;"
+    let issues = indent_run(sql, "ansi", config)
+    assert issues.len() == 6 && issues[4].message == "Expected indent of 4 spaces."
+    assert issues[5].autofix is .Some(patch) && patch.edits.len() == 3
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "ansi", config).is_empty()
+}
+
+test "LT02 a bare ON condition is an operand inside a nested query" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"indentation":{"implicit_indents":"allow"}}}"#)?
+    let sql = "WITH q AS (SELECT x FROM a JOIN b ON\nx WHERE f(a,\nb))\nSELECT * FROM q;"
+    let fixed = "WITH q AS (\n    SELECT x FROM a JOIN b\n        ON\n            x WHERE f(a,\n        b)\n)\nSELECT * FROM q;"
+    let issues = indent_run(sql, "ansi", config)
+    assert issues.len() == 3 && issues[0].message == "Expected indent of 4 spaces."
+    assert issues[2].autofix is .Some(patch) && patch.edits.len() == 3
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "ansi", config).is_empty()
+    indent_check_reflow("SELECT * FROM (SELECT x FROM a JOIN b ON x =\ny WHERE (\nz\nOR v)) AS q;",
+        "SELECT * FROM (SELECT x FROM a JOIN b ON x =\n    y WHERE (\n    z\n    OR v\n)) AS q;", "ansi", config)
+}
+
+test "LT02 the alias margin ends before the derived query's closing bracket" {
+    let sql = "SELECT * FROM (SELECT x FROM a JOIN b AS t ON x =\ny WHERE f(a,\nb)) AS q;"
+    let fixed = "SELECT * FROM (\n    SELECT x FROM a JOIN b\n        AS t ON x =\n    y WHERE\n        f(\n            a,\n            b\n        )\n) AS q;"
+    let issues = indent_run(sql, "ansi", .Null)
+    assert issues.len() == 5 && issues[1].message == "Expected indent of 8 spaces."
+    assert issues[3].message == "Expected line break and indent of 4 spaces before ')'."
+    assert issues[4].message == "Expected line break and no indent before ')'."
+    assert issues[4].autofix is .Some(patch) && patch.edits.len() == 4
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "ansi", .Null).is_empty()
+    indent_check_reflow("SELECT x FROM a JOIN b\nAS t ON x =\ny WHERE\nflag;",
+        "SELECT x FROM a JOIN b\n    AS t ON x =\ny WHERE\n    flag;", "ansi")
+}
+
+test "LT02 a derived relation and its alias release one margin at a time" {
+    let sql = "SELECT * FROM a JOIN (SELECT x\nFROM src)\nAS b ON a.id\n= b.id WHERE\ny;"
+    let fixed = "SELECT * FROM a JOIN (\n    SELECT x\n    FROM src)\n    AS b\n    ON\n        a.id\n        = b.id\nWHERE\n    y;"
+    let issues = indent_run(sql, "ansi", .Null)
+    assert issues.len() == 6 && issues[2].message == "Expected indent of 8 spaces."
+    assert issues[4].message == "Expected line break and no indent before 'WHERE'."
+    assert issues[4].autofix is .Some(patch) && patch.edits.len() == 3
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "ansi", .Null).is_empty()
+    indent_check_reflow("SELECT * FROM a JOIN (SELECT x FROM src)\nAS b ON a.id\n= b.id WHERE\ny;",
+        "SELECT * FROM a JOIN (SELECT x FROM src)\n    AS b ON a.id\n= b.id WHERE\n    y;", "ansi")
+    indent_check_reflow("SELECT * FROM (\nSELECT x\nFROM src\n)\nAS b JOIN a ON a.id\n= b.id WHERE\ny;",
+        "SELECT * FROM (\n    SELECT x\n    FROM src\n)\n    AS b JOIN a ON a.id\n= b.id WHERE\n    y;", "ansi")
+}
+
+test "LT02 an opened projection can carry a lone derived table close with implicit indents" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"indentation":{"implicit_indents":"allow"}}}"#)?
+    let sql = "SELECT * FROM (SELECT x FROM src\n)\nAS b JOIN a ON a.id\n= b.id WHERE\nflag;"
+    let fixed = "SELECT\n    * FROM (SELECT x FROM src\n)\n    AS b\nJOIN a\n    ON a.id\n        = b.id\nWHERE\n    flag;"
+    let issues = indent_run(sql, "ansi", config)
+    assert issues.len() == 5
+    for i in [0u64, 2, 4] { indent_check_location(sql, "ansi", issues[i]) }
+    let join = sql.find(" JOIN")?
+    let where = sql.find(" WHERE")?
+    assert issues[1].span == .Some(Span { start: join, end: join + 1 })
+    assert issues[3].span == .Some(Span { start: where, end: where + 1 })
+    assert issues[1].autofix is .Some(first) && first.edits.len() == 2
+    assert issues[3].autofix is .Some(last) && last.edits.len() == 2
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "ansi", config).is_empty()
+}

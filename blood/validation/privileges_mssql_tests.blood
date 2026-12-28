@@ -1,0 +1,84 @@
+namespace flowscope
+
+test "T-SQL DENY permits database-wide actions and requires complete principals and options" {
+    for dialect in ["mssql", "fabric"] {
+        for action in ["SELECT", "DELETE", "INSERT", "UPDATE", "REFERENCES", "SELECT, UPDATE, REFERENCES"] {
+            check_utility("DENY $action TO x", dialect)?
+            check_utility("DENY $action TO analyst, [user] CASCADE AS dbo", dialect)?
+        }
+        check_val_error("DENY SELECT ON", dialect, "identifier, found: EOF")
+        check_val_error("DENY SELECT ON OBJECT:: TO x", dialect, "an identifier, found: TO")
+        check_val_error("DENY SELECT TO @x", dialect, "an identifier, found: @x")
+        check_val_error("DENY INSERT TO y,", dialect, "an identifier, found: EOF")
+        check_val_error("DENY REFERENCES TO y CASCADE AS", dialect, "an identifier, found: EOF")
+        check_val_error("DENY UPDATE TO y WITH GRANT OPTION", dialect, "end of statement, found: WITH")
+        check_val_error("DENY DELETE FROM y", dialect, "TO, found: FROM")
+    }
+}
+
+test "SQLFluff accepts T-SQL role parameters only in the lint grammar" {
+    for dialect in ["mssql", "fabric"] {
+        for sql in [
+            "GRANT SELECT ON dbo.t TO @reader WITH GRANT OPTION", "DENY SELECT TO @a, guest",
+            "REVOKE UPDATE FROM @owner CASCADE AS @admin", "DENY SELECT TO reader AS @user"
+        ] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+            assert parse_sql_input(sql, dialect, true)?.len() == 1
+        }
+        for sql in ["DENY SELECT TO @", "GRANT INSERT TO @@role", "REVOKE EXECUTE FROM @role,",
+            "DENY SELECT TO @a.b", "DENY CONTROL TO user1 AS @@role", "DENY SELECT TO @reader WITH GRANT OPTION"] {
+            assert (try parse_sql_input(sql, dialect, true)).is_err()
+        }
+    }
+}
+
+test "T-SQL permissions keep securables, columns and principal lists distinct" {
+    for dialect in ["mssql", "fabric"] {
+        for sql in [
+            "GRANT ALTER ON SERVER ROLE::serverRole1 TO serverRole2",
+            "GRANT ALL, SELECT (id, name), EXEC, UPDATE (name) ON ..t TO PUBLIC, NULL, [user]",
+            "REVOKE GRANT OPTION FOR CONTROL ON REMOTE SERVICE BINDING::a.b..d TO reader CASCADE AS dbo",
+            "DENY ALL PRIVILEGES TO PUBLIC CASCADE AS [all]",
+            "GRANT CONTROL (a) TO PUBLIC WITH GRANT OPTION AS owner",
+            "DENY CONTROL ON CONTRACT::[contract] TO NULL",
+            "GRANT ALL PRIVILEGES ON MESSAGE TYPE::m1 (a, b) TO writer",
+            "GRANT SEND ON SERVICE::[svc] TO public", "REVOKE ALTER ON ROUTE::r FROM [u]",
+            "GRANT SELECT ON ...t TO role", "REVOKE ALL ON a.b.c.d.e FROM reader"
+        ] { check_utility(sql, dialect)? }
+        for sql in [
+            "GRANT SELECT (a) ON t (b) TO x", "GRANT CONTROL (a,) ON t TO x",
+            "GRANT ALL ON x,y TO u", "GRANT ALL ON a.* TO u", "GRANT ALL ON .. TO x",
+            "DENY CONTROL ON REMOTE SERVICE::x TO user1", "GRANT SELECT ON MESSAGE TYPE:: TO x",
+            "REVOKE SELECT ON t FROM s.u", "GRANT SELECT ON t TO @x", "GRANT SELECT ON t TO []",
+            "DENY CONTROL ON t TO role x", "GRANT SELECT ON t TO x,",
+            "GRANT SELECT ON t TO r GRANTED BY x", "GRANT ALL ON t TO r COPY CURRENT GRANTS",
+            "DENY SELECT ON t TO r RESTRICT", "REVOKE SELECT FROM r AS PUBLIC",
+            "GRANT UPDATE ON t TO r AS x WITH GRANT OPTION", "DENY SELECT ON t TO r WITH GRANT OPTION"
+        ] { assert (try parse_sql_with_dialect(sql, dialect)).is_err() }
+    }
+    check_utility("GRANT EXECUTE, VIEW DEFINITION ON EXTERNAL MODEL::MyModel TO analyst", "mssql")?
+    assert (try parse_sql_with_dialect("GRANT EXECUTE ON EXTERNAL MODEL::MyModel TO analyst", "fabric")).is_err()
+}
+
+test "T-SQL database and server permissions consume only complete modifiers" {
+    for dialect in ["mssql", "fabric"] {
+        for sql in [
+            "GRANT ALTER ANY COLUMN MASTER KEY, ALTER ANY EXTERNAL MODEL TO analyst",
+            "GRANT CREATE EXTERNAL LANGUAGE, ALTER ANY EXTERNAL JOB TO reader",
+            "GRANT ALTER ANY EVENT SESSION ADD TARGET, ALTER ANY DATABASE EVENT SESSION ENABLE TO operator1",
+            "DENY DROP ANY DATABASE EVENT SESSION TO operator1",
+            "REVOKE VIEW SERVER SECURITY STATE, VIEW DATABASE PERFORMANCE STATE FROM reader",
+            "GRANT VIEW SECURITY DEFINITION, VIEW ANY PERFORMANCE DEFINITION TO auditor",
+            "GRANT VIEW CRYPTOGRAPHICALLY SECURED DEFINITION, VIEW DATABASE SECURITY AUDIT TO auditor",
+            "GRANT VIEW LEDGER CONTENT, ALTER LEDGER CONFIGURATION, ENABLE LEDGER TO signer",
+            "DENY SELECT ALL USER SECURABLES TO guest"
+        ] { check_utility(sql, dialect)? }
+        for sql in [
+            "GRANT ALTER ANY EVENT SESSION DROP TO operator1", "GRANT ALTER ANY DATABASE EVENT SESSION ADD TABLE TO u",
+            "GRANT ALTER ANY EXTERNAL TO r", "GRANT VIEW SERVER PERFORMANCE TO r",
+            "GRANT VIEW ANY COLUMN MASTER KEY TO r", "GRANT VIEW CRYPTOGRAPHICALLY DEFINITION TO r",
+            "GRANT VIEW DATABASE SECURITY DEFINITION TO r", "GRANT ALTER ANY UNKNOWN TO r",
+            "GRANT CREATE CONTROL ALTER TO r", "GRANT SELECT UPDATE ON t TO r"
+        ] { assert (try parse_sql_with_dialect(sql, dialect)).is_err() }
+    }
+}

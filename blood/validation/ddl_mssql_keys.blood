@@ -1,0 +1,138 @@
+namespace flowscope
+
+// The database and backup clauses use a narrower ALGORITHM vocabulary
+// than CREATE SYMMETRIC KEY and CREATE ASYMMETRIC KEY.
+priv fn val_mssql_server_algorithm(key: view str) -> bool {
+    key is "AES_128" | "AES_192" | "AES_256" | "TRIPLE_DES_3KEY"
+}
+
+priv fn val_mssql_algorithm(mut p: ValParser, database: bool = false) fails { ValError } {
+    if !val_mssql_server_algorithm(val_key(p)) &&
+        (database || !(val_key(p) is "DES" | "DESX" | "TRIPLE_DES" | "RC2" | "RC4" | "RC4_128" |
+            "RSA_512" | "RSA_1024" | "RSA_2048" | "RSA_3072" | "RSA_4096")) {
+        fail val_expected(p, "a key algorithm")
+    }
+    p.i += 1
+}
+
+priv fn val_mssql_key_statement(mut p: ValParser, verb: view str) -> bool fails { ValError } {
+    if val_triple(mut p, "DATABASE", "ENCRYPTION", "KEY") {
+        if verb != "DROP" { val_mssql_database_key(mut p, verb == "ALTER")? }
+    } else if verb == "ALTER" && val_triple(mut p, "SERVICE", "MASTER", "KEY") {
+        val_mssql_service_key(mut p)?
+    } else if val_pair(mut p, "CRYPTOGRAPHIC", "PROVIDER") {
+        val_mssql_source_ident(mut p)?
+        if verb == "DROP" { return true }
+        if verb == "ALTER" && (val_take(mut p, "ENABLE") || val_take(mut p, "DISABLE")) { return true }
+        val_need(mut p, "FROM")?
+        val_mssql_file_literal(mut p)?
+    } else if val_triple(mut p, "COLUMN", "MASTER", "KEY") {
+        val_mssql_source_ident(mut p)?
+        if verb == "ALTER" { fail val_expected(p, "CREATE or DROP COLUMN MASTER KEY") }
+        if verb == "CREATE" { val_mssql_column_master(mut p)? }
+    } else if val_triple(mut p, "COLUMN", "ENCRYPTION", "KEY") {
+        val_mssql_source_ident(mut p)?
+        if verb != "DROP" { val_mssql_column_key(mut p, verb == "ALTER")? }
+    } else {
+        let certificate = val_take(mut p, "CERTIFICATE")
+        let symmetric = !certificate && val_pair(mut p, "SYMMETRIC", "KEY")
+        if !symmetric && !certificate && !val_pair(mut p, "ASYMMETRIC", "KEY") { return false }
+        val_mssql_source_ident(mut p)?
+        if verb == "DROP" {
+            if !certificate && val_take(mut p, "REMOVE") {
+                val_need(mut p, "PROVIDER")?
+                val_need(mut p, "KEY")?
+            }
+        } else if verb == "ALTER" {
+            if symmetric {
+                if !val_take(mut p, "ADD") { val_need(mut p, "DROP")? }
+                val_mssql_encryptors(mut p)?
+            } else { val_mssql_alter_certificate(mut p, certificate)? }
+        } else {
+            if val_take(mut p, "AUTHORIZATION") { val_mssql_source_ident(mut p)? }
+            if certificate { val_mssql_create_certificate(mut p)? }
+            else { val_mssql_create_key(mut p, symmetric)? }
+        }
+    }
+    true
+}
+
+priv fn val_mssql_database_key(mut p: ValParser, alter: bool) fails { ValError } {
+    if !alter || val_take(mut p, "REGENERATE") {
+        val_need(mut p, "WITH")?
+        val_need(mut p, "ALGORITHM")?
+        val_need(mut p, "=")?
+        val_mssql_algorithm(mut p, true)?
+        if alter && !val_matches(p, "ENCRYPTION") { return }
+    }
+    val_need(mut p, "ENCRYPTION")?
+    val_need(mut p, "BY")?
+    val_need(mut p, "SERVER")?
+    if !val_take(mut p, "CERTIFICATE") {
+        val_need(mut p, "ASYMMETRIC")?
+        val_need(mut p, "KEY")?
+    }
+    val_mssql_source_ident(mut p)?
+}
+
+priv fn val_mssql_service_key(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "WITH") {
+        let _ = val_take(mut p, "FORCE")
+        val_need(mut p, "REGENERATE")?
+        return
+    }
+    let old = val_take(mut p, "OLD_ACCOUNT")
+    if !old { val_need(mut p, "NEW_ACCOUNT")? }
+    val_need(mut p, "=")?
+    val_mssql_text(mut p)?
+    val_need(mut p, ",")?
+    val_need(mut p, val_choice(old, "OLD_PASSWORD", "NEW_PASSWORD"))?
+    val_need(mut p, "=")?
+    val_mssql_text(mut p)?
+}
+
+priv fn val_mssql_create_key(mut p: ValParser, symmetric: bool) fails { ValError } {
+    let from = val_take(mut p, "FROM")
+    if from && (symmetric || val_matches(p, "PROVIDER")) {
+        val_need(mut p, "PROVIDER")?
+        val_mssql_source_ident(mut p)?
+        if !symmetric || val_matches(p, "WITH") { val_mssql_key_options(mut p, true)? }
+    } else if from { val_mssql_certificate_source(mut p, false)? }
+    else if symmetric { val_mssql_key_options(mut p, false)? }
+    else {
+        val_need(mut p, "WITH")?
+        val_need(mut p, "ALGORITHM")?
+        val_need(mut p, "=")?
+        val_mssql_algorithm(mut p)?
+    }
+    if symmetric {
+        if !from || val_matches(p, "ENCRYPTION") { val_mssql_encryptors(mut p)? }
+    } else { val_mssql_optional_password(mut p)? }
+}
+
+priv fn val_mssql_key_options(mut p: ValParser, provider: bool) fails { ValError } {
+    val_need(mut p, "WITH")?
+    let seen = Set.new<str>()
+    loop {
+        let key = val_mssql_setting(mut p, mut seen)?
+        match p.t[key].upper {
+            "ALGORITHM" => val_mssql_algorithm(mut p)?,
+            "PROVIDER_KEY_NAME" if provider => val_mssql_text(mut p)?,
+            "KEY_SOURCE" | "IDENTITY_VALUE" if !provider => val_mssql_text(mut p)?,
+            "CREATION_DISPOSITION" if provider => {
+                if !val_take(mut p, "CREATE_NEW") { val_need(mut p, "OPEN_EXISTING")? }
+            },
+            _ => { p.i = key; fail val_expected(p, "a key option") },
+        }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_mssql_encryptors(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "ENCRYPTION")?
+    val_need(mut p, "BY")?
+    loop {
+        let _ = val_mssql_encryptor(mut p)?
+        if !val_take(mut p, ",") { break }
+    }
+}

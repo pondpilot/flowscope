@@ -4,43 +4,122 @@ namespace flowscope
 // a following query, comma or trailing token is not part of a pipe merely
 // because the previous stage was valid.
 priv fn val_pipe_operator(mut p: ValParser) fails { ValError } {
+    val_pipe_stage(mut p)?
+    if p.dialect == "clickhouse" { let _ = val_settings(mut p)? }
+}
+
+priv fn val_pipe_stage(mut p: ValParser) fails { ValError } {
+    let click = p.dialect == "clickhouse"
+    let spark = val_in_family(p, "databricks")
+    if val_set_prefix(p) || (val_key(p) is "UNION" | "INTERSECT" | "EXCEPT") ||
+        spark && val_matches(p, "MINUS") {
+        val_pipe_set(mut p)?
+        return
+    }
+    if click && !val_click_pipe_stage(val_key(p)) { fail val_expected(p, "a ClickHouse pipe operator") }
     match val_key(p) {
-        "SELECT" | "EXTEND" => {
+        "DISTINCT" if !spark => p.i += 1,
+        "WITH" if p.dialect == "bigquery" => {
             p.i += 1
-            val_projection_item(mut p)?
-            while val_take(mut p, ",") { val_projection_item(mut p)? }
+            val_with_items(mut p, true)?
+        },
+        "SELECT" | "EXTEND" => {
+            let select = val_matches(p, "SELECT")
+            p.i += 1
+            if spark { val_spark_pipe_projection(mut p, select)? }
+            else if select && p.dialect == "bigquery" {
+                val_bigquery_output(mut p, true)?
+                val_projection(mut p, true)?
+            } else if click {
+                if select { val_distinct(mut p)? }
+                val_projection(mut p, true)?
+            } else {
+                val_projection_item(mut p)?
+                while val_take(mut p, ",") { val_projection_item(mut p)? }
+            }
+            if p.dialect == "bigquery" && val_take(mut p, "WINDOW") { val_windows(mut p)? }
+        },
+        "SET" | "EVAL" if spark => {
+            p.i += 1
+            val_spark_pipe_assign(mut p)?
         },
         "SET" => {
             p.i += 1
             val_assignments(mut p)?
         },
-        "DROP" => {
-            // The DROP stage uses sqlparser's loose identifier list.
+        "DROP" if spark => {
             p.i += 1
-            while p.i < p.t.len() && !(val_key(p) is "=" | ";" | "|>") { p.i += 1 }
+            loop {
+                val_spark_pipe_name(mut p)?
+                while val_take(mut p, ".") { val_spark_pipe_name(mut p)? }
+                if !val_take(mut p, ",") { break }
+            }
+        },
+        "DROP" => {
+            p.i += 1
+            val_name(mut p)?
+            while val_take(mut p, ",") { val_name(mut p)? }
         },
         "AS" => {
             p.i += 1
-            val_ident(mut p)?
+            if spark { val_spark_pipe_name(mut p)? }
+            else { val_ident(mut p)? }
+        },
+        "LIMIT" if p.dialect == "bigquery" => {
+            p.i += 1
+            val_bigquery_limit(mut p)?
         },
         "WHERE" | "LIMIT" => {
-            let limit = val_key(p) == "LIMIT"
+            let limit = val_matches(p, "LIMIT")
             p.i += 1
             val_expr(mut p)?
             if limit && val_take(mut p, "OFFSET") { val_expr(mut p)? }
+            // An immediately following WINDOW attaches to WHERE and
+            // is explicitly prohibited in a Spark filter stage.
+            if !limit && p.dialect == "sparksql" && val_matches(p, "WINDOW") {
+                fail val_expected(p, "end of statement")
+            }
+        },
+        "OFFSET" if click || spark => {
+            p.i += 1
+            val_expr(mut p)?
+        },
+        "AGGREGATE" if spark => {
+            p.i += 1
+            val_spark_pipe_aggregate(mut p)?
+        },
+        "AGGREGATE" if click => {
+            p.i += 1
+            if val_matches(p, "GROUP") { fail val_expected(p, "an aggregate expression") }
+            val_projection(mut p, true)?
+            if val_pair(mut p, "GROUP", "BY") { val_projection(mut p)? }
         },
         "AGGREGATE" => {
             p.i += 1
-            if val_key(p) != "GROUP" { val_pipe_aggregates(mut p)? }
-            if val_pair(mut p, "GROUP", "BY") { val_pipe_aggregates(mut p)? }
+            if p.dialect == "bigquery" { val_bigquery_modifier(mut p)? }
+            if !val_matches(p, "GROUP") { val_pipe_aggregates(mut p)? }
+            if p.dialect == "bigquery" && val_take(mut p, "GROUP") {
+                let _ = val_bigquery_hint(mut p)?
+                let ordered = val_take(mut p, "AND")
+                if ordered { val_need(mut p, "ORDER")? }
+                val_need(mut p, "BY")?
+                val_pipe_groups(mut p, ordered)?
+            } else if val_pair(mut p, "GROUP", "BY") { val_pipe_aggregates(mut p)? }
         },
+        "ORDER" | "CLUSTER" | "DISTRIBUTE" | "SORT" if spark => val_spark_pipe_order(mut p)?,
         "ORDER" => {
             p.i += 1
+            if p.dialect == "bigquery" { let _ = val_bigquery_hint(mut p)? }
             if !val_take(mut p, "BY") { fail val_expected(p, "one of BY") }
-            val_order_list(mut p)?
+            if click { val_query_order(mut p)? } else { val_order_list(mut p)? }
         },
         "TABLESAMPLE" => val_table_sample(mut p)?,
-        "RENAME" => {
+        "MATCH_RECOGNIZE" if p.dialect == "bigquery" => {
+            p.i += 1
+            val_match_recognize(mut p)?
+            val_bigquery_alias(mut p)?
+        },
+        "RENAME" if !spark => {
             p.i += 1
             loop {
                 val_ident(mut p)?
@@ -49,12 +128,23 @@ priv fn val_pipe_operator(mut p: ValParser) fails { ValError } {
                 if !val_take(mut p, ",") { break }
             }
         },
-        "UNION" | "INTERSECT" | "EXCEPT" => val_pipe_set(mut p)?,
-        "CALL" => {
+        "CALL" if p.dialect == "bigquery" => {
+            p.i += 1
+            if !val_take(mut p, "IF") { val_bigquery_path(mut p)? }
+            val_bigquery_arguments(mut p)?
+            let _ = val_bigquery_hint(mut p)?
+            val_pipe_alias(mut p)?
+            if val_hinted_by(mut p, "PARTITION")? { val_expr_list(mut p)? }
+            if val_hinted_by(mut p, "ORDER")? { val_order_list(mut p)? }
+        },
+        "CALL" if !spark => {
             p.i += 1
             val_name(mut p)?
             val_arguments(mut p)?
             val_pipe_alias(mut p)?
+        },
+        "PIVOT" | "UNPIVOT" | "BIN" if p.dialect == "sparksql" => {
+            let _ = val_spark_extension(mut p, true)?
         },
         "PIVOT" => {
             p.i += 1
@@ -62,51 +152,103 @@ priv fn val_pipe_operator(mut p: ValParser) fails { ValError } {
             val_pipe_alias(mut p)?
         },
         "UNPIVOT" => {
-            p.i += 1
-            val_need(mut p, "(")?
-            val_ident(mut p)?
-            val_need(mut p, "FOR")?
-            val_ident(mut p)?
-            val_need(mut p, "IN")?
-            val_names(mut p)?
-            val_need(mut p, ")")?
+            if p.dialect == "bigquery" || spark { val_unpivot(mut p)? }
+            else {
+                p.i += 1
+                val_need(mut p, "(")?
+                val_ident(mut p)?
+                val_need(mut p, "FOR")?
+                val_ident(mut p)?
+                val_need(mut p, "IN")?
+                val_names(mut p)?
+                val_need(mut p, ")")?
+            }
             val_pipe_alias(mut p)?
         },
-        "JOIN" | "INNER" | "LEFT" | "RIGHT" | "FULL" | "CROSS" => {
-            if val_join_tail(mut p, { _, _ => () })? != 1 {
-                fail ValError { text: "Join pipe operator must have a single join" }
-            }
+        "," if click => {
+            p.i += 1
+            val_tables(mut p)?
         },
+        _ if click => {
+            if val_join_tail(mut p, { _, _ => () })? == 0 { fail val_expected(p, "a ClickHouse join") }
+        },
+        "NATURAL" | "HASH" | "LOOKUP" if p.dialect == "bigquery" => val_pipe_join(mut p)?,
+        "NATURAL" | "SEMI" | "ANTI" | "ASOF" if spark => val_pipe_join(mut p)?,
+        "JOIN" | "INNER" | "LEFT" | "RIGHT" | "FULL" | "CROSS" => val_pipe_join(mut p)?,
+        _ if spark => fail val_expected(p, "a Spark pipe operator"),
         _ => fail val_expected(p, "one of SELECT or EXTEND or SET or DROP or AS or WHERE or LIMIT or AGGREGATE or ORDER or TABLESAMPLE or RENAME or UNION or INTERSECT or EXCEPT or CALL or PIVOT or UNPIVOT or JOIN or INNER or LEFT or RIGHT or FULL or CROSS"),
     }
 }
 
+priv fn val_click_pipe_stage(key: str) -> bool {
+    key is "WHERE" | "SELECT" | "EXTEND" | "SET" | "DROP" | "AS" | "AGGREGATE" | "DISTINCT" |
+        "ORDER" | "LIMIT" | "OFFSET" | "JOIN" | "INNER" | "LEFT" | "RIGHT" | "FULL" | "CROSS" |
+        "GLOBAL" | "LOCAL" | "NATURAL" | "ANY" | "ALL" | "ASOF" | "SEMI" | "ANTI" | "ONLY" |
+        "ARRAY" | "PASTE" | ","
+}
+
+priv fn val_pipe_join(mut p: ValParser) fails { ValError } {
+    if val_join_tail(mut p, { _, _ => () })? != 1 {
+        fail ValError { text: "Join pipe operator must have a single join" }
+    }
+}
+
 priv fn val_pipe_alias(mut p: ValParser) fails { ValError } {
-    if val_take(mut p, "AS") || val_ident_at(p) { val_ident(mut p)? }
+    if val_take(mut p, "AS") || val_alias_ident(p, false) && !val_reserved(p, true) { val_ident(mut p)? }
 }
 
 priv fn val_pipe_aggregates(mut p: ValParser) fails { ValError } {
+    val_pipe_item(mut p)?
+    while val_take(mut p, ",") { val_pipe_item(mut p)? }
+}
+
+priv fn val_pipe_item(mut p: ValParser) fails { ValError } {
+    val_expr(mut p)?
+    if val_take(mut p, "AS") {
+        if !val_ident_at(p) { fail val_expected(p, "an identifier after AS") }
+        p.i += 1
+    } else if val_alias_ident(p, false) && !(val_key(p) is "ASC" | "DESC" | "GROUP") { p.i += 1 }
+    val_order_options(mut p)
+}
+
+// Only standalone keys take aliases and ordering in BigQuery. Empty
+// grouping () must stand alone, including when it precedes another pipe.
+priv fn val_pipe_groups(mut p: ValParser, ordered: bool) fails { ValError } {
+    if !ordered && val_pair(mut p, "(", ")") { return }
     loop {
-        val_expr(mut p)?
-        if val_take(mut p, "AS") {
-            if !val_ident_at(p) { fail val_expected(p, "an identifier after AS") }
-            p.i += 1
-        } else if val_ident_at(p) && !(val_key(p) is "ASC" | "DESC" | "GROUP") { p.i += 1 }
-        if !val_take(mut p, "ASC") { let _ = val_take(mut p, "DESC") }
+        let sets = val_has_pair(p, "GROUPING", "SETS")
+        if sets || (val_key(p) is "ROLLUP" | "CUBE") && val_next_is(p, "(") {
+            if ordered { fail val_expected(p, "a standalone grouping expression") }
+            p.i += if sets { 2 } else { 1 }
+            let _ = val_group_tuples(mut p, sets)?
+        } else {
+            if val_matches(p, "ALL") || val_has_pair(p, "(", ")") {
+                fail val_expected(p, "a grouping expression")
+            }
+            val_pipe_item(mut p)?
+        }
         if !val_take(mut p, ",") { break }
     }
 }
 
 priv fn val_pipe_set(mut p: ValParser) fails { ValError } {
-    let op = p.i
-    p.i += 1
-    if !val_take(mut p, "DISTINCT") {
-        if !p.t[op].word("UNION") {
-            fail ValError { text: "${p.t[op].upper} pipe operator requires DISTINCT modifier" }
-        }
-        let _ = val_take(mut p, "ALL")
+    let _ = val_set_operator(mut p, true)?
+    if val_in_family(p, "databricks") {
+        // Spark takes a single query primary. Parentheses may enclose
+        // a complete query, but another pipe applies to the combined set.
+        val_set_operand(mut p, true)?
+        return
     }
-    let _ = val_pair(mut p, "BY", "NAME")
+    if p.dialect == "clickhouse" && !val_matches(p, "(") {
+        let start = p.i
+        val_query(mut p)?
+        for i in start..p.i {
+            if p.t[i].text == "|>" && p.t[i].depth == p.t[start].depth {
+                fail val_expected(p, "parentheses around a pipe set operand")
+            }
+        }
+        return
+    }
     loop {
         val_need(mut p, "(")?
         val_derived(mut p)?

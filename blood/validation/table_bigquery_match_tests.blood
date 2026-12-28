@@ -1,0 +1,49 @@
+namespace flowscope
+
+test "BigQuery row patterns allow empty alternatives and parameter bounds in either query syntax" {
+    let header = "ORDER BY k COLLATE 'und:ci' DESC NULLS LAST MEASURES max(A.x) AS m AFTER MATCH SKIP TO NEXT ROW"
+    for pattern in [
+        "", "()", "(A|)", "|A||B|", "(|A|) B ()", "A?? B+? C*?", r"^^$$^", r"$ A$",
+        "A{0xAF} B{,}? C{1,}? D{,2}?", "A{@n} B{?,@@p.k} C{1, @`limit`}",
+        "A{18446744073709551616}", "(`select` | A) (B C)?", "(^A $)+",
+    ] {
+        let clause = "MATCH_RECOGNIZE ($header PATTERN ($pattern) DEFINE A AS x > 0 OPTIONS (`Use_longest_match` = @mode))"
+        check_val_accept("SELECT m FROM t $clause AS matched", "bigquery")
+        check_val_accept("FROM t |> $clause |> SELECT m", "bigquery")
+    }
+    check_val_accept("SELECT * FROM t MATCH_RECOGNIZE (ORDER BY k MEASURES x AS n PATTERN (A) DEFINE A AS TRUE OPTIONS ())", "bigquery")
+}
+
+test "BigQuery row pattern anchors, counts and reserved names use distinct productions" {
+    let header = "SELECT * FROM t MATCH_RECOGNIZE (ORDER BY k MEASURES x AS n"
+    for pattern in [
+        "^?", "$+", "$ ?", r"$A", "A{1}?", "A{1.2}", "A{-1}", "A{@p.x}", "A{1,,2}", "A++",
+        "A**", "A{?}*", "A{,}??", "SELECT", "A WITHIN", "TRUE", "@x", "A {-B-}", "PERMUTE(A,B)",
+    ] { check_val_error("$header PATTERN ($pattern) DEFINE A AS TRUE)", "bigquery", "sql parser error") }
+    let suffix = "PATTERN (A) DEFINE A AS TRUE)"
+    for missing in ["ORDER BY k", "MEASURES x AS n", "ORDER BY k MEASURES x n"] {
+        check_val_error("SELECT * FROM t MATCH_RECOGNIZE ($missing $suffix", "bigquery", "sql parser error")
+    }
+    for clause in ["ALL ROWS PER MATCH", "ONE ROW PER MATCH", "AFTER MATCH SKIP TO FIRST A"] {
+        check_val_error("$header $clause $suffix", "bigquery", "sql parser error")
+    }
+    check_val_error("$header $suffix AS matched(x)", "bigquery", "sql parser error")
+    check_val_error("FROM t |> MATCH_RECOGNIZE (ORDER BY k MEASURES x AS n $suffix AS WHERE", "bigquery", "sql parser error")
+    let nested = "$header PATTERN ("
+    for _ in 0..60 { nested.push("(") }
+    for _ in 0..60 { nested.push(")") }
+    nested.push(") DEFINE A AS TRUE)")
+    check_val_error(nested, "bigquery", "recursion limit exceeded")
+}
+
+test "BigQuery sorting accepts text and parameter collations before direction" {
+    for collation in ["'und:ci'", "'und' ':ci'", "?", "@sort_order", "@@env.name"] {
+        let order = "ORDER BY k COLLATE $collation DESC NULLS LAST, id"
+        check_val_accept("SELECT * FROM t $order", "bigquery")
+        check_val_accept("SELECT AVG(x) OVER ($order) FROM t", "bigquery")
+        check_val_accept("SELECT ARRAY_AGG(x $order) FROM t", "bigquery")
+    }
+    for collation in ["name", "NULL", "1", "b'x'", "'x' COLLATE 'y'"] {
+        check_val_error("SELECT * FROM t ORDER BY k COLLATE $collation", "bigquery", "sql parser error")
+    }
+}

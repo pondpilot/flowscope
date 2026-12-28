@@ -1,0 +1,155 @@
+namespace flowscope
+
+test "Spark routine completions respect temporary shadowing and qualified table functions" {
+    let base = "CREATE FUNCTION twice(x INT) RETURNS INT RETURN x*2;"
+    let local = "CREATE TEMPORARY FUNCTION twice(s STRING) RETURNS STRING RETURN s;"
+    for d in ["sparksql", "databricks"] {
+        let temp = items_test_request(d, "$base $local SELECT twi|ce(y)")
+        assert items_find(temp, "twice")?.detail == .Some("twice(s STRING)")
+        assert items_find(temp, "twice")?.insert_text == "twice"
+        let restored = items_test_request(d, "$base $local DROP TEMPORARY FUNCTION IF EXISTS Twice; SELECT twi|")
+        assert items_find(restored, "twice")?.detail == .Some("twice(x INT)")
+        let table = "CREATE FUNCTION math.twice(n INT) RETURNS TABLE(v INT) RETURN SELECT n*2;"
+        let from = items_test_request(d, "$table SELECT * FROM math.twi|")
+        assert items_find(from, "twice")?.insert_text == "twice("
+        let scalar = items_test_request(d, "$table SELECT math.twi|")
+        assert !scalar.items.any { i => i.kind == "function" && i.label == "twice" }
+        let dropped = items_test_request(d, "$table DROP FUNCTION math.Twice; SELECT * FROM math.twi|")
+        assert !dropped.items.any { i => i.kind == "function" && i.label == "twice" }
+    }
+    for d in ["sparksql", "hive"] {
+        let sql = "CREATE TEMPORARY FUNCTION twice AS 'org.example.F'; SELECT twi|"
+        let item = items_find(items_test_request(d, sql), "twice")?
+        assert item.detail == .Some("twice") && item.insert_text == "twice("
+    }
+}
+
+test "MySQL and MariaDB routine completions preserve definitions and case-insensitive drops" {
+    let sql = "CREATE DEFINER=`app`@`localhost` FUNCTION db.twice(x INT) RETURNS INT DETERMINISTIC BEGIN SET x = x*2; RETURN x; END;"
+    let call = items_test_request("mysql", "$sql SELECT db.twi|ce(3)")
+    let item = items_find(call, "twice")?
+    assert item.detail == .Some("db.twice(x INT)") && item.insert_text == "twice"
+    let columns = items_test_request("mysql", "$sql SELECT db.twi| FROM users db")
+    assert !columns.items.any { i => i.kind == "function" && i.label == "twice" }
+    let decl = "CREATE FUNCTION twice(x INT) RETURNS INT RETURN x*2;"
+    let changed = "CREATE OR REPLACE FUNCTION Twice(x INT, y INT) RETURNS INT RETURN x+y;"
+    let newer = items_test_request("mariadb", "$decl $changed SELECT twi|")
+    assert items_find(newer, "Twice")?.detail == .Some("Twice(x INT, y INT)")
+    for d in ["mysql", "mariadb"] {
+        let drop = items_test_request(d, "$decl DROP FUNCTION IF EXISTS TWICE; SELECT twi|")
+        assert !drop.items.any { i => i.kind == "function" && i.label == "twice" }
+        let ext = "CREATE AGGREGATE FUNCTION twice RETURNS REAL SONAME 'udf_example.so'; SELECT twi|"
+        assert items_find(items_test_request(d, ext), "twice")?.category == "aggregate"
+    }
+}
+
+test "the editor reads complete function headers before the active statement" {
+    for (d, sql, label, insert, detail) in [
+        ("bigquery", "-- λ😄\r\nCREATE TEMP FUNCTION Twice(x INT64) AS (x * 2); SELECT Tw|ice(1)",
+            "Twice", "Twice", "Twice(x INT64)"),
+        ("bigquery", "CREATE TEMP FUNCTION `new name`(x INT64) AS (x); SELECT ne|",
+            "new name", "`new name`(", "`new name`(x INT64)"),
+        ("bigquery", "CREATE TEMP FUNCTION my_net(x STRING) AS (CONCAT('a;b',x)); WITH q AS (SELECT my_n|) SELECT * FROM q",
+            "my_net", "my_net(", "my_net(x STRING)"),
+        ("duckdb", "CREATE OR REPLACE TEMP FUNCTION fact_n(x) AS x * 2; SELECT fac|t_n(1)",
+            "fact_n", "fact_n", "fact_n(x)"),
+        ("duckdb", "CREATE MACRO \"new name\"() AS 2; SELECT ne|",
+            "new name", "\"new name\"(", "\"new name\"()"),
+    ] {
+        let result = items_test_request(d, sql)
+        assert items_test_top(result, label)
+        let item = items_find(result, label)?
+        assert item.kind == "function" && item.insert_text == insert
+        assert item.detail == .Some(detail.clone())
+    }
+    let agg = items_test_request("bigquery", "CREATE TEMP AGGREGATE FUNCTION my_sum(x INT64) AS (SUM(x)); SELECT my_s|")
+    assert items_find(agg, "my_sum")?.category == "aggregate"
+}
+
+test "table routines are offered at relation sites and keep an existing argument list" {
+    for (d, decl) in [
+        ("bigquery", "CREATE TABLE FUNCTION local_rows(n INT64) AS (SELECT n)"),
+        ("duckdb", "CREATE MACRO local_rows(n) AS TABLE SELECT * FROM range(n)"),
+    ] {
+        for query in ["SELECT * FROM loc|al_rows(2)", "SELECT * FROM t JOIN loc|al_rows(3) ON true"] {
+            let result = items_test_request(d, "$decl; $query")
+            let item = items_find(result, "local_rows")?
+            assert item.kind == "function" && item.insert_text == "local_rows"
+            assert !result.items.any { it => it.kind == "table" && it.label == "local_rows" }
+        }
+        let fresh = items_test_request(d, "$decl; SELECT * FROM local_r|")
+        assert items_find(fresh, "local_rows")?.insert_text == "local_rows("
+        assert !items_test_top(items_test_request(d, "$decl; SELECT local_r|"), "local_rows")
+    }
+    let builtin = items_test_request("duckdb", "SELECT * FROM rea|d_csv('data.csv')")
+    assert !builtin.items.any { it => it.kind == "table" && it.label == "read_csv" }
+}
+
+test "qualified script functions complete the last component and retain argument lists" {
+    for (d, sql, name, edit, detail) in [
+        ("bigquery", "CREATE FUNCTION ds.twice(n INT64) AS (n*2); SELECT ds.tw|ice(2)",
+            "twice", "twice", "ds.twice(n INT64)"),
+        ("bigquery", "CREATE FUNCTION `my-project.ds.twice`(n INT64) AS (n*2); SELECT `my-project`.ds.tw|",
+            "twice", "twice(", "`my-project.ds.twice`(n INT64)"),
+        ("bigquery", "CREATE TABLE FUNCTION ds.rows_for(n INT64) AS (SELECT n); SELECT * FROM ds.rows_|for(2)",
+            "rows_for", "rows_for", "ds.rows_for(n INT64)"),
+        ("duckdb", "CREATE MACRO util.twice(n) AS n*2; DROP MACRO other.twice; SELECT UTIL.tw|",
+            "twice", "twice(", "util.twice(n)"),
+        ("duckdb", "CREATE MACRO \"my.tools\".\"new fn\"(n) AS n; SELECT \"my.tools\".ne|",
+            "new fn", "\"new fn\"(", "\"my.tools\".\"new fn\"(n)"),
+        ("duckdb", "CREATE MACRO util.rowset(n) AS TABLE SELECT n; SELECT * FROM util.row|set(2)",
+            "rowset", "rowset", "util.rowset(n)"),
+        ("clickhouse", "CREATE FUNCTION twice ON CLUSTER src AS x -> x*2; SELECT tw|",
+            "twice", "twice(", "twice(x)"),
+        ("clickhouse", "CREATE FUNCTION mul_n AS (x, n) -> x*n; SELECT mul_|n(2,3)",
+            "mul_n", "mul_n", "mul_n(x, n)"),
+    ] {
+        let result = items_test_request(d, sql)
+        let item = items_find(result, name)?
+        assert item.kind == "function" && item.insert_text == edit
+        assert item.detail == .Some(detail.clone())
+    }
+}
+
+test "a script declaration is visible only in its namespace and yields to a source binding" {
+    let bq = "CREATE FUNCTION ds.double_n(n INT64) AS (n*2);"
+    let duck = "CREATE MACRO util.double_n(n) AS n*2;"
+    for (d, sql) in [
+        ("bigquery", "$bq SELECT ds.double_| FROM users AS ds"),
+        ("bigquery", "$bq SELECT other.double_|"),
+        ("bigquery", "$bq DROP FUNCTION ds.double_n; SELECT ds.double_|"),
+        ("duckdb", "$duck SELECT util.double_| FROM util"),
+        ("duckdb", "$duck DROP MACRO IF EXISTS util.double_n; SELECT util.double_|"),
+        ("duckdb", "CREATE MACRO \"my.tools\".double_n(n) AS n; SELECT my.tools.double_|"),
+        ("clickhouse", "CREATE FUNCTION double_n AS n -> n*2; DROP FUNCTION double_n; SELECT double_|"),
+    ] {
+        let result = items_test_request(d, sql)
+        assert !result.items.any { item => item.kind == "function" && item.label == "double_n" }
+    }
+}
+
+test "DROP and replacement take effect in script order" {
+    let base = "CREATE MACRO oldfn(x) AS x;"
+    let newer = items_test_request("duckdb", "$base CREATE OR REPLACE MACRO oldfn(x,y) AS x+y; SELECT oldf|")
+    assert items_find(newer, "oldfn")?.detail == .Some("oldfn(x, y)")
+    let keep = items_test_request("duckdb", "$base CREATE MACRO IF NOT EXISTS oldfn(x,y) AS x+y; SELECT oldf|")
+    assert items_find(keep, "oldfn")?.detail == .Some("oldfn(x)")
+    let shadow = items_test_request("bigquery", "CREATE TEMP FUNCTION abs(x INT64) AS (x); SELECT ab|s(1)")
+    assert shadow.items.len() == 1 && shadow.items[0].label == "abs"
+    for (d, sql) in [
+        ("bigquery", "CREATE TEMP FUNCTION oldfn(x INT64) AS (x); DROP FUNCTION IF EXISTS oldfn; SELECT oldf|"),
+        ("duckdb", "$base DROP MACRO OLDFN; SELECT oldf|"),
+        ("duckdb", "$base DROP FUNCTION oldfn; SELECT oldf|"),
+        ("duckdb", "CREATE MACRO oldfn() AS TABLE SELECT 1; DROP MACRO TABLE oldfn; SELECT * FROM oldf|"),
+        ("duckdb", "$base SELECT * FROM oldf|"),
+        ("duckdb", "$base SELECT another.oldf|"),
+        ("bigquery", "CREATE FUNCTION dataset.oldfn(x INT64) AS (x); SELECT oldf|"),
+        ("bigquery", "SELECT 1; BEGIN CREATE TEMP FUNCTION oldfn() AS (1); END; SELECT oldf|"),
+        ("bigquery", "CREATE TEMP FUNCTION oldfn(x INT64) AS (x+); SELECT oldf|"),
+        ("duckdb", "SELECT oldf|; CREATE MACRO oldfn() AS 2"),
+        ("duckdb", "SELECT 'CREATE MACRO oldfn() AS 2'; /* CREATE MACRO oldfn() AS 2; */ SELECT oldf|"),
+    ] {
+        let result = items_test_request(d, sql)
+        assert !result.items.any { item => item.kind == "function" && item.label == "oldfn" }
+    }
+}

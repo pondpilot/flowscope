@@ -24,6 +24,7 @@ priv fn desc_inline_value(token: Token, dialect: str, dollar: bool) -> Option<st
 }
 
 priv fn desc_string(raw: str, mode: str) -> Option<str> {
+    if mode == "clickhouse" && lex_click_string_width(raw) == 3 { return .Some(unquote(raw)) }
     if raw.len() < 2 || !raw.starts_with("'") || !raw.ends_with("'") { return .None }
     let backslash = mode == "E" || mode == "U&" || lex_backslash(mode)
     if !backslash || !raw.contains("\\") { return .Some(unquote(raw)) }

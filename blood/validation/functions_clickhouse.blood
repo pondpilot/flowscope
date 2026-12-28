@@ -1,0 +1,248 @@
+namespace flowscope
+
+// Parenthesized tuples permit a trailing comma. In function calls only
+// a cast target can consume the final comma before the list sees it.
+priv fn val_click_arguments(mut p: ValParser, tuple: bool) -> u64 fails { ValError } {
+    let arrow = val_click_list_arrow(p.t, p.i)
+    let count: u64 = 0
+    loop {
+        if val_click_argument_settings(mut p)? { return count + 1 }
+        if count == 0 && arrow < p.t.len() {
+            p.i = arrow + 1
+            val_subexpr(mut p, 1)?
+            let _ = val_click_argument_alias(mut p)?
+        } else {
+            if count > 0 && !val_matches(p, "(") && val_identifier_lambda_arrow(p.t, p.i, true) < p.t.len() {
+                fail val_expected(p, "a parenthesized lambda after an argument")
+            }
+            if (tuple || !p.lint_extensions || !val_lint_call_argument(mut p)?) && !val_argument_expr(mut p)? {
+                let _ = val_click_argument_alias(mut p)?
+            }
+        }
+        count += 1
+        if !val_take(mut p, ",") || (tuple && val_matches(p, ")")) { break }
+    }
+    count
+}
+
+// SETTINGS by itself, or followed by an operator or subscript, is
+// still a column name. Only a setting name introduces the final list.
+priv fn val_click_argument_settings(mut p: ValParser) -> bool fails { ValError } {
+    if !p.click_table || !val_matches(p, "SETTINGS") || p.i + 1 >= p.t.len() || !p.t[p.i + 1].ident() { return false }
+    val_settings(mut p)?
+}
+
+// In f(a, b -> a+b) the arrow binds the leading list of identifiers
+// into a single lambda. Parenthesized parameters start a new argument.
+// Limit the lookahead to the start of the list to keep long lists linear.
+priv fn val_click_list_arrow(t: [Token], start: u64) -> u64 {
+    let i = start
+    loop {
+        let group = val_at(t, i) == "("
+        if group { i += 1 }
+        if i >= t.len() || !t[i].ident() { return t.len() }
+        i += 1
+        while i + 1 < t.len() && t[i].text == "." && t[i + 1].ident() { i += 2 }
+        if group {
+            if val_at(t, i) != ")" { return t.len() }
+            i += 1
+        }
+        if !group && i > start + 1 && val_at(t, i) == "->" { return i }
+        if i + 1 < t.len() && t[i].word("AS") && t[i + 1].ident() { i += 2 }
+        if val_at(t, i) != "," { return t.len() }
+        i += 1
+    }
+}
+
+priv fn val_click_value_alias(mut p: ValParser, implicit: bool = false) fails { ValError } {
+    let explicit = val_take(mut p, "AS")
+    if (explicit || implicit) && val_matches(p, "{") { val_relation_parameter(mut p)?; return }
+    if !explicit && (!implicit || p.i >= p.t.len() || !p.t[p.i].ident() || val_reserved(p, false) ||
+        val_matches(p, "IN")) { return }
+    if p.i >= p.t.len() || !p.t[p.i].ident() { fail val_expected(p, "an alias") }
+    p.i += 1
+}
+
+// Within an argument the alias can attach to an intermediate result,
+// e.g. sum(x IN [y] AS present = true). Only one alias is allowed.
+// Return the value boundary for lineage, including any continuation.
+priv fn val_click_argument_alias(mut p: ValParser, implicit: bool = false, stop: str = "") -> u64 fails { ValError } {
+    let end = p.i
+    val_click_value_alias(mut p, implicit)?
+    if p.i == end || val_key(p) == stop { return end }
+    let after = p.i
+    val_access(mut p, false)?
+    let _ = val_infix(mut p, 0)?
+    if p.i > after { p.i } else { end }
+}
+
+// CAST and TRY_CAST have both SQL and two-argument forms. In the
+// latter, either argument may carry its own explicit or implicit alias.
+priv fn val_click_cast(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    if !p.lint_extensions || !val_lint_call_pair(mut p, true)? { val_expr(mut p)? }
+    if !val_matches(p, "AS") || (val_at(p.t, p.i + 2) is "AS" | ",") {
+        val_click_value_alias(mut p, true)?
+    }
+    let sql_cast = val_take(mut p, "AS")
+    if sql_cast {
+        val_cast_target(mut p)?
+    } else {
+        val_need(mut p, ",")?
+        val_expr(mut p)?
+        val_click_value_alias(mut p, true)?
+    }
+    val_need(mut p, ")")?
+    // SQLFluff treats a two-argument CAST as a window-capable call.
+    if !sql_cast && p.lint_extensions && val_matches(p, "OVER") { let _ = val_contextual_over(mut p)? }
+}
+
+// A column expression can contain a wildcard, e.g. count(*), but
+// DEFAULT, ALIAS, MATERIALIZED and EPHEMERAL each require one value.
+priv fn val_click_column_value(mut p: ValParser) fails { ValError } {
+    let start = p.i
+    if val_argument_expr(mut p)? {
+        p.i = start
+        fail val_expected(p, "a scalar column expression")
+    }
+}
+
+// These productions allow aliases without AS on their operands. A
+// qualified or quoted routine with the same name uses ordinary arguments.
+priv fn val_click_alias_call(name: str) -> bool {
+    name is "SUBSTRING" | "POSITION" | "TRIM" | "OVERLAY" | "OVERLAYUTF8" | "EXTRACT" | "DATEPART" | "DATE_PART" |
+        "DATEADD" | "DATE_ADD" | "DATESUB" | "DATE_SUB" | "DATEDIFF" | "DATE_DIFF" |
+        "TIMESTAMPADD" | "TIMESTAMP_ADD" | "TIMESTAMPSUB" | "TIMESTAMP_SUB" | "TIMESTAMPDIFF" | "TIMESTAMP_DIFF"
+}
+
+priv fn val_click_date_field(key: str) -> bool {
+    !val_click_interval_unit(key).is_empty() || (key is "DOW" | "DOY" | "ISODOW" | "ISOYEAR" |
+        "CENTURY" | "DECADE" | "MILLENNIUM" | "TIMEZONE_HOUR" | "TIMEZONE_MINUTE" | "EPOCH")
+}
+
+priv fn val_click_call_arg(mut p: ValParser, stop: str = "") -> Span fails { ValError } {
+    let start = p.i
+    if start > 0 && p.t[start - 1].text == "," && !val_matches(p, "(") &&
+        val_identifier_lambda_arrow(p.t, start, true) < p.t.len() {
+        fail val_expected(p, "a parenthesized lambda after an argument")
+    }
+    let matcher = val_argument_expr(mut p)?
+    let end = if matcher || val_key(p) == stop { p.i } else { val_click_argument_alias(mut p, true, stop)? }
+    Span { start, end }
+}
+
+// A bare IN can already have been consumed as a comparison. Only the
+// outermost IN separates the two operands of POSITION. A parenthesized
+// comparison, a CASE condition, NOT IN and GLOBAL IN remain expressions.
+priv fn val_click_position_in(t: [Token], arg: Span) -> bool {
+    let cases: u64 = 0
+    let brackets: u64 = 0
+    for i in arg.start..arg.end {
+        if t[i].depth != t[arg.start].depth { continue }
+        if t[i].text == "[" { brackets += 1 }
+        if t[i].text == "]" && brackets > 0 { brackets -= 1 }
+        if brackets > 0 || i > arg.start && t[i - 1].text == "." { continue }
+        if t[i].word("CASE") { cases += 1 }
+        if t[i].word("END") && cases > 0 { cases -= 1 }
+        if cases == 0 && i > arg.start && t[i].word("IN") && !(t[i - 1].upper is "NOT" | "GLOBAL") { return true }
+    }
+    false
+}
+
+priv fn val_click_special_call(mut p: ValParser, name: str) fails { ValError } {
+    p.i += 1
+    if val_call_quantifier(p.t, p.i, p.dialect) { p.i += 1 }
+    // The formatter combines substring(s, x -> x) into a single
+    // tuple lambda. Only this form may close after one operand.
+    if name is "SUBSTRING" | "POSITION" {
+        let arrow = val_identifier_lambda_arrow(p.t, p.i, true)
+        if arrow == p.t.len() { arrow = val_click_list_arrow(p.t, p.i) }
+        if arrow < p.t.len() {
+            p.i = arrow + 1
+            val_subexpr(mut p, 1)?
+            while val_take(mut p, ",") { let _ = val_click_call_arg(mut p)? }
+            val_need(mut p, ")")?
+            return
+        }
+    }
+    let more = true
+    match name {
+        "OVERLAY" | "OVERLAYUTF8" => {
+            let _ = val_click_call_arg(mut p, "PLACING")?
+            if val_take(mut p, "PLACING") {
+                let _ = val_click_call_arg(mut p)?
+                val_need(mut p, "FROM")?
+                let _ = val_click_call_arg(mut p, "FOR")?
+                if val_take(mut p, "FOR") { let _ = val_click_call_arg(mut p)? }
+                more = false
+            }
+        },
+        "SUBSTRING" => {
+            let _ = val_click_call_arg(mut p)?
+            let from = val_take(mut p, "FROM")
+            if !from { val_need(mut p, ",")? }
+            let _ = val_click_call_arg(mut p, "FOR")?
+            let length = val_take(mut p, "FOR")
+            if length || (from && val_take(mut p, ",")) { let _ = val_click_call_arg(mut p)? }
+            more = !from && !length
+        },
+        "POSITION" => {
+            if val_matches(p, "IN") { fail val_expected(p, "a needle before IN") }
+            let first = val_click_call_arg(mut p, "IN")?
+            if val_take(mut p, "IN") {
+                let _ = val_click_call_arg(mut p)?
+                more = false
+            } else if val_click_position_in(p.t, first) { more = false }
+            else {
+                val_need(mut p, ",")?
+                let _ = val_click_call_arg(mut p)?
+            }
+        },
+        "TRIM" => {
+            if val_key(p) is "LEADING" | "TRAILING" | "BOTH" {
+                p.i += 1
+                let _ = val_click_call_arg(mut p)?
+                val_need(mut p, "FROM")?
+            }
+            let _ = val_click_call_arg(mut p)?
+        },
+        "EXTRACT" if val_next_is(p, "FROM") => {
+            if !val_click_date_field(val_key(p)) { fail val_expected(p, "a date/time field") }
+            p.i += 2
+            let _ = val_click_call_arg(mut p)?
+            more = false
+        },
+        "DATEPART" | "DATE_PART" => {
+            if !val_kind(p, "string") || !val_click_date_field(upper(val_click_unit_text(p.t[p.i]).clone())) {
+                fail val_expected(p, "a quoted date/time field")
+            }
+            p.i += 1
+            val_click_value_alias(mut p, true)?
+            val_need(mut p, ",")?
+            let _ = val_click_call_arg(mut p)?
+            more = false
+        },
+        _ if name != "EXTRACT" && val_interval_unit(p) => {
+            p.i += 1
+            val_need(mut p, ",")?
+            let _ = val_click_call_arg(mut p)?
+            val_need(mut p, ",")?
+            let _ = val_click_call_arg(mut p)?
+            if name.ends_with("DIFF") {
+                if val_take(mut p, ",") { let _ = val_click_call_arg(mut p)? }
+                more = false
+            }
+        },
+        _ => {
+            // extract(haystack, pattern) and dateAdd(date, interval)
+            // take expressions instead of a statically known unit.
+            if val_take(mut p, ")") { return }
+            let _ = val_click_call_arg(mut p)?
+        },
+    }
+    while more && val_take(mut p, ",") {
+        if val_click_argument_settings(mut p)? { break }
+        let _ = val_click_call_arg(mut p)?
+    }
+    val_need(mut p, ")")?
+}

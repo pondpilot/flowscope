@@ -1,0 +1,151 @@
+namespace flowscope
+
+priv fn val_db2_alter(mut p: ValParser) -> bool fails { ValError } {
+    if val_take(mut p, "SEQUENCE") {
+        val_name(mut p)?
+        val_db2_sequence(mut p, true)?
+        return true
+    }
+    if !val_take(mut p, "TABLE") { return false }
+    let _ = val_pair(mut p, "IF", "EXISTS")
+    val_table_name(mut p)?
+    // Db2 permits adjacent actions without a comma. Every iteration
+    // consumes a full action, including any nested query or column type.
+    loop {
+        if !val_db2_action(mut p)? { val_alter_op(mut p)? }
+        if val_take(mut p, ",") { continue }
+        if !(val_key(p) is "ADD" | "DROP" | "ALTER" | "RENAME" | "ATTACH" | "DETACH" | "DATA" | "APPEND" |
+            "VOLATILE" | "NOT" | "COMPRESS" | "ACTIVATE" | "DEACTIVATE" | "PCTFREE" | "LOCKSIZE" | "LOG") { break }
+    }
+    true
+}
+
+priv fn val_db2_action(mut p: ValParser) -> bool fails { ValError } {
+    let action = val_key(p).to_owned()
+    if (action is "ADD" | "ATTACH") && val_next_is(p, "PARTITION") {
+        p.i += 2
+        let name = !(val_key(p) is "STARTING" | "ENDING" | "FROM")
+        if name { val_ident(mut p)? }
+        val_db2_partition_bounds(mut p, action == "ADD" || !name)?
+        if action == "ATTACH" {
+            val_need(mut p, "FROM")?
+            val_table_name(mut p)?
+            if val_pair(mut p, "BUILD", "MISSING") || val_pair(mut p, "REQUIRE", "MATCHING") {
+                val_need(mut p, "INDEXES")?
+            }
+        } else if val_take(mut p, "IN") { val_db2_tablespace(mut p)? }
+    } else if val_pair(mut p, "DETACH", "PARTITION") {
+        val_ident(mut p)?
+        val_need(mut p, "INTO")?
+        val_table_name(mut p)?
+    } else if (action is "ADD" | "DROP") && (val_next(p) is "VERSIONING" | "PERIOD" | "SECURITY" | "RESTRICT" | "MATERIALIZED") {
+        let add = action == "ADD"
+        p.i += 1
+        if val_take(mut p, "VERSIONING") {
+            if add {
+                val_need(mut p, "USE")?
+                val_need(mut p, "HISTORY")?
+                val_need(mut p, "TABLE")?
+                val_table_name(mut p)?
+            }
+        } else if val_take(mut p, "PERIOD") {
+            if !val_take(mut p, "BUSINESS_TIME") { val_need(mut p, "SYSTEM_TIME")? }
+            if add {
+                val_need(mut p, "(")?
+                val_ident(mut p)?
+                val_need(mut p, ",")?
+                val_ident(mut p)?
+                val_need(mut p, ")")?
+            }
+        } else if val_take(mut p, "SECURITY") {
+            val_need(mut p, "POLICY")?
+            if add { val_name(mut p)? }
+        } else if val_take(mut p, "RESTRICT") {
+            val_need(mut p, "ON")?
+            val_need(mut p, "DROP")?
+        } else {
+            val_need(mut p, "MATERIALIZED")?
+            val_need(mut p, "QUERY")?
+            if add { val_db2_materialized_query(mut p)? }
+        }
+    } else if val_pair(mut p, "ADD", "DISTRIBUTE") { val_db2_distribute(mut p)? }
+    else if val_pair(mut p, "DROP", "DISTRIBUTION") { return true }
+    else if val_pair(mut p, "DROP", "UNIQUE") || val_pair(mut p, "DROP", "CHECK") { val_name(mut p)? }
+    else if val_triple(mut p, "ALTER", "FOREIGN", "KEY") || val_pair(mut p, "ALTER", "CHECK") {
+        val_name(mut p)?
+        if val_take(mut p, "ENABLE") || val_take(mut p, "DISABLE") {
+            val_need(mut p, "QUERY")?
+            val_need(mut p, "OPTIMIZATION")?
+        } else {
+            let _ = val_take(mut p, "NOT")
+            if !val_take(mut p, "TRUSTED") { val_need(mut p, "ENFORCED")? }
+        }
+    } else if action == "ALTER" {
+        let before = p.i
+        p.i += 1
+        let _ = val_take(mut p, "COLUMN")
+        val_ident(mut p)?
+        if val_pair(mut p, "SET", "GENERATED") {
+            if !val_take(mut p, "ALWAYS") {
+                val_need(mut p, "BY")?
+                val_need(mut p, "DEFAULT")?
+            }
+        } else if val_pair(mut p, "SET", "INCREMENT") {
+            val_need(mut p, "BY")?
+            val_db2_signed(mut p)?
+        } else if val_take(mut p, "RESTART") { val_db2_restart(mut p)? }
+        else {
+            p.i = before
+            return false
+        }
+    } else if val_pair(mut p, "DATA", "CAPTURE") {
+        val_db2_capture(mut p)?
+        if val_take(mut p, "INCLUDE") {
+            val_need(mut p, "LONGVAR")?
+            val_need(mut p, "COLUMNS")?
+        }
+    } else if val_take(mut p, "APPEND") {
+        if !val_take(mut p, "ON") { val_need(mut p, "OFF")? }
+    } else if val_take(mut p, "VOLATILE") || val_pair(mut p, "NOT", "VOLATILE") { val_need(mut p, "CARDINALITY")? }
+    else if val_take(mut p, "COMPRESS") { val_db2_compress(mut p)? }
+    else if val_pair(mut p, "ACTIVATE", "NOT") {
+        val_need(mut p, "LOGGED")?
+        val_need(mut p, "INITIALLY")?
+        if val_take(mut p, "WITH") {
+            val_need(mut p, "EMPTY")?
+            val_need(mut p, "TABLE")?
+        }
+    } else if val_take(mut p, "ACTIVATE") || val_take(mut p, "DEACTIVATE") {
+        val_need(mut p, "VALUE")?
+        val_need(mut p, "COMPRESSION")?
+    } else if val_take(mut p, "PCTFREE") { val_uint(mut p)? }
+    else if val_take(mut p, "LOCKSIZE") {
+        if !val_take(mut p, "ROW") && !val_take(mut p, "BLOCKINSERT") { val_need(mut p, "TABLE")? }
+    } else if val_triple(mut p, "LOG", "INDEX", "BUILD") {
+        if !val_take(mut p, "ON") && !val_take(mut p, "OFF") { val_need(mut p, "NULL")? }
+    } else { return false }
+    true
+}
+
+priv fn val_db2_materialized_query(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    val_derived(mut p)?
+    let seen: Set<str> = []
+    loop {
+        let key = val_key(p).to_owned()
+        if val_pair(mut p, "DATA", "INITIALLY") { val_need(mut p, "DEFERRED")? }
+        else if val_take(mut p, "REFRESH") {
+            if !val_take(mut p, "DEFERRED") { val_need(mut p, "IMMEDIATE")? }
+        } else if val_take(mut p, "ENABLE") || val_take(mut p, "DISABLE") {
+            key = "OPTIMIZATION"
+            val_need(mut p, "QUERY")?
+            val_need(mut p, "OPTIMIZATION")?
+        } else if val_pair(mut p, "MAINTAINED", "BY") {
+            if !(val_key(p) is "SYSTEM" | "USER" | "REPLICATION" | "FEDERATED_TOOL") {
+                fail val_expected(p, "materialized query maintainer")
+            }
+            p.i += 1
+        } else { break }
+        if !seen.insert(move key) { fail val_expected(p, "distinct materialized query option") }
+    }
+}

@@ -1,0 +1,80 @@
+namespace flowscope
+
+test "SQL Server storage attributes and ALTER actions respect column boundaries" {
+    for d in ["mssql", "fabric"] {
+        assert parse_sql_with_dialect("CREATE FULLTEXT INDEX ON ...t KEY INDEX i", d)?.len() == 1
+        assert (try parse_sql_with_dialect("CREATE FULLTEXT INDEX ON a.b.c.d.e KEY INDEX i", d)).is_err()
+        assert (try parse_sql_with_dialect("ALTER FULLTEXT INDEX ON a.b.c.d ENABLE", d)).is_err()
+        for sql in [
+            "CREATE TABLE t (x INT SPARSE, [s] XML COLUMN_SET FOR ALL_SPARSE_COLUMNS, k VARBINARY(MAX) FILESTREAM SPARSE)",
+            "CREATE TABLE t (x INT HIDDEN NULL, k VARCHAR(42) COLLATE Latin1_General_CI_AS MASKED WITH (FUNCTION=N'email()') SPARSE NOT NULL)",
+            "CREATE TABLE t (k INT ENCRYPTED WITH (ALGORITHM=N'algo', ENCRYPTION_TYPE=RANDOMIZED, COLUMN_ENCRYPTION_KEY=[K]))",
+            "CREATE TABLE t (k INT) AS NODE ON [PRIMARY] FILESTREAM_ON fs TEXTIMAGE_ON data",
+            "CREATE TABLE t (k INT) ON fg FEDERATED ON (k = id) TEXTIMAGE_ON [secondary] FILESTREAM_ON [fs]",
+            r"CREATE TABLE t (k INT, INDEX graph_key ($node_id), UNIQUE(k) NOT ENFORCED) AS NODE",
+            "CREATE TABLE d..t (x INT REFERENCES s.p, FOREIGN KEY(x) REFERENCES s.t(y) NOT ENFORCED)",
+            "CREATE TABLE t (x INT PRIMARY KEY WITH SORTED_DATA FILLFACTOR=80)",
+            "CREATE TABLE t (x INT, UNIQUE(x) WITH FILLFACTOR=90 SORTED_DATA_REORG)",
+            "CREATE TABLE t (x INT GENERATED ALWAYS AS TRANSACTION_ID START HIDDEN, y INT GENERATED ALWAYS AS SEQUENCE_NUMBER END)",
+            "ALTER TABLE t ALTER COLUMN x INT GENERATED ALWAYS AS SUSER_SID START HIDDEN WITH (ONLINE=ON)",
+            "ALTER TABLE t ENABLE CHANGE_TRACKING WITH (TRACK_COLUMNS_UPDATED=ON)",
+            "ALTER TABLE t DISABLE FILETABLE_NAMESPACE",
+            "ALTER TABLE t DROP INDEX i, COLUMN IF EXISTS x, CONSTRAINT c WITH (MOVE TO ps(k), MAXDOP=2, ONLINE=ON)",
+            "ALTER TABLE t ALTER INDEX ix REBUILD WITH (BUCKET_COUNT=128)",
+            "ALTER TABLE t SPLIT RANGE (1 + 2)",
+            "ALTER TABLE t MERGE RANGE (100)",
+            "ALTER TABLE t ADD x INT, y INT",
+        ] { check_val_accept(sql, d) }
+        for sql in [
+            "CREATE TABLE t (x INT COLUMN_SET FOR ALL_SPARSE_COLUMNS)",
+            "CREATE TABLE t (x XML(dbo.foo) COLUMN_SET FOR ALL_SPARSE_COLUMNS)",
+            "CREATE TABLE t (x INT HIDDEN SPARSE)",
+            "CREATE TABLE t (x INT ENCRYPTED WITH (ALGORITHM=N'algo', ENCRYPTION_TYPE=RANDOMIZED))",
+            "CREATE TABLE t (x INT ENCRYPTED WITH (ALGORITHM=N'algo', ALGORITHM=N'algo', COLUMN_ENCRYPTION_KEY=k))",
+            "CREATE TABLE t (x INT) FILESTREAM_ON a FILESTREAM_ON b",
+            "CREATE TABLE t (x INT) ON fg AS NODE",
+            "CREATE TABLE t (x INT GENERATED ALWAYS AS VERSION START)",
+            "CREATE TABLE t (x INT REFERENCES s.t(y) ON DELETE RESTRICT)",
+            "CREATE TABLE t (x INT REFERENCES s.t(y) MATCH FULL)",
+            "ALTER TABLE t ALTER COLUMN x INT GENERATED ALWAYS AS ROW START",
+            "ALTER TABLE t DISABLE CHANGE_TRACKING WITH (TRACK_COLUMNS_UPDATED=ON)",
+            "ALTER TABLE t DROP COLUMN c WITH (ONLINE=ON)",
+            "ALTER TABLE t ALTER INDEX ix REBUILD WITH (FILLFACTOR=80)",
+            "ALTER TABLE t ADD COLUMN x INT",
+            "ALTER TABLE t ADD x INT, ADD y INT",
+            "ALTER TABLE t ADD x INT, DROP COLUMN y",
+            "ALTER TABLE t SPLIT RANGE ()",
+            "CREATE TABLE a.b.c.d (x INT)",
+            "ALTER TABLE SELECT ADD x INT",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+    }
+    check_val_accept("CREATE TABLE files AS FILETABLE WITH (FILETABLE_DIRECTORY='docs')", "mssql")
+    assert (try parse_sql_with_dialect("CREATE TABLE files AS FILETABLE", "fabric")).is_err()
+}
+
+test "Fabric clone sources and distribution options remain distinct from SELECT inputs" {
+    let sql = "CREATE TABLE dbo.Employee AS CLONE OF d..EmployeeUSA AT N'2023-05-23T14:24:10.325'"
+    let parsed = parse_sql_with_dialect(sql, "fabric")?
+    assert parsed.len() == 1 && parsed[0].kind == "CREATE_TABLE"
+    let p = ValParser { t: lex(sql, "fabric"), dialect: "fabric", sql, i: 5 }
+    let source = val_fabric_clone(mut p)?
+    assert source == Span { start: 8, end: 12 } && p.i == p.t.len()
+    for query in [
+        "CREATE TABLE dbo.Employee AS CLONE OF dbo.EmployeeUSA",
+        "CREATE TABLE inventory (x INT, y DATE) WITH (CLUSTER BY (x, y), DISTRIBUTION=HASH(x))",
+        "CREATE TABLE inventory WITH (CLUSTER BY (x)) AS SELECT x FROM items",
+        "ALTER TABLE inventory WITH (CLUSTER BY (x, [when]))",
+    ] {
+        check_val_accept(query, "fabric")
+        assert (try parse_sql_with_dialect(query, "mssql")).is_err()
+    }
+    for query in [
+        "CREATE TABLE t (k INT) AS CLONE OF s",
+        "CREATE TABLE t AS CLONE OF a.b.c.d",
+        "CREATE TABLE t AS CLONE OF s AT @t",
+        "CREATE TABLE t AS CLONE OF",
+        "CREATE TABLE t (x INT) WITH (CLUSTER BY (x+1))",
+        "ALTER TABLE t WITH (CLUSTER BY (x DESC))",
+        "ALTER TABLE t WITH (CLUSTER BY (x), DISTRIBUTION=HASH(x))",
+    ] { assert (try parse_sql_with_dialect(query, "fabric")).is_err() }
+}

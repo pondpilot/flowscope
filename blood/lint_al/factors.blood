@@ -7,53 +7,147 @@ priv enum AlFactorKind { Table, Call, TableFunction, Lateral, Derived, Values, N
 
 // Token ranges are half-open. end precedes the optional AS and alias, next
 // follows the alias and any column list. name_end stops before function args.
-@derive(Copy)
 priv struct AlFactor {
     priv start: u64
     priv name_end: u64
     priv end: u64
     priv alias: Option<u64> = .None
+    priv offset_alias: Option<u64> = .None
     priv next: u64
     priv kind: AlFactorKind
     priv lateral: bool = false
     priv nested_member: bool = false
+    // An alias can be a style target without being visible to AL04/05.
+    priv hidden_member: bool = false
+    priv bracketed_alias: bool = false
+    // A VALUES clause may supply a row label before the table alias.
+    priv row_label: bool = false
+    priv indexed_element: bool = false
+    priv parameter_alias: bool = false
 }
 
-priv fn al_table_reserved(token: Token, dialect: str, last: bool) -> bool {
-    if dialect == "snowflake" {
-        match token.upper {
-            "RETURNING" | "PIVOT" | "UNPIVOT" | "EXCEPT" | "MATCH_RECOGNIZE" |
-            "LIMIT" | "OFFSET" | "FETCH" | "SEMI" | "ANTI" | "GLOBAL" => return !last,
-            "EXPLAIN" | "ANALYZE" | "SORT" | "TOP" | "VIEW" | "CLUSTER" | "DISTRIBUTE" | "OUTER" |
-            "WINDOW" | "END" | "PARTITION" | "PREWHERE" | "SETTINGS" | "FORMAT" | "OPEN" => return false,
-            _ => {},
-        }
+// SQLFluff reads NATURAL as an alias in these dialects, followed
+// by an ordinary JOIN. Native parsing can interpret it differently.
+priv fn lint_natural_alias(dialect: str) -> bool {
+    (dialect is "bigquery" | "db2") || dialect_family(dialect) == "mssql"
+}
+
+// A modifier can instead name the preceding table. The entire
+// following join introducer determines whether this word is a label.
+priv fn al_rf_join_alias(t: Vec<Token>, at: u64, end: u64, dialect: str) -> bool {
+    if dialect == "generic" || at + 1 >= end { return false }
+    let p = ValParser { t: t.view_of()[..end], i: at, dialect, sql: "", lint_extensions: true }
+    if val_lint_join_label(p) || val_lint_values_join_label(p, false) { return true }
+    if dialect == "duckdb" && t[at].word("GLOBAL") && val_lint_join_after(p.t, at + 1, dialect) { return true }
+    if dialect == "clickhouse" && (t[at].upper is "SEMI" | "ANTI" | "ASOF") &&
+        (t[at].word("ASOF") && t[at + 1].word("INNER") || at + 2 < end && t[at + 2].word("OUTER")) &&
+        val_lint_join_after(p.t, at + 1, dialect) { return true }
+    if !(t[at].upper is "SEMI" | "ANTI" | "GLOBAL" | "ASOF" | "OUTER") ||
+        !am_bare_alias(t[at], dialect) { return false }
+    t[at + 1].word("JOIN") || dialect == "snowflake" && t[at].word("OUTER") &&
+        val_lint_join_after(p.t, at + 1, dialect)
+}
+
+// Reuse the table grammar for contextual keywords such as ClickHouse
+// FINAL and ANY JOIN, DuckDB POSITIONAL JOIN and SQL Server OPTION (...).
+// The same words can be genuine alias names after an explicit AS.
+priv fn lint_table_reserved(tokens: Vec<Token>, i: u64, end: u64, dialect: str) -> bool {
+    if tokens[i].word("NATURAL") && lint_natural_alias(dialect) ||
+        al_rf_join_alias(tokens, i, end, dialect) { return false }
+    if dialect == "mariadb" && tokens[i].word("BEFORE") && i + 1 < end && tokens[i + 1].word("SYSTEM_TIME") {
+        return true
     }
-    if dialect == "mysql" && (token.upper is "USE" | "IGNORE" | "FORCE" | "STRAIGHT_JOIN") { return true }
-    if al_clause(token) { return !token.word("INTO") }
-    if lint_set_operator(token) { return true }
-    match token.upper {
-        "WITH" | "EXPLAIN" | "ANALYZE" | "SELECT" | "PIVOT" | "UNPIVOT" | "TOP" | "LATERAL" |
-        "VIEW" | "ON" | "JOIN" | "INNER" | "CROSS" | "FULL" | "LEFT" |
-        "RIGHT" | "NATURAL" | "USING" | "GLOBAL" | "ANTI" | "SEMI" | "ASOF" | "MATCH_CONDITION" |
-        "OUTER" | "END" | "PARTITION" | "MATCH_RECOGNIZE" | "SAMPLE" | "TABLESAMPLE" | "OPEN" => true,
-        _ => false,
+    let p = ValParser { t: tokens.view_of()[..end], sql: "", dialect, i, lint_extensions: dialect == "snowflake" }
+    if (dialect is "mysql" | "mariadb" | "trino") && (tokens[i].upper is "TOP" | "RETURNING" | "QUALIFY") ||
+        (dialect is "mysql" | "mariadb" | "trino" | "postgres") && tokens[i].word("PREWHERE") ||
+        dialect == "trino" && tokens[i].word("MINUS") {
+        return (try val_alias_label(mut p, false, true)).is_err() || p.i == i
     }
+    if dialect != "generic" && val_lint_query_alias(p, true, false) { return false }
+    val_reserved(p, true) || (i + 1 < end && lint_array_join(tokens, i + 1, dialect))
+}
+
+// Databricks STREAM is a modifier only when a relation follows. Keep
+// FROM stream, FROM stream AS s, and stream(...) as ordinary sources.
+priv fn lint_source_start(tokens: Vec<Token>, i: u64, end: u64, dialect: str) -> u64 {
+    // A SQL Server path can omit the server, database and schema.
+    // The first component present is the start of the object name.
+    if dialect_family(dialect) == "mssql" && i < end && tokens[i].text == "." {
+        let next = i
+        while next < end && next - i < 3 && tokens[next].text == "." { next += 1 }
+        if next < end && tokens[next].ident() { return next }
+    }
+    if i < end && tokens[i].word("STREAM") &&
+        val_stream_source(ValParser { t: tokens.view_of()[..end], sql: "", dialect, i }) { return i + 1 }
+    i
+}
+
+priv fn lint_metadata_query(tokens: Vec<Token>, i: u64, end: u64, dialect: str) -> bool {
+    i < end && (tokens[i].upper is "SHOW" | "DESCRIBE" | "DESC" | "SUMMARIZE" | "PIVOT" | "UNPIVOT" |
+        "PIVOT_WIDER" | "PIVOT_LONGER" | "IMPORT" | "EXPLAIN") &&
+        val_query_start(ValParser { t: tokens.view_of()[..end], sql: "", dialect, i })
+}
+
+// VALUES BETWEEN has expression bounds, an optional STEP and a
+// regular table alias. Use the grammar to locate the end of the range.
+priv fn lint_values_between(tokens: Vec<Token>, start: u64, limit: u64, dialect: str) -> u64 {
+    if dialect != "exasol" || !am_pair(tokens, start, limit, "VALUES", "BETWEEN") { return start }
+    let p = ValParser { t: tokens.view_of()[..limit], i: start, dialect, sql: "" }
+    if (try val_factor(mut p)) is .Ok(info) {
+        if info.alias is .Some(alias) { return alias.start }
+        return p.i
+    }
+    limit
+}
+
+// T-SQL permits data modification in a derived table when OUTPUT
+// provides its rows. The mutation target is never an implicit alias.
+priv fn lint_output_source(tokens: Vec<Token>, i: u64, end: u64, dialect: str) -> bool {
+    dialect_family(dialect) == "mssql" && i + 2 < end && (tokens[i].upper is "INSERT" | "UPDATE" | "DELETE") &&
+        rf_next_keyword(tokens, i + 1, end, tokens[i].depth, "OUTPUT") < end
+}
+
+// SQLFluff reads the adjacent letters in project-2x as part of "2x".
+// After a trailing decimal point the next word starts a new component.
+priv fn al_rf_dash_suffix(tokens: Vec<Token>, i: u64, dialect: str) -> bool {
+    dialect == "bigquery" && i >= 2 && tokens[i - 2].text == "-" && tokens[i - 1].kind == "number" &&
+        !tokens[i - 1].text.ends_with(".") && tokens[i].kind == "word" && tokens[i - 1].end == tokens[i].start
+}
+
+// In Databricks IDENTIFIER(expr) is a name component, even inside
+// a multipart object path. An ordinary multi-argument call and the
+// column list on a table named identifier remain separate.
+priv fn al_rf_spark_identifier(t: Vec<Token>, open: u64, end: u64, dialect: str) -> bool {
+    if dialect != "databricks" || open == 0 || open >= end || t[open].text != "(" ||
+        !t[open - 1].word("IDENTIFIER") { return false }
+    !val_spark_ordinary_call(ValParser { t: t.view_of()[..end], i: open - 1, sql: "", dialect })
+}
+
+priv fn al_rf_parameter_alias(t: Vec<Token>, at: u64, end: u64, dialect: str) -> bool {
+    dialect == "databricks" && at + 2 < end && t[at].word("AS") && t[at + 1].text == ":" &&
+        t[at + 1].end == t[at + 2].start && t[at + 2].ident()
+}
+
+priv fn al_rf_spark_name(t: Vec<Token>, start: u64, plain: u64, end: u64, dialect: str) -> u64 {
+    if !al_rf_spark_identifier(t, plain, end, dialect) { return plain }
+    let p = ValParser { t: t.view_of()[..end], i: start, sql: "", dialect }
+    if (try val_spark_relation_name(mut p, true)).is_ok() { p.i } else { plain }
 }
 
 priv fn al_object_end(tokens: Vec<Token>, start: u64, limit: u64, dialect: str) -> u64 {
     if start >= limit || !al_alias_token(tokens[start]) { return start }
+    // Keep the full dashed component in the relation, including words
+    // adjacent to a numeric suffix accepted by the lint grammar.
+    if dialect == "bigquery" && tokens[start].ident() {
+        let p = ValParser { t: tokens.view_of()[..limit], i: start, sql: "", dialect, lint_extensions: true }
+        if (try val_table_name(mut p, true)).is_ok() { return p.i }
+    }
     let end = start + 1
     while end + 1 < limit {
         if tokens[end].text == "." && al_alias_token(tokens[end + 1]) {
             end += 2
-        } else if dialect == "mssql" && tokens[end].text == "." && tokens[end + 1].text == "." {
+        } else if dialect_family(dialect) == "mssql" && tokens[end].text == "." && tokens[end + 1].text == "." {
             end += 1
-        } else if dialect == "bigquery" && tokens[end].text == "-" &&
-            tokens[end - 1].end == tokens[end].start && tokens[end].end == tokens[end + 1].start &&
-            (tokens[end + 1].kind is "word" | "number") {
-            end += 2
-            if end < limit && tokens[end - 1].text.ends_with(".") && tokens[end].ident() { end += 1 }
         } else {
             break
         }
@@ -61,11 +155,57 @@ priv fn al_object_end(tokens: Vec<Token>, start: u64, limit: u64, dialect: str) 
     end
 }
 
+// In a table time range, FROM introduces the lower bound. It cannot
+// start a second FROM clause or a new mutation source.
+priv fn lint_temporal_from(tokens: Vec<Token>, start: u64, i: u64, dialect: str) -> bool {
+    if i >= start + 2 && tokens[i - 2].word("FOR") && tokens[i - 1].word("SYSTEM_TIME") {
+        return dialect == "mariadb" || dialect_family(dialect) == "mssql"
+    }
+    dialect == "mariadb" && i >= start + 4 && tokens[i - 4].word("FOR") &&
+        tokens[i - 3].word("PORTION") && tokens[i - 2].word("OF")
+}
+
+// Alias and reference checking must agree about where a temporal
+// expression ends. A clock function, parenthesized expression or INTERVAL
+// inside AS OF is part of the time selector.
+priv fn lint_version_end(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
+    if start >= end || dialect == "generic" { return start }
+    if dialect_family(dialect) == "mssql" { return al_rf_mssql_hints(tokens, start, end, dialect).end }
+    if !(tokens[start].upper is "FOR" | "VERSION" | "TIMESTAMP" | "AT" | "BEFORE" | "AS" |
+            "PARTITION" | "SUBPARTITION" | "SAMPLE" | "TABLESAMPLE" | "CHANGES" | "@") { return start }
+    let p = ValParser { t: tokens.view_of()[..end], sql: "", dialect, i: start }
+    if dialect == "duckdb" && tokens[start].word("TABLESAMPLE") {
+        return if (try val_table_sample(mut p)).is_ok() { p.i } else { start }
+    }
+    // SQLFluff gives a Hive sample its own alias. RF visits its ON
+    // expressions before parsing any subsequent time selector.
+    if dialect == "hive" && tokens[start].word("TABLESAMPLE") { return start }
+    if (try val_table_version(mut p)).is_ok() { p.i } else { start }
+}
+
+// FROM in a predicate or a temporal bound introduces a value, not a
+// relation. This distinction also matters to the alias-reference walk.
+priv fn al_table_from(t: Vec<Token>, start: u64, i: u64, dialect: str) -> bool {
+    t[i].word("FROM") && !lint_temporal_from(t, start, i, dialect) &&
+        (i == start || !(t[i - 1].text is "." | ":")) &&
+        !(i >= start + 2 && t[i - 1].word("DISTINCT") && (t[i - 2].upper is "IS" | "NOT"))
+}
+
+// A PartiQL table path can continue through several subscripts and
+// members. Keep the base name separate so it cannot replace the full path.
+priv fn al_rf_source_path_end(tokens: Vec<Token>, i: u64, end: u64, dialect: str) -> u64 {
+    if i >= end || tokens[i].text != "[" || !(dialect is "redshift" | "snowflake") { return i }
+    let p = ValParser { t: tokens.view_of()[..end], sql: "", dialect, i }
+    if (try val_json_path(mut p)).is_ok() { p.i } else { i }
+}
+
 // Table version selectors, partitions and samples precede the alias. The
 // source name used for AL07 replacements does not include these modifiers.
 priv fn al_after_modifiers(tokens: Vec<Token>, start: u64, limit: u64) -> u64 {
     let i = start
-    if i + 1 < limit && tokens[i].word("FOR") && tokens[i + 1].word("SYSTEM_TIME") { i += 1 }
+    if i + 1 < limit && tokens[i].word("FOR") && (tokens[i + 1].upper is "SYSTEM_TIME" | "VERSION" | "TIMESTAMP") {
+        i += 1
+    }
     if i + 3 < limit && (tokens[i].upper is "SYSTEM_TIME" | "TIMESTAMP" | "VERSION") &&
         tokens[i + 1].word("AS") && tokens[i + 2].word("OF") {
         i += 3
@@ -87,17 +227,249 @@ priv fn al_after_modifiers(tokens: Vec<Token>, start: u64, limit: u64) -> u64 {
     std.num.min(i, limit)
 }
 
+// TABLE q can stand in for a SELECT in a set operand. The separate
+// TABLE(expression) syntax is a table function, not a derived query.
+priv fn al_table_operand(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
+    if start + 1 >= end || !tokens[start].word("TABLE") || !tokens[start + 1].ident() ||
+        !(dialect_family(dialect) is "postgres" | "redshift" | "mysql" | "trino" | "duckdb" | "databricks") {
+        return false
+    }
+    if rel_is_query(tokens, start, end, dialect) { return true }
+    // In these dialects only the lint grammar accepts MINUS as
+    // a set operator after a complete TABLE or SELECT branch.
+    if !(dialect is "duckdb" | "postgres") { return false }
+    let p = ValParser { t: tokens.view_of()[..end], sql: "", dialect, i: start, lint_extensions: true }
+    rel_parsed_query(mut p, end)
+}
+
+// VALUES expressions and any trailing column mapping form one input.
+// A bare name such as "values AS v" must still be available as a table.
+priv fn al_rf_inline_values(t: Vec<Token>, at: u64, end: u64, dialect: str) -> Option<u64> {
+    if at + 1 >= end || !(t[at].upper is "VALUE" | "VALUES") || (t[at + 1].upper is "AS" | ".") {
+        return .None
+    }
+    let p = ValParser { t: t.view_of()[..end], i: at + 1, sql: "", dialect, lint_extensions: true }
+    // An empty argument list identifies a function. ROW() remains
+    // a row constructor in dialects that permit it.
+    if val_key(p) == "(" && val_next(p) == ")" { return .None }
+    if dialect is "mysql" | "mariadb" {
+        if (try val_mysql_rows(mut p, false, true)).is_ok() { return .Some(p.i) }
+        return .None
+    }
+    // SQLFluff allows an unreserved join word as the final scalar
+    // of a row list. A physical VALUE table must remain possible in
+    // every dialect that requires an explicit row constructor.
+    if val_lint_value_operand(p.t, at + 1, dialect) { return .Some(at + 2) }
+    // Let the row grammar own commas and ROW constructors. A following
+    // source, alias or join starts outside its consumed range.
+    if !val_lint_values_start(p.t, at, dialect) {
+        // Oracle can also read VALUE x as a physical table and alias.
+        // SQLFluff reads x as a row expression. Never turn it into an
+        // explicit alias or delete it as an unused table name.
+        if (dialect == "oracle" || t[at].word("VALUES") && (dialect is "athena" | "trino" | "exasol")) &&
+            t[at + 1].ident() && !val_reserved(p, true) && !lint_table_reserved(t, at + 1, end, dialect) {
+            return .Some(at + 2)
+        }
+        if !t[at].word("VALUES") || !(dialect_family(dialect) is "databricks" | "db2" | "duckdb") { return .None }
+    }
+    // Catalyst reads "values x" as a table and alias. SQLFluff reads x
+    // as a row expression, so removing it as unused would change the
+    // input. Clause boundaries and an explicit AS still name a table.
+    if dialect_family(dialect) == "databricks" {
+        if !val_spark_values_source(p.t, at) && (val_reserved(p, true) || t[at + 1].text == "(") { return .None }
+    }
+    if dialect == "databricks" {
+        // SQLFluff uses Spark's expression-list grammar here. ROW
+        // without parentheses can itself be a column in that list.
+        if (try val_spark_values(mut p, true, { _ => () })).is_ok() { return .Some(p.i) }
+        return .None
+    }
+    if (try val_values(mut p, true)).is_ok() && p.i > at + 1 { return .Some(p.i) }
+    .None
+}
+
+// A VALUES list can have its own label before the JOIN. The table
+// grammar normally reserves those words for a typed join.
+priv fn al_rf_values_alias(t: Vec<Token>, first: u64, after: u64, end: u64, dialect: str) -> bool {
+    if first + 1 >= after || after >= end || !(t[first].upper is "VALUE" | "VALUES") { return false }
+    let p = ValParser { t: t.view_of()[..end], i: after, dialect, sql: "", lint_extensions: true }
+    if val_lint_values_join_label(p, true) || val_lint_join_label(p) { return true }
+    if (dialect == "duckdb" || dialect_family(dialect) == "databricks") &&
+        t[after].word("ASOF") && val_lint_join_after(p.t, after + 1, dialect) { return true }
+    if dialect == "materialize" && t[after].word("RIGHT") {
+        return after + 1 == end || (t[after + 1].upper is "SEMI" | "ANTI" | "OUTER" | "ASOF" | "GLOBAL" | "POSITIONAL" | "JOIN")
+    }
+    if after + 1 < end && !t[after + 1].word("JOIN") { return false }
+    if dialect == "duckdb" { return t[after].upper is "SEMI" | "ANTI" | "ASOF" | "GLOBAL" | "POSITIONAL" }
+    if dialect == "databricks" && t[after].word("OUTER") && after == first + 2 &&
+        (t[first + 1].upper is "LEFT" | "RIGHT") { return true }
+    (t[after].upper is "SEMI" | "ANTI" | "ASOF" | "GLOBAL") && am_bare_alias(t[after], dialect)
+}
+
+// Some grammars give a VALUES list its own mapping label and a
+// second table alias. Only the latter is a visible relation name.
+// Return the start of that declaration, or the original row end.
+priv fn al_rf_values_table_alias(t: Vec<Token>, after: u64, end: u64, dialect: str) -> u64 {
+    if after + 1 >= end || !am_values_standalone(dialect) ||
+        !al_alias_token(t[after]) && t[after].text != "(" { return after }
+    let p = ValParser { t: t.view_of()[..end], i: after, dialect, sql: "", lint_extensions: true }
+    let info = ValFactorInfo {}
+    if (try val_factor_alias(mut p, mut info, dialect == "postgres", true)).is_ok() && info.alias is .Some(span) {
+        return span.start
+    }
+    after
+}
+
+priv fn al_rf_mapped_rows(t: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
+    if start >= end || !t[start].word("VALUES") || !am_values_standalone(dialect) { return false }
+    let .Some(after) = al_rf_inline_values(t, start, end, dialect) else { return false }
+    if after >= end { return false }
+    let p = ValParser { t: t.view_of()[..end], i: after, dialect, sql: "", lint_extensions: true }
+    let info = ValFactorInfo {}
+    (try val_factor_alias(mut p, mut info, dialect == "postgres", true)).is_ok() && info.row_label && p.i == end
+}
+
+// An alias inside a parenthesized FROM list is a separate
+// declaration. Visit the factor itself to retain the alias and
+// column list. A complete row set belongs to the outer relation.
+priv fn al_rf_values_group(t: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
+    if start >= end { return false }
+    if dialect == "generic" { return lint_values_keyword(t, start, end, dialect) }
+    let .Some(after) = am_values_end(t, start, end, dialect) else {
+        // ClickHouse's native query grammar accepts aliases inside
+        // row expressions. It needs to see the closing parenthesis.
+        if dialect != "clickhouse" || end >= t.len() || !t[start].word("VALUES") ||
+            start + 1 >= end || t[start + 1].text != "(" { return false }
+        let p = ValParser { t: t.view_of()[..end + 1], i: start, dialect, sql: "" }
+        return rel_parsed_query(mut p, end)
+    }
+    if after >= end || lint_set_rhs(t, after, end, dialect).is_some() { return true }
+    if am_values_join_after(t, start, after, end, dialect) ||
+        al_rf_values_table_alias(t, after, end, dialect) > after { return false }
+    let p = ValParser { t: t.view_of()[..end], i: after, dialect, sql: "", lint_extensions: true }
+    if (try val_alias(mut p, true)).is_err() || p.i == after { return true }
+    if dialect == "sqlite" && val_key(p) == "(" && (try val_sqlite_names(mut p)).is_err() { return true }
+    p.i != end
+}
+
+// The ANSI grammar can wrap a whole FROM expression or an individual
+// element. Only the second form places the first alias under a bracket
+// node, outside the direct children visited by AL01, AL06 and AL07.
+priv fn al_bracketed_member(t: Vec<Token>, first: u64, close: u64, end: u64, dialect: str) -> bool {
+    if first < 2 || t[first - 1].text != "(" ||
+        (dialect_family(dialect) is "generic" | "databricks" | "clickhouse" | "hive" | "snowflake") {
+        return false
+    }
+    let open = first - 1
+    let next = close + 1
+    while open > 1 && t[open - 1].text == "(" && next < end && t[next].text == ")" {
+        open -= 1
+        next += 1
+    }
+    let groups = first - open
+    // JOIN accepts a bracketed element or a nested join as a target.
+    if t[open - 1].upper is "JOIN" | "APPLY" | "STRAIGHT_JOIN" { return groups == 1 }
+    if t[open - 1].upper is "FROM" | "," {
+        if lint_transform_at(t, next, end) { return groups % 2 == 1 }
+        let p = ValParser { t: t.view_of()[..end], sql: "", dialect, i: next, lint_extensions: true }
+        if next >= end || (val_join_head(mut p) ?? .None).is_none() {
+            groups -= 1
+            // Redshift also wraps each comma-separated source independently.
+            if dialect == "redshift" && groups > 0 { groups -= 1 }
+        }
+    }
+    groups % 2 == 1
+}
+
+// A whole parenthesized FROM expression does not declare tables to
+// the surrounding SELECT in the lint grammar. Before another JOIN or
+// PIVOT, a bracketed element exposes its first table. A bracketed target
+// on the right of a JOIN instead contributes every child.
+@derive(Copy, Eq)
+priv enum AlGroupNames { All, First, None }
+
+priv fn al_from_group(t: Vec<Token>, first: u64, close: u64, end: u64, dialect: str) -> AlGroupNames {
+    if first < 2 || first >= close || t[first - 1].text != "(" || dialect == "generic" ||
+        !(t[first - 2].upper is "FROM" | ",") { return .All }
+    let next = close + 1
+    if next >= end || t[next].text == "," || al_clause(t[next]) { return .None }
+    let p = ValParser { t: t.view_of()[..end], sql: "", dialect, i: next, lint_extensions: true }
+    if lint_transform_at(t, next, end) || (val_join_head(mut p) ?? .None).is_some() {
+        if al_object_end(t, first, close, dialect) == close { return .First }
+        // A labelled row set still forms one complete table expression.
+        // Its mapping must not hide the left source from a following JOIN.
+        if al_rf_mapped_rows(t, first, close, dialect) { return .First }
+        if t[first].text == "(" {
+            let inner = matching_paren(t, first)
+            // A second group usually wraps a FROM expression. The
+            // exceptions are one bracketed table or a T-SQL joined
+            // table expression in the left slot of another element.
+            if inner < close && !st_nested_from(dialect) &&
+                (al_object_end(t, first + 1, inner, dialect) == inner ||
+                st_mssql_join_element(t, first, inner, dialect) ||
+                first + 1 < inner && al_query_start(t[first + 1], dialect)) { return .First }
+            return .None
+        }
+        if al_bracketed_member(t, first, close, end, dialect) { return .First }
+        return .None
+    }
+    .All
+}
+
+// A bracketed table expression inside a bracketed join target has
+// no inferred name. In T-SQL the expression can itself be a joined
+// table. Further wrappers are complete FROM expressions instead.
+priv fn al_rf_anonymous_target(t: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
+    if start < 3 || t[start - 1].text != "(" || t[start - 2].text != "(" ||
+        dialect == "generic" || st_nested_from(dialect) { return false }
+    let open = start - 2
+    while open > 1 && t[open - 1].text == "(" { open -= 1 }
+    if !(t[open - 1].upper is "JOIN" | "APPLY" | "STRAIGHT_JOIN") { return false }
+    let close = matching_paren(t, open)
+    if close >= t.len() || end > close { return false }
+    let at = st_join_element(t, open, close, dialect)
+    if at >= start || t[at].text != "(" { return false }
+    let stop = if at == open { close } else { matching_paren(t, at) }
+    if stop > close { return false }
+    let layers = st_outer_groups(t, at, stop + 1)
+    if st_table_layers(t, at, stop, layers, dialect) is .Some(pairs) { return pairs == 2 }
+    st_bracketed_head(t, at + 1, stop, dialect)
+}
+
+// SQL*Plus substitutions are not physical relation paths. A double
+// dot terminates the variable and separates the next path component.
+priv fn al_rf_oracle_source(t: Vec<Token>, start: u64, end: u64, dialect: str) -> Option<u64> {
+    if dialect != "oracle" || !(t[start].text is "&" | "&&") { return .None }
+    let p = ValParser { t: t.view_of()[..end], i: start, sql: "", dialect }
+    if (try val_prefix(mut p)).is_err() { return .None }
+    while val_take(mut p, "..") {
+        if val_key(p) is "&" | "&&" {
+            if (try val_prefix(mut p)).is_err() { return .None }
+        } else {
+            if (try val_name(mut p)).is_err() { return .None }
+            break
+        }
+    }
+    let _ = val_take(mut p, ".")
+    .Some(p.i)
+}
+
 priv fn al_factor(tokens: Vec<Token>, pos: u64, limit: u64, dialect: str) -> Option<AlFactor> {
     if pos >= limit { return .None }
     let lateral = tokens[pos].word("LATERAL")
-    let start = if lateral { pos + 1 } else { pos }
+    let start = lint_source_start(tokens, if lateral { pos + 1 } else { pos }, limit, dialect)
     if start >= limit { return .None }
     let name_end = al_object_end(tokens, start, limit, dialect)
-    let end = name_end
-    if tokens[start].word("UNPIVOT") && end + 2 < limit && (tokens[end].upper is "INCLUDE" | "EXCLUDE") &&
-        tokens[end + 1].word("NULLS") { end += 2 }
-    let kind: AlFactorKind = .Table
+    let end = al_rf_spark_name(tokens, start, name_end, limit, dialect)
+    let dynamic = end > name_end
+    if dynamic && (name_end > start + 1 || matching_paren(tokens, name_end) + 1 < end) { name_end = end }
+    if end == start + 1 && (tokens[start].upper is "PIVOT" | "UNPIVOT") {
+        end = al_rf_transform_open(tokens, start, limit, dialect)
+    }
+    let kind: AlFactorKind = if dynamic && name_end < end { .Call } else { .Table }
     let inner_alias: Option<u64> = .None
+    let bracketed_alias = false
+    let row_label = false
     if tokens[start].text == "(" {
         let close = matching_paren(tokens, start)
         if close >= limit { return .None }
@@ -114,31 +486,66 @@ priv fn al_factor(tokens: Vec<Token>, pos: u64, limit: u64, dialect: str) -> Opt
         }
         let inner_end = qualified_end(tokens, inner)
         let alias = if inner_end < close && tokens[inner_end].word("AS") { inner_end + 1 } else { inner_end }
-        kind = if inner < close && tokens[inner].word("VALUES") {
+        kind = if inner < inner_limit && (tokens[inner].upper is "VALUE" | "VALUES") &&
+            al_rf_values_group(tokens, inner, inner_limit, dialect) {
             .Values
-        } else if inner < close && (al_query_start(tokens[inner]) || lint_merge_query(tokens, inner, close)) {
+        } else if inner < close && (!tokens[inner].word("VALUES") && al_query_start(tokens[inner], dialect) ||
+            lint_merge_query(tokens, inner, close) ||
+            al_table_operand(tokens, inner, inner_limit, dialect) || lint_output_source(tokens, inner, inner_limit, dialect)) {
             .Derived
+        } else if lint_metadata_query(tokens, inner, inner_limit, dialect) {
+            .Wrapper
         } else if inner_end > inner && (inner_end == inner_limit || (alias + 1 == inner_limit && al_alias_token(tokens[alias]))) {
             // A lone table in parentheses is still a base table. Its alias
             // may be inside or outside the closing parenthesis.
             start = inner
             name_end = inner_end
-            if alias < inner_limit { inner_alias = .Some(alias) }
+            if alias < inner_limit {
+                inner_alias = .Some(alias)
+                bracketed_alias = al_bracketed_member(tokens, inner, inner_limit, limit, dialect)
+            }
             .Table
         } else {
             .Nested
         }
+    } else if dialect == "exasol" && am_pair(tokens, start, limit, "VALUES", "BETWEEN") {
+        end = lint_values_between(tokens, start, limit, dialect)
+        kind = .Values
+    } else if al_rf_inline_values(tokens, start, limit, dialect) is .Some(stop) {
+        end = al_rf_values_table_alias(tokens, stop, limit, dialect)
+        row_label = end > stop
+        kind = .Values
+    } else if al_rf_oracle_source(tokens, start, limit, dialect) is .Some(after) {
+        end = after
+        name_end = after
+        kind = .Wrapper
+    } else if al_rf_snow_stage(tokens[start], dialect) {
+        let p = ValParser { t: tokens.view_of()[..limit], i: start, sql: "", dialect }
+        if (try val_stage_source(mut p)).is_err() { return .None }
+        end = p.i
+        // A plain stage path is an object. File format or pattern
+        // arguments make it a table function for alias checks.
+        if end > start && tokens[end - 1].text == ")" { kind = .TableFunction }
+        else { name_end = end }
+    } else if dialect == "redshift" && tokens[start].word("UNPIVOT") && end < limit && tokens[end].ident() {
+        end = al_object_end(tokens, end, limit, dialect)
+        kind = .Wrapper
+    } else if al_rf_mssql_remote(tokens, start, limit, dialect) is .Some(remote) {
+        end = remote.end
+        kind = .Call
     } else if name_end == start {
         return .None
-    } else if end < limit && tokens[end].text == "(" {
+    } else if end < limit && tokens[end].text == "(" && al_rf_mssql_hint_end(tokens, end, limit, dialect) == end {
         let close = matching_paren(tokens, end)
         if close >= limit { return .None }
         end = close + 1
         kind = match tokens[start].upper {
             _ if lateral => .Lateral,
-            "VALUES" if dialect is "snowflake" | "databricks" | "generic" => .Values,
+            "VALUES" if name_end == start + 1 && close > name_end + 1 &&
+                (dialect is "snowflake" | "databricks" | "sparksql" | "exasol" | "generic") => .Values,
             "UNNEST" if dialect is "generic" | "bigquery" | "postgres" => .TableFunction,
             "TABLE" | "JSON_TABLE" | "OPENJSON" | "XMLTABLE" | "SEMANTIC_VIEW" => .TableFunction,
+            "UNPIVOT" if dialect == "redshift" && start > 0 && (tokens[start - 1].upper is "FROM" | "JOIN" | ",") => .Call,
             "PIVOT" | "UNPIVOT" | "MATCH_RECOGNIZE" => .Wrapper,
             _ => .Call,
         }
@@ -149,28 +556,105 @@ priv fn al_factor(tokens: Vec<Token>, pos: u64, limit: u64, dialect: str) -> Opt
                 end = row + 1
             }
         }
-        if end + 1 < limit && tokens[end].word("WITH") {
-            if tokens[end + 1].word("ORDINALITY") {
-                end += 2
-            } else if tokens[start].word("OPENJSON") && tokens[end + 1].text == "(" {
-                let columns = matching_paren(tokens, end + 1)
-                if columns >= limit { return .None }
-                end = columns + 1
-            }
-        }
+        if am_pair(tokens, end, limit, "WITH", "ORDINALITY") ||
+            al_rf_redshift_offset(tokens, start, end, limit, dialect) { end += 2 }
+        else { end = al_rf_schema_end(tokens, start, end, limit, dialect) }
     }
-    end = al_after_modifiers(tokens, end, limit)
-    let factor = AlFactor { start, name_end, end, next: end, kind, lateral, alias: inner_alias }
-    let explicit = end < limit && tokens[end].word("AS")
+    if dialect_family(dialect) == "hive" && end < limit && tokens[end].word("TABLESAMPLE") {
+        end = al_after_modifiers(tokens, end, limit)
+        if end >= limit || !tokens[end].word("FOR") { kind = .Wrapper }
+    }
+    end = al_rf_source_path_end(tokens, end, limit, dialect)
+    end = lint_version_end(tokens, end, limit, dialect)
+    // In DuckDB a bare SAMPLE names the source. Only SAMPLE with a
+    // count belongs to the sampling extension.
+    if dialect != "duckdb" || end >= limit || !tokens[end].word("SAMPLE") ||
+        lint_table_reserved(tokens, end, limit, dialect) { end = al_after_modifiers(tokens, end, limit) }
+    let factor = AlFactor { start, name_end, end, next: end, kind, lateral, alias: inner_alias, bracketed_alias, row_label }
+    let as_name = val_lint_as_label(tokens.view_of()[..limit], end, dialect)
+    let explicit = !as_name && end < limit && tokens[end].word("AS")
     let alias = if explicit { end + 1 } else { end }
-    if alias < limit && al_alias_token(tokens[alias]) && (explicit || !al_table_reserved(tokens[alias], dialect, alias + 1 == limit)) {
-        factor.alias = .Some(alias)
-        factor.next = alias + 1
+    if al_rf_parameter_alias(tokens, end, limit, dialect) {
+        factor.parameter_alias = true
+        factor.next = alias + 2
         if factor.next < limit && tokens[factor.next].text == "(" {
             factor.next = std.num.min(matching_paren(tokens, factor.next) + 1, limit)
         }
+    } else if alias < limit && al_alias_token(tokens[alias]) &&
+        (explicit || as_name || row_label || !lint_table_reserved(tokens, alias, limit, dialect) ||
+            kind == .Values && al_rf_values_alias(tokens, start, alias, limit, dialect)) {
+        factor.alias = .Some(alias)
+        factor.next = alias + 1
+        if factor.next < limit && tokens[factor.next].text == "(" &&
+            al_rf_mssql_hint_end(tokens, factor.next, limit, dialect, true) == factor.next {
+            factor.next = std.num.min(matching_paren(tokens, factor.next) + 1, limit)
+        }
+    }
+    if kind == .Nested && factor.alias.is_some() &&
+        al_rf_mssql_group(tokens, start, end - 1, limit, dialect) is .Procedure {
+        factor.alias = .None
+    }
+    // AS item AT index binds two names in one iteration construct.
+    // Neither is an independent table alias.
+    if dialect == "redshift" && factor.alias.is_some() && factor.next + 1 < limit &&
+        tokens[factor.next].word("AT") && tokens[factor.next + 1].ident() {
+        factor.indexed_element = true
+        factor.next += 2
+    }
+    if (tokens[start].word("UNNEST") || dialect == "bigquery" && (kind is .Table | .Call | .TableFunction)) &&
+        am_pair(tokens, factor.next, limit, "WITH", "OFFSET") {
+        factor.next += 2
+        factor.offset_alias = al_rf_offset_alias(tokens, factor.next, limit, dialect)
+        if factor.offset_alias is .Some(offset) { factor.next = offset + 1 }
     }
     .Some(move factor)
+}
+
+// ClickHouse permits GLOBAL before a bare JOIN. SQLFluff treats it
+// as a join modifier only when a join type follows. Retain the alias
+// diagnostics in SELECTs but never change the distribution of the join.
+priv fn al_rf_global_join(tokens: Vec<Token>, i: u64, end: u64, dialect: str) -> bool {
+    dialect == "clickhouse" && am_pair(tokens, i, end, "GLOBAL", "JOIN")
+}
+
+// Changing the spelling or removing these apparent aliases can
+// change the join itself. GoogleSQL also rejects AS NATURAL.
+priv fn al_join_modifier(tokens: Vec<Token>, i: u64, end: u64, dialect: str) -> bool {
+    if val_lint_as_label(tokens.view_of()[..end], i, dialect) { return true }
+    if (dialect is "bigquery" | "db2") && i < end && tokens[i].word("NATURAL") { return true }
+    if dialect == "clickhouse" && i < end && (tokens[i].upper is "ASOF" | "SEMI" | "ANTI") &&
+        val_lint_join_after(tokens.view_of()[..end], i + 1, dialect) { return true }
+    if i > 0 && i < end && tokens[i].word("OUTER") && (tokens[i - 1].upper is "RIGHT" | "LEFT" | "FULL") {
+        return true
+    }
+    if al_rf_join_alias(tokens, i, end, dialect) && dialect != "bigquery" && dialect_family(dialect) != "mssql" {
+        let p = ValParser { t: tokens.view_of()[..end], sql: "", dialect, i }
+        if (val_join_head(mut p) ?? .None).is_some() { return true }
+    }
+    al_rf_global_join(tokens, i, end, dialect) ||
+        (i + 1 < end && tokens[i + 1].text == "(" && al_rf_mssql_using(tokens, i, end, dialect))
+}
+
+// An ODBC escape wraps a complete source. Its marker has no alias
+// or binding. Consume the whole factor before visiting its inner joins
+// so nested escapes cannot swallow the next source or outer predicate.
+priv fn lint_odbc_source(t: Vec<Token>, start: u64, end: u64, dialect: str) -> Option<Span> {
+    if !rel_odbc_marker(t, start, end, dialect) { return .None }
+    let p = ValParser { t: t.view_of()[..end], sql: "", dialect, i: start }
+    if (try val_factor(mut p)).is_ok() && rel_odbc_join(t, start, p.i, dialect) {
+        return .Some(Span { start: start + 2, end: p.i - 1 })
+    }
+    .None
+}
+
+// A clause word can be a column inside ON. Both the factor and
+// reference walks must resume at the same following join or clause.
+priv fn al_rf_join_condition(t: Vec<Token>, i: u64, end: u64, dialect: str) -> u64 {
+    if dialect == "generic" || i >= end || !t[i].word("ON") { return i }
+    // ON never has an alias slot. A trailing pattern operator still
+    // takes an operand when a name such as LIMIT follows it.
+    let p = ValParser { t: t.view_of()[..end], i, sql: "", dialect, lint_extensions: true, lint_predicate: true }
+    if val_join_constraint(mut p) ?? false { p.i } else { i }
 }
 
 priv fn al_factors(tokens: Vec<Token>, query: AlQuery, dialect: str) -> Vec<AlFactor> {
@@ -178,21 +662,58 @@ priv fn al_factors(tokens: Vec<Token>, query: AlQuery, dialect: str) -> Vec<AlFa
     let first = tokens[query.start]
     let merge = first.word("MERGE")
     let delete = first.word("DELETE")
-    let pending: Vec<(u64, u64, bool)> = [(query.start + 1, query.end, false)]
+    // DELETE FROM ... USING may introduce a grouped join. The same
+    // spelling after a JOIN introduces a column constraint instead.
+    let delete_source = query.end
+    if delete && dialect_family(dialect) == "mysql" &&
+        lint_mutation_ranges(tokens, query.start, query.end, dialect) is .Some(ranges) {
+        delete_source = ranges.source.start
+    }
+    let pending: Vec<(u64, u64, AlGroupNames)> = [(query.start + 1, query.end, .All)]
     while pending.try_pop() is .Some(range) {
         let i = range.0
         let end = range.1
-        let nested = range.2
+        let nested = i > query.start + 1
         if i >= end { continue }
+        let visible = range.2
         let depth = tokens[i].depth
         let expect = nested || merge || first.word("FROM") ||
+            (first.word("UPDATE") && dialect_family(dialect) == "mysql") ||
             (delete && dialect == "bigquery" && !tokens[i].word("FROM"))
         let active = expect || first.word("UPDATE")
-        if merge && tokens[i].word("INTO") { i += 1 }
+        let array_join = false
+        if merge && !nested { i = lint_merge_target(tokens, i, end, dialect) }
+        if !nested && first.word("UPDATE") && dialect_family(dialect) == "mysql" {
+            while i < end && (tokens[i].upper is "LOW_PRIORITY" | "IGNORE") { i += 1 }
+        }
         while i < end {
             let t = tokens[i]
-            if t.depth != depth {
+            // A qualified field in an ON predicate can be named
+            // WHERE or JOIN without changing the active FROM list.
+            if t.depth != depth || i > range.0 && (tokens[i - 1].text is "." | ":") {
                 i += 1
+                continue
+            }
+            if active && !expect && t.word("ON") {
+                let next = al_rf_join_condition(tokens, i, end, dialect)
+                if next > i { i = next; continue }
+            }
+            // DuckDB allows a trailing comma before the projection in a
+            // FROM-first statement, as well as before query-level clauses.
+            if expect && !nested && dialect == "duckdb" && tokens[i - 1].text == "," &&
+                val_duck_from_end(ValParser { t: tokens.view_of()[..end], sql: "", dialect, i }) { break }
+            // ARRAY JOIN expands values. It is not a second ClickHouse
+            // relation, and its element aliases are not table aliases.
+            if i + 1 < end && lint_array_join(tokens, i + 1, dialect) {
+                array_join = true
+                expect = false
+                i += 2
+                continue
+            }
+            if expect && t.text == "{" && lint_odbc_source(tokens, i, end, dialect) is .Some(inner) {
+                pending.push((inner.start, inner.end, visible))
+                expect = false
+                i = inner.end + 1
                 continue
             }
             let wrapper = t.word("PIVOT") || t.word("UNPIVOT") || t.word("MATCH_RECOGNIZE")
@@ -201,24 +722,52 @@ priv fn al_factors(tokens: Vec<Token>, query: AlQuery, dialect: str) -> Vec<AlFa
                 if al_factor(tokens, i, end, dialect) is .Some(parsed) {
                     let factor = parsed
                     factor.nested_member = nested
+                    factor.hidden_member = visible == .None || visible == .First && i != range.0
+                    // An alias inside a lifted table has already been
+                    // classified by its own brackets in al_factor.
+                    if nested && i == range.0 && factor.alias is .Some(at) && at >= factor.end &&
+                        al_bracketed_member(tokens, i, end, query.end, dialect) {
+                        factor.bracketed_alias = true
+                    }
+                    if factor.alias.is_none() && !merge &&
+                        (al_select(first, dialect) && al_rf_global_join(tokens, factor.end, end, dialect) ||
+                        al_rf_mssql_using(tokens, factor.end, end, dialect)) {
+                        factor.alias = .Some(factor.end)
+                        factor.next = factor.end + 1
+                        if factor.next < end && tokens[factor.next].text == "(" {
+                            factor.next = std.num.min(matching_paren(tokens, factor.next) + 1, end)
+                        }
+                    }
                     if factor.kind == .Nested {
-                        pending.push((factor.start + 1, factor.end - 1, true))
+                        let inner = factor.start + 1
+                        let close = factor.end - 1
+                        // A hidden group must stay hidden at every
+                        // depth, including inputs of an aliased join.
+                        let names: AlGroupNames = if !al_select(first, dialect) { .All }
+                            else if visible != .All || !nested && factor.start > 0 &&
+                                (tokens[factor.start - 1].upper is "FROM" | ",") &&
+                                al_rf_mssql_group(tokens, factor.start, close, end, dialect) is .Relation(_) { .None }
+                            else { al_from_group(tokens, inner, close, query.end, dialect) }
+                        pending.push((inner, close, names))
                     }
                     i = factor.next
                     factors.push(factor)
                     continue
                 }
             }
-            if (t.word("FROM") && tokens[i - 1].text != ":" && tokens[i - 1].text != "." &&
-                !(i >= 2 && tokens[i - 1].word("DISTINCT") &&
-                (tokens[i - 2].word("IS") || tokens[i - 2].word("NOT")))) ||
-                ((delete || merge) && t.word("USING") && (merge || i + 1 >= end || tokens[i + 1].text != "(" ||
-                    (i + 2 < end && al_query_start(tokens[i + 2])))) {
+            if al_table_from(tokens, query.start, i, dialect) ||
+                ((delete || merge) && t.word("USING") && (merge && dialect != "duckdb" || i + 1 >= end || tokens[i + 1].text != "(" ||
+                    (i + 2 < end && (al_query_start(tokens[i + 2], dialect) ||
+                        delete && dialect_family(dialect) == "mysql" &&
+                        (i + 1 == delete_source || tokens[i + 2].text == "(" || lint_values_keyword(tokens, i + 2, end, dialect)))))) {
                 active = true
+                array_join = false
                 expect = true
-            } else if active && (t.word("JOIN") || t.word("STRAIGHT_JOIN") || t.word("APPLY") || t.text == ",") {
+            } else if active && (t.word("JOIN") || t.word("STRAIGHT_JOIN") || t.word("APPLY") ||
+                (!array_join && t.text == ",")) {
+                array_join = false
                 expect = true
-            } else if al_clause(t) || t.word("SELECT") || (merge && t.word("WHEN")) {
+            } else if al_clause(t) || lint_select_keyword(t, dialect) || (merge && t.word("WHEN")) {
                 active = false
             }
             i += 1
@@ -237,7 +786,65 @@ priv struct AlTableName {
     priv inferred: bool = false
 }
 
+// In these grammars an alias on a bare VALUES list belongs to the
+// rows, not to a separate table expression. Bracketing the input
+// moves the alias to the enclosing relation.
+priv fn al_rf_row_mapping(t: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
+    start + 1 < end && t[start].word("VALUES") && am_values_standalone(dialect) &&
+        !t[start + 1].word("BETWEEN")
+}
+
+// A value table function binds a standalone column instead of a
+// ranged table. Its alias must not conflict with a table in AL04
+// or be removed as an unused table name in AL05.
+priv fn al_value_table(doc: LintInput, factor: AlFactor) -> bool {
+    if factor.kind == .Values {
+        return !factor.row_label && al_rf_row_mapping(doc.tokens, factor.start, factor.end, doc.dialect)
+    }
+    if !(factor.kind is .Call | .TableFunction | .Lateral | .Nested) || doc.dialect == "generic" { return false }
+    let first = if factor.kind == .Nested { factor.start + 1 } else { factor.start }
+    first + 1 < factor.end && doc.tokens[first + 1].text == "(" &&
+        al_rf_value_table(doc.tokens[first], rf_dialect_bit(doc.dialect))
+}
+
+// Redshift places WITH OFFSET before the relation alias and its
+// output column list. In BigQuery the offset can have its own alias.
+priv fn al_rf_redshift_offset(t: Vec<Token>, first: u64, i: u64, end: u64, dialect: str) -> bool {
+    dialect == "redshift" && t[first].word("UNNEST") && first + 1 < i && t[first + 1].text == "(" &&
+        am_pair(t, i, end, "WITH", "OFFSET")
+}
+
+// WITH OFFSET [AS] name also accepts the keyword OFFSET as an
+// explicit name. A following bare OFFSET may start the query limit.
+priv fn al_rf_offset_alias(t: Vec<Token>, start: u64, end: u64, dialect: str) -> Option<u64> {
+    let explicit = start < end && t[start].word("AS")
+    let at = if explicit { start + 1 } else { start }
+    if at < end && al_alias_token(t[at]) && (explicit || !lint_table_reserved(t, at, end, dialect)) {
+        return .Some(at)
+    }
+    .None
+}
+
+// In BigQuery a value table exposes the offset as a standalone
+// column. Other table expressions contribute another range name.
+priv fn al_offset_table(doc: LintInput, factor: AlFactor) -> Option<AlTableName> {
+    let .Some(index) = factor.offset_alias else { return .None }
+    if doc.dialect == "generic" || al_value_table(doc, factor) { return .None }
+    .Some(AlTableName { index })
+}
+
+priv fn al_unique_table_name(doc: LintInput, factor: AlFactor) -> Option<AlTableName> {
+    if factor.hidden_member || factor.nested_member && factor.kind == .Table && factor.alias.is_none() &&
+        al_rf_anonymous_target(doc.tokens, factor.start, factor.name_end, doc.dialect) { return .None }
+    // A function call has no implicit table alias.
+    if doc.dialect != "generic" && factor.alias.is_none() &&
+        (factor.kind == .Call || doc.dialect == "bigquery" && factor.offset_alias.is_some()) ||
+        al_value_table(doc, factor) { return .None }
+    al_table_name(factor)
+}
+
 priv fn al_table_name(factor: AlFactor) -> Option<AlTableName> {
+    if factor.parameter_alias { return .None }
     if factor.alias is .Some(index) { return .Some(AlTableName { index }) }
     if al_base(factor) { return .Some(AlTableName { index: factor.name_end - 1, inferred: true }) }
     .None

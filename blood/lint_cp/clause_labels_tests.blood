@@ -1,0 +1,51 @@
+namespace flowscope
+
+test "Clause aliases and join modifiers belong to their own capitalization scopes" {
+    for (dialect, column, relation, join) in [
+        ("databricks", "order", "outer", "join"),
+        ("ansi", "group", "asof", "left join"),
+        ("db2", "having", "semi", "inner join"),
+    ] {
+        let sql = "select x $column from q $relation $join t on q.x=t.y"
+        assert cp_test_alias_scope(sql, dialect, "column_aliases")? == sql.replace(column, upper(column))
+        assert cp_test_alias_scope(sql, dialect, "table_aliases")? == sql.replace(relation, upper(relation))
+        assert cp_test_fixed(sql, cp_object_issues(sql, dialect)?, "LINT_CP_001") ==
+            "SELECT x $column FROM q $relation ${upper(join)} t ON q.x=t.y"
+    }
+    let clauses = "select x from q left outer join t on q.x=t.y group by x having x>0 order by x"
+    for dialect in ["ansi", "databricks", "sparksql"] {
+        assert cp_test_alias_scope(clauses, dialect, "aliases")? == clauses
+        assert cp_test_fixed(clauses, cp_object_issues(clauses, dialect)?, "LINT_CP_001") ==
+            "SELECT x FROM q LEFT OUTER JOIN t ON q.x=t.y GROUP BY x HAVING x>0 ORDER BY x"
+    }
+}
+
+test "Table aliases can own an output list without turning the label into a function" {
+    let sql = "select x from q by(a,b)"
+    for dialect in ["databricks", "sparksql", "ansi", "postgres"] {
+        assert cp_test_alias_scope(sql, dialect, "table_aliases")? == "select x from q BY(a,b)"
+        assert cp_test_fixed(sql, cp_object_issues(sql, dialect)?, "LINT_CP_003") == sql
+        assert cp_test_upper(sql, dialect)? == "select X from Q BY(A,B)"
+    }
+    let join = "select x from q as left join t on x=y"
+    assert cp_test_alias_scope(join, "databricks", "table_aliases")? == join.replace(" as ", " AS ")
+    assert cp_test_fixed(join, cp_object_issues(join, "databricks")?, "LINT_CP_001") ==
+        "SELECT x FROM q as LEFT JOIN t ON x=y"
+    let window = "select x from f(1) over(v)"
+    for dialect in ["ansi", "databricks", "postgres", "duckdb"] {
+        assert cp_test_alias_scope(window, dialect, "table_aliases")? == window
+        assert cp_test_fixed(window, cp_object_issues(window, dialect)?, "LINT_CP_001") ==
+            "SELECT x FROM f(1) OVER(v)"
+    }
+    let anonymous = "select x from q as(a,b)"
+    assert cp_test_alias_scope(anonymous, "databricks", "table_aliases")? == anonymous
+    assert cp_test_fixed(anonymous, cp_object_issues(anonymous, "databricks")?, "LINT_CP_001") ==
+        "SELECT x FROM q AS(a,b)"
+}
+
+test "A single unreserved argument can have the same spelling as a clause" {
+    let sql = "select f(1, from), g(end, x) from t"
+    let issues = cp_object_issues(sql, "databricks")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") == "select f(1, FROM), g(END, X) from T"
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") == "SELECT f(1, from), g(end, x) FROM t"
+}

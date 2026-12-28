@@ -1,0 +1,55 @@
+namespace flowscope
+
+test "SELECT INTO destinations remain distinct from source references and projection aliases" {
+    let mode = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    for dialect in ["postgres", "greenplum", "materialize", "redshift"] {
+        let sql = "SELECT id INTO TEMPORARY TABLE s.t FROM src"
+        rf_write_names(sql, dialect, "id s t src")?
+        let style = lint_test_findings(sql, dialect, "LINT_RF_003", mode)?
+        assert style.len() == 1
+        assert rf_test_fix(sql, style, "LINT_RF_003") == "SELECT src.id INTO TEMPORARY TABLE s.t FROM src"
+        assert lint_test_findings(sql, dialect, "LINT_AL_002")?.is_empty()
+    }
+    rf_write_names("SELECT id INTO UNLOGGED s.dst FROM src", "postgres", "id s dst src")?
+    rf_write_names("SELECT k INTO tempdb..#tmp FROM src", "mssql", "k tempdb src")?
+    rf_write_names("SELECT k INTO db.dbo.tmp ON fg FROM src", "mssql", "k db dbo tmp src")?
+    rf_write_names("SELECT s.k INTO db..tmp FROM src s", "fabric", "s k db tmp src s")?
+}
+
+test "Exasol checks the INTO destination without qualifying it with the input table" {
+    let sql = "SELECT id INTO TABLE dst FROM src"
+    let mode = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    let style = lint_test_findings(sql, "exasol", "LINT_RF_003", mode)?
+    assert style.len() == 2 && style[1].autofix.is_none()
+    assert style[1].message.contains("'dst'")
+    assert rf_test_fix(sql, style, "LINT_RF_003") == "SELECT src.id INTO TABLE dst FROM src"
+    let joined = "SELECT s.id INTO TABLE dst FROM src s JOIN dim d ON s.k=d.k"
+    let missing = lint_test_findings(joined, "exasol", "LINT_RF_002")?
+    assert missing.len() == 1 && missing[0].message.contains("'dst'")
+    rf_write_names("SELECT id INTO TABLE db.dst FROM src", "exasol", "id db dst src")?
+}
+
+test "Exasol EMITS output lists and REFERENCING constraints never supply input columns" {
+    let sql = "SELECT f(k) EMITS (id INT, extra VARCHAR(256)) FROM src"
+    let mode = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    let style = lint_test_findings(sql, "exasol", "LINT_RF_003", mode)?
+    assert style.len() == 1
+    assert rf_test_fix(sql, style, "LINT_RF_003") == "SELECT f(src.k) EMITS (id INT, extra VARCHAR(256)) FROM src"
+    rf_write_names(sql, "exasol", "k id extra src")?
+    assert lint_test_findings(sql, "exasol", "LINT_AL_003")?.is_empty()
+    let check = "SELECT * WITH INVALID FOREIGN KEY (id) FROM app.src REFERENCING db.tgt(id, k)"
+    rf_write_names(check, "exasol", "id app src db tgt id k")?
+    let keys = lint_test_findings(check, "exasol", "LINT_RF_003", mode)?
+    assert keys.len() == 1 && keys[0].autofix.is_none()
+    assert keys[0].message.contains("'id'")
+}
+
+test "DuckDB sampling after ordering does not extend the ORDER BY expression" {
+    let sql = "SELECT k FROM t GROUP BY k ORDER BY k USING SAMPLE 10% (bernoulli, 1)"
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let style = lint_test_findings(sql, "duckdb", "LINT_RF_003", cfg)?
+    assert style.len() == 3
+    rf_write_names(sql, "duckdb", "k t k k")?
+    rf_write_names("SELECT k FROM t ORDER BY k USING SAMPLE 100 ROWS", "duckdb", "k t k")?
+    rf_write_names("SELECT k FROM t ORDER BY sample", "duckdb", "k t sample")?
+}

@@ -1,0 +1,219 @@
+namespace flowscope
+
+priv fn val_snow_parameter(p: ValParser) -> bool {
+    val_kind(p, "string") && p.t[p.i].text.starts_with("$") && p.t[p.i].text.len() > 1 &&
+        !p.t[p.i].text.ends_with("$")
+}
+
+priv fn val_snow_string_parameter(mut p: ValParser) fails { ValError } {
+    if val_snow_parameter(p) { p.i += 1 }
+    else { val_comment_value(mut p)? }
+}
+
+priv fn val_snow_name_parameter(mut p: ValParser) fails { ValError } {
+    if val_snow_parameter(p) { p.i += 1 }
+    else { val_name(mut p)? }
+}
+
+priv fn val_snow_strings(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    val_comment_value(mut p)?
+    while val_take(mut p, ",") { val_comment_value(mut p)? }
+    val_need(mut p, ")")?
+}
+
+priv fn val_snow_file_format(mut p: ValParser, alter: bool) fails { ValError } {
+    if alter { let _ = val_pair(mut p, "IF", "EXISTS") }
+    else { val_if_not_exists(mut p) }
+    val_name(mut p)?
+    if alter {
+        if val_pair(mut p, "RENAME", "TO") {
+            val_name(mut p)?
+            return
+        }
+        val_need(mut p, "SET")?
+    } else if !val_matches(p, "TYPE") { fail val_expected(p, "TYPE") }
+    val_snow_format_options(mut p)?
+}
+
+priv fn val_snow_format_options(mut p: ValParser) fails { ValError } {
+    loop {
+        let option = p.i
+        val_ident(mut p)?
+        val_need(mut p, "=")?
+        match p.t[option].upper {
+            "TYPE" => {
+                if !(unquote(val_key(p).to_owned()) is "CSV" | "JSON" | "AVRO" | "PARQUET" | "ORC" | "XML") {
+                    fail val_expected(p, "file format type")
+                }
+                p.i += 1
+            },
+            "SKIP_HEADER" => val_uint(mut p)?,
+            "NULL_IF" => {
+                val_need(mut p, "(")?
+                if !val_take(mut p, ")") {
+                    val_comment_value(mut p)?
+                    while val_take(mut p, ",") { val_comment_value(mut p)? }
+                    val_need(mut p, ")")?
+                }
+            },
+            "COMMENT" | "FILE_EXTENSION" => val_comment_value(mut p)?,
+            "RECORD_DELIMITER" | "FIELD_DELIMITER" | "FIELD_OPTIONALLY_ENCLOSED_BY" |
+            "ESCAPE" | "ESCAPE_UNENCLOSED_FIELD" => {
+                if !val_take(mut p, "NONE") { val_comment_value(mut p)? }
+            },
+            "DATE_FORMAT" | "TIME_FORMAT" | "TIMESTAMP_FORMAT" => {
+                if !val_take(mut p, "AUTO") { val_comment_value(mut p)? }
+            },
+            "BINARY_FORMAT" | "ENCODING" | "COMPRESSION" => val_ident(mut p)?,
+            "ALLOW_DUPLICATE" | "BINARY_AS_TEXT" | "DISABLE_AUTO_CONVERT" | "DISABLE_SNOWFLAKE_DATA" |
+            "EMPTY_FIELD_AS_NULL" | "ENABLE_OCTAL" | "ERROR_ON_COLUMN_COUNT_MISMATCH" | "IGNORE_UTF8_ERRORS" |
+            "MULTI_LINE" | "PARSE_HEADER" | "PRESERVE_SPACE" | "REPLACE_INVALID_CHARACTERS" | "SKIP_BLANK_LINES" |
+            "SKIP_BYTE_ORDER_MARK" | "SNAPPY_COMPRESSION" | "STRIP_NULL_VALUES" | "STRIP_OUTER_ARRAY" |
+            "STRIP_OUTER_ELEMENT" | "TRIM_SPACE" | "USE_LOGICAL_TYPE" | "USE_VECTORIZED_SCANNER" | "VALIDATE_UTF8" => {
+                if !val_take(mut p, "TRUE") && !val_take(mut p, "FALSE") { fail val_expected(p, "TRUE or FALSE") }
+            },
+            _ => {
+                p.i = option
+                fail val_expected(p, "file format option")
+            },
+        }
+        if !val_take(mut p, ",") && !val_next_is(p, "=") { break }
+    }
+}
+
+priv fn val_snow_format_value(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "(") {
+        val_name(mut p)?
+        return
+    }
+    if val_take(mut p, "FORMAT_NAME") {
+        val_need(mut p, "=")?
+        val_name(mut p)?
+    } else { val_snow_format_options(mut p)? }
+    val_need(mut p, ")")?
+}
+
+priv fn val_snow_copy_options(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    loop {
+        let key = p.i
+        val_ident(mut p)?
+        val_need(mut p, "=")?
+        match p.t[key].upper {
+            "SIZE_LIMIT" | "MAX_FILE_SIZE" => val_uint(mut p)?,
+            "ON_ERROR" | "MATCH_BY_COLUMN_NAME" | "VALIDATION_MODE" => val_ident(mut p)?,
+            "PURGE" | "TRUNCATECOLUMNS" | "ENFORCE_LENGTH" | "FORCE" | "RETURN_FAILED_ONLY" |
+            "LOAD_UNCERTAIN_FILES" | "SINGLE" | "INCLUDE_QUERY_ID" | "DETAILED_OUTPUT" => val_snow_boolean(mut p)?,
+            _ => fail val_expected(p, "COPY option"),
+        }
+        if !val_take(mut p, ",") && !val_next_is(p, "=") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_snow_stage_group(mut p: ValParser, kind: str) fails { ValError } {
+    val_need(mut p, "(")?
+    loop {
+        match kind {
+            "DIRECTORY" => {
+                if val_take(mut p, "ENABLE") || val_take(mut p, "AUTO_REFRESH") ||
+                    val_take(mut p, "REFRESH_ON_CREATE") {
+                    val_need(mut p, "=")?
+                    val_snow_boolean(mut p)?
+                } else {
+                    val_need(mut p, "NOTIFICATION_INTEGRATION")?
+                    val_need(mut p, "=")?
+                    val_ident(mut p)?
+                }
+            },
+            "CREDENTIALS" => {
+                if !(val_key(p) is "AWS_KEY_ID" | "AWS_SECRET_KEY" | "AWS_TOKEN" | "AWS_ROLE" | "AZURE_SAS_TOKEN") {
+                    fail val_expected(p, "stage credential")
+                }
+                p.i += 1
+                val_need(mut p, "=")?
+                val_snow_string_parameter(mut p)?
+            },
+            _ => {
+                if !(val_key(p) is "TYPE" | "MASTER_KEY" | "KMS_KEY_ID") { fail val_expected(p, "encryption option") }
+                p.i += 1
+                val_need(mut p, "=")?
+                val_ident(mut p)?
+            },
+        }
+        if !val_take(mut p, ",") && !val_next_is(p, "=") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_snow_stage_options(mut p: ValParser) fails { ValError } {
+    let seen = Set.new<str>()
+    while val_key(p) is "URL" | "ENDPOINT" | "STORAGE_INTEGRATION" | "DIRECTORY" | "CREDENTIALS" |
+        "ENCRYPTION" | "FILE_FORMAT" | "COPY_OPTIONS" | "COMMENT" {
+        let key = val_key(p).to_owned()
+        if !seen.insert(key.clone()) { fail val_expected(p, "distinct stage option") }
+        p.i += 1
+        val_need(mut p, "=")?
+        match key {
+            "URL" | "ENDPOINT" => val_snow_string_parameter(mut p)?,
+            "COMMENT" => val_comment_value(mut p)?,
+            "STORAGE_INTEGRATION" => val_snow_name_parameter(mut p)?,
+            "FILE_FORMAT" => val_snow_format_value(mut p)?,
+            "COPY_OPTIONS" => val_snow_copy_options(mut p)?,
+            _ => val_snow_stage_group(mut p, key)?,
+        }
+    }
+    if val_take(mut p, "WITH") || val_matches(p, "TAG") {
+        val_need(mut p, "TAG")?
+        val_snow_tags(mut p)?
+    }
+}
+
+priv fn val_snow_boolean(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "TRUE") && !val_take(mut p, "FALSE") { fail val_expected(p, "TRUE or FALSE") }
+}
+
+priv fn val_snow_sequence(mut p: ValParser, alter: bool) fails { ValError } {
+    if alter { let _ = val_pair(mut p, "IF", "EXISTS") }
+    else { val_if_not_exists(mut p) }
+    val_name(mut p)?
+    if alter {
+        if val_pair(mut p, "RENAME", "TO") {
+            val_name(mut p)?
+            return
+        }
+        if val_pair(mut p, "UNSET", "COMMENT") { return }
+        let _ = val_take(mut p, "SET")
+    }
+    let required = alter || val_take(mut p, "WITH")
+    let first = true
+    let start = false
+    let increment = false
+    let order = false
+    let comment = false
+    loop {
+        let comma = !first && val_take(mut p, ",")
+        if !start && !alter && val_take(mut p, "START") {
+            start = true
+            let _ = val_take(mut p, "WITH")
+            let _ = val_take(mut p, "=")
+            val_ddl_number(mut p)?
+        } else if !increment && val_take(mut p, "INCREMENT") {
+            increment = true
+            let _ = val_take(mut p, "BY")
+            let _ = val_take(mut p, "=")
+            val_ddl_number(mut p)?
+        } else if !order && (val_take(mut p, "ORDER") || val_take(mut p, "NOORDER")) {
+            order = true
+        } else if !comment && val_take(mut p, "COMMENT") {
+            comment = true
+            val_need(mut p, "=")?
+            val_comment_value(mut p)?
+        } else {
+            if comma || (required && first) { fail val_expected(p, "sequence option") }
+            break
+        }
+        first = false
+    }
+}

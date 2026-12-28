@@ -2,30 +2,62 @@ namespace flowscope
 
 // A relation registered as s.t may be referenced as s.t or t, but not as
 // another_schema.t. A bare relation or alias can take any schema prefix.
-priv struct RfSources {
+priv struct RfTargets {
     priv exact: Set<str> = []
     priv bare: Set<str> = []
+}
+
+priv struct RfSources {
+    priv names: RfTargets = RfTargets {}
+    priv raw: RfTargets = RfTargets {}
+    priv rowsets: Vec<AlRfRowsetBinding> = []
     priv pseudo: bool = false
-    priv trigger: bool = false
+    priv trigger_new: bool = false
+    priv trigger_old: bool = false
 }
 
 // RF04–06 combine three distinct Rust visitors. A nested SELECT can expose
 // only its expression identifiers, or only declarations under a PIVOT.
-// COPY queries expose only CTE names.
+// The generic COPY visitor exposes only CTE names.
 @derive(Copy, Eq)
 priv enum RfNames { All, Select, Expressions, Declarations, Ctes, None }
 
 priv struct RfScope {
     priv sources: RfSources = RfSources {}
-    priv local: Set<str> = []
-    priv ancestors: Set<str> = []
-    priv aliases: Map<str, u64> = Map.new()
+    priv local: RfTargets = RfTargets {}
+    priv ancestors: RfTargets = RfTargets {}
+    priv rows: Set<str> = []
+    priv using_columns: Set<str> = []
+    priv variables: Set<str> = []
+    priv outer_visible: bool = false
+    priv outer_named: bool = false
+    priv derived_siblings: bool = false
+    // RF02 ignores enclosing sources under a FROM or JOIN until a
+    // nested WHERE introduces a correlated expression.
+    priv inside_from: bool = false
+    // RF02 and RF03 compare the spelling of a SELECT alias. Edits must
+    // also respect names the database treats as equivalent after folding.
+    priv aliases: Map<str, Span> = Map.new()
+    priv output_names: Map<str, Span> = Map.new()
     priv values: Set<str> = []
+    // A Redshift UNNEST maps ordinary columns onto a value table.
+    // RF03 checks their style, but cannot rebind them to another source.
+    priv mapped_columns: Set<str> = []
     priv external: u64 = 0
     priv normal: u64 = 0
     priv factors: u64 = 0
     priv prefix: str = ""
+    priv prefix_token: Option<u64> = .None
     priv skip_style: bool = false
+    // A file stage counts for RF03, but its path cannot qualify a column.
+    priv stage: bool = false
+    // Pipe stages and scalar WITH expressions can own subqueries
+    // without themselves supplying a FROM scope for qualification.
+    priv standalone: bool = false
+    priv transformed: bool = false
+    // A marker or a lint-only alias cannot safely qualify a column.
+    priv unsafe_alias: bool = false
+    priv mutation: bool = false
     priv check_from: bool = true
     priv check_qualification: bool = true
     priv check_style: bool = true
@@ -35,8 +67,8 @@ priv struct RfScope {
 
 @derive(Copy, Eq)
 priv enum RfRole {
-    Projection, Condition, Join, NestedJoin, Order, TableArg,
-    Derived, Wrapped, Lateral, Dml, Candidates, Expressions,
+    Projection, Where, Condition, Group, Join, NestedJoin, Order, TableArg, TableInput, MutationFilter,
+    Derived, Wrapped, Lateral, Dml, Candidates, InputValue, PageCount, Expressions, SearchColumn, IndexReference,
 }
 
 @derive(Copy)
@@ -44,6 +76,8 @@ priv struct RfRange {
     priv start: u64
     priv end: u64
     priv role: RfRole
+    priv aliased: bool = false
+    priv owner: Option<u64> = .None
 }
 
 priv struct RfBlock {
@@ -59,8 +93,8 @@ priv struct RfTask {
     priv orders: Vec<RfRange> = []
 }
 
-priv fn rf_add(mut block: RfBlock, start: u64, end: u64, role: RfRole) {
-    if start < end { block.expressions.push(RfRange { start, end, role }) }
+priv fn rf_add(mut block: RfBlock, start: u64, end: u64, role: RfRole, aliased: bool = false) {
+    if start < end { block.expressions.push(RfRange { start, end, role, aliased }) }
 }
 
 // VALUES rows are expression lists. In a SELECT expression, (x, y) instead
@@ -78,12 +112,68 @@ priv fn rf_rows(tokens: Vec<Token>, start: u64, end: u64, role: RfRole, mut bloc
     }
 }
 
-// The shared token depth counts parentheses. Array brackets also shield
-// commas and operators, but subscript expressions are not reference targets.
-priv fn rf_in_array(token: Token, mut depth: u64) -> bool {
-    if token.text == "[" { depth += 1 }
+// A named-dialect VALUES source can mix ROW constructors, bare
+// expressions and SELECTs. Strip only the row delimiters. Keeping the
+// parentheses around a SELECT lets the normal visitor open its scope.
+priv fn rf_value_items(
+    tokens: Vec<Token>, start: u64, end: u64, dialect: str, role: RfRole, mut block: RfBlock
+) {
+    if start >= end { return }
+    if dialect == "generic" { rf_rows(tokens, start, end, role, mut block); return }
+    // Exasol's numeric range generator has no input columns. WITH
+    // STEP is part of the generator, including inside an INSERT.
+    if dialect == "exasol" && tokens[start].word("BETWEEN") { return }
+    let depth = tokens[start].depth
+    let first = start
+    let delimiters = RfDelimiters {}
+    for i in start..=end {
+        if i < end && (tokens[i].depth != depth || rf_delimited(tokens, i, end, dialect, mut delimiters) ||
+            tokens[i].text != ",") { continue }
+        let open = if first < i && tokens[first].word("ROW") { first + 1 } else { first }
+        if open + 1 < i && tokens[open].text == "(" && rf_close(tokens, open, i) == i - 1 &&
+            !rf_query_at(tokens, open + 1, i - 1, dialect) {
+            rf_add(mut block, open + 1, i - 1, role)
+        } else { rf_add(mut block, first, i, role) }
+        first = i + 1
+    }
+}
+
+// VALUES in a FROM relation contributes references to the containing
+// SELECT, even across set operators. Descend only through operand
+// wrappers. SELECT and WITH bodies own their own nested expressions.
+priv fn rf_set_rows(doc: LintInput, start: u64, end: u64, mut inputs: RfBlock) {
+    let t = doc.tokens
+    let pending: Vec<Span> = [Span { start, end }]
+    while !pending.is_empty() {
+        let span = pending.pop() ?? break
+        let groups = st_outer_groups(t, span.start, span.end)
+        let first = span.start + groups
+        let limit = span.end - groups
+        if first >= limit { continue }
+        let depth = t[first].depth
+        let at = first
+        for i in first + 1..limit {
+            if t[i].depth != depth || !lint_set_operator(t[i]) { continue }
+            let .Some(rhs) = lint_set_rhs(t, i, limit, doc.dialect) else { continue }
+            if at < i { pending.push(Span { start: at, end: i }) }
+            at = rhs
+        }
+        if at != first {
+            if at < limit { pending.push(Span { start: at, end: limit }) }
+        } else if lint_values_keyword(t, first, limit, doc.dialect) {
+            let p = ValParser { t: t.view_of()[..limit], i: first, sql: doc.sql, dialect: doc.dialect, lint_extensions: true }
+            let stop = if (try val_set_operand(mut p)).is_ok() { p.i } else { limit }
+            rf_value_items(t, first + 1, stop, doc.dialect, .TableInput, mut inputs)
+        }
+    }
+}
+
+// The shared token depth counts parentheses. Array brackets and DuckDB
+// dictionaries also shield commas, casts and keywords from the outer list.
+priv fn rf_bracketed(token: Token, mut depth: u64, dialect: str) -> bool {
+    if token.text == "[" || dialect == "duckdb" && token.text == "{" { depth += 1 }
     if depth == 0 { return false }
-    if token.text == "]" { depth -= 1 }
+    if token.text == "]" || dialect == "duckdb" && token.text == "}" { depth -= 1 }
     true
 }
 
@@ -96,14 +186,9 @@ priv struct RfDelimiters {
 }
 
 priv fn rf_delimited(tokens: Vec<Token>, i: u64, end: u64, dialect: str, mut state: RfDelimiters) -> bool {
-    if i < state.skip_until || rf_in_array(tokens[i], mut state.brackets) { return true }
-    if i + 1 < end && tokens[i].word("STRUCT") && tokens[i + 1].text == "<" {
-        let stop = fmt_type_end(tokens, i, end, dialect)
-        if stop < end && tokens[stop].text == "(" {
-            state.skip_until = stop
-            return true
-        }
-    }
+    if i < state.skip_until || rf_bracketed(tokens[i], mut state.brackets, dialect) { return true }
+    state.skip_until = lint_angle_type_end(tokens, i, end, dialect)
+    if i < state.skip_until { return true }
     if tokens[i].word("LAMBDA") && (dialect is "generic" | "duckdb" | "clickhouse" | "databricks") {
         let param = i + 1
         while param + 1 < end && tokens[param].ident() {
@@ -118,93 +203,232 @@ priv fn rf_delimited(tokens: Vec<Token>, i: u64, end: u64, dialect: str, mut sta
     false
 }
 
-// Derived tables start an isolated name scope unless marked LATERAL.
-// RF03 separately tracks the names in enclosing SELECTs to recognize
-// correlations, even when RF02 is configured to ignore external sources.
-priv fn rf_child(scope: RfScope, role: RfRole, rules: RfOptions, walk: RfWalk) -> RfScope {
+// RF02 and RF03 have different visibility rules. An APPLY or LATERAL
+// subquery may use columns from earlier sources but its own FROM list
+// determines whether RF02 requires qualification. In named dialects
+// RF01 looks up names in the parent of a derived SELECT as well. RF03
+// must keep it isolated unless it actually refers to an outer table.
+priv fn rf_child(scope: RfScope, role: RfRole, rules: RfOptions, walk: RfWalk, owner: str = "") -> RfScope {
     let names: RfNames = if !walk.identifiers {
         .None
-    } else if role == .Order || role == .Expressions || scope.names == .Expressions {
+    } else if rules.dialect == "generic" && role == .Order || role == .Expressions || scope.names == .Expressions {
         .Expressions
     } else if role == .Wrapped || scope.names == .Declarations {
         .Declarations
     } else { .Select }
     let child = RfScope {
         ancestors: scope.ancestors.clone(),
+        variables: scope.variables.clone(),
+        outer_visible: scope.outer_visible,
+        inside_from: rules.dialect != "generic" && (role is .Derived | .Join | .NestedJoin | .Lateral | .TableArg | .TableInput ||
+            scope.inside_from && role != .Where),
         check_from: walk.source,
         check_qualification: walk.multi,
         check_style: walk.style,
         names,
-        // Rust visits ON subqueries via both the SELECT expressions and the
-        // table factors. Count both traversals without queuing a second tree.
-        visits: if role == .Join { scope.visits * 2 } else { scope.visits },
+        visits: rf_visits(scope, role, rules),
     }
-    if role != .Dml && role != .Candidates {
-        for name in scope.local.items_view() { let _ = child.ancestors.insert(name.clone()) }
+    // INSERT and VALUES fields do not themselves have a FROM clause.
+    // A nested query in any field still owns a complete reference scope.
+    if role == .InputValue || (role == .Dml && !scope.mutation && rules.dialect != "generic") {
+        child.check_from = scope.check_from
+        child.check_qualification = scope.check_qualification
+        child.check_style = scope.check_style
+        child.skip_style = scope.skip_style
     }
-    if role != .Derived && role != .Wrapped {
+    // A mutation exposes its target names to RF01 inside SELECTs.
+    // It contributes no extra FROM entries to their RF02 table count.
+    if scope.mutation {
+        child.check_qualification = rules.check_qualification
         child.sources = scope.sources.clone()
-        if role != .Order { child.sources.pseudo = true }
-        if !rules.ignore_external {
-            child.external = if role == .Order { scope.external } else { scope.external + scope.normal }
-        }
+    }
+    // A SELECT inside a semantic view is a nested data source. RF01
+    // still sees parent names, but the outer joins are not its inputs.
+    if role == .SearchColumn && rules.dialect == "snowflake" {
+        child.check_from = scope.check_from
+        child.derived_siblings = scope.normal > 1 || scope.derived_siblings
+        child.sources = scope.sources.clone()
+        return move child
+    }
+    if role == .Wrapped || role == .Derived && rules.dialect == "generic" { return move child }
+    // A derived alias becomes visible after its query. A struct
+    // column with that name inside the query is still local.
+    for name in scope.local.exact.items_view() {
+        if name != owner { let _ = child.ancestors.exact.insert(name.clone()) }
+    }
+    for name in scope.local.bare.items_view() {
+        if name != owner { let _ = child.ancestors.bare.insert(name.clone()) }
+    }
+    if role == .Derived {
+        child.sources = scope.sources.clone()
+        // Input/output aliases internal to an AI rowset are only
+        // exposed to its projection and ordinary correlated subqueries.
+        child.sources.rowsets.clear()
+        return move child
+    }
+    // A grouped join can count as one factor while exposing several
+    // bindings, or it can hide all names from the outer SELECT.
+    child.outer_visible = scope.outer_visible || (if role == .Lateral {
+        scope.factors > 1 || scope.normal > 1 || scope.unsafe_alias
+    } else { scope.factors > 0 })
+    child.outer_named = role != .Lateral && (scope.outer_named || !scope.rows.is_empty() ||
+        rules.dialect == "bigquery" && !scope.local.exact.is_empty())
+    child.sources = scope.sources.clone()
+    if role != .Order && rules.dialect == "generic" { child.sources.pseudo = true }
+    if !scope.mutation && !rules.ignore_external && !child.inside_from {
+        // RF02 adds table aliases from the immediately enclosing
+        // SELECT. RF01 can still resolve names farther out.
+        child.external = if rules.dialect != "generic" { scope.normal }
+            else if role == .Order { scope.external } else { scope.external + scope.normal }
+        // A correlated WHERE inside an OUTPUT source can see the
+        // sibling tables but does not count its own enclosing factor.
+        if role == .MutationFilter && scope.normal > 0 { child.external -= 1 }
+        child.rows = scope.rows.clone()
     }
     move child
 }
 
-priv fn rf_alias(mut sources: RfSources, name: str) {
-    let clean = upper(rf_clean(name))
-    if clean.is_empty() { return }
-    let _ = sources.exact.insert(clean.clone())
-    let _ = sources.bare.insert(clean)
+// The generic SELECT visitor reaches an ON subquery twice. Bound the
+// output multiplier on deeply nested predicates by the document size.
+priv fn rf_visits(scope: RfScope, role: RfRole, rules: RfOptions) -> u64 {
+    if role != .Join || rules.dialect != "generic" { return scope.visits }
+    std.num.min(scope.visits * 2, rules.visit_limit)
 }
 
-priv fn rf_parts(tokens: Vec<Token>, start: u64, end: u64) -> Vec<str> {
+priv fn rf_key(token: Token, dialect: str) -> str {
+    al_rf_lookup_key(token, dialect)
+}
+
+priv fn rf_alias_spelling(token: Token, dialect: str) -> str {
+    if dialect == "generic" { rf_key(token, dialect) } else { token.text.clone() }
+}
+
+priv fn rf_output_name(token: Token, dialect: str) -> str {
+    // MySQL table aliases can depend on filesystem case. Column aliases
+    // and ORDER BY references are always case-insensitive.
+    if dialect_family(dialect) == "mysql" { return unicode_lower(unquote(token.text)) }
+    // An ORDER BY edit has to retain the engine's binding even when
+    // the lint grammar preserves a string alias's original case.
+    al_rf_identifier_key(unquote(token.text), token.kind != "word", dialect)
+}
+
+priv fn rf_parts(tokens: Vec<Token>, start: u64, end: u64, dialect: str, raw: bool = false) -> Vec<str> {
     let parts: Vec<str> = []
     let i = start
     while i < end {
-        for segment in unquote(tokens[i].text).split(".") {
-            let name = upper(rf_clean(segment))
-            if !name.is_empty() { parts.push(name) }
-        }
+        let name = if raw { al_rf_name(tokens[i], dialect) } else { rf_key(tokens[i], dialect) }
+        if dialect == "bigquery" && name.contains(".") {
+            for segment in name.split(".") { parts.push(segment.clone()) }
+        } else if dialect == "oracle" && tokens[i].kind == "word" && name.contains("@") {
+            for segment in name.split("@") {
+                if !segment.is_empty() { parts.push(segment.clone()) }
+            }
+        } else { parts.push(name) }
         i += 2
+        if dialect_family(dialect) == "mssql" {
+            while i < end && tokens[i].text == "." { i += 1 }
+        }
     }
     move parts
 }
 
-priv fn rf_register_name(mut scope: RfScope, tokens: Vec<Token>, start: u64, end: u64) {
-    rf_register_parts(mut scope, rf_parts(tokens, start, end))
-}
-
-priv fn rf_register_parts(mut scope: RfScope, parts: Vec<str>) {
+// Keep delimited identifiers containing a literal period distinct from
+// multipart names. Each suffix is valid when an implicit schema is in use.
+priv fn rf_register_parts(mut targets: RfTargets, parts: Vec<str>) {
     if parts.is_empty() { return }
-    let last = parts[parts.len() - 1]
-    let _ = scope.local.insert(last.clone())
-    let _ = scope.sources.exact.insert(last.clone())
-    if parts.len() == 1 {
-        let _ = scope.sources.bare.insert(last.clone())
-    } else {
-        let _ = scope.sources.exact.insert(std.text.join(parts, "."))
+    let name = ""
+    let i = parts.len()
+    // Retain the full path plus a bounded number of suffixes. A
+    // pathological sequence of fields should not allocate quadratic
+    // storage for prefixes longer than any SQL catalog path.
+    if parts.len() > 4 { let _ = targets.exact.insert(std.text.join(parts, "\0")) }
+    while i > 0 && parts.len() - i < 4 {
+        i -= 1
+        name = if name.is_empty() { parts[i].clone() } else { "${parts[i]}\0$name" }
+        let _ = targets.exact.insert(name.clone())
     }
+    if parts.len() == 1 { let _ = targets.bare.insert(name) }
 }
 
-priv fn rf_pseudo(name: str, pseudo: bool, trigger: bool) -> bool {
-    (pseudo && (name == "EXCLUDED" || name == "INSERTED" || name == "DELETED")) ||
-        (trigger && (name == "NEW" || name == "OLD"))
+priv fn rf_register_name(mut sources: RfSources, tokens: Vec<Token>, start: u64, end: u64, dialect: str) {
+    rf_register_parts(mut sources.names, rf_parts(tokens, start, end, dialect))
+    rf_register_parts(mut sources.raw, rf_parts(tokens, start, end, dialect, true))
 }
 
-priv fn rf_resolves(parts: Vec<str>, sources: RfSources, role: RfRole, rules: RfOptions) -> bool {
+// BigQuery field references can start with a whole row or a standalone
+// value such as an UNPIVOT output. In a wildcard, the final name before
+// .* identifies the source.
+priv fn rf_bigquery_target(parts: Vec<str>, names: Set<str>, wildcard: bool) -> bool {
+    if wildcard { return names.contains(parts[parts.len() - 1]) }
+    for i in 0..std.num.min(3, parts.len()) {
+        if names.contains(parts[i]) { return true }
+    }
+    false
+}
+
+// Compare all parts as written, then compare all parts folded according
+// to the dialect. Combining those passes would let a quoted schema and
+// an unquoted table match different spellings of the same declaration.
+priv fn rf_matches(parts: Vec<str>, targets: RfTargets, rules: RfOptions, wildcard: bool = false) -> bool {
     if parts.is_empty() { return true }
-    // Query-level ORDER BY inherits the FROM list but no new pseudo sources.
-    let pseudo = sources.pseudo || role != .Order
-    let first = sources.exact.contains(parts[0]) || rf_pseudo(parts[0], pseudo, sources.trigger)
-    if parts.len() == 1 {
-        return first || (rules.defer_fields && (pseudo || sources.exact.len() > 0))
+    if rules.dialect == "bigquery" { return rf_bigquery_target(parts, targets.exact, wildcard) }
+    if rules.defer_fields && rules.dialect != "soql" {
+        let prefix = ""
+        for i in 0..parts.len() - 1 {
+            if i > 0 { prefix.push("\0") }
+            prefix.push(parts[i])
+            if targets.exact.contains(prefix) { return true }
+        }
     }
-    if first && (rf_object_dialect(rules.dialect) || rules.dialect == "duckdb") { return true }
     let last = parts[parts.len() - 1]
-    sources.bare.contains(last) || rf_pseudo(last, pseudo, sources.trigger) ||
-        sources.exact.contains(std.text.join(parts, "."))
+    if parts.len() == 1 { return targets.exact.contains(last) }
+    targets.bare.contains(last) || targets.exact.contains("${parts[parts.len() - 2]}\0$last")
+}
+
+priv fn rf_resolves(
+    tokens: Vec<Token>, start: u64, end: u64, wildcard: bool, scope: RfScope, role: RfRole, rules: RfOptions
+) -> bool {
+    let dialect = rules.dialect
+    if rules.defer_fields && scope.normal == 1 {
+        if scope.values.is_empty() { return true }
+        // A lambda parameter with the same name as the only table
+        // still leaves just one distinct source for struct access.
+        if scope.values.len() == 1 && scope.sources.names.exact.len() == 1 &&
+            scope.prefix_token is .Some(at) && scope.values.contains(rf_key(tokens[at], dialect)) { return true }
+    }
+    if (dialect is "oracle" | "snowflake") && !wildcard && (tokens[end - 1].upper is "NEXTVAL" | "CURRVAL") {
+        return true
+    }
+    if (dialect is "databricks" | "sparksql") && tokens[start].word("_METADATA") { return true }
+    let stop = if wildcard || dialect == "bigquery" { end } else { end - 2 }
+    let parts = rf_parts(tokens, start, stop, dialect)
+    if parts.is_empty() { return true }
+    let name = upper(parts[parts.len() - 1])
+    if (scope.sources.pseudo || (dialect == "generic" && role != .Order)) &&
+        (name is "EXCLUDED" | "INSERTED" | "DELETED") { return true }
+    if (scope.sources.trigger_new && name == "NEW") || (scope.sources.trigger_old && name == "OLD") { return true }
+    if parts.len() == 1 && al_rf_rowset_binding(scope.sources.rowsets, start, parts[0]).is_some() { return true }
+    if rules.dbt && parts.len() == 1 && name == "_DBT_MAX_PARTITION" { return true }
+    if dialect == "bigquery" {
+        if rf_bigquery_target(parts, scope.values, wildcard) { return true }
+    } else if scope.values.contains(parts[0]) { return true }
+    rf_matches(parts, scope.sources.names, rules, wildcard) ||
+        rf_matches(rf_parts(tokens, start, stop, dialect, true), scope.sources.raw, rules, wildcard)
+}
+
+// The longest visible qualifier wins. An inner alias "orders" shadows an
+// outer "public.orders" only for "orders.id", never for "public.orders.id".
+priv fn rf_outer_reference(parts: Vec<str>, scope: RfScope) -> bool {
+    if scope.ancestors.exact.len() == 0 { return false }
+    let outer = false
+    let prefix = ""
+    for i in 0..parts.len() {
+        if i > 0 { prefix.push("\0") }
+        prefix.push(parts[i])
+        if scope.local.exact.contains(prefix) { outer = false }
+        else if scope.ancestors.exact.contains(prefix) || scope.ancestors.bare.contains(parts[i]) { outer = true }
+    }
+    outer
 }
 
 priv fn rf_column_aliases(
@@ -222,7 +446,13 @@ priv fn rf_column_aliases(
                 _ => (),
             }
         }
-        rf_candidate(tokens[i], .ColumnAlias, rules, mut out)
+        if rules.dialect == "postgres" && !definitions && tokens[i].word("PERIOD") &&
+            i + 1 < end && tokens[i + 1].ident() {
+            rf_candidate(tokens[i + 1], .Other, rules, mut out)
+            continue
+        }
+        rf_candidate(tokens[i], if definitions || rules.dialect == "generic" { .ColumnAlias } else { .Other }, rules, mut out)
+        if definitions { rf_function_or_type_path(tokens, i + 1, end, true, rules, mut out) }
     }
 }
 
@@ -230,17 +460,18 @@ priv fn rf_close(tokens: Vec<Token>, open: u64, end: u64) -> u64 {
     std.num.min(matching_paren(tokens, open), end)
 }
 
-priv fn rf_next_keyword(tokens: Vec<Token>, start: u64, end: u64, depth: u64, keyword: str) -> u64 {
+priv fn rf_next_keyword(tokens: Vec<Token>, start: u64, end: u64, depth: u64, keyword: view str) -> u64 {
     let cases: u64 = 0
     for i in start..end {
         if tokens[i].depth != depth || (i > start && tokens[i - 1].text == ".") { continue }
         if tokens[i].word("CASE") { cases += 1 }
         if tokens[i].word("END") && cases > 0 { cases -= 1 }
-        if cases == 0 && tokens[i].word(keyword) { return i }
+        if cases == 0 && tokens[i].upper == keyword { return i }
     }
     end
 }
 
-priv fn rf_query_at(tokens: Vec<Token>, start: u64, end: u64) -> bool {
-    start < end && (tokens[start].upper is "SELECT" | "WITH" | "VALUES" | "FROM")
+priv fn rf_query_at(tokens: Vec<Token>, start: u64, end: u64, dialect: str = "generic") -> bool {
+    start < end && (al_select(tokens[start], dialect) || tokens[start].word("VALUES") ||
+        (tokens[start].word("WITH") && start + 1 < end && tokens[start + 1].text != "("))
 }

@@ -6,28 +6,109 @@ priv fn rel_name_part(token: Token) -> bool {
     token.ident() || (token.kind == "string" && token.text.len() >= 2 && (token.text.byte(0) is '"' | '\''))
 }
 
-priv fn rel_name_end(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
-    let i = start + 1
-    while i < end {
-        if i + 1 < end && tokens[i].text == "." && rel_name_part(tokens[i + 1]) {
-            i += 2
-        } else if (dialect is "mssql" | "snowflake") && i + 1 < end && tokens[i].text == "." && tokens[i + 1].text == "." {
-            // An omitted schema in db..table.
-            i += 1
-        } else if dialect == "snowflake" && tokens[i - 1].word("IDENTIFIER") && tokens[i].text == "(" {
-            i = infer_step(tokens, i, end)
-        } else if dialect == "bigquery" && i + 1 < end && tokens[i].text == "-" &&
-            tokens[i - 1].end == tokens[i].start && tokens[i].end == tokens[i + 1].start &&
-            (tokens[i + 1].kind is "word" | "number") {
-            i += 2
-            // The lexer can consume the separator as part of a number,
-            // e.g. the "123." in project-123.dataset.orders.
-            if i < end && tokens[i - 1].text.ends_with(".") && rel_name_part(tokens[i]) { i += 1 }
-        } else {
-            break
-        }
+// The ODBC join escape has no binding of its own. MariaDB accepts any
+// identifier in the marker position. In T-SQL other escapes are scalar.
+priv fn rel_odbc_marker(t: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
+    start + 1 < end && t[start].text == "{" && (dialect == "mariadb" ||
+        (dialect == "mysql" || dialect_family(dialect) == "mssql") && t[start + 1].word("OJ"))
+}
+
+priv fn rel_odbc_join(t: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
+    start + 3 < end && t[end - 1].text == "}" && rel_odbc_marker(t, start, end, dialect)
+}
+
+// In PostgreSQL ONLY [ ( ] name [ ) ] and name * select inheritance
+// behavior. Neither modifier contributes to the name or its alias.
+priv fn rel_object_start(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
+    if start >= end { return start }
+    if tokens[start].word("STREAM") {
+        let p = ValParser { t: tokens.view_of()[..end], i: start, sql: "", dialect }
+        if val_stream_source(p) { return start + 1 }
     }
-    i
+    if !tokens[start].word("ONLY") || dialect_family(dialect) != "postgres" { return start }
+    if start + 1 < end && tokens[start + 1].text == "(" { start + 2 } else { start + 1 }
+}
+
+priv fn rel_rows_from(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
+    start + 2 < end && tokens[start].word("ROWS") && tokens[start + 1].word("FROM") &&
+        tokens[start + 2].text == "(" && dialect_family(dialect) == "postgres"
+}
+
+// PostgreSQL rewrites COLLATION FOR (x) to pg_collation_for(x), including
+// when used in FROM. A table actually named collation remains an object.
+priv fn rel_factor_name_end(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
+    if rel_mssql_builtin(tokens, start, end, dialect) { return start + 2 }
+    if dialect == "postgres" && start + 2 < end && tokens[start].word("COLLATION") &&
+        tokens[start + 1].word("FOR") && tokens[start + 2].text == "(" { return start + 2 }
+    rel_name_end(tokens, start, end, dialect)
+}
+
+priv fn rel_stage_source(token: Token, dialect: str) -> bool {
+    dialect == "snowflake" && (token.text == "@" || token.kind == "string" && token.text.starts_with("'@")) ||
+        dialect == "databricks" && token.kind == "string" &&
+        (token.text.contains("://") || token.text.starts_with("'/"))
+}
+
+priv fn rel_prefix_alias(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
+    if dialect != "duckdb" || start + 2 >= end { return false }
+    val_prefix_alias(ValParser { t: tokens.view_of()[..end], i: start, sql: "", dialect }, true)
+}
+
+priv fn rel_omitted_owner(token: Token, dialect: str) -> bool {
+    token.text == "." && (dialect == "mariadb" || dialect_family(dialect) == "mssql")
+}
+
+// The T-SQL object grammar distinguishes UPDATE statistics[.t] SET
+// from UPDATE STATISTICS .t by looking one token past the target.
+// Keep SET visible to visitors re-parsing the validated target range.
+priv fn rel_name_limit(t: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
+    if start > 0 && start < end && end < t.len() && t[start].word("STATISTICS") &&
+        t[start - 1].word("UPDATE") && t[end].word("SET") && dialect_family(dialect) == "mssql" {
+        return end + 1
+    }
+    end
+}
+
+// Let the effective name grammar consume omitted schemas, hyphenated
+// projects and Snowflake IDENTIFIER expressions in exactly the same way
+// as strict extraction. PostgreSQL inheritance markers stay outside.
+priv fn rel_name_end(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
+    if start >= end { return end }
+    let limit = rel_name_limit(tokens, start, end, dialect)
+    let p = ValParser { t: tokens.view_of()[..limit], i: start, sql: "", dialect }
+    if (try val_table_name(mut p, true)).is_ok() {
+        if dialect == "oracle" { return rel_oracle_link_end(tokens, p.i, end) }
+        return p.i
+    }
+    // Incomplete factors can reach the visitor from editor requests.
+    // Recover multipart quoted paths even while the user is changing
+    // BigQuery string delimiters into backticks.
+    if dialect == "bigquery" && rel_name_part(tokens[start]) {
+        let stop = start + 1
+        while stop + 1 < end && tokens[stop].text == "." && rel_name_part(tokens[stop + 1]) { stop += 2 }
+        return stop
+    }
+    start + 1
+}
+
+// A U& identifier and an ordinary quoted identifier name the same object
+// after decoding. Retain SQL quoting to preserve case and embedded dots.
+priv fn rel_unicode_identifier(tokens: Vec<Token>, at: u64, dialect: str) -> str {
+    let name = expr_identifier_name(tokens, at, dialect).replace("\"", "\"\"")
+    "\"$name\""
+}
+
+priv fn rel_static_name(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> Option<str> {
+    if dialect_family(dialect) == "databricks" { return rel_spark_name(tokens, start, end, dialect) }
+    if dialect == "clickhouse" && rel_click_parameter(tokens, start, end) { return .None }
+    .Some(rel_table_name(tokens, start, end, dialect))
+}
+
+// Either component may be an Identifier parameter. There is no static
+// relation name even when the other component is known.
+priv fn rel_click_parameter(tokens: Vec<Token>, start: u64, end: u64) -> bool {
+    start < end && tokens[start].text == "{" ||
+        start + 2 < end && tokens[start + 1].text == "." && tokens[start + 2].text == "{"
 }
 
 priv fn rel_table_name(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> str {
@@ -43,6 +124,10 @@ priv fn rel_table_name(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -
             raw.push(format_sql(tokens, i + 2, close, dialect))
             raw.push(")")
             i = close
+        } else if tokens[i].kind == "quoted" && val_unicode_token(tokens[i], dialect) {
+            raw.push(rel_unicode_identifier(tokens, i, dialect))
+            i = expr_identifier_end(tokens, i, end, dialect)
+            continue
         } else if tokens[i].kind is "quoted" | "string" {
             // ObjectName displays decoded identifiers with SQLParser's
             // escaping. Runs of four delimiters can shrink to two.
@@ -63,16 +148,35 @@ priv fn rel_table_name(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -
     move raw
 }
 
-priv fn rel_alias_at(tokens: Vec<Token>, start: u64, end: u64) -> Option<u64> {
+priv fn rel_explicit_alias(token: Token, dialect: str) -> bool {
+    token.word("AS") || dialect == "mariadb" && token.text == "="
+}
+
+// In Spark, src AS (a,b) declares a table alias named AS. The list
+// follows that name, just as it does in src s(a,b).
+priv fn rel_alias_start(t: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
+    if start < end && rel_explicit_alias(t[start], dialect) &&
+        !(dialect == "sparksql" && start + 1 < end && t[start + 1].text == "(") { start + 1 }
+    else { start }
+}
+
+priv fn rel_alias_at(tokens: Vec<Token>, start: u64, end: u64, dialect: str = "") -> Option<u64> {
     if start >= end { return .None }
-    let i = start
-    let explicit = tokens[i].word("AS")
-    if explicit { i += 1 }
+    let i = rel_alias_start(tokens, start, end, dialect)
+    let explicit = i != start
     if i >= end || !rel_name_part(tokens[i]) { return .None }
+    if !explicit && dialect_family(dialect) == "mssql" && tokens[i].word("HOLDLOCK") { return .None }
+    if !explicit && (dialect is "trino" | "clickhouse") {
+        let p = ValParser { t: tokens.view_of()[..end], i, sql: "", dialect }
+        if (try val_alias(mut p, true)).is_ok() && p.i > i { return .Some(i) }
+        return .None
+    }
     if !explicit && (tokens[i].upper is "WITH" | "ON" | "USING" | "MATCH_CONDITION" | "FOR" |
         "SAMPLE" | "TABLESAMPLE" | "SET" | "WHERE" | "RETURNING") { return .None }
     if !explicit && i + 1 < end {
         if tokens[i].upper is "PARTITION" | "PIVOT" | "UNPIVOT" | "MATCH_RECOGNIZE" { return .None }
+        if tokens[i].word("INDEXED") && tokens[i + 1].word("BY") ||
+            tokens[i].word("NOT") && tokens[i + 1].word("INDEXED") { return .None }
         if (tokens[i].upper is "USE" | "IGNORE" | "FORCE") && (tokens[i + 1].upper is "INDEX" | "KEY") { return .None }
     }
     .Some(i)
@@ -80,6 +184,11 @@ priv fn rel_alias_at(tokens: Vec<Token>, start: u64, end: u64) -> Option<u64> {
 
 priv fn rel_alias_name(tokens: Vec<Token>, alias: Option<u64>, dialect: str = "generic") -> Option<str> {
     if alias is .Some(i) {
+        if rel_spark_alias(tokens, i, dialect) is .Some(name) { return .Some(move name) }
+        if tokens[i].kind == "quoted" && val_unicode_token(tokens[i], dialect) ||
+            dialect == "duckdb" && tokens[i].kind == "string" {
+            return .Some(expr_identifier_name(tokens, i, dialect))
+        }
         let name = ""
         fmt_literal(mut name, tokens[i], dialect)
         return .Some(move name)
@@ -87,35 +196,62 @@ priv fn rel_alias_name(tokens: Vec<Token>, alias: Option<u64>, dialect: str = "g
     .None
 }
 
-priv fn rel_table_suffix(tokens: Vec<Token>, start: u64, end: u64) -> u64 {
+priv fn rel_table_suffix(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
     let i = start
+    if dialect is "mysql" | "mariadb" {
+        if i < end && tokens[i].text == "(" { return infer_step(tokens, i, end) }
+        return rel_mysql_suffix(tokens, i, end, dialect)
+    }
+    if dialect == "bigquery" {
+        if i < end && tokens[i].text == "(" { i = infer_step(tokens, i, end) }
+        return rel_bigquery_alias_start(tokens, i, end)
+    }
     // Redshift PartiQL paths such as orders[0].items[1] retain the base
     // table as their source, and may still carry a table alias.
     while i < end && tokens[i].text == "[" {
         i = infer_step(tokens, i, end)
         while i + 1 < end && tokens[i].text == "." && rel_name_part(tokens[i + 1]) { i += 2 }
     }
-    if i + 1 < end && (tokens[i].upper is "PARTITION" | "AT" | "BEFORE") && tokens[i + 1].text == "(" {
+    if i < end && (tokens[i].upper is "FOR" | "AS" | "@" | "AT" | "BEFORE" | "CHANGES" |
+        "PARTITION" | "SUBPARTITION" | "VERSION" | "VERSIONS" | "TIMESTAMP" | "SAMPLE" | "TABLESAMPLE") {
+        let p = ValParser { t: tokens.view_of()[..end], i, sql: "", dialect }
+        if (try val_table_version(mut p)).is_ok() { i = p.i }
+    }
+    i = rel_mssql_path_end(tokens, i, end, dialect)
+    if i + 1 < end && tokens[i].word("PARTITION") && tokens[i + 1].text == "(" {
         i = infer_step(tokens, i + 1, end)
     }
-    if i + 1 < end && tokens[i].word("FOR") && tokens[i + 1].word("SYSTEM_TIME") { i += 1 }
-    if i + 3 < end && (tokens[i].upper is "SYSTEM_TIME" | "TIMESTAMP" | "VERSION") &&
-        tokens[i + 1].word("AS") && tokens[i + 2].word("OF") {
-        i += 3
-        if i + 1 < end && (tokens[i].upper is "DATE" | "TIMESTAMP") && tokens[i + 1].kind == "string" {
-            i += 1
-        }
-        i = infer_step(tokens, i, end)
-    }
     if i < end && tokens[i].text == "(" { i = infer_step(tokens, i, end) }
-    if i + 1 < end && tokens[i].word("WITH") && tokens[i + 1].word("ORDINALITY") { i += 2 }
-    if i < end && (tokens[i].upper is "SAMPLE" | "TABLESAMPLE") {
+    if i + 1 < end && tokens[i].word("WITH") &&
+        (tokens[i + 1].word("ORDINALITY") || dialect == "redshift" && tokens[i + 1].word("OFFSET")) { i += 2 }
+    if !(dialect is "trino" | "clickhouse") && i < end && (tokens[i].upper is "SAMPLE" | "TABLESAMPLE") {
         i += 1
         if i < end && (tokens[i].upper is "BERNOULLI" | "ROW" | "SYSTEM" | "BLOCK") { i += 1 }
         i = infer_step(tokens, i, end)
         if i < end && (tokens[i].upper is "SEED" | "REPEATABLE") { i = infer_step(tokens, i + 1, end) }
     }
     i
+}
+
+// Oracle applies these restrictions to a derived SELECT after the query
+// body. They are not a WITH declaration or a table alias inside the body.
+priv fn rel_derived_end(t: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
+    if dialect != "oracle" || start + 3 >= end { return end }
+    let stop = end
+    if t[stop - 2].word("CONSTRAINT") { stop -= 2 }
+    if start + 3 < stop && t[stop - 3].word("WITH") &&
+        (t[stop - 2].word("READ") && t[stop - 1].word("ONLY") ||
+        t[stop - 2].word("CHECK") && t[stop - 1].word("OPTION")) { return stop - 3 }
+    end
+}
+
+// SQL Server's row constructor is a derived table even though VALUES is
+// not a standalone query in that dialect.
+priv fn rel_parsed_query(mut p: ValParser, end: u64) -> bool {
+    if !val_query_start(p) { return false }
+    let parsed = if dialect_family(p.dialect) == "mssql" { try val_query(mut p, .MssqlDerived) }
+        else { try val_query(mut p) }
+    parsed.is_ok() && p.i == end
 }
 
 // A parenthesized join can start with a table named SELECT, FROM or DELETE.
@@ -129,45 +265,115 @@ priv fn rel_is_query(tokens: Vec<Token>, start: u64, end: u64, dialect: str = "g
             (tokens[start + 2].upper is "FROM" | "," | ".")) { return true }
     }
     let p = ValParser { t: tokens.view_of()[..end], i: start, sql: "", dialect }
-    val_query_start(p) && (try val_query(mut p)).is_ok() && p.i == end
+    if rel_parsed_query(mut p, end) { return true }
+    // In DuckDB an unquoted FROM cannot be a grouped table name. A
+    // subsequent SELECT still identifies a derived query during recovery,
+    // even when an unfinished relation uses a reserved word.
+    if dialect == "duckdb" && tokens[start].word("FROM") {
+        let parts = query_select_parts(tokens, start, end, dialect)
+        return parts.source.start < parts.source.end && parts.projection.start < parts.projection.end
+    }
+    false
 }
 
-priv fn rel_derived(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64, alias: Option<u64>) {
-    let .Some(index) = alias else {
-        let _ = analyze_query(mut ctx, tokens, start, end, .None)
-        return
-    }
-    let name = ""
-    fmt_literal(mut name, tokens[index], ctx.reg.dialect)
+priv fn rel_derived_owner(mut ctx: Context, tokens: Vec<Token>, start: u64, alias: Option<u64>,
+                          label: str = "Subquery") -> Relation {
+    // Anonymous subqueries still produce a relation in the outer scope.
+    // Keep its key internal. There is no SQL name or source span to expose.
+    let raw = rel_alias_name(tokens, alias, ctx.reg.dialect)
+    let name = raw.clone() ?? "<subquery ${tokens[start].start}>"
     let node = Node {
-        id: scoped_id("derived", ctx.index, name)
-        node_type: "cte", label: name.clone(), qualified_name: .Some(name.clone())
+        id: relation_scoped_id(ctx, "derived", name)
+        node_type: "cte", label: raw.clone() ?? label.clone(), qualified_name: raw.clone()
     }
-    if rel_derived_span(ctx, tokens, name) is .Some(span) {
+    if alias is .Some(index) && rel_spark_alias(tokens, index, ctx.reg.dialect).is_some() {
+        let close = matching_paren(tokens, index + 1)
+        let span = Span { start: tokens[index].start, end: tokens[close].end }
+        ctx.span_search_cursor = span.end
+        node.span = .Some(span)
+        node.name_spans.push(span)
+    } else if alias is .Some(index) && (index < start || ctx.reg.dialect == "mariadb" ||
+        dialect_family(ctx.reg.dialect) == "mssql") {
+        let span = if dialect_family(ctx.reg.dialect) == "mssql" { rel_path_occurrence(tokens, index, index + 1).tail }
+            else { tokens[index].span() }
+        node.span = .Some(span)
+        node.name_spans.push(span)
+    } else if alias.is_some() && rel_derived_span(ctx, tokens, name) is .Some(span) {
         ctx.span_search_cursor = span.end
         node.span = .Some(span)
         node.name_spans.push(span)
     }
     let id = add_node(mut ctx, move node)
-    let columns = analyze_query(mut ctx, tokens, start, end, .Some(id.clone()))
-    rel_register(mut ctx, Relation {
-        id, canonical: name.clone(), alias: .Some(name.clone()), kind: "cte", columns
-    }, true)
+    Relation { id, canonical: name, alias: raw, kind: "cte" }
+}
+
+// An expression subquery has the same graph as a derived table but does
+// not register an extra FROM relation in its enclosing SELECT.
+priv fn rel_derived_query(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64,
+                          alias: Option<u64>, alias_columns: bool = true) -> Relation {
+    let depth = ctx.scopes.len()
+    let cached = alias.is_none() && depth > 0 && ctx.scopes[depth - 1].scalar_inputs.is_some()
+    if cached && ctx.scopes[depth - 1].scalar_inputs is .Some(inputs) &&
+        inputs.lookup(tokens[start].start) is .Some(input) { return move input }
+    let relation = rel_derived_owner(mut ctx, tokens, start, alias)
+    let open = if !alias_columns { tokens.len() }
+        else if alias is .Some(index) { expr_identifier_end(tokens, index, tokens.len(), ctx.reg.dialect, true) }
+        else if ctx.reg.dialect is "sparksql" | "clickhouse" {
+            let i = end
+            if i < tokens.len() && tokens[i].text == ")" { i += 1 }
+            if ctx.reg.dialect == "sparksql" && i < tokens.len() && tokens[i].word("AS") { i += 1 }
+            i
+        } else { tokens.len() }
+    let names = rel_alias_columns(tokens, open, tokens.len(), ctx.reg.dialect)
+    let labelled = ctx.reg.dialect == "duckdb" || !names.is_empty()
+    relation.columns = query_result(mut ctx, tokens, start, end, .Some(relation.id.clone()), true, labelled)
+    rel_projection_labels(mut ctx, tokens, start, end, mut relation, names)
+    if relation.exposed.is_none() {
+        rel_name_outputs(mut ctx, relation.id, names, mut relation.columns)
+    }
+    if cached && std.mem.take(mut ctx.scopes[depth - 1].scalar_inputs) is .Some(inputs) {
+        inputs.insert(tokens[start].start, relation.clone())
+        ctx.scopes[depth - 1].scalar_inputs = .Some(move inputs)
+    }
+    move relation
+}
+
+priv fn rel_derived(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64, alias: Option<u64>,
+                    alias_columns: bool = true) {
+    let relation = rel_derived_query(mut ctx, tokens, start, end, alias, alias_columns)
+    rel_register(mut ctx, move relation, alias.is_some())
 }
 
 priv fn rel_base(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64,
                  target: Option<str>, nesting: u64, outer_alias: Option<u64>) {
     if start >= end { return }
-    let lateral = tokens[start].word("LATERAL")
-    let first = if lateral { start + 1 } else { start }
+    let lateral = val_lateral_prefix(tokens.view_of()[..end], start, ctx.reg.dialect)
+    let base = if lateral { start + 1 } else { start }
+    let first = rel_object_start(tokens, base, end, ctx.reg.dialect)
     if first >= end { return }
+    if rel_mysql_dual(tokens, first, end, ctx.reg.dialect) { return }
+    if rel_odbc_join(tokens, first, end, ctx.reg.dialect) {
+        if nesting < 100 { rel_visit_from(mut ctx, tokens, first + 2, end - 1, target, nesting + 1) }
+        return
+    }
     if tokens[first].text == "(" {
+        if ctx.reg.dialect == "redshift" && rel_path(mut ctx, tokens, first, end) { return }
         let close = matching_paren(tokens, first)
         if close >= end { return }
-        let alias = if outer_alias.is_some() { outer_alias } else { rel_alias_at(tokens, close + 1, end) }
-        if rel_is_query(tokens, first + 1, close, ctx.reg.dialect) {
-            rel_derived(mut ctx, tokens, first + 1, close, alias)
+        let after = if ctx.reg.dialect == "mariadb" { rel_mysql_suffix(tokens, close + 1, end, ctx.reg.dialect) }
+            else { rel_mssql_path_end(tokens, close + 1, end, ctx.reg.dialect) }
+        let alias = if outer_alias.is_some() { outer_alias } else { rel_alias_at(tokens, after, end, ctx.reg.dialect) }
+        let stop = rel_derived_end(tokens, first + 1, close, ctx.reg.dialect)
+        if rel_is_query(tokens, first + 1, stop, ctx.reg.dialect) {
+            rel_derived(mut ctx, tokens, first + 1, stop, alias)
+            if ctx.reg.dialect == "mariadb" && after > close + 1 {
+                query_clause_queries(mut ctx, tokens, QueryRange { start: close + 1, end: after }, target)
+            }
         } else if first + 1 < close && nesting < 100 {
+            if ctx.reg.dialect == "sparksql" && alias is .Some(index) {
+                rel_spark_grouped(mut ctx, tokens, first + 1, close, index, target, nesting + 1)
+                return
+            }
             // Parentheses around a lone factor can carry its alias. A nested
             // join instead exposes its component relations in the same scope.
             if alias.is_some() && rel_from_items(tokens, first + 1, close, ctx.reg.dialect).len() == 1 {
@@ -178,55 +384,242 @@ priv fn rel_base(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64,
         }
         return
     }
-    // TableFactor::Function (LATERAL f(...)) is not visited as a table.
-    if lateral || !rel_name_part(tokens[first]) { return }
-    let name_end = rel_name_end(tokens, first, end, ctx.reg.dialect)
-    if name_end == first { return }
-    if name_end == first + 1 && name_end < end && tokens[name_end].text == "(" {
-        let word = tokens[first].upper
-        if word == "VALUES" && (ctx.reg.dialect is "generic" | "snowflake" | "databricks") {
-            let after = infer_step(tokens, name_end, end)
-            while after + 1 < end && tokens[after].text == "," && tokens[after + 1].text == "(" {
-                after = infer_step(tokens, after + 1, end)
-            }
-            rel_derived(mut ctx, tokens, first, after, rel_alias_at(tokens, after, end))
-            return
-        }
-        if (word is "JSON_TABLE" | "OPENJSON" | "XMLTABLE") ||
-            (word == "SEMANTIC_VIEW" && ctx.reg.dialect == "snowflake") { return }
-        if word == "TABLE" || (word == "UNNEST" && (ctx.reg.dialect is "bigquery" | "generic" | "postgres")) {
-            let close = matching_paren(tokens, name_end)
-            if close >= end { return }
-            let after = rel_table_suffix(tokens, name_end, end)
-            let alias = if outer_alias.is_some() { outer_alias } else { rel_alias_at(tokens, after, end) }
-            rel_function(mut ctx, tokens, first, close, alias, target)
+    let dialect = ctx.reg.dialect.clone()
+    if dialect == "bigquery" && rel_bigquery_group_rows(tokens, first, end) {
+        rel_subquery_alias(mut ctx, tokens, rel_alias_at(tokens, first + 2, end, dialect))
+        return
+    }
+    if dialect == "trino" && tokens[first].word("NEAREST") && nesting < 100 {
+        let p = ValParser { t: tokens.view_of()[..end], i: first, sql: "", dialect }
+        if (val_nearest_source(mut p) ?? .None) is .Some(source) {
+            let alias = if outer_alias.is_some() { outer_alias } else { rel_alias_at(tokens, p.i, end, dialect) }
+            if alias.is_some() && rel_from_items(tokens, source.start, source.end, dialect).len() == 1 {
+                rel_base(mut ctx, tokens, source.start, source.end, target, nesting + 1, alias)
+            } else { rel_visit_from(mut ctx, tokens, source.start, source.end, target, nesting + 1) }
             return
         }
     }
-    let raw = rel_table_name(tokens, first, name_end, ctx.reg.dialect)
-    let after = rel_table_suffix(tokens, name_end, end)
-    let alias = if outer_alias.is_some() { outer_alias } else { rel_alias_at(tokens, after, end) }
-    let name = rel_alias_name(tokens, alias, ctx.reg.dialect)
-    rel_source(mut ctx, tokens, raw, name, target)
+    if rel_mssql_rowset(tokens, first, end, dialect) is .Some(rowset) {
+        let alias = if outer_alias.is_some() { outer_alias } else { rel_alias_at(tokens, rowset.end, end, dialect) }
+        if rowset.path is .Some(path) {
+            let name = rel_table_name(tokens, path.start, path.end, dialect)
+            let occurrence = rel_path_occurrence(tokens, path.start, path.end)
+            rel_source(mut ctx, tokens, name, rel_alias_name(tokens, alias, dialect), target, .Some(occurrence), [], true)
+        } else { rel_generated_alias(mut ctx, tokens, alias, end) }
+        return
+    }
+    if rel_stage_source(tokens[first], dialect) {
+        let p = ValParser { t: tokens.view_of()[..end], i: first, sql: "", dialect }
+        if (try val_stage_source(mut p)).is_ok() {
+            rel_generated_alias(mut ctx, tokens, rel_alias_at(tokens, p.i, end), end)
+        }
+        return
+    }
+    if !rel_name_part(tokens[first]) && !rel_omitted_owner(tokens[first], dialect) &&
+        !rel_mssql_builtin(tokens, first, end, dialect) &&
+        !(dialect == "clickhouse" && tokens[first].text == "{") {
+        return
+    }
+    if rel_rows_from(tokens, first, end, dialect) {
+        let after = rel_table_suffix(tokens, first + 2, end, dialect)
+        rel_generated_alias(mut ctx, tokens, rel_alias_at(tokens, after, end), end)
+        return
+    }
+    if rel_values_factor(tokens, first, end, dialect) {
+        if dialect == "exasol" && tokens[first + 1].word("BETWEEN") { return }
+        let p = ValParser { t: tokens.view_of()[..end], i: first + 1, sql: "", dialect }
+        if (try val_values(mut p, true)).is_ok() {
+            let alias = if outer_alias.is_some() { outer_alias } else { rel_alias_at(tokens, p.i, end, dialect) }
+            if dialect == "sparksql" && (try val_spark_values_alias(mut p)).is_ok() {
+                // A direct VALUES alias list defines this row set's field
+                // names. Only an enclosing alias can rename them again.
+                rel_derived(mut ctx, tokens, first, p.i, alias, outer_alias.is_some())
+            } else { rel_derived(mut ctx, tokens, first, p.i, alias) }
+        }
+        return
+    }
+    if dialect == "redshift" && tokens[first].word("UNPIVOT") {
+        let _ = rel_redshift_iteration(mut ctx, tokens, first, end)
+        return
+    }
+    if dialect == "postgres" && val_pg_value_source(ValParser {
+        t: tokens.view_of()[..end], i: first, sql: "", dialect
+    }) {
+        let after = rel_table_suffix(tokens, first + 1, end, dialect)
+        let alias = if outer_alias.is_some() { outer_alias } else { rel_alias_at(tokens, after, end, dialect) }
+        rel_single_value(mut ctx, tokens, first, first, end, alias)
+        return
+    }
+    let name_end = rel_factor_name_end(tokens, first, end, dialect)
+    if name_end < end && tokens[name_end].text == "(" {
+        let close = matching_paren(tokens, name_end)
+        if close >= end { return }
+        if dialect == "bigquery" { rel_bigquery_tail(mut ctx, tokens, close + 1, end, target) }
+        let after = rel_table_suffix(tokens, name_end, end, dialect)
+        let fields = after
+        if dialect_family(dialect) == "mssql" && after + 1 < end && tokens[after].word("WITH") &&
+            tokens[after + 1].text == "(" { after = infer_step(tokens, after + 1, end) }
+        let alias = if outer_alias.is_some() { outer_alias } else { rel_alias_at(tokens, after, end, dialect) }
+        if dialect == "postgres" && ((name_end == first + 2 && tokens[first].word("COLLATION")) ||
+            name_end == first + 1 && (tokens[first].upper is "CAST" | "PG_COLLATION_FOR")) ||
+            dialect == "duckdb" && name_end == first + 1 && (tokens[first].upper is "RANGE" | "GENERATE_SERIES") {
+            rel_single_value(mut ctx, tokens, first, close, end, alias)
+            return
+        }
+        if name_end == first + 1 {
+            let word = tokens[first].upper
+            if rel_mssql_ai_call(tokens, first, close, dialect) is .Some(call) {
+                rel_mssql_ai_source(mut ctx, tokens, first, move call, fields, after, alias, target)
+                return
+            }
+            if dialect == "oracle" && word == "JSON_TABLE" {
+                rel_oracle_json_table(mut ctx, tokens, name_end + 1, close, alias, target)
+                return
+            }
+            if word is "JSON_TABLE" | "OPENJSON" | "XMLTABLE" {
+                rel_subquery_alias(mut ctx, tokens, alias)
+                return
+            }
+            if word is "TABLE" | "UNNEST" {
+                rel_function(mut ctx, tokens, first, close, end, alias, target)
+                return
+            }
+        }
+        if rel_call_inputs(tokens, first, name_end, close, dialect) is .Some(inputs) {
+            // Both alternatives of viewIfPermitted expose the same row
+            // type through one alias. Keep both dependencies on that owner.
+            if dialect == "clickhouse" && inputs.len() > 1 && name_end == first + 1 &&
+                upper(unquote(tokens[first].text)) == "VIEWIFPERMITTED" {
+                let main = inputs[0]
+                let relation = rel_derived_query(mut ctx, tokens, main.start, main.end, alias, false)
+                for i in 1..inputs.len() {
+                    let _ = analyze_query(mut ctx, tokens, inputs[i].start, inputs[i].end, .Some(relation.id.clone()))
+                }
+                rel_register(mut ctx, move relation, alias.is_some())
+                return
+            }
+            if dialect == "snowflake" && name_end == first + 1 && tokens[first].word("SEMANTIC_VIEW") &&
+                !inputs.is_empty() {
+                let raw = rel_table_name(tokens, inputs[0].start, inputs[0].end, dialect)
+                let canonical = resolve_table(ctx.reg, raw).canonical
+                let _ = ctx.tracker.kinds.ensure(canonical, "view")
+            }
+            if name_end == first + 1 && dialect_family(dialect) == "mssql" && !inputs.is_empty() &&
+                (rel_mssql_search(tokens[first].upper) || tokens[first].word("CHANGETABLE")) {
+                rel_mssql_table_source(mut ctx, tokens, tokens[first].upper, inputs, alias, end, target)
+                return
+            }
+            if inputs.is_empty() && name_end == first + 1 {
+                if rel_expanding_call(mut ctx, tokens, first, close, after, end, alias) { return }
+                rel_generator_column(mut ctx, tokens, tokens[first].upper, alias, end)
+            }
+            rel_inputs(mut ctx, tokens, inputs, alias, target)
+            return
+        }
+    }
+    if lateral { return }
+    if rel_path(mut ctx, tokens, first, end) {
+        if dialect == "bigquery" { rel_bigquery_tail(mut ctx, tokens, name_end, end, target) }
+        return
+    }
+    let suffix = name_end
+    if suffix < end && (first == base + 2 || tokens[suffix].text == "*" &&
+        (dialect == "redshift" || dialect_family(dialect) == "postgres")) {
+        suffix += 1
+    }
+    let after = rel_table_suffix(tokens, suffix, end, dialect)
+    let alias: Option<u64> = if outer_alias.is_some() { outer_alias }
+        else { rel_alias_at(tokens, after, end, dialect) }
+    rel_named_source(mut ctx, tokens, first, name_end, alias, target, end)
+    if dialect == "mariadb" && after > suffix {
+        query_clause_queries(mut ctx, tokens, QueryRange { start: suffix, end: after }, target)
+    }
+    if dialect == "oracle" && after > suffix {
+        let p = ValParser { t: tokens.view_of()[..after], i: suffix, sql: "", dialect }
+        let visited = try val_oracle_version_values(mut p) { value =>
+            rel_oracle_queries(mut ctx, tokens, value, target)
+        }
+        if visited.is_err() { return }
+    }
+    if dialect == "bigquery" { rel_bigquery_tail(mut ctx, tokens, name_end, end, target) }
 }
 
-priv fn rel_factor(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64,
-                   target: Option<str>, nesting: u64) {
-    if start >= end { return }
+// Both visitors split a wrapped factor at the same top-level modifiers.
+// Skip groups and complete time travel expressions before checking names.
+priv fn rel_modifiers(tokens: Vec<Token>, first: u64, end: u64, dialect: str) -> Vec<u64> {
     let modifiers: Vec<u64> = []
-    let i = infer_step(tokens, start, end)
+    let i = infer_step(tokens, first, end)
     while i < end {
+        // A temporal expression can call a function named PIVOT or
+        // MATCH_RECOGNIZE. Its arguments are part of the table version.
+        if (tokens[i].upper is "FOR" | "AS" | "AT" | "BEFORE" | "VERSION" | "TIMESTAMP") ||
+            dialect == "oracle" && (tokens[i].upper is "VERSIONS" | "PARTITION" | "SUBPARTITION" | "SAMPLE" | "@") {
+            let p = ValParser { t: tokens.view_of()[..end], i, sql: "", dialect }
+            if (try val_table_version(mut p)).is_ok() && p.i > i {
+                i = p.i
+                continue
+            }
+        }
         if tokens[i - 1].text != "." && !tokens[i - 1].word("AS") && i + 1 < end {
             let grouped = tokens[i + 1].text == "("
-            if tokens[i].word("MATCH_RECOGNIZE") && grouped { return }
-            if (tokens[i].word("PIVOT") && grouped) || (tokens[i].word("UNPIVOT") &&
+            // Trino allows PIVOT(x,y) as a table alias with column names.
+            if dialect == "trino" && (tokens[i].upper is "PIVOT" | "UNPIVOT" | "MATCH_RECOGNIZE") &&
+                !val_trino_alias_boundary(ValParser { t: tokens.view_of()[..end], i, sql: "", dialect }, true) {
+                i += 1
+                continue
+            }
+            if (tokens[i].word("MATCH_RECOGNIZE") && grouped) || (tokens[i].word("PIVOT") &&
+                (grouped || dialect == "oracle" && tokens[i + 1].word("XML"))) || (tokens[i].word("UNPIVOT") &&
                 (grouped || (tokens[i + 1].upper is "INCLUDE" | "EXCLUDE"))) { modifiers.push(i) }
         }
         i = infer_step(tokens, i, end)
     }
     modifiers.push(end)
-    rel_base(mut ctx, tokens, start, modifiers[0], target, nesting, .None)
+    modifiers
+}
+
+priv fn rel_factor(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64,
+                   target: Option<str>, nesting: u64) {
+    if start >= end { return }
+    if ctx.reg.dialect == "sparksql" && rel_spark_source(tokens, start, end) is .Some(source) {
+        rel_spark_visit_source(mut ctx, tokens, source, target, nesting)
+        return
+    }
+    let prefix = rel_prefix_alias(tokens, start, end, ctx.reg.dialect)
+    let first = if prefix { start + 2 } else { start }
+    let alias: Option<u64> = if prefix { .Some(start) } else { .None }
+    let modifiers = rel_modifiers(tokens, first, end, ctx.reg.dialect)
+    let named = ctx.reg.dialect != "generic" && modifiers[0] < end &&
+        !tokens[modifiers[0]].word("MATCH_RECOGNIZE")
+    if named { push_scope(mut ctx) }
+    rel_base(mut ctx, tokens, first, modifiers[0], target, nesting, alias)
+    if ctx.reg.dialect == "clickhouse" {
+        let i = first + 1
+        while i < end {
+            if tokens[i].word("STREAM") && !(tokens[i - 1].upper is "AS" | ".") {
+                let p = ValParser { t: tokens.view_of()[..end], i, dialect: "clickhouse", sql: "" }
+                if (try val_click_stream(mut p)) is .Ok(.Some(expr)) && p.i == end {
+                    query_clause_queries(mut ctx, tokens, QueryRange { start: expr.start, end: expr.end }, target)
+                }
+                break
+            }
+            i = infer_step(tokens, i, end)
+        }
+    }
     for j in 1..modifiers.len() {
-        rel_pivot(mut ctx, tokens, modifiers[j - 1], modifiers[j], target)
+        let at = modifiers[j - 1]
+        let stop = modifiers[j]
+        if tokens[at].word("MATCH_RECOGNIZE") {
+            let after = infer_step(tokens, at + 1, stop)
+            rel_subquery_alias(mut ctx, tokens, rel_alias_at(tokens, after, stop))
+            return
+        }
+        if named {
+            let relation = rel_pivot_output(mut ctx, tokens, at, stop)
+            pop_scope(mut ctx)
+            if stop < end && !tokens[stop].word("MATCH_RECOGNIZE") { push_scope(mut ctx) }
+            let derived = relation.alias.is_some()
+            rel_register(mut ctx, move relation, derived)
+        } else { rel_pivot(mut ctx, tokens, at, stop, target) }
     }
 }

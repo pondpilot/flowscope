@@ -1,0 +1,56 @@
+namespace flowscope
+
+test "Db2 table actions and temporary declarations do not confuse attributes with columns" {
+    let sql = "alter table t add versioning use history table archive.old_t; alter table t add distribute by hash (id)"
+    let issues = cp_object_issues(sql, "db2")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "ALTER TABLE t ADD VERSIONING USE HISTORY TABLE archive.old_t; ALTER TABLE t ADD DISTRIBUTE BY HASH (id)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "alter table T add versioning use history table ARCHIVE.OLD_T; alter table T add distribute by hash (ID)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql
+    let temp = "declare global temporary table session.orders (id int not null, amount decimal(8,2)) on commit preserve rows"
+    let declared = cp_object_issues(temp, "db2")?
+    assert cp_test_fixed(temp, declared, "LINT_CP_005") == temp.replace("int", "INT").replace("decimal", "DECIMAL")
+    assert cp_test_fixed(temp, declared, "LINT_CP_004") == temp
+    assert cp_test_fixed(temp, cp_test_upper_aliases(temp, "db2")?, "LINT_CP_002") ==
+        temp.replace("id int", "ID int").replace("amount", "AMOUNT")
+    let add = "alter table t add column security int"
+    assert cp_test_fixed(add, cp_test_upper_aliases(add, "db2")?, "LINT_CP_002") == add.replace("security", "SECURITY")
+}
+
+test "Db2 grants, comments and CALL distinguish routine names, parameters and principals" {
+    let grant = "grant select on table sales to user analyst, group users, role reader, public"
+    assert cp_test_upper(grant, "db2")? ==
+        "grant select on table SALES to user ANALYST, group USERS, role READER, public"
+    let sql = "call reset_job; call schema_name.proc(arg => name); comment on function lib.fn(int, float) is 'Case'"
+    let issues = cp_object_issues(sql, "db2")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("reset_job", "RESET_JOB")
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("int, float", "INT, FLOAT")
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") == sql.replace("arg => name", "ARG => NAME")
+    let comment = "comment on sch.sales (name is 'note', dt is 'Date')"
+    assert cp_test_upper(comment, "db2")? == "comment on SCH.SALES (NAME is 'note', DT is 'Date')"
+}
+
+test "Db2 special registers and labeled durations preserve calls and explicit aliases" {
+    let sql = "select current date, current_timestamp(3), days(current_date), dt + amount day, x as hours from events with rr use and keep share locks"
+    let issues = cp_object_issues(sql, "db2")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT CURRENT DATE, current_timestamp(3), days(CURRENT_DATE), dt + amount DAY, x AS hours FROM events WITH RR USE AND KEEP SHARE LOCKS"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") ==
+        sql.replace("current_timestamp(", "CURRENT_TIMESTAMP(").replace("days(", "DAYS(")
+    assert cp_test_fixed(sql, cp_test_upper_aliases(sql, "db2")?, "LINT_CP_002") == sql.replace("as hours", "as HOURS")
+    let view = "create view report as select current date as today from sales with no row movement"
+    assert cp_test_upper(view, "db2")? == "create view REPORT as select current date as TODAY from SALES with no row movement"
+    let values = "insert into orders values default, null, 1"
+    assert cp_test_fixed(values, cp_object_issues(values, "db2")?, "LINT_CP_001") ==
+        "INSERT INTO orders VALUES DEFAULT, null, 1"
+}
+
+test "Db2 and PostgreSQL sequences use a declared type after AS" {
+    let sql = "create sequence seq as bigint start with 1"
+    for dialect in ["db2", "postgres"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("bigint", "BIGINT")
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") == "CREATE SEQUENCE seq AS bigint START WITH 1"
+    }
+}

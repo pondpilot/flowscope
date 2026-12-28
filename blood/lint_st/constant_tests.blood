@@ -1,0 +1,182 @@
+namespace flowscope
+
+priv fn st_test_constant(dialect: str, expr: str, expected: bool) fails { ValError, std.json.Bad } {
+    let sql = "SELECT 1 FROM t WHERE $expr"
+    check_utility(sql, dialect)?
+    let issues = lint_test_findings(sql, dialect, "LINT_ST_010")?
+    if expected {
+        let op = if expr.contains("!=") { "!=" } else if expr.contains("<>") { "<>" } else { "=" }
+        let at = sql.find(op) ?? sql.len()
+        assert issues.len() == 1 && issues[0].code == "LINT_ST_010"
+        assert issues[0].span == .Some(Span { start: at, end: at + op.len() }) && issues[0].autofix.is_none()
+        assert !fix_sql(sql, dialect, fix_config(["LINT_ST_010"]), FixOptions { include_unsafe: true }).changed
+    } else {
+        assert issues.is_empty()
+    }
+}
+
+test "ST10 uses the immediate operands across unary, binary and predicate operators" {
+    for (dialect, expr) in [
+        ("ansi", "-2=-2"),
+        ("ansi", "x * -a = a"),
+        ("ansi", "~a=a"),
+        ("ansi", "+f(k)=f(k)"),
+        ("postgres", "x && k=k"),
+        ("postgres", "x&&-k=k"),
+        ("postgres", "-1!=-1"),
+        ("postgres", "~-2=-2"),
+        ("postgres", "k=k ~ x"),
+        ("clickhouse", "k IN (a=a)"),
+        ("postgres", "k AT TIME ZONE 'UTC' = 'GMT'"),
+        ("postgres", "x = x AT TIME ZONE 'UTC'"),
+        ("duckdb", ":a=:a"),
+        ("ansi", "x + /* inner */ k = k"),
+        ("ansi", "k = k /* inner */ + x"),
+    ] { st_test_constant(dialect, expr, true)? }
+    for (dialect, expr) in [
+        ("ansi", "-2=-3"),
+        ("ansi", "- 2=-2"),
+        ("ansi", "x * -2=-2"),
+        ("ansi", "-a=-a"),
+        ("ansi", "x + k=k"),
+        ("mysql", "k=k XOR active"),
+        ("mysql", "active XOR 2=3"),
+        ("sqlite", "k COLLATE a = a"),
+        ("postgres", "k = k + 1"),
+        ("postgres", "x&-2=-2"),
+        ("postgres", "-2!=-3"),
+        ("postgres", "doc ? 'x' = doc ? 'x'"),
+        ("duckdb", "@a=@a"),
+        ("ansi", "x /* outer */ + k = k"),
+        ("ansi", "k = k + /* outer */ x"),
+    ] { st_test_constant(dialect, expr, false)? }
+}
+
+test "ST10 applies the generator exceptions to normalized literal values only" {
+    for (dialect, expr) in [
+        ("ansi", "'1' <> '1'"),
+        ("snowflake", "'1'='0'"),
+        ("postgres", "X'01'=X'00'"),
+        ("postgres", "U&'1'=U&'0'"),
+        ("mssql", "N'2'=N'0'"),
+        ("clickhouse", "B'0'=1"),
+        ("clickhouse", "b'1'<>1"),
+        ("clickhouse", "B'101'=0b101"),
+        ("sqlite", "0xA=0xB"),
+        ("ansi", "0xa=0xA"),
+        ("bigquery", "?=?"),
+        ("snowflake", r"$x=$x"),
+    ] { st_test_constant(dialect, expr, true)? }
+    for (dialect, expr) in [
+        ("ansi", "'1'='0'"),
+        ("ansi", "1='1'"),
+        ("ansi", "0xA=0xB"),
+        ("postgres", r"$$1$$=0"),
+        ("ansi", "N'2'=N'0'"),
+        ("bigquery", "B'1'=b'0'"),
+        ("clickhouse", "b'1'=b'0'"),
+        ("clickhouse", "B'0'=B'1'"),
+        ("clickhouse", "1=b'0'"),
+        ("clickhouse", "b'1'=0"),
+        ("clickhouse", "0b101=B'101'"),
+        ("bigquery", "?=1"),
+        ("snowflake", r"$x=$y"),
+        ("snowflake", r"$1=1"),
+        ("trino", "U&'1'=U&'0'"),
+    ] { st_test_constant(dialect, expr, false)? }
+}
+
+test "ST10 keeps the dialect spelling of bare functions, calls, bindings and columns" {
+    for (dialect, expr) in [
+        ("postgres", "f(x)=F(X)"),
+        ("ansi", "t.CURRENT_DATE=t.current_date"),
+        ("flink", "\"X\"=x"),
+        ("hive", "t.\"x\"=t.x"),
+        ("bigquery", "@x=@x"),
+        ("postgres", "t.user=t.USER"),
+        ("ansi", "f(x)=f('X')"),
+        ("sparksql", ":x=:X"),
+    ] { st_test_constant(dialect, expr, true)? }
+    for (dialect, expr) in [
+        ("postgres", "CURRENT_DATE=current_date"),
+        ("ansi", "coalesce(CURRENT_TIMESTAMP,k)=coalesce(current_timestamp,k)"),
+        ("bigquery", "f(x)=F(x)"),
+        ("mssql", "COUNT(*)=count(*)"),
+        ("oracle", "lower(k)=LOWER(k)"),
+        ("flink", "\"x\"=x"),
+        ("athena", "\"x\"=x"),
+        ("hive", "`x`=x"),
+        ("postgres", ":a=:A"),
+        ("mssql", "@x=@X"),
+        ("bigquery", "@x=@X"),
+        ("hive", "t.\"X\"=t.x"),
+    ] { st_test_constant(dialect, expr, false)? }
+}
+
+test "ST10 compares whole casts and array constructors without flattening their children" {
+    for (dialect, expr) in [
+        ("postgres", "ARRAY[1,2]::int[]=ARRAY[1,2]::int[]"),
+        ("trino", "ARRAY[x]=ARRAY[X]"),
+        ("duckdb", "a[1]::int=a[1]::int"),
+        ("bigquery", "STRUCT<a INT64,b STRING>(k,v)=STRUCT<a INT64,b STRING>(k,v)"),
+        ("bigquery", "ARRAY<INT64>[a, b]=ARRAY<INT64>[a, b]"),
+        ("databricks", "x::MAP<STRING,INT> = x::MAP<STRING,INT>"),
+        ("clickhouse", "[1,2]=[1,2]"),
+        ("ansi", "[x+1]=[X+1]"),
+        ("ansi", "[x=x] = [y]"),
+        ("postgres", "x=x[0]"),
+        ("postgres", "f(x)=f(x).key"),
+        ("bigquery", "f(x)[1]=f(x)[1]"),
+        ("redshift", "[a=a] = [x]"),
+        ("redshift", "[x] = [x].k"),
+    ] { st_test_constant(dialect, expr, true)? }
+    for (dialect, expr) in [
+        ("ansi", "a[1]=a[1]"),
+        ("ansi", "ARRAY[x]=ARRAY[x]"),
+        ("postgres", "ARRAY[x] = ARRAY[y]"),
+        ("postgres", "x::int[] = x::text[]"),
+        ("duckdb", "a[1]::int = a[2]::int"),
+        ("bigquery", "ARRAY<INT64>[a, b]=ARRAY<INT64>[a,b]"),
+        ("postgres", "x=x[0]::int"),
+        ("postgres", "f(x).key=f(x).key"),
+        ("bigquery", "f(x)=f(x)[1]"),
+        ("trino", "ARRAY[x]=array[x]"),
+        ("redshift", "t.[a=a] = t.[y]"),
+        ("redshift", "[x].k = [x].k"),
+    ] { st_test_constant(dialect, expr, false)? }
+}
+
+test "ST10 compares only the adjacent comments and keeps exact operator byte ranges" {
+    for (dialect, expr) in [
+        ("ansi", "a /* keep */ = /* keep */ b"),
+        ("ansi", "x + a /*〇*/ = /*〇*/ b + y"),
+        ("ansi", "a /* left */ /* x */ != /* x */ /* right */ b"),
+        ("postgres", "a -- keep\n= -- keep\nb"),
+    ] { st_test_constant(dialect, expr, true)? }
+    for (dialect, expr) in [
+        ("ansi", "a /* left */ = /* right */ a"),
+        ("ansi", "a /* keep */ = a"),
+        ("postgres", "a= -- keep\na"),
+        ("postgres", "f(a /*x*/)=f(a /*y*/)"),
+    ] { st_test_constant(dialect, expr, false)? }
+}
+
+test "ST10 recognizes qualified keywords in comparisons and separates reserved path steps" {
+    for (dialect, name) in [
+        ("postgres", "where"), ("postgres", "by"), ("sqlite", "offset"), ("bigquery", "limit"),
+        ("snowflake", "case"), ("databricks", "end"), ("ansi", "then"),
+    ] {
+        let sql = "SELECT t.id FROM t WHERE t.$name=t.$name AND t.id=t.id"
+        let issues = lint_test_findings(sql, dialect, "LINT_ST_010")?
+        let first = sql.find("=")?
+        let second = sql.find("=t.id")?
+        assert issues.len() == 2 && issues[0].span == .Some(Span { start: first, end: first + 1 })
+        assert issues[1].span == .Some(Span { start: second, end: second + 1 })
+        assert lint_test_findings("SELECT 1 FROM t WHERE t.$name=u.$name", dialect, "LINT_ST_010")?.is_empty()
+    }
+    for dialect in ["sparksql", "snowflake"] {
+        let base = "SELECT 1 FROM t WHERE t=t.order"
+        assert lint_test_findings(base, dialect, "LINT_ST_010")?.len() == 1
+        assert lint_test_findings(base.replace("t=", "t.order="), dialect, "LINT_ST_010")?.is_empty()
+    }
+}

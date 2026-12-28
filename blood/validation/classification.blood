@@ -9,34 +9,79 @@ pub fn statement_type(tokens: Vec<Token>) -> str {
 // The strict parser knows the effective grammar, including PostgreSQL
 // retries. Some dialects map the same SQL keywords to different AST nodes.
 priv fn val_statement_type(tokens: [Token], dialect: str) -> str {
+    let start = if dialect == "bigquery" { val_bigquery_hint_end(tokens, 0) } else { 0 }
+    val_statement_kind(tokens[start..], dialect)
+}
+
+priv fn val_statement_kind(tokens: [Token], dialect: str) -> str {
     let head = val_at(tokens, 0)
+    if dialect_family(dialect) == "mssql" && val_mssql_label(tokens, 0) { return "UNKNOWN" }
+    if dialect == "bigquery" && val_at(tokens, 1) == ":" { return "UNKNOWN" }
     match head {
+        "UNLOAD" | "BEGIN" if dialect == "flink" && (val_at(tokens, 1) is "MODULE" | "STATEMENT") => "UNKNOWN",
+        "UPDATE" if val_mssql_update_statistics(tokens, 0, dialect) ||
+            val_duck_update_extensions(tokens, 0, dialect) => "UNKNOWN",
+        "END" if dialect_family(dialect) == "mssql" && val_at(tokens, 1) == "CONVERSATION" => "UNKNOWN",
         "WITH" | "UPDATE" | "DELETE" | "MERGE" | "GRANT" | "REVOKE" |
         "SET" | "TRUNCATE" | "COMMENT" | "ANALYZE" | "CALL" | "USE" | "COPY" |
         "UNLOAD" => head.to_owned(),
-        "SELECT" | "(" | "FROM" | "VALUES" => val_query_type(tokens, dialect),
+        verb if val_query_statement(verb, dialect) => val_query_type(tokens, dialect),
+        "LOCK" | "LOCKING" if dialect == "teradata" => {
+            let p = ValParser { t: tokens, sql: "", dialect }
+            if (try val_teradata_locking(mut p)).is_err() { return "UNKNOWN" }
+            val_statement_type(tokens[p.i..], dialect)
+        },
+        "REPLACE" if val_replace_ddl(dialect, val_at(tokens, 1)) => val_create_type(tokens, dialect),
+        "BULK" if dialect_family(dialect) == "mssql" && val_at(tokens, 1) == "INSERT" => "INSERT",
+        "DEL" if dialect == "teradata" => "DELETE",
+        "INS" if dialect == "teradata" => "INSERT",
+        "UPD" if dialect == "teradata" => "UPDATE",
+        "EXECUTE" if dialect == "flink" && val_at(tokens, 1) == "INSERT" => "INSERT",
         "INSERT" | "REPLACE" => {
             let p = ValParser { t: tokens, sql: "", dialect, i: 1 }
             val_insert_prefix(mut p)
-            if val_key(p) == "DIRECTORY" { "UNKNOWN" } else { "INSERT" }
+            if val_insert_directory_start(p) { "UNKNOWN" } else { "INSERT" }
         },
-        "EXPLAIN" | "DESC" | "DESCRIBE" => "EXPLAIN",
+        "EXPLAIN" | "DESC" | "DESCRIBE" | "SUMMARIZE" => "EXPLAIN",
+        "ANALYSE" => "ANALYZE",
+        "ABORT" if dialect_family(dialect) is "postgres" | "redshift" | "duckdb" => "TRANSACTION",
+        "START" if dialect_family(dialect) == "mysql" && val_at(tokens, 1) != "TRANSACTION" => "UNKNOWN",
+        "PREPARE" if val_prepare_transaction(tokens, 0, dialect) => "TRANSACTION",
+        "SAVE" if dialect_family(dialect) == "mssql" => "TRANSACTION",
+        "XA" if dialect is "mysql" | "mariadb" => "TRANSACTION",
+        "RELEASE" if dialect is "sqlite" | "mysql" | "mariadb" => "TRANSACTION",
+        "BEGIN" if dialect_family(dialect) == "mssql" && !(val_at(tokens, 1) is "TRAN" | "TRANSACTION" | "DISTRIBUTED") => "UNKNOWN",
         "BEGIN" | "START" | "COMMIT" | "END" | "ROLLBACK" | "SAVEPOINT" => "TRANSACTION",
+        "DECLARE" if dialect == "db2" && val_at(tokens, 1) == "GLOBAL" => val_create_type(tokens, dialect),
         "CREATE" => val_create_type(tokens, dialect),
+        "DEFINE" if dialect == "snowflake" => val_create_type(tokens, dialect),
+        "ALTER" if dialect == "flink" && val_flink_function_type(tokens) => "ALTER_FUNCTION",
         "ALTER" => match val_at(tokens, 1) {
+            "EXTERNAL" if dialect == "databricks" && val_at(tokens, 2) == "LOCATION" => "UNKNOWN",
+            "EXTERNAL" if dialect_family(dialect) == "mssql" && val_at(tokens, 2) != "TABLE" => "UNKNOWN",
             "TABLE" | "ICEBERG" | "DYNAMIC" | "EXTERNAL" => "ALTER_TABLE",
+            "ONLINE" | "IGNORE" if dialect == "mariadb" => "ALTER_TABLE",
+            "FOREIGN" if val_at(tokens, 2) == "TABLE" => "ALTER_TABLE",
+            "MATERIALIZED" if val_at(tokens, 2) == "VIEW" => "ALTER_VIEW",
+            "MATERIALIZED" if dialect == "flink" && val_at(tokens, 2) == "TABLE" => "ALTER_TABLE",
+            "PROC" | "PROCEDURE" => "ALTER_PROCEDURE",
             "INDEX" | "VIEW" | "ROLE" | "SCHEMA" => "ALTER_${tokens[1].upper}",
             _ => "UNKNOWN",
         },
+        "DROP" if dialect == "flink" && val_flink_function_type(tokens) => "DROP_FUNCTION",
+        "DROP" if dialect == "bigquery" && val_at(tokens, 1) == "TABLE" &&
+            val_at(tokens, 2) == "FUNCTION" && tokens.len() > 3 => "DROP_FUNCTION",
         "DROP" => {
             let p = ValParser { t: tokens, sql: "", dialect, i: 1 }
             let _ = val_drop_prefix(mut p)
             match val_key(p) {
+                "PROC" => "DROP_PROCEDURE",
                 "FUNCTION" | "PROCEDURE" | "TRIGGER" => "DROP_${val_key(p)}",
                 "CONNECTOR" | "POLICY" | "SECRET" | "EXTENSION" | "OPERATOR" | "DOMAIN" => "UNKNOWN",
                 _ => "DROP",
             }
         },
+        "SHO" | "SHOW" if dialect == "oracle" => "SHOW",
         "SHOW" => {
             let p = ValParser { t: tokens, sql: "", dialect }
             match try val_show_kind(mut p) {
@@ -46,6 +91,25 @@ priv fn val_statement_type(tokens: [Token], dialect: str) -> str {
         },
         _ => "UNKNOWN",
     }
+}
+
+// TRANSACTION can also be the name of a prepared query, with or
+// without a parenthesized argument signature before AS.
+priv fn val_prepare_transaction(t: [Token], i: u64, dialect: str) -> bool {
+    dialect_family(dialect) == "postgres" && val_at(t, i + 1) == "TRANSACTION" &&
+        !(val_at(t, i + 2) is "AS" | "(")
+}
+
+priv fn val_flink_function_type(tokens: [Token]) -> bool {
+    let p = ValParser { t: tokens, sql: "", dialect: "flink", i: 1 }
+    if val_take(mut p, "TEMPORARY") || val_take(mut p, "TEMP") { let _ = val_take(mut p, "SYSTEM") }
+    val_matches(p, "FUNCTION")
+}
+
+priv fn val_replace_ddl(dialect: str, kind: str) -> bool {
+    (dialect == "teradata" && kind == "VIEW") ||
+        (dialect == "clickhouse" && (kind is "TEMPORARY" | "DICTIONARY")) ||
+        ((dialect is "databricks" | "sparksql" | "flink" | "clickhouse") && kind == "TABLE")
 }
 
 priv fn val_at(t: [Token], i: u64) -> view str {
@@ -72,7 +136,9 @@ priv fn val_query_type(t: [Token], dialect: str) -> str {
 // DROP SECRET rejects the combination of both modifiers after parsing
 // the object name. Other DROP forms only need the resulting cursor.
 priv fn val_drop_prefix(mut p: ValParser) -> bool {
-    let temporary = (p.dialect is "mysql" | "generic" | "duckdb") && val_take(mut p, "TEMPORARY")
+    let temporary = ((dialect_family(p.dialect) is "mysql" | "generic" | "duckdb" | "clickhouse") &&
+        val_take(mut p, "TEMPORARY")) ||
+        (p.dialect == "duckdb" && val_next_is(p, "SECRET") && val_take(mut p, "TEMP"))
     let persistent = p.dialect == "duckdb" && val_take(mut p, "PERSISTENT")
     temporary && persistent
 }
@@ -80,15 +146,42 @@ priv fn val_drop_prefix(mut p: ValParser) -> bool {
 priv fn val_create_prefix(mut p: ValParser) fails { ValError } {
     let _ = val_pair(mut p, "OR", "REPLACE")
     let _ = val_pair(mut p, "OR", "ALTER")
+    if val_in_family(p, "databricks") { let _ = val_pair(mut p, "OR", "REFRESH") }
+    if p.dialect == "oracle" && val_next_is(p, "TEMPORARY") { let _ = val_take(mut p, "PRIVATE") }
+    if p.dialect == "snowflake" && val_matches(p, "SECURE") && (val_next(p) is "TEMP" | "TEMPORARY") { p.i += 1 }
+    if p.dialect == "snowflake" && val_matches(p, "SCOPED") && (val_next(p) is "TEMPORARY" | "TEMP") { p.i += 1 }
     while val_key(p) is "TEMP" | "TEMPORARY" | "TRANSIENT" | "GLOBAL" | "LOCAL" |
-        "PERSISTENT" | "ICEBERG" | "VOLATILE" | "DYNAMIC" {
+        "PERSISTENT" | "ICEBERG" | "VOLATILE" | "DYNAMIC" | "SET" | "MULTISET" | "UNLOGGED" {
         p.i += 1
     }
     val_create_view_params(mut p)?
+    if p.dialect == "greenplum" {
+        if !val_take(mut p, "READABLE") { let _ = val_take(mut p, "WRITABLE") }
+        if val_take(mut p, "EXTERNAL") {
+            let _ = val_take(mut p, "WEB")
+            if !val_take(mut p, "TEMP") { let _ = val_take(mut p, "TEMPORARY") }
+        }
+    }
+    if p.dialect == "flink" && val_has_pair(p, "SYSTEM", "FUNCTION") { p.i += 1 }
+    if p.dialect == "materialize" && val_has_pair(p, "DEFAULT", "INDEX") { p.i += 1 }
+    if p.dialect == "bigquery" && (val_key(p) is "AI" | "SEARCH" | "VECTOR") && val_next_is(p, "INDEX") { p.i += 1 }
+    if val_in_family(p, "mssql") { p.i += val_mssql_index_prefix(p) }
+    if val_in_family(p, "mysql") && (val_key(p) is "FULLTEXT" | "SPATIAL") &&
+        val_next_is(p, "INDEX") { p.i += 1 }
+    if p.dialect == "mariadb" && val_has_pair(p, "AGGREGATE", "FUNCTION") { p.i += 1 }
+    if p.dialect == "bigquery" && (val_key(p) is "TABLE" | "AGGREGATE") && val_next_is(p, "FUNCTION") &&
+        !(val_at(p.t, p.i + 2) is "" | "(" | "." | "AS") { p.i += 1 }
+    if p.dialect == "oracle" { let _ = val_pair(mut p, "NO", "FORCE") }
+    if p.dialect == "snowflake" && (val_key(p) is "HYBRID" | "SCOPED" | "INTERACTIVE") &&
+        (val_next(p) is "TABLE" | "VIEW") { p.i += 1 }
+    if p.dialect == "bigquery" && (val_key(p) is "SNAPSHOT" | "CLONE") && val_next_is(p, "TABLE") { p.i += 1 }
     // Object-specific modifiers follow the optional view parameters.
-    while val_key(p) is "SECURE" | "MATERIALIZED" | "EXTERNAL" | "UNIQUE" | "CONSTRAINT" {
+    while val_key(p) is "SECURE" | "MATERIALIZED" | "EXTERNAL" | "UNIQUE" | "CONSTRAINT" |
+        "FOREIGN" | "CLUSTERED" | "NONCLUSTERED" | "COLUMNSTORE" | "RECURSIVE" | "FORCE" | "NOFORCE" |
+        "EDITIONABLE" | "NONEDITIONABLE" | "EDITIONING" | "STREAMING" | "LIVE" {
         p.i += 1
     }
+    if p.dialect == "snowflake" && val_at(p.t, p.i + 2) == "FUNCTION" { let _ = val_pair(mut p, "DATA", "METRIC") }
 }
 
 // MySQL view options are parsed before the object kind across dialects.
@@ -102,10 +195,18 @@ priv fn val_create_view_params(mut p: ValParser) fails { ValError } {
     }
     if val_take(mut p, "DEFINER") {
         val_need(mut p, "=")?
-        let name = p.i
-        val_name(mut p)?
-        if (p.dialect == "generic" || p.dialect == "mysql") && p.i == name + 1 &&
-            val_take(mut p, "@") { val_ident(mut p)? }
+        if val_in_family(p, "mysql") { val_mysql_principal(mut p)? }
+        else {
+            let name = p.i
+            val_name(mut p)?
+            if p.dialect == "generic" && p.i == name + 1 {
+                // The generic lexer includes @ in unquoted identifiers,
+                // leaving only the wildcard token in a user@% definer.
+                if p.t[name].kind == "word" && p.t[name].text.len() > 1 && p.t[name].text.ends_with("@") {
+                    val_need(mut p, "%")?
+                } else if val_take(mut p, "@") { val_ident(mut p)? }
+            }
+        }
     }
     if val_pair(mut p, "SQL", "SECURITY") {
         if !val_take(mut p, "DEFINER") && !val_take(mut p, "INVOKER") {
@@ -117,6 +218,10 @@ priv fn val_create_view_params(mut p: ValParser) fails { ValError } {
 priv fn val_create_type(t: [Token], dialect: str) -> str {
     let p = ValParser { t, sql: "", dialect, i: 1 }
     if (try val_create_prefix(mut p)).is_err() { return "UNKNOWN" }
+    // ENCRYPTION, AUDIT and SCOPED can also name a database on their own.
+    if dialect_family(dialect) == "mssql" && (val_triple(mut p, "DATABASE", "ENCRYPTION", "KEY") ||
+        val_triple(mut p, "DATABASE", "AUDIT", "SPECIFICATION") ||
+        val_triple(mut p, "DATABASE", "SCOPED", "CREDENTIAL")) { return "UNKNOWN" }
     let obj = p.i
     match val_at(t, obj) {
         "TABLE" => {
@@ -124,6 +229,9 @@ priv fn val_create_type(t: [Token], dialect: str) -> str {
             val_table_type(mut p, t[obj].depth)
         },
         "FUNCTION" if dialect == "duckdb" => "UNKNOWN",
+        "EXTENSION" if dialect == "duckdb" && val_next_is(p, "REPOSITORY") => "UNKNOWN",
+        "DATABASE" if dialect == "oracle" && val_at(t, obj + 1) == "LINK" => "UNKNOWN",
+        "PROC" => "CREATE_PROCEDURE",
         "INDEX" | "VIEW" | "SCHEMA" | "DATABASE" | "ROLE" | "FUNCTION" | "PROCEDURE" |
         "TRIGGER" | "TYPE" | "SEQUENCE" | "EXTENSION" => "CREATE_${t[obj].upper}",
         _ => "UNKNOWN",
@@ -133,8 +241,16 @@ priv fn val_create_type(t: [Token], dialect: str) -> str {
 // An option or an expression can use AS or SELECT as an identifier.
 // Only revisit the table grammar if a possible query marker is present.
 priv fn val_table_type(mut p: ValParser, depth: u64) -> str {
+    // AS can be omitted before a query such as TABLE, VALUES or a
+    // parenthesized SELECT. The table grammar knows where options end.
+    if p.dialect is "sparksql" | "mysql" | "mariadb" {
+        return if val_create_table_head(mut p) ?? false { "CREATE_TABLE_AS" } else { "CREATE_TABLE" }
+    }
     for i in p.i..p.t.len() {
-        if p.t[i].depth != depth || !(p.t[i].upper is "AS" | "SELECT") { continue }
+        if p.t[i].depth != depth { continue }
+        let grouped = p.t[i].upper == "(" && val_in_family(p, "databricks") &&
+            (val_at(p.t, i + 1) is "SELECT" | "WITH")
+        if !grouped && !(p.t[i].upper is "AS" | "SELECT") { continue }
         if p.dialect == "snowflake" {
             // Snowflake permits options after the query. Forms such as
             // CREATE OR ALTER fall through to the ordinary table grammar.

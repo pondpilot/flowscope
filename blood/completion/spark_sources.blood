@@ -1,0 +1,272 @@
+namespace flowscope
+
+// Spark places USING keys first in declaration order. NATURAL uses
+// the left operand's order. Non-key duplicates still occupy positions
+// and can be made addressable by a list on the enclosing relation.
+priv fn completion_spark_keys(
+    t: Vec<Token>, item: RelFromItem, reg: Registry,
+    mut left: Vec<CompletionColumn>, mut right: Vec<CompletionColumn>,
+) {
+    let names: Vec<str> = []
+    if item.natural {
+        let other: Set<str> = []
+        for c in right { let _ = other.insert(normalize_identifier(reg, c.name)) }
+        for c in left {
+            let key = normalize_identifier(reg, c.name)
+            if other.contains(key) { names.push(move key) }
+        }
+    } else if item.clause != 0 && t[item.clause].word("USING") {
+        for name in rel_alias_columns(t, item.clause + 1, item.clause_end, reg.dialect) {
+            names.push(normalize_identifier(reg, name))
+        }
+    }
+    if item.kind is "LEFT_SEMI" | "LEFT_ANTI" { right.clear() }
+    if names.is_empty() { return }
+    let positions: Map<str, u64> = []
+    for i in 0..names.len() { positions.insert(names[i].clone(), i) }
+    left.sort_by_key { c => positions.lookup(normalize_identifier(reg, c.name)) ?? names.len() }
+    right.retain { c => !positions.contains(normalize_identifier(reg, c.name)) }
+}
+
+priv fn completion_spark_labels(
+    tokens: Vec<Token>, at: u64, end: u64, owner: str, request: CompletionRequest,
+    reg: Registry, mut columns: Vec<CompletionColumn>,
+) {
+    let open = expr_identifier_end(tokens, at, end, request.dialect, true)
+    if open + 2 < end && tokens[open].text == "(" {
+        let span = Span { start: open + 1, end: end - 1 }
+        let labels = completion_declared_columns(tokens, span, owner, request, true)
+        completion_exact_labels(mut labels, columns, reg)
+        columns = move labels
+    }
+}
+
+// A duplicate within one binding cannot be qualified away. Wait until
+// the final table list has renamed those positions before filtering it.
+priv fn completion_spark_visible(mut columns: Vec<CompletionColumn>, reg: Registry) {
+    let seen: Set<(str, str)> = []
+    let ambiguous: Set<(str, str)> = []
+    for field in columns {
+        let .Some(table) = field.table else { continue }
+        let key = completion_column_key(reg, table, field.name)
+        if !seen.insert(key.clone()) { let _ = ambiguous.insert(key) }
+    }
+    if !ambiguous.is_empty() {
+        columns.retain { field => !(field.table is .Some(table) &&
+            ambiguous.contains(completion_column_key(reg, table, field.name))) }
+    }
+}
+
+// A bare Spark star merges USING keys, while each source-qualified
+// star retains its own key. BIN BY can change these layouts separately.
+priv struct CompletionSparkRows {
+    priv tables: Vec<CompletionTable> = []
+    priv fields: Vec<CompletionColumn> = []
+    priv star: Vec<CompletionColumn> = []
+}
+
+priv fn completion_spark_group(
+    tokens: Vec<Token>, span: Span, request: CompletionRequest, defs: CompletionDefinitions,
+    tables: Vec<CompletionTable>,
+) -> Vec<CompletionColumn> {
+    if completion_spark_bins(tokens, span, request, defs, true) is .Some(bins) { return move bins.star }
+    completion_spark_members(tokens, span, request, defs, tables, false).star
+}
+
+// Resolve each member before applying the enclosing relation alias.
+// Inner lists rename positions on catalog tables, CTEs and derived inputs.
+priv fn completion_spark_members(
+    tokens: Vec<Token>, span: Span, request: CompletionRequest, defs: CompletionDefinitions,
+    tables: Vec<CompletionTable>, qualified: bool,
+) -> CompletionSparkRows {
+    let lists: Map<str, Vec<CompletionColumn>> = []
+    completion_table_lists(tokens, span, request, defs.reg, tables, mut lists, .None, true)
+    let generated = completion_generated_fields(tokens, span, .None, defs.reg, tables, true)
+    let factors = rel_from_items(tokens, span.start, span.end, request.dialect)
+    let rows = CompletionSparkRows {}
+    for i in 0..tables.len() {
+        let table = tables[i]
+        let key = completion_binding(table, defs.reg)
+        let source = if table.name.is_empty() { defs.derived.get_view(key) }
+            else { defs.ctes.get_view(normalize_identifier(defs.reg, table.name)) }
+        let fields = if source is .Some(projected) { projected.columns.clone() }
+            else { completion_columns([table.clone()], defs.reg) }
+        if lists.remove(key) is .Some(labels) {
+            completion_exact_labels(mut labels, fields, defs.reg)
+            fields = move labels
+        }
+        let owner = table.alias ?? table.name.clone()
+        for field in mut fields { field.table = .Some(owner.clone()) }
+        if generated.lookup(i) is .Some(values) {
+            values.append_move(move fields)
+            fields = move values
+        }
+        if qualified && (i == 0 || factors.len() != tables.len() || !(factors[i].kind is "LEFT_SEMI" | "LEFT_ANTI")) {
+            rows.tables.push(table.clone())
+            rows.fields.append_move(fields.clone())
+        }
+        if i > 0 && factors.len() == tables.len() {
+            completion_spark_keys(tokens, factors[i], defs.reg, mut rows.star, mut fields)
+        }
+        rows.star.append_move(move fields)
+    }
+    move rows
+}
+
+// A distributed measure keeps its position but loses its input
+// qualifier. A result alias replaces every earlier qualifier at once.
+priv fn completion_spark_bin(t: Vec<Token>, stage: Span, reg: Registry, mut rows: CompletionSparkRows) -> bool {
+    let p = ValParser { t: t.view_of()[..stage.end], i: stage.start, sql: "", dialect: "sparksql" }
+    let .Ok(spec) = try val_spark_bin_by(mut p) else { return false }
+    if p.i != stage.end { return false }
+    let metrics = rel_spark_bin_fields(t, spec)
+    let weighted: Set<(str, str)> = []
+    for metric in metrics {
+        let key = if metric.table is .Some(table) { normalize_identifier(reg, table) } else { "" }
+        let _ = weighted.insert((key, normalize_identifier(reg, metric.column)))
+    }
+    let seen: Set<str> = []
+    for column in mut rows.fields {
+        let key = normalize_identifier(reg, column.name)
+        let table = normalize_identifier(reg, column.table ?? "")
+        if weighted.contains(("", key.clone())) || weighted.contains((table, key.clone())) {
+            let _ = seen.insert(key)
+            column.table = .None
+            column.canonical_table = .None
+        }
+    }
+    let extra: Vec<CompletionColumn> = []
+    for metric in metrics {
+        if seen.insert(normalize_identifier(reg, metric.column)) {
+            extra.push(CompletionColumn { name: metric.column.clone(), data_type: .Some("FLOAT") })
+        }
+    }
+    let labels = rel_spark_bin_labels(t, spec)
+    for i in 0..labels.len() {
+        if labels[i].is_empty() { continue }
+        let ty = if i == 2 { "FLOAT" } else { "TIMESTAMP" }
+        extra.push(CompletionColumn { name: labels[i].clone(), data_type: .Some(ty) })
+    }
+    rows.star.append_move(extra.clone())
+    if spec.alias is .Some(at) {
+        let label = completion_alias_at(t, at, "sparksql")
+        rows.tables = [CompletionTable { name: "", canonical: "", alias: label.clone() }]
+        rows.fields = rows.star.clone()
+        for column in mut rows.fields {
+            column.table = label.clone()
+            column.canonical_table = label.clone()
+        }
+    } else { rows.fields.append_move(move extra) }
+    true
+}
+
+priv fn completion_spark_input(t: Vec<Token>, span: Span, request: CompletionRequest,
+                               defs: CompletionDefinitions) -> CompletionSparkRows {
+    let tables = completion_tables(t, defs.reg, [], .None, .None, .Some(span))
+    completion_spark_members(t, span, request, defs, tables, true)
+}
+
+priv fn completion_spark_append(mut rows: CompletionSparkRows, move more: CompletionSparkRows) {
+    rows.star.append_move(move more.star)
+    rows.fields.append_move(move more.fields)
+    rows.tables.append_move(move more.tables)
+}
+
+// A BIN alias replaces only the inputs in its own SELECT. Resolve
+// correlated scopes after applying each transformation, so a hidden
+// input cannot accidentally shadow a visible outer relation.
+priv fn completion_spark_active(t: Vec<Token>, request: CompletionRequest,
+                                defs: CompletionDefinitions) -> Option<CompletionSparkRows> {
+    if !(for i in 0..t.len() {
+        if t[i].word("BIN") && val_at(t.view_of(), i + 1) == "BY" { break true }
+    } else { false }) { return .None }
+    let cursor = request.cursor_offset
+    let range = items_select_range(t, cursor)
+    if range.start >= range.end || t[range.start].depth == 0 {
+        return completion_spark_bins(t, range, request, defs, false, true)
+    }
+    let scopes = completion_scopes(t, request.sql.len(), request.dialect)
+    let active = completion_active_scope(scopes, cursor)
+    let visible = CompletionSparkRows {}
+    let shadowed: Set<str> = []
+    let changed = false
+    while active is .Some(id) {
+        let scope = scopes[id]
+        active = scope.parent
+        let indices = scope.indices
+        if indices.is_empty() { continue }
+        let span = Span { start: indices[0], end: indices[indices.len() - 1] + 1 }
+        let rows = if completion_spark_bins(t, span, request, defs, false, true) is .Some(bins) {
+            changed = true
+            move bins
+        } else {
+            let tables = completion_tables(t, defs.reg, indices, .Some(cursor))
+            if tables.is_empty() { continue }
+            let from = completion_source_start(t, span, .Some(cursor))
+            if from + 1 >= span.end { continue }
+            let p = ValParser { t: t.view_of()[..span.end], i: from + 1, dialect: "sparksql", sql: request.sql }
+            let end = if (try val_tables(mut p)).is_ok() { p.i } else { span.end }
+            completion_spark_members(t, Span { start: from + 1, end }, request, defs, tables, true)
+        }
+        rows.tables.retain { table => !shadowed.contains(completion_binding(table, defs.reg)) }
+        rows.fields.retain { field => !(field.table is .Some(name) && shadowed.contains(normalize_identifier(defs.reg, name))) }
+        for table in rows.tables { let _ = shadowed.insert(completion_binding(table, defs.reg)) }
+        visible.tables.append_move(move rows.tables)
+        visible.fields.append_move(move rows.fields)
+    }
+    if changed { .Some(move visible) } else { .None }
+}
+
+// Use the same group boundaries as lineage. A BIN operator applies to
+// completed joins on its left, and never to a later comma group.
+priv fn completion_spark_bins(t: Vec<Token>, range: Span, request: CompletionRequest,
+                             defs: CompletionDefinitions, group: bool = false,
+                             active: bool = false) -> Option<CompletionSparkRows> {
+    if request.dialect != "sparksql" || range.start >= range.end || range.end > t.len() { return .None }
+    let from = if group { range.start }
+        else if active && t[0].word("FROM") && t[range.start].depth == t[0].depth { 0 }
+        else { completion_source_start(t, range, .Some(request.cursor_offset)) }
+    let start = if group { from } else { from + 1 }
+    if start >= range.end { return .None }
+    let found = for i in start..range.end {
+        if t[i].depth == t[start].depth && t[i].word("BIN") && val_at(t.view_of(), i + 1) == "BY" { break true }
+    } else { false }
+    if !found { return .None }
+    let p = ValParser { t: t.view_of()[..range.end], i: start, sql: request.sql, dialect: "sparksql" }
+    if group { p.i = range.end }
+    else if (try val_tables(mut p)).is_err() || p.i <= start { return .None }
+    let stages = query_pipe_stages(t, p.i, range.end, "sparksql")
+    let groups = rel_spark_groups(t, start, p.i)
+    if groups.is_empty() {
+        if !(stages.any { s => t[s.start].word("BIN") }) { return .None }
+        groups.push(RelSparkGroup { start, end: p.i })
+    }
+    if active && t[from].start <= request.cursor_offset && request.cursor_offset <= t[p.i - 1].end { return .None }
+    let output = CompletionSparkRows {}
+    for input in groups {
+        let stop = if input.extensions.is_empty() { input.end } else { input.extensions[0].start }
+        let rows = completion_spark_input(t, Span { start: input.start, end: stop }, request, defs)
+        for i in 0..input.extensions.len() {
+            let stage = input.extensions[i]
+            if !completion_spark_bin(t, stage, defs.reg, mut rows) { return .None }
+            let next = if i + 1 < input.extensions.len() { input.extensions[i + 1].start } else { input.end }
+            if stage.end >= next { continue }
+            let joins = rel_from_items(t, stage.end - 1, next, "sparksql")
+            for j in 1..joins.len() {
+                let join = joins[j]
+                if join.kind is "LEFT_SEMI" | "LEFT_ANTI" { continue }
+                let span = Span { start: join.start, end: join.end }
+                let right = completion_spark_input(t, span, request, defs)
+                completion_spark_keys(t, join, defs.reg, mut rows.star, mut right.star)
+                completion_spark_append(mut rows, move right)
+            }
+        }
+        completion_spark_append(mut output, move rows)
+    }
+    for stage in stages {
+        if active && t[stage.end - 1].end >= request.cursor_offset { break }
+        if t[stage.start].upper is "WHERE" | "ORDER" | "LIMIT" | "OFFSET" { continue }
+        if !completion_spark_bin(t, stage, defs.reg, mut output) { return .None }
+    }
+    .Some(move output)
+}

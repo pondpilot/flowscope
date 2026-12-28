@@ -1,0 +1,124 @@
+namespace flowscope
+
+// Distribution and partition clauses share the column-list commas. Once
+// either clause begins, all remaining names must belong to a key list.
+priv fn val_exasol_table(mut p: ValParser) -> bool fails { ValError } {
+    if val_take(mut p, "AS") { return true }
+    if val_ctas_columns(p) {
+        val_names(mut p)?
+        val_need(mut p, "AS")?
+        return true
+    }
+    if val_take(mut p, "LIKE") { val_exasol_like(mut p)? }
+    else {
+        val_need(mut p, "(")?
+        loop {
+            if val_take(mut p, "LIKE") { val_exasol_like(mut p)? }
+            else if !val_table_constraint(mut p)? { val_column(mut p)? }
+            if !val_take(mut p, ",") { break }
+            if val_exasol_keys_start(p) {
+                val_exasol_keys(mut p)?
+                break
+            }
+        }
+        val_need(mut p, ")")?
+    }
+    if val_pair(mut p, "COMMENT", "IS") { val_comment_value(mut p)? }
+    false
+}
+
+priv fn val_exasol_like(mut p: ValParser) fails { ValError } {
+    val_name(mut p)?
+    if val_take(mut p, "(") {
+        loop {
+            val_ident(mut p)?
+            if val_take(mut p, "AS") || val_ident_at(p) { val_ident(mut p)? }
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+    }
+    while val_take(mut p, "INCLUDING") || val_take(mut p, "EXCLUDING") {
+        if !val_take(mut p, "DEFAULTS") && !val_take(mut p, "IDENTITY") { val_need(mut p, "COMMENTS")? }
+    }
+}
+
+priv fn val_exasol_keys_start(p: ValParser) -> bool {
+    (val_key(p) is "DISTRIBUTE" | "PARTITION") && val_next_is(p, "BY")
+}
+
+priv fn val_exasol_keys(mut p: ValParser) fails { ValError } {
+    let distribute = false
+    let partition = false
+    loop {
+        if !distribute && val_take(mut p, "DISTRIBUTE") { distribute = true }
+        else if !partition && val_take(mut p, "PARTITION") { partition = true }
+        else { fail val_expected(p, "distinct distribution and partition clauses") }
+        val_need(mut p, "BY")?
+        loop {
+            if val_exasol_keys_start(p) { fail val_expected(p, "key column") }
+            val_name(mut p)?
+            if !val_take(mut p, ",") || val_exasol_keys_start(p) { break }
+        }
+        if !val_exasol_keys_start(p) { break }
+    }
+}
+
+priv fn val_exasol_table_action(mut p: ValParser) -> bool fails { ValError } {
+    if val_exasol_keys_start(p) { val_exasol_keys(mut p)? }
+    else if val_matches(p, "DROP") && (val_next(p) is "DISTRIBUTION" | "PARTITION") {
+        let other: view str = if val_next_is(p, "PARTITION") { "DISTRIBUTION" } else { "PARTITION" }
+        p.i += 2
+        if val_take(mut p, "AND") { val_need(mut p, other)? }
+        else { let _ = val_take(mut p, other) }
+        val_need(mut p, "KEYS")?
+    } else if val_pair(mut p, "RENAME", "CONSTRAINT") {
+        val_ident(mut p)?
+        val_need(mut p, "TO")?
+        val_ident(mut p)?
+    } else if val_matches(p, "MODIFY") && (val_next(p) is "CONSTRAINT" | "PRIMARY") {
+        p.i += 1
+        if val_take(mut p, "CONSTRAINT") { val_ident(mut p)? }
+        else {
+            val_need(mut p, "PRIMARY")?
+            val_need(mut p, "KEY")?
+        }
+        if !val_take(mut p, "ENABLE") { val_need(mut p, "DISABLE")? }
+    } else if val_take(mut p, "ADD") || val_take(mut p, "MODIFY") {
+        let add = p.t[p.i - 1].word("ADD")
+        if add && val_table_constraint(mut p)? { return true }
+        let _ = val_take(mut p, "COLUMN")
+        if add { val_if_not_exists(mut p) }
+        let wrapped = val_take(mut p, "(")
+        if add { val_column(mut p)? }
+        else {
+            val_ident(mut p)?
+            let before = p.i
+            if !(val_key(p) is "DEFAULT" | "NOT" | "NULL" | "PRIMARY" | "REFERENCES" | "IDENTITY" | "CONSTRAINT") {
+                val_type(mut p)?
+            }
+            val_column_options(mut p)?
+            if before == p.i { fail val_expected(p, "column modification") }
+        }
+        if wrapped { val_need(mut p, ")")? }
+    } else if val_take(mut p, "ALTER") {
+        let _ = val_take(mut p, "COLUMN")
+        val_ident(mut p)?
+        if val_pair(mut p, "SET", "IDENTITY") {
+            let wrapped = val_take(mut p, "(")
+            val_uint(mut p)?
+            if wrapped { val_need(mut p, ")")? }
+        } else if val_pair(mut p, "SET", "DEFAULT") { val_expr(mut p)? }
+        else {
+            val_need(mut p, "DROP")?
+            if !val_take(mut p, "IDENTITY") { val_need(mut p, "DEFAULT")? }
+        }
+    } else if val_take(mut p, "DROP") {
+        if val_pair(mut p, "PRIMARY", "KEY") { return true }
+        let constraint = val_take(mut p, "CONSTRAINT")
+        if !constraint { let _ = val_take(mut p, "COLUMN") }
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        val_ident(mut p)?
+        if !constraint { let _ = val_pair(mut p, "CASCADE", "CONSTRAINTS") }
+    } else { return false }
+    true
+}

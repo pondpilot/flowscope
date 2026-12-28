@@ -129,7 +129,10 @@ test "RF02 looks up BigQuery declarations only when the whole document parsed" {
     lint_rf(doc, mut issues)
     assert rf_test_count(issues, "LINT_RF_002") == 2
     let access = "SELECT a.value[OFFSET(idx)].nested, arr[SAFE_OFFSET(2)] FROM a,b"
-    assert rf_test_count(rf_test(access, "bigquery", "{}")?, "LINT_RF_002") == 2
+    let indexed = rf_test(access, "bigquery", "{}")?
+    assert rf_test_count(indexed, "LINT_RF_002") == 2
+    assert indexed[0].span == .Some(Span { start: 22, end: 25 })
+    assert indexed[1].span == .Some(Span { start: 36, end: 39 })
 }
 
 test "RF02 ends Hive JOIN predicates before LATERAL VIEW and resumes in WHERE" {
@@ -171,9 +174,13 @@ test "RF02 restarts the token cursor for repeated copies of the same SQL source"
 
 test "Reference visitors distinguish function parameters, subquery arguments and IN UNNEST" {
     let params = "SELECT sumMapFiltered([1,2])(bad.x, missing.y) FROM t"
-    assert rf_test_count(rf_test(params, "clickhouse", "{}")?, "LINT_RF_001") == 2
+    let strict = r#"{"RF01":{"force_enable":true}}"#
+    assert rf_test_count(rf_test(params, "clickhouse", "{}")?, "LINT_RF_001") == 0
+    assert rf_test_count(rf_test(params, "clickhouse", strict)?, "LINT_RF_001") == 2
     let expr = "SELECT STRUCT<x INT64, y STRING>(1,t.str_col), ARRAY(SELECT x, bad.col FROM b) FROM t"
-    assert rf_test(expr, "bigquery", r#"{"RF01":{"force_enable":true}}"#)?.is_empty()
+    let nested = rf_test(expr, "bigquery", strict)?
+    assert rf_test_count(nested, "LINT_RF_001") == 2
+    assert rf_test_count(nested, "LINT_RF_002") == 1
     let multi = "SELECT x IN UNNEST(y) FROM a, b"
     assert rf_test_count(rf_test(multi, "generic", "{}")?, "LINT_RF_002") == 2
     assert rf_test("SELECT t.x, 1 IN UNNEST(c) FROM t", "generic", "{}")?.is_empty()
@@ -189,7 +196,9 @@ test "RF02 counts roots, skips tuple and array literals, and excludes cast types
     assert rf_test(sql, "generic", ignored)?.is_empty()
     let access = "SELECT q.col[2] FROM t JOIN b ON t.id=b.id"
     assert rf_test_count(rf_test(access, "generic", "{}")?, "LINT_RF_002") == 1
-    assert rf_test(access, "snowflake", "{}")?.is_empty()
+    let snow = rf_test(access, "snowflake", "{}")?
+    assert snow.len() == 1 && snow[0].code == "LINT_RF_001" && snow[0].message.contains("'q.col'")
+    assert rf_test(access.replace("q.col", "t.col"), "snowflake", "{}")?.is_empty()
     let nested = "SELECT EXTRACT(YEAR FROM (SELECT z.col, x FROM c)) FROM a"
     let inside = rf_test(nested, "generic", "{}")?
     assert inside.len() == 1 && inside[0].code == "LINT_RF_002"
@@ -204,7 +213,8 @@ test "RF02 and RF03 distinguish comparisons after casts from type arguments" {
     let array = sql.replace("struct", "array")
     assert rf_test_fix(array, rf_test(array, "snowflake", options)?, "LINT_RF_003") == fixed.replace("struct", "array")
     let path = "SELECT foo::variant:field::array[0]::string AS name FROM my_table"
-    assert rf_test_count(rf_test(path, "snowflake", options)?, "LINT_RF_003") == 0
+    assert rf_test_fix(path, rf_test(path, "snowflake", options)?, "LINT_RF_003") ==
+        path.replace("foo::", "my_table.foo::")
 }
 
 test "RF03 only qualifies inputs when a cast is followed by an implicit alias" {
@@ -214,14 +224,18 @@ test "RF03 only qualifies inputs when a cast is followed by an implicit alias" {
     assert rf_test_count(issues, "LINT_RF_004") == 1
     assert rf_test_fix(sql, issues, "LINT_RF_003") ==
         r#"SELECT events.x::time hour, events.y::timestamp with time zone ts, events.z::int "key" FROM events"#
-    let name = "SELECT v::interval sum FROM t"
+    let name = "SELECT v::interval name FROM t"
     assert rf_test_count(rf_test(name, "postgres", "{}")?, "LINT_RF_004") == 1
+    assert rf_test(name.replace("name", "sum"), "postgres", "{}")?.is_empty()
     let interval = "SELECT v::interval day FROM t"
-    assert rf_test(interval, "postgres", "{}")?.is_empty()
-    assert rf_test_count(rf_test(interval, "snowflake", "{}")?, "LINT_RF_004") == 1
+    assert rf_test_count(rf_test(interval, "postgres", "{}")?, "LINT_RF_004") == 1
+    let snow = "SELECT v::date name FROM t"
+    assert rf_test_count(rf_test(snow, "snowflake", "{}")?, "LINT_RF_004") == 1
     let signed = "SELECT v::int signed FROM t"
-    assert rf_test(signed, "mysql", "{}")?.is_empty()
-    assert rf_test_count(rf_test(signed, "postgres", "{}")?, "LINT_RF_004") == 1
+    let aliases = r#"{"RF06":{"prefer_quoted_identifiers":true,"unquoted_identifiers_policy":"column_aliases"}}"#
+    assert rf_test(signed, "mysql", aliases)?.is_empty()
+    assert rf_test_count(rf_test(signed, "postgres", aliases)?, "LINT_RF_006") == 1
+    assert rf_test(signed, "postgres", "{}")?.is_empty()
 }
 
 test "Reference rules distinguish MySQL BINARY casts, aliases, and qualified members" {
@@ -257,29 +271,33 @@ test "RF03 respects dialect-specific projection modifiers, JSON operators and la
     assert rf_test_fix(json, rf_test(json, "mysql", options)?, "LINT_RF_003") == json.replace("sentence", "t.sentence")
     assert rf_test("SELECT x -> y FROM t", "generic", options)?.is_empty()
     let top = "SELECT TOP 5 PERCENT WITH TIES * FROM t WHERE x = 1 ORDER BY id"
-    assert rf_test_fix(top, rf_test(top, "mssql", options)?, "LINT_RF_003") == top.replace("x =", "t.x =")
+    assert rf_test_fix(top, rf_test(top, "mssql", options)?, "LINT_RF_003") ==
+        "SELECT TOP 5 PERCENT WITH TIES * FROM t WHERE t.x = 1 ORDER BY t.id"
     let first = "FROM users u SELECT u.id, name WHERE id=1"
     assert rf_test_fix(first, rf_test(first, "duckdb", options)?, "LINT_RF_003") ==
         "FROM users u SELECT u.id, u.name WHERE u.id=1"
     let subquery = "SELECT x FROM (FROM t SELECT y, bad.k) AS sub"
-    let nested = rf_test(subquery, "duckdb", options)?
+    assert rf_test_count(rf_test(subquery, "duckdb", options)?, "LINT_RF_001") == 0
+    let force_rf01 = r#"{"RF01":{"force_enable":true},"RF03":{"single_table_references":"qualified"}}"#
+    let nested = rf_test(subquery, "duckdb", force_rf01)?
     assert rf_test_count(nested, "LINT_RF_001") == 1
     assert rf_test_fix(subquery, nested, "LINT_RF_003") == "SELECT sub.x FROM (FROM t SELECT t.y, bad.k) AS sub"
     let values = "SELECT i, offset FROM UNNEST([1,2]) AS i WITH OFFSET"
-    assert rf_test_fix(values, rf_test(values, "bigquery", options)?, "LINT_RF_003") ==
-        "SELECT i.i, i.offset FROM UNNEST([1,2]) AS i WITH OFFSET"
+    let force = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    assert rf_test(values, "bigquery", options)?.is_empty()
+    assert rf_test(values, "bigquery", force)?.is_empty()
 }
 
 test "RF02 keeps lambda parameters in scope across boolean and CASE branches" {
     let options = r#"{"RF03":{"single_table_references":"qualified"}}"#
-    for (body, count) in [
-        ("lambda x, y: x+y+z", 2u64),
-        ("(x,y) -> CASE WHEN x > z THEN y ELSE w END", 3u64),
-        ("x -> x>y AND x<z", 3u64),
+    for (body, fixed, count) in [
+        ("lambda x, y: x+y+z", "lambda x, y: x+y+a.z", 2u64),
+        ("(x,y) -> CASE WHEN x > z THEN y ELSE w END", "(x,y) -> CASE WHEN x > a.z THEN y ELSE a.w END", 3u64),
+        ("x -> x>y AND x<z", "x -> x>a.y AND x<a.z", 3u64),
     ] {
         let sql = "SELECT list_transform(arr, $body) FROM a"
         let issues = rf_test(sql, "duckdb", options)?
-        assert rf_test_fix(sql, issues, "LINT_RF_003") == sql.replace("arr", "a.arr")
+        assert rf_test_fix(sql, issues, "LINT_RF_003") == "SELECT list_transform(a.arr, $fixed) FROM a"
         assert rf_test_count(rf_test("$sql,b", "duckdb", options)?, "LINT_RF_002") == count
     }
 }
@@ -308,25 +326,28 @@ test "RF03 wildcard edits exclude trailing table samples and index hints" {
     ] {
         let sql = "$base$suffix"
         let issues = rf_test(sql, dialect, opts)?
-        assert issues.len() == 1 && issues[0].span == .Some(Span { start: 0, end: base.len() })
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: 7, end: 10 })
         assert rf_test_fix(sql, issues, "LINT_RF_003") == "SELECT * FROM tbl t$suffix"
     }
     let filtered = "$base TABLESAMPLE SYSTEM (10) WHERE k NOTNULL"
     let issues = rf_test(filtered, "postgres", opts)?
-    assert issues[0].span == .Some(Span { start: 0, end: filtered.find(" NOTNULL")? })
+    assert issues[0].span == .Some(Span { start: 7, end: 10 })
+    assert rf_test_fix(filtered, issues, "LINT_RF_003") == filtered.replace("t.*", "*")
 }
 
-test "RF03 visits SQLite REGEXP as a binary operator and skips NOT REGEXP predicates" {
+test "RF03 visits SQLite REGEXP and NOT REGEXP predicates" {
     let options = r#"{"RF03":{"single_table_references":"qualified"}}"#
     let sql = "SELECT x FROM t WHERE y REGEXP 'a' AND z NOT REGEXP 'b' AND NOT w REGEXP 'c'"
     assert rf_test_fix(sql, rf_test(sql, "sqlite", options)?, "LINT_RF_003") ==
-        "SELECT t.x FROM t WHERE t.y REGEXP 'a' AND z NOT REGEXP 'b' AND NOT t.w REGEXP 'c'"
+        "SELECT t.x FROM t WHERE t.y REGEXP 'a' AND t.z NOT REGEXP 'b' AND NOT t.w REGEXP 'c'"
 }
 
 test "RF03 distinguishes a trailing T-SQL alias from separate batches" {
     let options = r#"{"RF03":{"single_table_references":"qualified"}}"#
     let single = "SELECT x FROM t\nGO"
-    assert rf_test_fix(single, rf_test(single, "mssql", options)?, "LINT_RF_003") == "SELECT GO.x FROM t\nGO"
+    assert rf_test_fix(single, rf_test(single, "mssql", options)?, "LINT_RF_003") == "SELECT t.x FROM t\nGO"
+    let inline = "SELECT x FROM t GO"
+    assert rf_test_fix(inline, rf_test(inline, "mssql", options)?, "LINT_RF_003") == "SELECT GO.x FROM t GO"
     let batches = "$single\nSELECT y FROM u\nGO"
     assert rf_test_fix(batches, rf_test(batches, "mssql", options)?, "LINT_RF_003") ==
         "SELECT t.x FROM t\nGO\nSELECT u.y FROM u\nGO"
@@ -365,9 +386,11 @@ test "RF03 honors both style directions and retains correlated prefixes" {
     let qualified = r#"{"RF03":{"single_table_references":"qualified"}}"#
     let unqualified = r#"{"references.consistent":{"single_table_references":"unqualified"}}"#
     let path = "SELECT field.name, id FROM `proj.dataset.users`"
-    let edits = rf_test(path, "bigquery", qualified)?
+    assert rf_test(path, "bigquery", qualified)?.is_empty()
+    let force = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let edits = rf_test(path, "bigquery", force)?
     assert rf_test_fix(path, edits, "LINT_RF_003") ==
-        "SELECT `users`.field.name, `users`.id FROM `proj.dataset.users`"
+        "SELECT users.field.name, users.id FROM `proj.dataset.users`"
     let query = "SELECT t.a FROM foo t WHERE EXISTS (SELECT u.a FROM bar u WHERE u.id = t.id)"
     assert rf_test_fix(query, rf_test(query, "generic", unqualified)?, "LINT_RF_003") ==
         "SELECT a FROM foo t WHERE EXISTS (SELECT u.a FROM bar u WHERE u.id = t.id)"

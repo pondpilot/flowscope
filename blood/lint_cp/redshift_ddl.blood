@@ -1,0 +1,116 @@
+namespace flowscope
+
+// Redshift has physical design actions alongside ordinary column changes.
+// Only DISTKEY and the source of APPEND take an unbracketed column or
+// table reference. Names in OWNER TO and RENAME TO are parameters.
+priv fn cp_redshift_table_action(t: [Token], at: u64, mut words: Map<u64, CpWord>) -> u64 {
+    let key = t[at].upper
+    let next = val_at(t, at + 1)
+    if ((key is "OWNER" | "RENAME") && next == "TO") ||
+        ((key is "VALIDATE" | "DROP") && next == "CONSTRAINT") {
+        cp_mark_words(t[at..at + 2], .Keyword, mut words)
+        let qualified = key == "RENAME" && val_at(t, at + 3) == "."
+        return cp_object_name(t, at + 2, if qualified { .Identifier } else { .Protected }, mut words)
+    }
+    let p = ValParser { t, dialect: "redshift", sql: "", i: at }
+    if !(val_redshift_action(mut p) ?? false) { return at }
+    cp_mark_words(t[at..p.i], .Keyword, mut words)
+    if key == "APPEND" { let _ = cp_object_name(t, at + 2, .Identifier, mut words) }
+    else if key == "ALTER" {
+        for k in at + 1..p.i {
+            if t[k].word("DISTKEY") { let _ = cp_object_name(t, k + 1, .Identifier, mut words) }
+            else if t[k].text == "(" { let _ = cp_name_list(t, k + 1, mut words); break }
+        }
+    }
+    p.i
+}
+
+priv fn cp_redshift_object(t: [Token], kind: str, after: u64, mut words: Map<u64, CpWord>) {
+    if kind is "TABLE" | "VIEW" { return }
+    let i = after
+    while i < t.len() {
+        let at = i
+        i += 1
+        if t[at].depth != 0 || t[at].kind != "word" || t[at - 1].text == "." { continue }
+        let key = t[at].upper
+        let next = val_at(t, i)
+        if kind == "MODEL" {
+            if key == "FROM" && next == "(" {
+                let end = cp_group_end(t, i)
+                if end > i + 1 { cp_query_names(t[i + 1..end - 1], "redshift", mut words); i = end }
+            } else if key is "FROM" | "TARGET" | "FUNCTION" {
+                i = cp_object_name(t, i, .Identifier, mut words)
+                if key == "FUNCTION" { i = cp_signature(t, i, "redshift", mut words) }
+            } else if key == "EXCEPT" && next == "(" {
+                // Custom hyperparameter names are external to the SQL model.
+                cp_mark_words(t[i..cp_group_end(t, i)], .Protected, mut words)
+            }
+        } else if kind == "POLICY" {
+            if key == "WITH" && next == "(" { cp_columns(t, i, "redshift", false, mut words) }
+            else if key == "AS" { i = cp_object_name(t, i, .ColumnAlias, mut words) }
+            else if key == "USING" && next == "(" {
+                cp_ddl_expression(t, i + 1, cp_group_end(t, i), "redshift", mut words)
+            }
+        } else if kind == "DATASHARE" {
+            if key is "SCHEMA" | "TABLE" { i = cp_name_list(t, i, mut words) }
+            else if key == "FUNCTION" {
+                while i < t.len() && t[i].ident() {
+                    i = cp_object_name(t, i, .Function, mut words)
+                    i = cp_signature(t, i, "redshift", mut words)
+                    if val_at(t, i) != "," { break }
+                    i += 1
+                }
+            } else if t[0].word("CREATE") && (key is "TRUE" | "FALSE") {
+                words.insert(t[at].start, .Keyword)
+            }
+        } else if key == "USER" && kind == "GROUP" {
+            words.insert(t[at].start, .Keyword)
+            i = cp_name_list(t, i, mut words)
+        } else if (key is "SET" | "RESET") && (kind is "USER" | "PROCEDURE" | "FUNCTION") &&
+            !(next == "SESSION" && val_at(t, i + 1) == "TIMEOUT") {
+            // ALTER USER without WITH also matches the PostgreSQL
+            // configuration grammar, which takes a parameter name.
+            let option = kind == "USER" && t[at - 1].word("WITH")
+            let role: CpWord = if !option { .Protected } else if next == "ALL" { .Keyword } else { .Identifier }
+            i = cp_object_name(t, i, role, mut words)
+        } else if kind == "USER" && key == "GROUP" && t[at - 1].word("IN") {
+            i = cp_name_list(t, i, mut words)
+        } else if key == "OWNER" && (kind is "DATABASE" | "FUNCTION" | "PROCEDURE" | "SCHEMA") {
+            if next is "TO" | "=" { i += 1 }
+            i = cp_object_name(t, i, if kind == "PROCEDURE" { .Protected } else { .Identifier }, mut words)
+        } else if key == "RENAME" && next == "TO" {
+            let routine = kind is "FUNCTION" | "PROCEDURE"
+            i = cp_object_name(t, i + 1, if routine { .Function } else { .Identifier }, mut words)
+        } else if (key == "AUTHORIZATION" && kind == "SCHEMA") || (key == "DATASHARE" && kind == "DATABASE") {
+            i = cp_object_name(t, i, .Identifier, mut words)
+        }
+    }
+}
+
+// The table in a masking policy precedes a column list, not function
+// arguments. RLS permits a list of tables and role references.
+priv fn cp_redshift_policy_binding(t: [Token], mut words: Map<u64, CpWord>) {
+    let masking = t[1].word("MASKING")
+    cp_mark_words(t[..3], .Keyword, mut words)
+    let i = cp_object_name(t, 3, .Identifier, mut words)
+    if val_at(t, i) != "ON" { return }
+    i += 1
+    if !masking && val_at(t, i) == "TABLE" { words.insert(t[i].start, .Keyword); i += 1 }
+    i = cp_name_list(t, i, mut words)
+    if masking && val_at(t, i) == "(" {
+        let _ = cp_name_list(t, i + 1, mut words)
+        i = cp_group_end(t, i)
+        if val_at(t, i) == "USING" && val_at(t, i + 1) == "(" {
+            let _ = cp_name_list(t, i + 2, mut words)
+            i = cp_group_end(t, i + 1)
+        }
+    }
+    if !(val_at(t, i) is "TO" | "FROM") { return }
+    while i < t.len() {
+        i += 1
+        if val_at(t, i) == "ROLE" { words.insert(t[i].start, .Keyword); i += 1 }
+        else if masking && val_at(t, i) == "PUBLIC" { words.insert(t[i].start, .Keyword); break }
+        i = cp_object_name(t, i, .Identifier, mut words)
+        if val_at(t, i) != "," { break }
+    }
+}

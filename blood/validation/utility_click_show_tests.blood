@@ -1,0 +1,49 @@
+namespace flowscope
+
+test "ClickHouse SHOW keeps patterns and limits scoped to the requested object" {
+    for sql in [
+        "SHOW TABLES FROM {db:Identifier} NOT ILIKE 'temp%' LIMIT 3 FORMAT JSON",
+        "SHOW TEMPORARY TABLES IN db WHERE name = 'x' LIMIT 1", "SHOW FULL DICTIONARIES",
+        "SHOW DATABASES LIKE 'db%'", "SHOW FULL CLUSTERS LIMIT 1", "SHOW MERGES",
+        "SHOW FULL CLUSTER 'prod'", "SHOW FULL FILESYSTEM CACHES FORMAT Null",
+        "SHOW FUNCTIONS ILIKE 'dict%'", "SHOW SETTING max_threads", "SHOW CHANGED SETTINGS LIKE 'max%'",
+        "SHOW EXTENDED FULL COLUMNS IN t IN db NOT LIKE 'private%' LIMIT 4",
+        "SHOW FIELDS FROM db.t WHERE name='x'", "SHOW EXTENDED KEYS FROM db.t WHERE name='x'",
+        "SHOW INDICES IN t IN db", "SHOW DATABASE db", "SHOW TABLE db.t", "SHOW PROCESSLIST",
+    ] { check_utility(sql, "clickhouse")? }
+    check_val_error("SHOW SETTINGS", "clickhouse", "LIKE, found: EOF")
+    check_val_error("SHOW CLUSTER", "clickhouse", "identifier, found: EOF")
+    check_val_error("SHOW TABLES NOT", "clickhouse", "LIKE, found: EOF")
+    check_val_error("SHOW FUNCTIONS NOT LIKE 'a%'", "clickhouse", "end of statement, found: NOT")
+    check_val_error("SHOW TABLES LIKE 'x' WHERE x=1", "clickhouse", "end of statement, found: WHERE")
+    check_val_error("SHOW COLUMNS FROM d.t IN db", "clickhouse", "end of statement, found: IN")
+    check_val_error("SHOW INDEXES FROM t LIKE 'x'", "clickhouse", "end of statement, found: LIKE")
+    check_val_error("SHOW TABLES FROM 'db'", "clickhouse", "identifier, found: 'db'")
+    check_val_error("SHOW EXTENDED TABLES", "clickhouse", "columns or indexes")
+}
+
+test "ClickHouse SHOW CREATE and SHOW GRANTS validate principals and policy scopes" {
+    for sql in [
+        "SHOW CREATE TABLE db.t", "SHOW CREATE TEMPORARY TABLE t", "SHOW CREATE db.t",
+        "SHOW CREATE DICTIONARY dict", "SHOW CREATE DATABASE {db:Identifier}",
+        "SHOW CREATE VIEW db.v FORMAT TSV SETTINGS x=1", "SHOW CREATE USER", "SHOW CREATE ROLES",
+        "SHOW CREATE SETTINGS PROFILE p", "SHOW CREATE ROW POLICY p ON db.t", "SHOW CREATE QUOTA q",
+        "SHOW CREATE ROLE reader@'%'", "SHOW CREATE POLICY p1, p2 ON db.t",
+        "SHOW CREATE POLICY p1 ON db.t, db.u", "SHOW CREATE ROW POLICY p1 ON db.t, p2 ON db.u",
+        "SHOW SETTINGS PROFILES", "SHOW ACCESS", "SHOW PRIVILEGES", "SHOW CURRENT ROLES",
+        "SHOW ENABLED ROLES", "SHOW CURRENT QUOTA", "SHOW MASKING POLICIES ON db.*",
+        "SHOW GRANTS", "SHOW GRANTS FOR CURRENT_USER() WITH IMPLICIT FINAL",
+        "SHOW GRANTS FOR ALL EXCEPT guest FINAL WITH IMPLICIT", "SHOW GRANTS FOR user1, role2",
+    ] { check_utility(sql, "clickhouse")? }
+    check_val_error("SHOW CREATE TABLE", "clickhouse", "identifier, found: EOF")
+    check_val_error("SHOW CREATE FUNCTION f", "clickhouse", "end of statement, found: f")
+    check_val_error("SHOW CREATE MATERIALIZED VIEW mv", "clickhouse", "end of statement, found: VIEW")
+    check_val_error("SHOW CREATE ROW POLICY", "clickhouse", "a policy name or ON")
+    check_val_error("SHOW CREATE SETTINGS PROFILE", "clickhouse", "identifier, found: EOF")
+    check_val_error("SHOW CREATE POLICY p1, p2", "clickhouse", "ON, found: EOF")
+    check_val_error("SHOW CREATE POLICY p1 ON t, p2 ON s, u", "clickhouse", "ON, found: EOF")
+    check_val_error("SHOW CREATE POLICY p1 ON t, u, p2 ON s", "clickhouse", "end of statement, found: ON")
+    check_val_error("SHOW GRANTS FOR", "clickhouse", "identifier, found: EOF")
+    check_val_error("SHOW GRANTS FINAL FINAL", "clickhouse", "end of statement, found: FINAL")
+    check_val_error("SHOW GRANTS WITH IMPLICIT WITH IMPLICIT", "clickhouse", "end of statement, found: WITH")
+}

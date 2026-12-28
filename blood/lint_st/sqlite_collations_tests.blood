@@ -1,0 +1,84 @@
+namespace flowscope
+
+test "ST09 retains SQLite collation precedence across declarations and derived tables" {
+    let config = fix_config(["LINT_ST_009"])
+    let join = "SELECT count(*) FROM a JOIN b ON b.k=a.k"
+    // With an implicitly BINARY b.k the first join returns 0. Swapping
+    // the columns selects NOCASE and returns 1 instead.
+    for sql in [
+        "WITH a AS (SELECT 'a' COLLATE NOCASE AS k), b AS (SELECT 'A' AS k) $join",
+        "WITH a(k) AS (VALUES('a')), b(k) AS (VALUES('a ' COLLATE RTRIM)) $join",
+        "SELECT count(*) FROM (SELECT 'a' COLLATE NOCASE k) a JOIN (SELECT 'A' COLLATE BINARY k) b ON b.k=a.k",
+        "CREATE TABLE a(k TEXT COLLATE NOCASE); CREATE TABLE b(k TEXT); $join",
+        "CREATE TEMP TABLE IF NOT EXISTS [X](k TEXT COLLATE NOCASE); SELECT a.k FROM x a JOIN b ON b.k=a.k",
+        "CREATE VIEW a AS SELECT 'a' COLLATE NOCASE k; $join",
+        "CREATE TABLE x(k COLLATE NOCASE); CREATE VIEW a AS SELECT * FROM x; $join",
+        "CREATE TABLE x(k COLLATE NOCASE); WITH a(k) AS (SELECT k FROM x) $join",
+        "ALTER TABLE a ADD COLUMN k TEXT COLLATE NOCASE; $join",
+        "CREATE TABLE x(k COLLATE NOCASE); ALTER TABLE x RENAME TO a; $join",
+        "CREATE TABLE a(id COLLATE NOCASE); ALTER TABLE a RENAME COLUMN id TO k; $join",
+        "CREATE VIEW a AS SELECT * FROM x; CREATE VIEW x AS SELECT * FROM y; CREATE TABLE y(k COLLATE NOCASE); $join",
+        "WITH a AS (SELECT * FROM z), z AS (SELECT 'a' COLLATE NOCASE k) $join",
+        "WITH a(k) AS (SELECT 'a' COLLATE NOCASE AS label) $join",
+        "WITH 'a' AS (SELECT 'a' COLLATE NOCASE k) SELECT count(*) FROM 'a' JOIN b ON b.k=a.k",
+        "CREATE TABLE a(k COLLATE NOCASE); UPDATE z SET n=1 FROM (a) a JOIN b ON b.k=a.k",
+        "UPDATE z SET n=1 FROM ((SELECT 'a' COLLATE NOCASE k)) a JOIN b ON b.k=a.k",
+        "CREATE VIEW main.a AS SELECT 'a' COLLATE NOCASE k; CREATE TEMP TABLE a(k); SELECT * FROM main.a JOIN b ON b.k=a.k",
+        "CREATE TABLE main.a(k COLLATE NOCASE); CREATE TEMP TABLE x(q COLLATE BINARY); ALTER TABLE x RENAME TO a; SELECT * FROM main.a JOIN b ON b.k=a.k",
+    ] {
+        let hits = lint_test_findings(sql, "sqlite", "LINT_ST_009")?
+        let start = sql.find("b.k=a.k")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + 3 })
+        assert hits[0].autofix.is_none()
+        assert !fix_sql(sql, "sqlite", config, FixOptions { include_unsafe: true }).changed
+    }
+    let later = "CREATE TABLE b(k COLLATE NOCASE); SELECT * FROM a JOIN b ON a.k<b.k"
+    let hits = lint_test_findings(later, "sqlite", "LINT_ST_009",
+        r#"{"ST09":{"preferred_first_table_in_join_clause":"later"}}"#)?
+    assert hits.len() == 1 && hits[0].autofix.is_none()
+}
+
+test "ST09 still orders SQLite comparisons without visible collation evidence" {
+    let config = fix_config(["LINT_ST_009"])
+    let join = "SELECT a.k FROM a JOIN b ON b.k=a.k"
+    for sql in [
+        join.clone(), "/* COLLATE NOCASE */ $join", "SELECT 'COLLATE NOCASE'; $join",
+        "CREATE TABLE x(k COLLATE NOCASE); $join", "$join; CREATE TABLE a(k COLLATE NOCASE)",
+        "CREATE TABLE a(k, other TEXT COLLATE NOCASE); $join",
+        "CREATE TABLE a(k, UNIQUE(k COLLATE NOCASE)); $join",
+        "WITH x AS (SELECT 'a' COLLATE NOCASE k) $join", "$join ORDER BY a.k COLLATE NOCASE",
+        "SELECT a.k COLLATE NOCASE FROM a JOIN b ON b.k=a.k",
+        "CREATE TABLE x(k, other COLLATE NOCASE); ALTER TABLE x RENAME TO a; $join",
+        "WITH a AS (SELECT 'a' k, 'a' COLLATE NOCASE z) $join",
+        "WITH a AS (SELECT 'a' k ORDER BY k COLLATE NOCASE) $join",
+        "WITH a AS (SELECT 'a' k WHERE 'a' COLLATE NOCASE='A') $join",
+        "WITH x AS (SELECT 'a' COLLATE NOCASE k), a AS (SELECT 'a' k) $join",
+        "CREATE TABLE a(k COLLATE NOCASE); WITH a AS (SELECT 'a' k) $join",
+        "SELECT a.k FROM (SELECT 'a' k) a JOIN b ON b.k=a.k WHERE EXISTS (SELECT 1 COLLATE NOCASE)",
+    ] {
+        assert fix_sql(sql, "sqlite", config, FixOptions {}).sql == sql.replace("b.k=a.k", "a.k=b.k")
+    }
+    let mixed = "CREATE TABLE a(id INT, k TEXT COLLATE NOCASE); $join AND b.id>=a.id"
+    let expected = mixed.replace("b.id>=a.id", "a.id<=b.id")
+    let hits = lint_test_findings(mixed, "sqlite", "LINT_ST_009")?
+    assert hits.len() == 1 && st_test_fixed(mixed, hits[0]) == expected
+    // Both comparisons share one finding. The file fixer requires a
+    // reduction in findings before accepting a partial patch.
+    assert !fix_sql(mixed, "sqlite", config, FixOptions {}).changed
+    assert !fix_sql(expected, "sqlite", config, FixOptions { include_unsafe: true }).changed
+}
+
+test "ST09 guards collated bindings hidden by aliases inside SQLite join conditions" {
+    let config = fix_config(["LINT_ST_009"])
+    for sql in [
+        "CREATE TABLE x(k COLLATE NOCASE); SELECT * FROM t a JOIN b ON EXISTS (SELECT 1 FROM x a WHERE b.k=a.k)",
+        "SELECT * FROM t a JOIN b ON EXISTS (SELECT 1 FROM (SELECT 'a' COLLATE NOCASE k) a WHERE b.k=a.k)",
+        "CREATE VIEW x AS SELECT 'a' COLLATE NOCASE k; SELECT * FROM t a JOIN b ON (SELECT b.k=a.k FROM x a)",
+        "CREATE TABLE x(k COLLATE NOCASE); SELECT * FROM t JOIN b ON EXISTS (SELECT 1 FROM x a WHERE a.k=b.k) JOIN t a ON 1=1",
+        "WITH x AS (SELECT 1 AS k, 'a' COLLATE NOCASE AS k) SELECT * FROM x JOIN b ON b.k=x.\"k:1\"",
+    ] {
+        let hits = lint_test_findings(sql, "sqlite", "LINT_ST_009")?
+        assert hits.len() == 1 && hits[0].autofix.is_none()
+        assert !fix_sql(sql, "sqlite", config, FixOptions { include_unsafe: true }).changed
+    }
+}

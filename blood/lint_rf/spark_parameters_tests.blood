@@ -1,0 +1,118 @@
+namespace flowscope
+
+test "Spark bind markers, variant keys and slice endpoints have independent identifier roles" {
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let sql = "SELECT :arg, json:member, obj:arr[0].leaf, x + :delta, :src:key FROM t"
+    for d in ["databricks", "sparksql"] {
+        rf_write_names(sql, d, "arg json obj x delta src t")?
+        let refs = rf_test(sql, d, cfg)?
+        assert rf_test_count(refs, "LINT_RF_003") == 3
+        assert rf_test_fix(sql, refs, "LINT_RF_003") ==
+            "SELECT :arg, t.json:member, t.obj:arr[0].leaf, t.x + :delta, :src:key FROM t"
+        let slice = "SELECT arr[1:hi], arr[:i], arr[lo:hi], col:`field` FROM t"
+        rf_write_names(slice, d, "arr hi arr i arr lo col t")?
+        let qualified = rf_test_fix(slice, rf_test(slice, d, cfg)?, "LINT_RF_003")
+        assert qualified == "SELECT t.arr[1:hi], t.arr[:i], t.arr[t.lo:hi], t.col:`field` FROM t"
+        let mixed = "SELECT col, :arg FROM t, u WHERE id = :v"
+        assert rf_test_count(rf_test(mixed, d, "{}")?, "LINT_RF_002") == 2
+    }
+}
+
+test "Databricks group and window keys report markers without inserting table qualifiers" {
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let samples: Vec<(str, u64)> = [
+        ("SELECT :p FROM t GROUP BY :key ORDER BY :sort", 2),
+        ("SELECT :p FROM t GROUP BY :key, :category ORDER BY :sort, :more DESC", 4),
+        ("SELECT ROW_NUMBER() OVER (PARTITION BY :part ORDER BY :sort) FROM t", 1),
+        ("SELECT :p FROM t ORDER BY :sort + 1", 0),
+    ]
+    for (sql, count) in samples {
+        let reports = lint_test_findings(sql, "databricks", "LINT_RF_003", cfg)?
+        assert reports.len() == count
+        for issue in reports {
+            assert issue.autofix.is_none()
+            assert issue.span.is_some()
+            if issue.span is .Some(span) { assert sql[span.start..span.end].starts_with(":") }
+        }
+        assert rf_test_count(rf_test(sql, "sparksql", cfg)?, "LINT_RF_003") == 0
+    }
+}
+
+test "Databricks dynamic identifiers resolve only the literal parts of their paths" {
+    let cfg = r#"{"RF01":{"force_enable":true},"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let col = "SELECT IDENTIFIER(:owner).t.name, a.IDENTIFIER(:id) FROM tbl a"
+    rf_write_names(col, "databricks", "owner t name a id tbl a")?
+    let refs = rf_test(col, "databricks", cfg)?
+    assert rf_test_count(refs, "LINT_RF_001") == 1
+    assert refs.any { issue => issue.code == "LINT_RF_001" && issue.span == .Some(Span { start: 26, end: 27 }) }
+    let call = "SELECT IDENTIFIER('cat').db.fn(id) FROM t"
+    rf_write_names(call, "databricks", "db id t")?
+    assert rf_test_fix(call, rf_test(call, "databricks", cfg)?, "LINT_RF_003") == call.replace("(id)", "(t.id)")
+    let source = "SELECT col FROM IDENTIFIER(:catalog).tbl"
+    assert rf_test_fix(source, rf_test(source, "databricks", cfg)?, "LINT_RF_003") == source.replace(" col ", " tbl.col ")
+    let bound = "SELECT x FROM db.IDENTIFIER(:tbl)"
+    let blocked = rf_test(bound, "databricks", cfg)?
+    assert rf_test_count(blocked, "LINT_RF_003") == 1
+    assert rf_test_fix(bound, blocked, "LINT_RF_003") == bound
+    let simple = "SELECT x FROM IDENTIFIER(:tbl)"
+    assert rf_test_count(rf_test(simple, "databricks", cfg)?, "LINT_RF_003") == 0
+    let named = "$simple AS t"
+    assert rf_test_fix(named, rf_test(named, "databricks", cfg)?, "LINT_RF_003") == named.replace(" x ", " t.x ")
+    rf_write_names("CREATE TABLE IDENTIFIER(:dst) (col INT)", "databricks", "dst col")?
+    rf_write_names("INSERT INTO IDENTIFIER(:dst) VALUES (:value)", "databricks", "dst value")?
+}
+
+test "AL05 and AL07 keep dynamic bindings separate from static qualifiers" {
+    let enable = r#"{"AL07":{"force_enable":true}}"#
+    let qualified = "SELECT a.IDENTIFIER(:col) FROM tab AS a"
+    let edit = lint_test_findings(qualified, "databricks", "LINT_AL_007", enable)?
+    assert edit.len() == 1 && al_test_fix(qualified, edit[0]) == "SELECT tab.IDENTIFIER(:col) FROM tab"
+    assert al_test(qualified, "databricks", "LINT_AL_005").is_empty()
+    for expr in ["IDENTIFIER(:a || :b)", "IDENTIFIER(:a).id", "IDENTIFIER(concat(:a, :b))"] {
+        assert al_test("SELECT $expr FROM tab AS a", "databricks", "LINT_AL_005").is_empty()
+    }
+    let dynamic = "SELECT a.IDENTIFIER('field') FROM tab AS a"
+    let audit = al_test(dynamic, "databricks", "LINT_AL_005")
+    assert audit.len() == 1 && audit[0].autofix.is_none()
+    let bound = "SELECT :a.b, a.id FROM tab AS a"
+    let renamed = lint_test_findings(bound, "databricks", "LINT_AL_007", enable)?
+    assert renamed.len() == 1 && al_test_fix(bound, renamed[0]) == "SELECT :a.b, tab.id FROM tab"
+    let simple = "SELECT a.id FROM IDENTIFIER(:tbl) AS a"
+    assert lint_test_findings(simple, "databricks", "LINT_AL_007", enable)?.is_empty()
+    let table = "SELECT a.id FROM db.IDENTIFIER(:tbl) AS a"
+    let qualified_table = lint_test_findings(table, "databricks", "LINT_AL_007", enable)?
+    assert qualified_table.len() == 1 && qualified_table[0].autofix.is_none()
+}
+
+test "Spark type suffixes and parameterized aliases are diagnostic only" {
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let cast = "SELECT x::INT:tag FROM tab"
+    let alias = lint_test_findings(cast, "databricks", "LINT_AL_002")?
+    assert alias.len() == 1 && alias[0].span == .Some(Span { start: 13, end: 17 }) && alias[0].autofix.is_none()
+    rf_write_names(cast, "databricks", "x tag tab")?
+    let accessor = "SELECT CAST(x AS STRING):field FROM tab"
+    assert al_test(accessor, "databricks", "LINT_AL_002").is_empty()
+    rf_write_names(accessor, "databricks", "x tab")?
+    for d in ["databricks", "sparksql"] {
+        let unit = "SELECT x::INTERVAL DAY FROM t"
+        let suffix = al_test(unit, d, "LINT_AL_002")
+        assert suffix.len() == 1 && suffix[0].autofix.is_none()
+        let interval = "SELECT CAST(x AS INTERVAL DAY) FROM t"
+        let report = rf_test(interval, d, cfg)?
+        assert rf_test_count(report, "LINT_RF_003") == 2
+        assert rf_test_fix(interval, report, "LINT_RF_003") == interval.replace("(x ", "(t.x ")
+        rf_write_names("SELECT COUNT(DISTINCT :p) FROM t", d, "DISTINCT t")?
+        rf_write_names("SELECT COUNT(DISTINCT :p, x) FROM t", d, "p x t")?
+        let distinct = "SELECT COUNT(DISTINCT :p) FROM t"
+        let refs = rf_test(distinct, d, cfg)?
+        assert rf_test_count(refs, "LINT_RF_003") == 1 && rf_test_fix(distinct, refs, "LINT_RF_003") == distinct
+    }
+    let fields = "SELECT STRUCT(x AS id, y AS val) FROM tab"
+    rf_write_names(fields, "databricks", "x AS id y AS val tab")?
+    rf_write_names(fields, "sparksql", "x id y val tab")?
+    let update = "UPDATE IDENTIFIER('foo') SET k=:v WHERE id=:id"
+    rf_write_names(update, "sparksql", "IDENTIFIER k v id id")?
+    rf_write_names(update, "databricks", "k v id id")?
+    let quoted = lint_test_findings(update, "sparksql", "LINT_RF_006")?
+    assert quoted.len() == 1 && quoted[0].autofix.is_none()
+}

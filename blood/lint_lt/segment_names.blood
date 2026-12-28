@@ -1,0 +1,559 @@
+namespace flowscope
+
+@derive(Copy, Eq)
+priv enum LtSnowClause { Other, Tags, Parameters, Expression }
+
+@derive(Copy, Eq)
+priv enum LtNameClause { Other, Relations, GroupBy, ValueRows, Pattern, Unpivot, Settings }
+
+// Reuse the enclosing group and query clause in LT01's spacing and
+// diagnostics walks and LT06's call visitor. A later item in a long list
+// has the same context as the first, without rescanning the list.
+priv struct LtNameContext {
+    priv open: u64 = 0
+    priv closed: u64 = 0
+    priv subscripts: u64 = 0
+    priv query: bool = false
+    priv clause: LtNameClause = .Other
+    priv first_target: u64 = 0
+    priv branch: Option<(u64, LtBracketRole)> = .None
+    priv export_data: bool = false
+    priv load_data: bool = false
+    priv parameters: bool = false
+    priv spatial: bool = false
+    priv ctas_options: bool = false
+    priv snow: LtSnowClause = .Other
+    priv snow_select_call: bool = false
+    priv snow_declarations: bool = false
+    priv spacing: LtSpacingScope = LtSpacingScope {}
+}
+
+// A projection may start immediately after the closing bracket of a
+// modifier, e.g. DISTINCT ON (k) f(x). With T-SQL's lint grammar the
+// TOP count can itself be a call. A layout slice for that expression
+// may begin at TOP, without the preceding SELECT.
+priv fn lt_name_target(t: [Token], start: u64, dialect: str) -> u64 {
+    if start >= t.len() { return start }
+    if dialect is "mysql" | "mariadb" { return cp_mysql_modifiers(t, start) }
+    if dialect_family(dialect) == "mssql" && (t[start].upper is "TOP" | "ALL" | "DISTINCT") {
+        let p = ValParser { t, i: start, dialect, sql: "", lint_extensions: true }
+        if (try val_mssql_lint_modifiers(mut p)).is_ok() { return p.i }
+    }
+    let i = start
+    if t[i].upper is "DISTINCT" | "ALL" {
+        if t[i].word("DISTINCT") && val_at(t, i + 1) == "ON" && val_at(t, i + 2) == "(" && lint_distinct_on(dialect) {
+            return lt_close(t, i + 2) + 1
+        }
+        i += 1
+    }
+    if dialect == "bigquery" && val_at(t, i) == "AS" && (val_at(t, i + 1) is "STRUCT" | "VALUE") {
+        return i + 2
+    }
+    if i + 1 < t.len() && t[i].word("TOP") {
+        if dialect == "teradata" {
+            let p = ValParser { t, i, dialect, sql: "" }
+            if (try val_top(mut p)).is_ok() { return p.i }
+        }
+        if (dialect is "snowflake" | "redshift") && t[i + 1].kind == "number" { return i + 2 }
+    }
+    i
+}
+
+// PostgreSQL parses the WITH list in CREATE TABLE AS as parameters.
+// The same list in an ordinary CREATE or a UNIQUE constraint uses
+// storage property names. Check once on entering the top-level list.
+priv fn lt_ctas_options(t: [Token], open: u64) -> bool {
+    if open < 2 || t[open].depth != 0 || !t[open - 1].word("WITH") ||
+        lt_create_subject(t) != "TABLE" { return false }
+    for i in open + 1..t.len() {
+        if t[i].depth != 0 { continue }
+        if t[i].word("AS") { return true }
+        if t[i].upper == ";" { break }
+    }
+    false
+}
+
+// A Snowflake property name, tag and predicate can all precede an equals
+// sign in a single DDL statement. Keep the role for later list entries
+// and nested expressions, restoring the outer role at a closing bracket.
+priv fn lt_snow_clause(t: [Token], i: u64, ctx: LtNameContext) -> LtSnowClause {
+    if i == 0 || t[i].word("SELECT") { return .Other }
+    if t[i].text == "(" {
+        if t[i - 1].word("TAG") && !ctx.query { return .Tags }
+        if (ctx.query && t[i - 1].ident() && lt_bracket_role(t, i - 1, "snowflake", ctx) == .Call) ||
+            (t[i - 1].upper is "CHECK" | "PARTITION") {
+            return .Expression
+        }
+    }
+    if ctx.query || !(t[0].upper is "ALTER" | "CREATE") { return ctx.snow }
+    if t[i].word("DEFAULT") && ctx.snow == .Other { return .Expression }
+    if t[i].depth != 0 { return ctx.snow }
+    if lt_snow_assigner(t, i) { return .Expression }
+    if t[i].word("TAG") && (t[i - 1].upper is "SET" | "UNSET") { return .Tags }
+    if t[i].word("SET") && t[0].word("ALTER") && t[1].word("TABLE") && val_at(t, i + 2) == "=" {
+        return .Parameters
+    }
+    if ctx.snow == .Expression && (t[i].upper is "COMMENT" | "EXEMPT_OTHER_POLICIES") &&
+        val_at(t, i + 1) == "=" && t[i - 1].text != "->" { return .Other }
+    ctx.snow
+}
+
+priv fn lt_name_context(t: [Token], i: u64, dialect: str, mut ctx: LtNameContext, mut groups: Vec<LtNameContext>) {
+    match t[i].upper {
+        "(" => {
+            groups.push(ctx.clone())
+            // A row pattern can nest groups of pattern variables. Its
+            // MEASURES and DEFINE siblings contain ordinary SQL calls.
+            if i > 0 && ctx.open > 0 && t[ctx.open - 1].word("MATCH_RECOGNIZE") && t[i - 1].word("PATTERN") {
+                ctx.clause = .Pattern
+            } else if dialect == "duckdb" && i > 0 && t[i - 1].word("UNPIVOT") {
+                ctx.clause = .Unpivot
+            } else if !(ctx.clause is .Pattern | .Unpivot) &&
+                !(ctx.clause == .GroupBy && i >= 2 && t[i - 1].word("SETS") && t[i - 2].word("GROUPING")) {
+                ctx.clause = .Other
+            }
+            // A SELECT(...) filling a Snowflake function argument is
+            // itself a call. A FROM, alias or operator after it starts a
+            // query expression instead. Test the owner in its outer scope.
+            ctx.snow_select_call = dialect == "snowflake" && i > 0 && t[i - 1].ident() &&
+                val_at(t, i + 1) == "SELECT" && val_at(t, i + 2) == "(" &&
+                lt_bracket_role(t, i - 1, dialect, ctx) == .Call &&
+                (val_at(t, lt_close(t, i + 2) + 1) is ")" | ",")
+            // In a PostGIS type declaration the parent shape can contain
+            // other geometry keywords. A point() call in a default or
+            // check constraint is still an ordinary SQL function.
+            ctx.spatial = dialect == "postgres" && i >= 2 && (ctx.spatial || t[i - 2].text == "::" ||
+                (t[i - 2].word("AS") && ctx.open > 0 && t[ctx.open - 1].word("CAST")) ||
+                (!ctx.query && (t[0].upper is "CREATE" | "ALTER") &&
+                    t[i - 2].ident() && !lt_operand_position(t, i - 1))) &&
+                (t[i - 1].word("GEOGRAPHY") || val_postgis_subtype(t[i - 1].upper, false))
+            ctx.ctas_options = dialect == "postgres" && !ctx.query && lt_ctas_options(t, i)
+            ctx.open = i
+            ctx.subscripts = 0
+            ctx.parameters = false
+        },
+        ")" => {
+            let open = ctx.open
+            ctx = groups.pop() ?? LtNameContext {}
+            ctx.closed = open
+        },
+        "[" => ctx.subscripts += 1,
+        "]" if ctx.subscripts > 0 => ctx.subscripts -= 1,
+        "SELECT" | "WHERE" | "HAVING" | "QUALIFY" => {
+            ctx.query = true
+            ctx.clause = .Other
+            if t[i].word("SELECT") { ctx.first_target = lt_name_target(t, i + 1, dialect) }
+        },
+        "TOP" if i == 0 && dialect_family(dialect) == "mssql" => ctx.first_target = lt_name_target(t, i, dialect),
+        "FROM" | "JOIN" => ctx.clause = .Relations,
+        "SETTINGS" if dialect == "clickhouse" && val_at(t, i + 2) == "=" => ctx.clause = .Settings,
+        "VALUES" if val_at(t, i + 1) == "ROW" => ctx.clause = .ValueRows,
+        "BY" if i > 0 => ctx.clause = if t[i - 1].word("GROUP") { .GroupBy } else { .Other },
+        "EXPORT" if val_at(t, i + 1) == "DATA" => ctx.export_data = true,
+        "LOAD" if t[i].depth == 0 && val_at(t, i + 1) == "DATA" => ctx.load_data = true,
+        "WINDOW" | "LIMIT" | "RETURNING" | "UNION" | "INTERSECT" | "EXCEPT" => ctx.clause = .Other,
+        "PARAMETERS" if i > 0 && t[i - 1].word("USING") => ctx.parameters = true,
+        "DECLARE" | "BEGIN" if dialect == "snowflake" && t[i].depth == 0 => ctx.snow_declarations = t[i].word("DECLARE"),
+        ";" => ctx = LtNameContext { snow_declarations: ctx.snow_declarations },
+        _ => (),
+    }
+    if dialect == "snowflake" { ctx.snow = lt_snow_clause(t, i, ctx) }
+}
+
+priv fn lt_oracle_name(t: [Token], i: u64, group: u64) -> Option<str> {
+    if i == 0 || t[i].kind != "word" { return .None }
+    let word = t[i].upper
+    let prev = t[i - 1].upper
+    let next = val_at(t, i + 1)
+    if t[i - 1].kind == "number" && (word is "K" | "M" | "G" | "T" | "P" | "E") &&
+        (t[0].upper is "CREATE" | "ALTER") { return .Some("size prefix") }
+    if word is "LEVEL" | "CONSTANT" { return .Some("'${t[i].text}' keyword") }
+    if !(t[0].upper is "DECLARE" | "BEGIN" | "CREATE" | "ALTER" | "PROCEDURE" | "FUNCTION") { return .None }
+    if group >= 2 && (prev is "(" | ",") && (t[group - 2].upper is "FUNCTION" | "PROCEDURE" | "CURSOR") {
+        return .Some("parameter")
+    }
+    if next != "%" && (prev is "IN" | "OUT" | "CONSTANT" | "NOCOPY" ||
+        (prev == "RETURN" && lt_parameter_type(word)) ||
+        (i >= 2 && t[i - 1].ident() && (t[i - 2].upper is ";" | "DECLARE" | "IS" | "AS" | "(" | ",") &&
+        !(word is "IS" | "AS" | "IN" | "OUT" | "NOT" | "DEFAULT" | "PRIMARY" | "UNIQUE" | "KEY" |
+            "FROM" | "END" | "LOOP" | "THEN" | "NULL") &&
+        (lt_parameter_type(word) || (next is ";" | ":=" | "DEFAULT" | "," | ")")))) {
+        return .Some("data type identifier")
+    }
+    .None
+}
+
+// The compression enum is valid with or without quotes. Only include
+// known enum spellings in a diagnostic, never arbitrary option values.
+priv fn lt_snow_compression(token: Token) -> Option<str> {
+    let text = token.text
+    let quoted = text.len() >= 2 && text.starts_with("'") && text.ends_with("'")
+    let word = if quoted { token.upper[1..token.upper.len() - 1] } else { token.upper }
+    if !(word is "AUTO" | "AUTO_DETECT" | "GZIP" | "BZ2" | "BROTLI" | "ZSTD" | "DEFLATE" |
+        "RAW_DEFLATE" | "LZO" | "NONE" | "SNAPPY") { return .None }
+    if quoted { .Some("\"$text\" keyword") } else { .Some("'$text' keyword") }
+}
+
+priv fn lt_snow_option(t: [Token], i: u64, ddl: bool, owner: str, clause: LtSnowClause) -> Option<str> {
+    let token = t[i]
+    let word = token.upper
+    let text = token.text
+    if text.len() > 1 && text.starts_with("$") {
+        if text.byte(1) >= '0' && text.byte(1) <= '9' { return .Some("column index identifier segment") }
+        if token.kind == "string" && !text.ends_with("$") { return .Some("variable") }
+    }
+    let next = val_at(t, i + 1)
+    if text == "@" && ddl { return .Some("stage path") }
+    if lt_snow_assigner(t, i) { return .Some("function assigner '->'") }
+    if token.kind == "word" && next == "->" && lt_snow_assigner(t, i + 1) {
+        if word is "BODY" | "BOOLEAN" { return .Some("'$text' keyword") }
+        return .Some("data type identifier")
+    }
+    if ddl && (clause is .Expression | .Tags) { return .None }
+    if clause == .Parameters && token.kind == "word" && next == "=" { return .Some("parameter") }
+    if ddl && ((word == "ICEBERG" && next == "TABLE") ||
+        (word == "LOCATION" && t[0].word("ALTER") && val_at(t, 1) == "EXTERNAL") ||
+        (owner == "ALLOWED_AUTHENTICATION_SECRETS" && (word is "NONE" | "ALL"))) {
+        return .Some("'$text' keyword")
+    }
+    if token.kind == "word" && text.len() <= 40 &&
+        ((next == "=" && ddl && owner != "TAG" && i > 0 && !t[i - 1].word("TAG")) ||
+        (next == "=>" && (word == "PATTERN" || (owner is "AT" | "BEFORE" | "END" | "CHANGES"))) ||
+        (next == "(" && word == "END") ||
+        (owner == "CONTEXT_HEADERS" && word.starts_with("CURRENT_"))) {
+        return .Some("'$text' keyword")
+    }
+    if t[0].word("SET") && next == "=" { return .Some("variable") }
+    if i < 2 || t[i - 1].text != "=" { return .None }
+    if !ddl { return .None }
+    if token.kind == "number" && (lt_create_subject(t) == "SEQUENCE" || val_at(t, 1) == "SEQUENCE") {
+        return .Some("integer literal")
+    }
+    if t[i - 2].word("TYPE") && (word is "CSV" | "JSON" | "AVRO" | "ORC" | "PARQUET" | "XML" |
+        "'CSV'" | "'JSON'" | "'AVRO'" | "'ORC'" | "'PARQUET'" | "'XML'") { return .Some("file type") }
+    match t[i - 2].upper {
+        "TYPE" if owner == "ENCRYPTION" => .Some("stage encryption option"),
+        "URL" if token.kind == "string" && text.contains("://") => .Some("bucket path"),
+        "WAREHOUSE_SIZE" => .Some("warehouse size"),
+        "ON_ERROR" => .Some("copy on error option"),
+        "CREDIT_QUOTA" | "SKIP_HEADER" | "PARALLEL" if token.kind == "number" => .Some("integer literal"),
+        "COMPRESSION" | "SOURCE_COMPRESSION" => lt_snow_compression(token),
+        "FREQUENCY" if word is "DAILY" | "MONTHLY" | "WEEKLY" | "YEARLY" | "NEVER" => .Some("'$text' keyword"),
+        _ => .None,
+    }
+}
+
+priv fn lt_mssql_call_keyword(word: str) -> bool {
+    word is "RIGHT" | "LEFT" | "CAST" | "TRY_CAST" | "PERCENTILE_CONT" | "PERCENTILE_DISC" |
+        "JSON_ARRAYAGG" | "JSON_OBJECTAGG"
+}
+
+// Trigger events and timing modifiers precede the relation. The same
+// spellings in a qualified name or function argument are identifiers.
+priv fn lt_trigger_keyword(t: [Token], i: u64, dialect: str) -> bool {
+    if i == 0 || t[i].depth != t[0].depth { return false }
+    let prev = t[i - 1].upper
+    let next = val_at(t, i + 1)
+    if prev == "." { return false }
+    if (t[0].upper is "ALTER" | "DROP") && t[1].word("TRIGGER") {
+        return i == 1 || (t[i].word("EXISTS") && prev == "IF") ||
+            (t[i].word("RENAME") && next == "TO") || (t[i].word("TO") && prev == "RENAME")
+    }
+    if lt_create_subject(t) != "TRIGGER" { return false }
+    match t[i].upper {
+        "TRIGGER" => prev is "CREATE" | "TEMP" | "TEMPORARY" | "REPLACE",
+        "BEFORE" | "AFTER" => next is "INSERT" | "UPDATE" | "DELETE" | "TRUNCATE",
+        "INSTEAD" => next == "OF",
+        "OF" => prev is "INSTEAD" | "UPDATE",
+        "INSERT" | "UPDATE" | "DELETE" | "TRUNCATE" => prev is "BEFORE" | "AFTER" | "OF" | "OR",
+        "FOR" => next is "EACH" | "ROW" | "STATEMENT",
+        "EACH" => prev == "FOR",
+        "ROW" | "STATEMENT" => prev is "FOR" | "EACH",
+        "EXECUTE" => next is "FUNCTION" | "PROCEDURE",
+        "FUNCTION" | "PROCEDURE" => prev == "EXECUTE",
+        "BEGIN" => !(prev is "ON" | "TRIGGER"),
+        "NEW" | "OLD" => next == "." && (dialect is "mysql" | "mariadb"),
+        _ => false,
+    }
+}
+
+priv fn lt_context_name(t: [Token], i: u64, dialect: str, ctx: LtNameContext, setting: LtSqlSetting) -> Option<str> {
+    let token = t[i]
+    let word = token.upper
+    let text = token.text
+    if token.kind == "batch" && dialect_family(dialect) == "mssql" && text.len() >= 2 {
+        return .Some("'${text[..2]}' keyword")
+    }
+    if token.kind == "batch" && lt_delimiter_width(token, dialect) == 9 { return .Some("'${text[..9]}' keyword") }
+    let head = t[0].upper
+    let prev = if i > 0 { t[i - 1].upper } else { "" }
+    let next = val_at(t, i + 1)
+    let open = ctx.open
+    // DDL may introduce a property list as KEY = ( ... ).
+    let owner = if open >= 2 && t[open - 1].text == "=" { t[open - 2].upper }
+        else if open > 0 { t[open - 1].upper } else { "" }
+    let ddl = !ctx.query && (head is "CREATE" | "ALTER" | "DROP" | "REPLACE" | "COPY" |
+        "PUT" | "GET" | "REMOVE" | "RM" | "LIST" | "LS" | "RESTORE" | "BACKUP" | "DEFINE" | "UNLOAD")
+    if ctx.query && (token.kind == "string" || (token.kind == "word" && i + 1 < t.len() && t[i + 1].kind == "string")) &&
+        lt_literal_name(t, i, dialect, ctx) is .Some(name) { return .Some(name) }
+    if token.kind == "word" {
+        if dialect == "clickhouse" && ctx.clause == .Settings && (prev == "=" || next == "=") {
+            return .Some("naked identifier")
+        }
+        if (dialect is "starrocks" | "doris") && i + 1 < t.len() && t[i + 1].kind == "string" &&
+            mysql_charset_introducer(token, dialect) { return .Some("character set introducer") }
+        if ddl && lt_trigger_keyword(t, i, dialect) { return .Some("'$text' keyword") }
+        if (dialect is "mysql" | "mariadb") && prev == "." && i >= 2 && (t[i - 2].upper is "OLD" | "NEW") &&
+            next == "=" && lt_create_subject(t) == "TRIGGER" { return .Some("variable") }
+        if dialect == "bigquery" && (word is "AGGREGATE" | "CALL" | "EXTEND" | "RENAME" | "TABLESAMPLE") &&
+            cp_bigquery_pipe_start(t, i) { return .Some("'$text' keyword") }
+        // MINUS may be a column name, and a name-aligned operation
+        // can start with a join modifier. Require a right query.
+        if i > 0 && (word == "MINUS" || dialect == "bigquery" && (word is "LEFT" | "FULL" | "INNER" | "OUTER")) &&
+            lt_set_end(t, i, dialect) > i { return .Some("'$text' keyword") }
+        if dialect == "bigquery" && word == "ARRAY" && next == "[" && lt_operand_position(t, i) {
+            return .Some("'$text' keyword")
+        }
+        if dialect == "bigquery" && prev == "." && next != "(" {
+            // Path components after the first may use reserved words.
+            let reserved = (rf_keyword_mask(RF_KEYWORDS, word) & (rf_dialect_bit(dialect) << 32)) != 0
+            return .Some(if reserved { "naked identifier all" } else { "naked identifier" })
+        }
+        if dialect == "flink" && (head is "SET" | "RESET") && (prev is "." | "-" || next is "." | "-") {
+            return .Some("naked identifier")
+        }
+        if lt_declared_name(t, i, dialect, open, owner, ddl) is .Some(name) { return .Some(name) }
+        if owner == "EXTRACT" && prev == "(" && next == "FROM" &&
+            (rf_keyword_mask(RF_DATE_PARTS, word) & rf_dialect_bit(dialect)) != 0 { return .Some("date part") }
+        if owner == "TRIM" && prev == "(" && (word is "LEADING" | "TRAILING" | "BOTH") && next != ")" {
+            if dialect == "sqlite" && i + 1 < t.len() && t[i + 1].kind == "string" {
+                return .Some("data type identifier")
+            }
+            if !(dialect is "sqlite" | "bigquery" | "mssql" | "fabric" | "snowflake" | "hive" | "athena") {
+                return .Some("'$text' keyword")
+            }
+        }
+        if (owner is "SUBSTRING" | "SUBSTR") && word == "FOR" && prev != "(" {
+            if dialect is "postgres" | "duckdb" | "redshift" | "greenplum" | "materialize" | "vertica" {
+                return .Some("'$text' keyword")
+            }
+            // In the generic expression grammar a word followed by a
+            // literal is a typed literal. A column argument is different.
+            if i + 1 < t.len() && (t[i + 1].kind is "number" | "string") &&
+                (dialect is "ansi" | "sqlite" | "oracle" | "flink" | "soql" | "db2" | "teradata" | "clickhouse") {
+                return .Some("data type identifier")
+            }
+        }
+        if (word == "TO" && (head is "GRANT" | "DENY")) ||
+            (word == "ESCAPE" && i > 0 && t[i - 1].kind == "string") ||
+            ((word is "REPLACE" | "ALTER" | "IGNORE" | "FAIL" | "ABORT" | "ROLLBACK") && prev == "OR" &&
+                i >= 2 && !lt_boolean_operator(t, i - 1)) ||
+            (word == "VIEW" && (head is "CREATE" | "ALTER" | "DROP") &&
+                (prev is "CREATE" | "ALTER" | "DROP" | "REPLACE" | "TEMP" | "TEMPORARY" | "MATERIALIZED")) {
+            return .Some("'$text' keyword")
+        }
+        if owner == "OVER" && ((word is "ROWS" | "RANGE" | "GROUPS") && (next is "BETWEEN" | "CURRENT" | "UNBOUNDED") ||
+            (word == "CURRENT" && next == "ROW") || (word == "ROW" && prev == "CURRENT") ||
+            (word == "UNBOUNDED" && (next is "PRECEDING" | "FOLLOWING")) ||
+            ((word is "PRECEDING" | "FOLLOWING") && (prev == "UNBOUNDED" || (i > 0 && t[i - 1].kind == "number")))) {
+            return .Some("'$text' keyword")
+        }
+        if (dialect is "hive" | "flink") && lt_interval_unit(word) && lt_interval_literal(t, i) {
+            return .Some("date part")
+        }
+    }
+    if dialect == "bigquery" && next == "(" && token.kind == "number" && lt_bigquery_target(t, i) {
+        return .Some("naked identifier")
+    }
+    if dialect == "oracle" { return lt_oracle_name(t, i, open) }
+    if dialect is "mysql" | "mariadb" {
+        if owner == "TRIM" && (prev is "LEADING" | "TRAILING" | "BOTH") && token.kind == "string" {
+            return .Some("quoted literal")
+        }
+        return lt_mysql_name(t, i, dialect, ddl, ctx.query)
+    }
+    if dialect == "snowflake" {
+        if token.depth == 0 && token.kind == "word" && lt_snow_script(t) &&
+            lt_snow_script_name(t, i, ctx.snow_declarations) is .Some(name) { return .Some(name) }
+        if next == "(" && word == "MAP" && (!lt_operand_position(t, i) || prev == "::") {
+            return .Some("data type identifier")
+        }
+        return lt_snow_option(t, i, ddl, owner, ctx.snow)
+    }
+    if dialect == "postgres" {
+        if ctx.spatial && token.kind == "word" && val_postgis_subtype(word, false) {
+            return .Some("'$text' keyword")
+        }
+        if !ctx.query && token.depth == 0 && (word is "LANGUAGE" | "SECURITY" | "IMMUTABLE" | "STABLE" |
+            "VOLATILE" | "STRICT" | "PARALLEL" | "LEAKPROOF") && !(prev is "FUNCTION" | "PROCEDURE" | ".") &&
+            (head == "DO" || (lt_create_subject(t) is "FUNCTION" | "PROCEDURE") ||
+                (head == "ALTER" && (val_at(t, 1) is "FUNCTION" | "PROCEDURE"))) {
+            return .Some("'$text' keyword")
+        }
+        if owner == "RANGE" && lt_create_subject(t) == "TYPE" {
+            if token.kind == "word" { return .Some("word") }
+            if text == "=" { return .Some("equals") }
+        }
+        if token.kind == "operator" && lex_named_operator(t, i) && text.len() <= 40 {
+            let op = if lt_compare(text) { text[text.len() - 1..] } else { text }
+            return .Some("operator '$op'")
+        }
+        if (ddl && word == "NO" && next == "INHERIT") ||
+            (word == "TYPE" && prev == "%" && !ctx.query && (ddl || (head is "GRANT" | "REVOKE"))) {
+            return .Some("'$text' keyword")
+        }
+        if text == "*" && val_at(t, 1) == "PUBLICATION" && token.depth == 0 { return .Some("star '*'") }
+        if next == "[" && lt_aggregate_signature(t, open) { return .Some("word") }
+        if next == "(" && prev == "OF" && lt_create_subject(t) == "TABLE" { return .Some("parameter") }
+        if owner == "ENUM" && token.kind == "string" { return .Some("single quote") }
+        if head == "IMPORT" && (owner is "TO" | "EXCEPT") && token.kind == "word" {
+            return .Some("naked identifier all")
+        }
+    }
+    if dialect == "duckdb" && word == "COLUMNS" && prev == "*" { return .Some("'$text' keyword") }
+    if dialect == "db2" && word == "B" && i + 1 < t.len() && t[i + 1].kind == "string" &&
+        t[i].end == t[i + 1].start { return .Some("data type identifier") }
+    if dialect == "materialize" && (lt_materialize_raw(t, i) || (head == "FETCH" && owner == "WITH")) {
+        if text == "->" || text == "->>" { return .Some("json operator '$text'") }
+        if text == "=" { return .Some("equals") }
+        if token.kind == "string" { return .Some("single quote") }
+        if token.kind == "word" { return .Some("word") }
+    }
+    if dialect == "hive" && head == "SET" {
+        if i == 1 && text == "-" && next == "V" { return .Some("option indicator '-'") }
+        if i == 2 && prev == "-" && word == "V" { return .Some("option") }
+        if token.ident() && i > 0 && i < setting.value { return .Some("parameter") }
+    }
+    if dialect == "exasol" && text == "*" && head == "ALTER" && val_at(t, 1) == "SCHEMA" {
+        return .Some("star '*'")
+    }
+    if dialect is "databricks" | "sparksql" {
+        if next == "(" && lt_detached_name(t, i, dialect, ctx) { return .Some("semi structured element") }
+        if setting.value > 0 {
+            if i >= setting.file_start && i < setting.file_end { return .Some("file literal") }
+            if i >= setting.value && i < setting.raw_end { return lt_spark_raw_name(token) }
+            if i == setting.value && word == "CURRENT_USER" && next != "(" { return .Some("bare function") }
+            if i > 0 && token.kind == "word" && (i < setting.value ||
+                (i < setting.dotted_end && (prev == "." || next == "."))) {
+                return .Some("properties naked identifier")
+            }
+        }
+        if token.kind == "string" && (prev is "(" | ",") &&
+            ((owner is "TBLPROPERTIES" | "DBPROPERTIES" | "SERDEPROPERTIES" | "OPTIONS" | "TAGS") ||
+            (owner == "EXISTS" && open >= 3 && t[open - 2].word("IF") && t[open - 3].word("TBLPROPERTIES"))) {
+            return .Some("quoted identifier")
+        }
+    }
+    let first = prev is "(" | "," | "."
+    if dialect == "mssql" {
+        if (word is "COALESCE" | "NULLIF") && next == "(" && prev != "." { return .Some("'$text' keyword") }
+        if lt_mssql_trace_flag(t, i) { return .Some("minus") }
+        if token.kind == "number" {
+            if lt_mssql_unit(t, i) && token.end == t[i + 1].start && (next is "KB" | "MB" | "GB" | "TB") {
+                return .Some("size literal")
+            }
+            if (owner is "IDENTITY" | "RAISERROR") || (head == "DBCC" && prev == "-") ||
+                (prev == "=" && i > 1 && (t[i - 2].upper is "SIZE" | "FILEGROWTH" | "MAXSIZE" |
+                    "MAX_MEMORY" | "MAX_EVENT_SIZE" | "MAX_DISPATCH_LATENCY" | "MAX_DURATION" | "PARTITION")) {
+                return .Some("numeric literal")
+            }
+        }
+        if i > 0 && lt_mssql_unit(t, i - 1) { return .Some("'$text' keyword") }
+        if text == "%" && i >= 3 && t[i - 3].word("FILEGROWTH") { return .Some("percent") }
+    }
+    let load_option = ctx.load_data && open > 1 && t[open].depth == 0 &&
+        (owner == "PARTITIONS" || (owner == "FILES" && t[open - 2].word("FROM")))
+    if (owner == "OPTIONS" || load_option) &&
+        ctx.subscripts == 0 && first && token.ident() &&
+        (dialect == "bigquery" || (dialect == "ansi" && lt_create_subject(t) == "MODEL")) {
+        if ctx.export_data { return .Some("export option") }
+        return .Some("parameter")
+    }
+    if token.kind != "word" { return .None }
+    let parameter = next == "=" && prev != "."
+    match dialect {
+        "postgres" if ddl && ((owner is "WITH" | "SET" | "RESET") ||
+            (open >= 2 && t[open - 1].ident() && lt_opclass(t, lt_name_prefix(t, open - 1)))) &&
+            (first || (prev == "=" && !(word is "TRUE" | "FALSE" | "NULL" | "OPERATOR"))) => {
+            if word is "MODULUS" | "REMAINDER" { return .Some("'$text' keyword") }
+            if ctx.ctas_options { return if first { .Some("parameter") } else { .Some("naked identifier") } }
+            if head == "ALTER" && (val_at(t, 1) is "VIEW" | "MATERIALIZED") { return .Some("parameter") }
+            return .Some("properties naked identifier")
+        },
+        "greenplum" if !ddl && word == "PARTITION" && next != "BY" && (prev is "SELECT" | "," | "AS") =>
+            return .Some("naked identifier"),
+        "greenplum" if ddl => {
+            if first && (owner == "WITH" || (open >= 2 && t[open - 2].word("FORMAT") &&
+                t[open - 1].kind == "string")) { return .Some("parameter") }
+            if prev == "=" && (word is "COLUMN" | "ROW") { return .Some("'$text' keyword") }
+            if (first && (word is "PARTITION" | "SUBPARTITION")) ||
+                (token.depth > 0 && (prev is "PARTITION" | "SUBPARTITION") && word != "BY") { return .Some("word") }
+        },
+        "redshift" if owner == "EXCEPT" && first && lt_create_subject(t) == "MODEL" => return .Some("word"),
+        "teradata" if (head == "SET" && val_at(t, 1) == "QUERY_BAND" &&
+            (word == "QUERY_BAND" || (word == "NONE" && prev == "="))) ||
+            (word == "FILE" && prev == "RUN" && i >= 2 && t[i - 2].text == ".") => return .Some("'$text' keyword"),
+        "materialize" if head == "ALTER" && (val_at(t, 1) is "SOURCE" | "SINK") &&
+            owner == "SET" && word == "SIZE" => return .Some("'$text' keyword"),
+        "db2" if word == "USER" && !(prev is "AS" | "." | "FROM" | "JOIN") => return .Some("'$text' keyword"),
+        "hive" if ddl && word == "DISABLE" && next == "NOVALIDATE" => return .Some("'$text' keyword"),
+        "athena" | "trino" => {
+            if owner == "WITH" && first && !ctx.query { return .Some("property name identifier") }
+            if (word == "ARRAY" && next == "[") || (word == "PARTITIONED" && next == "BY") {
+                return .Some("'$text' keyword")
+            }
+        },
+        "vertica" if ctx.parameters && parameter => return .Some("parameter"),
+        "exasol" => {
+            if lt_interval_unit(word) && lt_interval_literal(t, i) { return .Some("'$text' keyword") }
+            if (head is "EXPORT" | "IMPORT") && parameter && prev == "WITH" { return .Some("parameter") }
+            if head == "ALTER" && parameter {
+                if val_at(t, 1) == "SESSION" { return .Some("session parameter") }
+                if val_at(t, 1) == "SYSTEM" { return .Some("system parameter") }
+            }
+            if next == ":=" { return .Some("variable") }
+            if word == "LEVEL" { return .Some("bare function") }
+            if (head is "EXPORT" | "IMPORT") && (word is "FORMAT" | "SIZE" | "PADDING" | "ALIGN" |
+                "RIGHT" | "LEFT" | "DELIMIT" | "NEVER" | "DRIVER") { return .Some("'$text' keyword") }
+        },
+        "mssql" => {
+            if (prev == ";" && word == "GO") || (word == "FUNCTION" && ddl) ||
+                (word == "CURSOR" && head == "DECLARE") || (word == "PERCENT" && prev == ")") ||
+                (owner == "OPTION" && word == "OPTIMIZE") ||
+                (owner == "WITH" && lt_parameter_type(word)) ||
+                (ddl && prev == "=" && (word is "PAGE" | "ROW" | "PER_CPU" | "NO_EVENT_LOSS" | "SNAPSHOT" | "OFF")) {
+                return .Some("'$text' keyword")
+            }
+            if (parameter && ((ddl && owner != "SET") || (owner is "OPENROWSET" | "OPTION" | "WITH")) && text.len() <= 40 &&
+                !text.starts_with("@")) || (next == "(" && lt_mssql_call_keyword(word) &&
+                (word != "CAST" || lt_bracket_role(t, i, dialect, ctx) != .Columns)) {
+                return .Some("'$text' keyword")
+            }
+        },
+        "clickhouse" if !ddl => {
+            if ((word == "GLOBAL" || val_click_strictness(word)) &&
+                ((next is "LEFT" | "RIGHT" | "FULL" | "INNER") || val_click_strictness(next))) ||
+                (next == "JOIN" && (word == "ASOF" || (val_click_strictness(word) &&
+                    (prev is "LEFT" | "RIGHT" | "FULL" | "INNER")))) ||
+                (word == "GLOBAL" && (next == "IN" || (next == "NOT" && val_at(t, i + 2) == "IN"))) {
+                return .Some("'$text' keyword")
+            }
+        },
+        "clickhouse" => {
+            if prev == "=" && i >= 2 && t[i - 2].word("ENGINE") {
+                if lt_create_subject(t) == "DATABASE" && text.len() <= 40 { return .Some("'$text' keyword") }
+                return .Some("function name identifier")
+            }
+            if first && word != "NULL" && (owner is "SOURCE" | "LAYOUT" | "LIFETIME") { return .Some("naked identifier") }
+            if word is "SOURCE" | "LAYOUT" | "LIFETIME" | "ENGINE" | "SETTINGS" | "PRIMARY" {
+                return .Some("'$text' keyword")
+            }
+        },
+        "doris" | "starrocks" if ddl => {
+            if word is "ENGINE" | "PROPERTIES" { return .Some("'$text' keyword") }
+            if prev == "=" && i >= 2 && t[i - 2].word("ENGINE") { return .Some("engine type") }
+        },
+        _ => (),
+    }
+    .None
+}

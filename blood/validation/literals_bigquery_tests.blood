@@ -1,0 +1,41 @@
+namespace flowscope
+
+test "GoogleSQL escape widths, byte strings and Unicode scalar bounds apply per chunk" {
+    for sql in [
+        r"SELECT '\a\b\f\n\r\t\v\\\?\'\`'", r"SELECT b'\000\377\xAf\X00'",
+        r"SELECT '\ud7ff\ue000\U0010ffff'", r"SELECT `a\u00e9` FROM `p.d.t`",
+        r"SELECT r'\q' /* gap */ '\x41'", r"SELECT Rb'\U00000041' bR'\q'",
+        r#"SELECT r"label\"inside""#, r#"SELECT R"abc\\""#,
+        "SELECT '''a\nb'''", "SELECT r'a\\\r\nb'",
+    ] { check_val_accept(sql, "bigquery") }
+    for sql in [
+        r"SELECT '\q'", r"SELECT '\0'", r"SELECT '\12'", r"SELECT '\400'", r"SELECT '\08a'",
+        r"SELECT '\x0'", r"SELECT '\Xgg'", r"SELECT '\u123'", r"SELECT '\U00110000'",
+        r"SELECT '\uD800'", r"SELECT '\U0000dfff'", r"SELECT b'\u0041'", r"SELECT B'\U00000041'",
+        r"SELECT '\x4' '1'", r"SELECT r'\q' '\q'", r"SELECT `a\q`", "SELECT ``",
+        "SELECT 'a\nb'", "SELECT 'a\\\nb'", "SELECT `a\rb`", "SELECT * FROM `p.d.a\r\nb`",
+        r#"SELECT r"abc\""#, r#"SELECT R"abc\\\""#,
+    ] { check_val_error(sql, "bigquery", "sql parser error") }
+    let trailing = r#"SELECT R"abc\"  "#
+    let issues: Vec<Issue> = []
+    assert !validate_statement(trailing, lex(trailing, "bigquery"), "bigquery", mut issues)
+    assert issues.len() == 1 && issues[0].message.contains("Unclosed raw string literal")
+    assert issues[0].span == .Some(Span { start: 0, end: trailing.len() - 2 })
+    check_val_accept(r"SELECT '\q'", "postgres")
+}
+
+test "GoogleSQL escape diagnostics preserve byte offsets and the lint retry" {
+    let sql = r"SELECT 'é' /* © */ '\xG0'"
+    let result = try val_parse_once(sql, lex(sql, "bigquery"), "bigquery")
+    assert result.is_err()
+    if result is .Err(error) {
+        assert error.offset == .Some("SELECT 'é' /* © */ '".len())
+    }
+    assert (try parse_sql_input(sql, "bigquery", false)).is_err()
+    assert parse_sql_input(sql, "bigquery", true)?.len() == 1
+    let name = "SELECT `π\\` -- inner;\n   x` FROM t; SELECT 2"
+    assert (try parse_sql_input(name, "bigquery", false)).is_err()
+    assert parse_sql_input(name, "bigquery", true)?.len() == 2
+    let broken = "SELECT `π\\` -- inner;\n   x` FROM t; SELECT +"
+    assert (try parse_sql_input(broken, "bigquery", true)).is_err()
+}

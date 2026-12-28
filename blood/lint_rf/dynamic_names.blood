@@ -1,0 +1,96 @@
+namespace flowscope
+
+priv fn rf_dynamic_keys(t: Vec<Token>, names: Vec<u64>, count: u64, dialect: str, raw: bool) -> Vec<str> {
+    let keys: Vec<str> = []
+    for i in 0..count {
+        let token = t[names[i]]
+        keys.push(if raw { unquote(token.text) } else { rf_key(token, dialect) })
+    }
+    move keys
+}
+
+// A single dynamic name has no source qualifier. A dotted path can
+// still bind one, but neither shortening the path nor inserting a prefix
+// into an identifier expression is a safe qualification fix.
+priv fn rf_dynamic_reference(
+    doc: LintInput, start: u64, end: u64, names: Vec<u64>, role: RfRole, scope: RfScope, rules: RfOptions,
+    walk: RfWalk, mut check: RfStyleCheck, mut out: RfFindings, wildcard: bool = false
+) {
+    let t = doc.tokens
+    let span = Span { start: t[start].start, end: t[end - 1].end }
+    let qualified = if wildcard { !names.is_empty() } else { names.len() > 1 }
+    if qualified && walk.source && !scope.mutation && !scope.standalone &&
+        !(rules.defer_fields && scope.normal == 1 && scope.values.is_empty()) {
+        let count = if wildcard { names.len() } else { names.len() - 1 }
+        let parts = rf_dynamic_keys(t, names, count, rules.dialect, false)
+        if !scope.values.contains(parts[0]) && !rf_matches(parts, scope.sources.names, rules) &&
+            !(count == 1 && al_rf_rowset_binding(scope.sources.rowsets, start, parts[0]).is_some()) &&
+            !rf_matches(rf_dynamic_keys(t, names, count, rules.dialect, true), scope.sources.raw, rules) {
+            let at = t[names[count - 1]].span()
+            for _ in 0..scope.visits { out.unresolved.push((at, span)) }
+        }
+    }
+    if !rf_select_reference(role, scope, rules) { return }
+    if !qualified && walk.multi && scope.normal + scope.external > 1 &&
+        !rf_ignored(rules.qualification, doc.sql[span.start..span.end]) {
+        for _ in 0..scope.visits { out.unqualified.push(span) }
+    }
+    if walk.style && !scope.skip_style && scope.normal == 1 && !scope.prefix.is_empty() {
+        if wildcard && !qualified {
+            if check.bare_star.is_none() { check.bare_star = .Some(span) }
+            return
+        }
+        rf_record_style(span, qualified, false, mut check)
+        if qualified == (rules.style == .Unqualified) { check.blocked.push(span) }
+    }
+}
+
+// SQLFluff treats a bare @variable as a parameter. In a multipart
+// reference it keeps the original text but counts only identifier
+// components. For example, @v.t.k has t as its qualifier, while
+// @v.k is unqualified. A bracketed [@v] is still an identifier.
+priv fn rf_mssql_parameter_path(
+    doc: LintInput, start: u64, end: u64, wildcard: bool, role: RfRole, scope: RfScope, rules: RfOptions,
+    walk: RfWalk, mut check: RfStyleCheck, mut out: RfFindings, trailing_dot: bool = false
+) -> bool {
+    let t = doc.tokens
+    let .Some(names) = al_rf_mssql_components(t, start, end, rules.dialect, trailing_dot) else { return false }
+    if end == start + 1 && !wildcard && !trailing_dot && !out.reference_anchors.contains(t[start].start) { return true }
+    if walk.identifiers {
+        for i in names {
+            if !rf_keyword_component(t, start, i, rules) { rf_candidate(t[i], .Other, rules, mut out, walk.aliased) }
+        }
+    }
+    let stop = if wildcard { end + 2 } else if trailing_dot { end + 1 } else { end }
+    rf_dynamic_reference(doc, start, stop, names, role, scope, rules, walk, mut check, mut out, wildcard)
+    true
+}
+
+// Databricks and T-SQL try a column before general expressions in
+// grouping and sort keys. A marker there contributes a diagnostic but
+// qualifying it would change the binding. In expressions such as @n+1
+// and coalesce(:x, 0) the marker remains a parameter.
+priv fn rf_dynamic_key(t: Vec<Token>, i: u64, after: u64, end: u64, expr: RfRange, mssql: bool) -> bool {
+    if i == 0 || mssql && t[i].text.starts_with("@@") { return false }
+    if after < end && !(t[after].upper is "," | "ASC" | "DESC" | "NULLS") &&
+        !(mssql && (t[after].upper is "ROWS" | "RANGE" | "ORDER")) { return false }
+    if t[i - 1].text == "(" {
+        if mssql && i >= 3 && t[i - 2].word("BY") && t[i - 3].word("PARTITION") { return true }
+        return expr.role == .Group && i >= 3 && t[i - 2].word("SETS") && t[i - 3].word("GROUPING")
+    }
+    if !(t[i - 1].upper is "," | "BY") &&
+        !(mssql && i > 1 && t[i - 1].word("ALL") && t[i - 2].word("BY")) { return false }
+    if t[expr.start].depth == t[i].depth { return expr.role is .Group | .Order }
+    let k = i
+    while k > expr.start {
+        k -= 1
+        if t[k].depth < t[i].depth {
+            return expr.role == .Group && k >= 2 && t[k].text == "(" &&
+                t[k - 1].word("SETS") && t[k - 2].word("GROUPING")
+        }
+        if t[k].depth > t[i].depth { continue }
+        if t[k].word("BY") { return (t[k - 1].upper is "GROUP" | "ORDER") || mssql && t[k - 1].word("PARTITION") }
+        if t[k].upper is "SELECT" | "FROM" | "WHERE" | "HAVING" | "QUALIFY" | "JOIN" | "ON" { break }
+    }
+    false
+}

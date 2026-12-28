@@ -1,0 +1,50 @@
+namespace flowscope
+
+test "T-SQL text reads project one column and literal writes introduce no extra sources" {
+    for dialect in ["mssql", "fabric"] {
+        let read = "READTEXT dbo.src.[body] @ptr @off 64 HOLDLOCK"
+        assert extract_tables(parse_sql_with_dialect(read, dialect)?) == ["dbo.src"]
+        let result = analyze_at(AnalyzeRequest { sql: read, dialect: dialect.clone() }, 0)
+        assert result.issues.any { i => i.code == "UNSUPPORTED_SYNTAX" }
+        assert result.edges.any { e => e.source == node_id("table", "dbo.src") && e.target == output_id(0) }
+        assert result.edges.any { e => e.source == node_id("column", "dbo.src.body") &&
+            e.target == column_id(.Some(output_id(0)), "body") }
+        for sql in [
+            "WRITETEXT BULK ..dst.[data] @p TIMESTAMP=0x0A WITH LOG N'FROM fake'",
+            "UPDATETEXT ..dst.[data] @p NULL @len WITH LOG",
+            "UPDATETEXT ..dst.[data] 0 NULL 1 @value"
+        ] {
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["..dst"]
+            let write = analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: dialect.clone() }, 0)
+            assert write.nodes.len() == 2 && write.nodes.any { n => n.qualified_name == .Some("..dst.data") }
+            assert write.edges.len() == 1 && write.edges[0].edge_type == "ownership"
+        }
+    }
+}
+
+test "UPDATETEXT copies text across qualified tables or between columns of one table" {
+    for dialect in ["mssql", "fabric"] {
+        let deep = "UPDATETEXT ....dst.c @p 0 @n db.a.b.c.src.[value] 0x01"
+        assert extract_tables(parse_sql_with_dialect(deep, dialect)?) == ["....dst", "db.a.b.c.src"]
+        let wide = analyze_at(AnalyzeRequest { sql: deep, dialect: dialect.clone() }, 0)
+        assert wide.edges.any { e => e.source == node_id("column", "db.a.b.c.src.value") &&
+            e.target == node_id("column", "....dst.c") }
+        for destination in ["db..dst", "dbo.src"] {
+            let sql = "UPDATETEXT BULK $destination.body @d TIMESTAMP=0x03 0 NULL WITH LOG dbo.src.[text] @s"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == [destination.clone(), "dbo.src"]
+            for enabled in [true, false] {
+                let result = analyze_at(AnalyzeRequest {
+                    sql: sql.clone(), dialect: dialect.clone()
+                    options: .Some(AnalysisOptions { enable_column_lineage: .Some(enabled) })
+                }, 0)
+                assert result.issues.all { i => i.code == "UNSUPPORTED_SYNTAX" }
+                assert !result.edges.any { e => e.source == e.target }
+                assert result.edges.any { e => e.source == node_id("table", "dbo.src") &&
+                    e.target == node_id("table", destination) } == (destination != "dbo.src")
+                assert result.edges.any { e => e.source == node_id("column", "dbo.src.text") &&
+                    e.target == node_id("column", "$destination.body") } == enabled
+                assert result.nodes.any { n => n.node_type == "column" } == enabled
+            }
+        }
+    }
+}

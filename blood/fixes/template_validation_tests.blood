@@ -1,0 +1,140 @@
+namespace flowscope
+
+test "fixer treats Jinja comments as template trivia only under the effective templater" {
+    let config = fix_config(["LINT_LT_014"])
+    let sql = "SELECT 'λ' {# source #} FROM t WHERE enabled -- keep\n"
+    let fixed = "SELECT 'λ' {# source #} FROM t\nWHERE enabled -- keep\n"
+    for dialect in ["ansi", "mysql", "bigquery", "snowflake", "postgres"] {
+        for mode in ["jinja", "dbt"] {
+            let template: Option<std.json.Value> = .Some(tmpl_mode_config(mode))
+            assert fix_state(sql, dialect, config, template).active_template.is_some()
+            for unsafe in [false, true] {
+                let options = FixOptions { include_unsafe: unsafe }
+                let result = fix_sql(sql, dialect, config, options, template)
+                assert result.changed && result.sql == fixed
+                assert !fix_sql(fixed, dialect, config, options, template).changed
+            }
+        }
+    }
+    let configured = std.json.Value.parse(r#"{"enabledRules":["LT14"],"ruleConfigs":{"core":{"templater":"jinja"}}}"#)?
+    assert fix_sql(sql, "ansi", configured, FixOptions {}).sql == fixed
+    assert fix_state(sql, "ansi", config, .None).active_template.is_some()
+    assert fix_sql(sql, "ansi", config, FixOptions {}).sql == fixed
+    let raw: Option<std.json.Value> = .Some(tmpl_mode_config("raw"))
+    assert fix_state(sql, "ansi", configured, raw).active_template.is_none()
+    assert !fix_sql(sql, "ansi", configured, FixOptions {}, raw).changed
+    let literal = "SELECT '{# SQL data #}   x' AS value FROM t WHERE live"
+    assert fix_state(literal, "ansi", config, .None).active_template.is_none()
+    assert fix_sql(literal, "ansi", config, FixOptions {}, raw).sql ==
+        "SELECT '{# SQL data #}   x' AS value FROM t\nWHERE live"
+}
+
+test "Jinja lexical checks preserve comment bytes, names, raw regions and quoted whitespace" {
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let original = "SELECT x {# a #} FROM t WHERE k"
+    let fixed = "SELECT x {# a #} FROM t\nWHERE k"
+    assert !fix_same_tokens(original, fixed, "ansi")
+    let active = fix_compare_source(original, fixed, "ansi", template, .Null, true)
+    assert active.tokens && active.comments
+    let raw = fix_compare_source(original, fixed, "ansi", .None, .Null, true)
+    assert !raw.tokens && !raw.comments
+    for changed in [
+        "SELECT x {# b #} FROM t\nWHERE k",
+        "SELECT x FROM t\nWHERE k",
+        "SELECT x FROM {# a #} t\nWHERE k",
+        "SELECT x {# a #} FROM u\nWHERE k",
+    ] {
+        assert !fix_compare_source(original, changed, "ansi", template, .Null, true).tokens
+    }
+    for (before, after) in [
+        ("SELECT 1 {# note #}, 'a  b'", "SELECT 1 {# note #}, 'a b'"),
+        ("SELECT 'a {# note #} b'", "SELECT 'a  {# note #}b'"),
+        ("SELECT 1 {# note #}, \"a b\"", "SELECT 1 {# note #}, \"a\nb\""),
+        ("SELECT x -{# empty #} -1", "SELECT x -{# empty #}-1"),
+        ("SELECT a{# empty #}b", "SELECT a{# empty #} b"),
+        ("SELECT 1 {# note #} {% if false %} + 2 {% endif %}", "SELECT 1 {# note #} {% if false %} + 3 {% endif %}"),
+    ] {
+        assert !fix_compare_source(before, after, "ansi", template, .Null, true, true).tokens
+    }
+    assert fix_template_view("{% raw %}SELECT '{# not a tag #}'{% endraw %}").comments.is_empty()
+    assert fix_template_view("SELECT {{ '{# inside a print #}' }}").comments.is_empty()
+    assert !fix_compare_source("SELECT 1 {#tag#} -- keep\n", "SELECT 1 {#tag#}\n", "ansi", template, .Null, false).comments
+    assert !fix_compare_source("SELECT 1 {#tag#} {{ '--' }} keep\n",
+        "SELECT 1 {#tag#} {{ '--' }} lost\n", "ansi", template, .Null, false).comments
+}
+
+test "layout validation checks generated delimiters using the effective template settings" {
+    let config = fix_config(["LINT_LT_002"])
+    let original = "SELECT {{ \"'\" }}α\r\n  β{{ \"'\" }} AS label"
+    let changed = original.replace("  β", "    β")
+    assert fix_same_tokens(original, changed, "ansi")
+    assert fix_compare_source(original, changed, "ansi", .None, config, true).tokens
+    for mode in ["jinja", "dbt"] {
+        let template: Option<std.json.Value> = .Some(tmpl_mode_config(mode))
+        assert fix_state(original, "ansi", config, template).active_template.is_some()
+        assert fix_state("SELECT 1", "ansi", config, template).active_template.is_none()
+        assert !fix_compare_source(original, changed, "ansi", template, config, true, false, true).tokens
+        let spaced = original.replace(" AS label", "  AS label")
+        let check = fix_compare_source(original, spaced, "ansi", template, config, true, true)
+        assert check.tokens && check.comments
+        let comment = "SELECT 1 {{ '--' }} keep  text"
+        let lost = comment.replace("  text", " text")
+        assert !fix_compare_source(comment, lost, "ansi", template, config, true).comments
+    }
+    let configured = std.json.Value.parse(r#"{"enabledRules":["LT02"],"ruleConfigs":{"core":{"templater":"jinja"}}}"#)?
+    assert fix_state(original, "ansi", configured, .None).active_template.is_some()
+    assert fix_state(original, "ansi", config, .None).active_template.is_some()
+    let raw: Option<std.json.Value> = .Some(tmpl_mode_config("raw"))
+    assert fix_state(original, "ansi", configured, raw).active_template.is_none()
+    let literal = "SELECT '{{ not_a_tag }}α\r\n  β' AS value FROM t"
+    assert !fix_sql(literal, "ansi", configured, FixOptions {}, raw).changed
+}
+
+test "layout and mixed trials reject an edit inside a value printed by Jinja" {
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let config = fix_config(["LINT_CV_004", "LINT_LT_002"])
+    let sql = "SELECT {{ \"'\" }}a\n  b{{ \"'\" }};\nSELECT COUNT(1);\nSELECT\n  x;"
+    let inside = sql.find("  b")?
+    let outside = sql.find("  x")?
+    let count = sql.find("(1)")? + 1
+    let wrong = lt_edit(inside, inside + 2, "    ")
+    let correct = lt_edit(outside, outside + 2, "    ")
+    for mixed in [false, true] {
+        let state = fix_state(sql, "ansi", config, template)
+        assert state.total == 2
+        let report = FixResult { sql: sql.clone() }
+        let history = FixHistory {}
+        let rules: Set<str> = ["LINT_LT_002"]
+        let groups: Vec<Replacement> = [Replacement { code: "LINT_LT_002", edits: [wrong.clone(), correct.clone()] }]
+        if mixed {
+            rules.insert("LINT_CV_004")
+            groups.push(Replacement { code: "LINT_CV_004", edits: [lt_edit(count, count + 1, "*")] })
+        }
+        assert !fix_step(mut report, "ansi", config, template, mut state, groups, .None, rules, mut history, std.u64.MAX)
+        assert !report.changed && report.sql == sql
+    }
+    let fixed = fix_sql(sql, "ansi", config, FixOptions {}, template)
+    assert fixed.sql == "SELECT {{ \"'\" }}a\n  b{{ \"'\" }};\nSELECT COUNT(*);\nSELECT\n    x;"
+    assert !fix_sql(fixed.sql, "ansi", config, FixOptions {}, template).changed
+}
+
+test "layout validation rerenders with configured context, host overrides and dbt retries" {
+    let sql = "SELECT {{ delim }}a\n  b{{ delim }}"
+    let edited = sql.replace("  b", "    b")
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT02"],"ruleConfigs":{
+        "templater":{"jinja":{"context":{"delim":"'"}}}
+    }}"#)?
+    let settings = fix_state(sql, "ansi", config, .None).active_template
+    assert settings.is_some()
+    assert !fix_compare_source(sql, edited, "ansi", settings, config, true, false, true).tokens
+    let value = std.json.Value.parse(r#"{"mode":"jinja","context":{"delim":""}}"#)?
+    let override = fix_state(sql, "ansi", config, .Some(value)).active_template
+    assert override.is_some()
+    assert fix_compare_source(sql, edited, "ansi", override, config, true, false, true).tokens
+    let model = "SELECT {{ \"'\" }}a\n  b{{ \"'\" }} FROM {{ ref('src') }}"
+    let lint = fix_config(["LINT_LT_002"])
+    let retry = fix_state(model, "ansi", lint, .None).active_template
+    assert retry is .Some(dbt) && dbt.get_view("mode") is .Some(mode) && mode.as_str() == .Some("dbt")
+    let changed = model.replace("  b", "    b")
+    assert !fix_compare_source(model, changed, "ansi", retry, lint, true, false, true).tokens
+}

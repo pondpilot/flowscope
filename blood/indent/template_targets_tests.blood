@@ -1,0 +1,113 @@
+namespace flowscope
+
+test "LT02 separates template and projection margins around a list of targets" {
+    let config = lint_test_selection("LINT_LT_002")?
+    let no_block = lint_test_selection("LINT_LT_002", r#"{"indentation":{"template_blocks_indent":false}}"#)?
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    for (sql, fixed) in [
+        ("SELECT {% if true %}a,\nb{% endif %};\n", "SELECT {% if true %}\n    a,\n    b{% endif %};\n"),
+        ("SELECT {% if true %}\na,\n-- note\nb\n{% endif %};\n",
+            "SELECT\n    {% if true %}\n        a,\n        -- note\n        b\n{% endif %};\n"),
+        ("SELECT DISTINCT {% if true %}\nf(a, b),\nc{% endif %} FROM t;\n",
+            "SELECT DISTINCT {% if true %}\n    f(a, b),\n    c{% endif %} FROM t;\n"),
+    ] {
+        assert fix_sql(sql, "ansi", config, FixOptions {}, template).sql == fixed
+        assert lint_source(fixed, "ansi", config, template).is_empty()
+    }
+    let name = "SELECT {% if true %}\"Δ\" AS β,\nname{% endif %};\n"
+    let expected = "SELECT\n    {% if true %}\"Δ\" AS β,\n    name{% endif %};\n"
+    assert fix_sql(name, "ansi", no_block, FixOptions {}, template).sql == expected
+    assert !fix_sql(expected, "ansi", no_block, FixOptions {}, template).changed
+}
+
+test "LT02 edits a shared margin once when a target becomes an alias on another branch" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT02","LT12"]}"#)?
+    let tail = lint_test_selection("LINT_LT_012")?
+    for mode in ["jinja", "dbt"] {
+        let template: Option<std.json.Value> = .Some(tmpl_mode_config(mode))
+        for (condition, middle, indent, other) in [
+            ("true", "{% else %}b", "    ", "8"),
+            ("false", "{% else %}b", "        ", "4"),
+            ("false", "{% elif true %}b{% else %}c,", "        ", "4"),
+        ] {
+            let tag = "{% if $condition %}"
+            let sql = "SELECT x,\r\n${tag}a,\r\nb,$middle{% endif %}\r\ny FROM t;"
+            let fixed = "SELECT\r\n    x,\r\n    $tag\r\n        a,\r\n        b,$middle{% endif %}\r\n${indent}y\r\nFROM t;\r\n"
+            let issues = lint_source(sql, "ansi", config, template)
+            let pos = sql.find("y FROM")?
+            let shared: u64 = 0
+            let edited: u64 = 0
+            for issue in issues {
+                if issue.span == .Some(Span { start: pos, end: pos + 1 }) {
+                    shared += 1
+                    if issue.autofix is .Some(fix) {
+                        edited += 1
+                        assert fix.edits == [lt_edit(pos, pos, indent)]
+                    }
+                }
+            }
+            assert issues.len() == 8 && shared == 2 && edited == 1
+            let ending = lint_source(sql, "ansi", tail, template)
+            assert ending.len() == 1 && issues[7] == ending[0]
+            assert ending[0].span == .Some(Span { start: sql.len() - 1, end: sql.len() })
+            let residual = lint_source(fixed, "ansi", config, template)
+            assert residual.len() == 1 && residual[0].autofix.is_none()
+            assert residual[0].message == "Expected indent of $other spaces."
+            for unsafe in [false, true] {
+                let options = FixOptions { include_unsafe: unsafe }
+                assert fix_sql(sql, "ansi", config, options, template).sql == fixed
+                assert !fix_sql(fixed, "ansi", config, options, template).changed
+            }
+        }
+    }
+}
+
+test "LT02 does not infer an alternate margin from a repeated or skipped arm" {
+    let indent = lint_test_selection("LINT_LT_002")?
+    let mixed = std.json.Value.parse(r#"{"enabledRules":["LT02","LT12"]}"#)?
+    let single = lint_test_selection("LINT_LT_002", r#"{"core":{"render_variant_limit":1}}"#)?
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let body = "SELECT x,\n{% if i %}a,\nb,{% else %}b{% endif %}\ny FROM t;"
+    let repeated = "{% for i in [true, false] %}\n$body\n{% endfor %}"
+    let only = lint_source(repeated, "ansi", indent, template)
+    let both = lint_source(repeated, "ansi", mixed, template)
+    assert only.len() == 7 && both.len() == 8 && both[7].code == "LINT_LT_012"
+    for i in 0..only.len() { assert only[i] == both[i] }
+    let fixed = fix_sql(repeated, "ansi", indent, FixOptions {}, template).sql
+    assert fix_sql(repeated, "ansi", mixed, FixOptions {}, template).sql == "$fixed\n"
+    let hidden = body.replace("if i", "if false")
+    let expected = hidden.replace("\ny FROM", "\n    y FROM")
+    assert fix_sql(hidden, "ansi", single, FixOptions {}, template).sql == expected
+    assert lint_source(expected, "ansi", single, template).is_empty()
+    let same = body.replace("if i", "if true").replace("%}b{%", "%}b,{%")
+    let aligned = fix_sql(same, "ansi", indent, FixOptions {}, template).sql
+    assert aligned.ends_with("\n    y\nFROM t;") && lint_source(aligned, "ansi", indent, template).is_empty()
+}
+
+test "LT02 keeps the same variants after shrinking equal-length indentation" {
+    let defaults = lint_test_selection("LINT_LT_002")?
+    let two = lint_test_selection("LINT_LT_002", r#"{"core":{"render_variant_limit":2}}"#)?
+    for mode in ["jinja", "dbt"] {
+        let template: Option<std.json.Value> = .Some(tmpl_mode_config(mode))
+        for (cfg, count) in [(defaults.clone(), 4u64), (two.clone(), 1u64)] {
+            let input = "SELECT 0;\r\n"
+            let fixed = input.clone()
+            for i in 0..5 {
+                let arm = "{% if false %}SELECT\r\n        u$i;{% endif %}\r\n"
+                input.push(arm)
+                fixed.push(if i < count { arm.replace("        ", "    ") } else { arm })
+            }
+            input.push("SELECT 1;\r\n")
+            fixed.push("SELECT 1;\r\n")
+            let issues = lint_source(input, "ansi", cfg, template)
+            let at = input.find("        u0")?
+            assert issues.len() == count && issues[0].span == .Some(Span { start: at, end: at + 8 })
+            for unsafe in [false, true] {
+                let options = FixOptions { include_unsafe: unsafe }
+                assert fix_sql(input, "ansi", cfg, options, template).sql == fixed
+                assert !fix_sql(fixed, "ansi", cfg, options, template).changed
+            }
+            assert lint_source(fixed, "ansi", cfg, template).is_empty()
+        }
+    }
+}

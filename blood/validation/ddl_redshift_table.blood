@@ -1,0 +1,155 @@
+namespace flowscope
+
+priv fn val_redshift_encoding(mut p: ValParser) fails { ValError } {
+    if !(val_key(p) is "RAW" | "AZ64" | "BYTEDICT" | "DELTA" | "DELTA32K" | "LZO" |
+        "MOSTLY8" | "MOSTLY16" | "MOSTLY32" | "RUNLENGTH" | "TEXT255" | "TEXT32K" |
+        "ZSTD" | "NONE") { fail val_expected(p, "Redshift column encoding") }
+    p.i += 1
+}
+
+priv fn val_redshift_column_option(mut p: ValParser) -> bool fails { ValError } {
+    if val_take(mut p, "DISTKEY") || val_take(mut p, "SORTKEY") { return true }
+    if val_take(mut p, "ENCODE") { val_redshift_encoding(mut p)? }
+    else if val_take(mut p, "COLLATE") { val_redshift_collation(mut p)? }
+    else {
+        if val_has_pair(p, "GENERATED", "BY") {
+            p.i += 2
+            val_need(mut p, "DEFAULT")?
+            val_need(mut p, "AS")?
+            val_need(mut p, "IDENTITY")?
+        } else if !val_take(mut p, "IDENTITY") { return false }
+        val_identity(mut p)?
+    }
+    true
+}
+
+priv fn val_redshift_distribution(mut p: ValParser) fails { ValError } {
+    if !(val_key(p) is "KEY" | "EVEN" | "ALL" | "AUTO") { fail val_expected(p, "KEY, EVEN, ALL or AUTO") }
+    p.i += 1
+}
+
+priv fn val_redshift_sort(mut p: ValParser, alter: bool) fails { ValError } {
+    let explicit = val_take(mut p, "COMPOUND") || (!alter && val_take(mut p, "INTERLEAVED"))
+    val_need(mut p, "SORTKEY")?
+    if !explicit && (val_take(mut p, "AUTO") || (alter && val_take(mut p, "NONE"))) { return }
+    val_names(mut p)?
+}
+
+priv fn val_redshift_layout(mut p: ValParser, view: bool) fails { ValError } {
+    if val_take(mut p, "BACKUP") && !val_take(mut p, "YES") { val_need(mut p, "NO")? }
+    let style = false
+    let dist = false
+    let sort = false
+    let encode = false
+    loop {
+        if !style && val_take(mut p, "DISTSTYLE") {
+            style = true
+            val_redshift_distribution(mut p)?
+        } else if !dist && val_take(mut p, "DISTKEY") {
+            dist = true
+            val_need(mut p, "(")?
+            val_ident(mut p)?
+            val_need(mut p, ")")?
+        } else if !sort && (val_key(p) is "COMPOUND" | "INTERLEAVED" | "SORTKEY") {
+            sort = true
+            val_redshift_sort(mut p, false)?
+        } else if !view && !encode && val_pair(mut p, "ENCODE", "AUTO") { encode = true }
+        else { break }
+    }
+    if view && val_pair(mut p, "AUTO", "REFRESH") && !val_take(mut p, "YES") { val_need(mut p, "NO")? }
+}
+
+priv fn val_redshift_properties(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    loop {
+        val_comment_value(mut p)?
+        val_need(mut p, "=")?
+        val_comment_value(mut p)?
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_redshift_format(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "INPUTFORMAT") {
+        val_comment_value(mut p)?
+        val_need(mut p, "OUTPUTFORMAT")?
+        val_comment_value(mut p)?
+    } else if !val_take(mut p, "ION") { val_file_format(mut p)? }
+}
+
+priv fn val_redshift_external_layout(mut p: ValParser) fails { ValError } {
+    if val_pair(mut p, "PARTITIONED", "BY") {
+        if val_ctas_columns(p) { val_names(mut p)? }
+        else {
+            val_need(mut p, "(")?
+            loop {
+                val_ident(mut p)?
+                val_type(mut p)?
+                if !val_take(mut p, ",") { break }
+            }
+            val_need(mut p, ")")?
+        }
+    }
+    if val_pair(mut p, "ROW", "FORMAT") {
+        if val_take(mut p, "SERDE") {
+            val_comment_value(mut p)?
+            if val_pair(mut p, "WITH", "SERDEPROPERTIES") { val_redshift_properties(mut p)? }
+        } else {
+            val_need(mut p, "DELIMITED")?
+            loop {
+                let fields = val_take(mut p, "FIELDS")
+                if !fields && !val_take(mut p, "LINES") && !val_pair(mut p, "COLLECTION", "ITEMS") &&
+                    !val_pair(mut p, "MAP", "KEYS") { break }
+                val_need(mut p, "TERMINATED")?
+                val_need(mut p, "BY")?
+                val_comment_value(mut p)?
+                if fields && val_pair(mut p, "ESCAPED", "BY") { val_comment_value(mut p)? }
+            }
+        }
+    }
+    if val_pair(mut p, "STORED", "AS") { val_redshift_format(mut p)? }
+    val_need(mut p, "LOCATION")?
+    val_comment_value(mut p)?
+    if val_pair(mut p, "TABLE", "PROPERTIES") { val_redshift_properties(mut p)? }
+}
+
+priv fn val_redshift_table(mut p: ValParser, external: bool) -> bool fails { ValError } {
+    let aliases = !external && val_ctas_columns(p)
+    let columns = val_matches(p, "(")
+    if aliases { val_names(mut p)? }
+    else if columns {
+        let like = !external && val_next_is(p, "LIKE")
+        val_columns(mut p)?
+        if like && val_matches(p, "(") { val_columns(mut p)? }
+    }
+    if external { val_redshift_external_layout(mut p)? }
+    else { val_redshift_layout(mut p, false)? }
+    if aliases || !columns {
+        val_need(mut p, "AS")?
+        return true
+    }
+    val_take(mut p, "AS")
+}
+
+priv fn val_redshift_action(mut p: ValParser) -> bool fails { ValError } {
+    if val_pair(mut p, "APPEND", "FROM") {
+        val_name(mut p)?
+        let _ = val_take(mut p, "IGNOREEXTRA")
+        let _ = val_take(mut p, "FILLTARGET")
+    } else if val_triple(mut p, "SET", "TABLE", "PROPERTIES") { val_redshift_properties(mut p)? }
+    else if val_pair(mut p, "SET", "LOCATION") { val_comment_value(mut p)? }
+    else if val_triple(mut p, "SET", "FILE", "FORMAT") { val_redshift_format(mut p)? }
+    else if val_pair(mut p, "ALTER", "DISTSTYLE") {
+        if val_take(mut p, "KEY") {
+            val_need(mut p, "DISTKEY")?
+            val_ident(mut p)?
+        } else { val_redshift_distribution(mut p)? }
+    } else if val_pair(mut p, "ALTER", "DISTKEY") { val_ident(mut p)? }
+    else if val_matches(p, "ALTER") && (val_next(p) is "COMPOUND" | "SORTKEY") {
+        p.i += 1
+        val_redshift_sort(mut p, true)?
+    } else if val_pair(mut p, "ALTER", "ENCODE") { val_need(mut p, "AUTO")? }
+    else { return false }
+    true
+}

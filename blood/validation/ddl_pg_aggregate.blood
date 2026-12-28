@@ -1,0 +1,118 @@
+namespace flowscope
+
+// Aggregate input parameters may have names and an IN or VARIADIC mode,
+// but no defaults or output modes. Return the variadic type, if present,
+// for the ordered-set signature check.
+priv fn val_pg_aggregate_argument(mut p: ValParser) -> str fails { ValError } {
+    let name_first = val_ident_at(p) && !(val_key(p) is "IN" | "OUT" | "INOUT" | "VARIADIC") &&
+        (val_next(p) is "IN" | "VARIADIC")
+    if name_first { val_pg_ident(mut p)? }
+    let variadic = val_take(mut p, "VARIADIC")
+    if !variadic { let _ = val_take(mut p, "IN") }
+    if val_key(p) is "IN" | "OUT" | "INOUT" | "VARIADIC" {
+        fail val_expected(p, "an aggregate input argument")
+    }
+    let start = p.i
+    val_standalone_type(mut p)?
+    if !name_first && p.i == start + 1 && val_ident_at(p) &&
+        !(val_key(p) is "ORDER" | "DEFAULT" | "IN" | "OUT" | "INOUT" | "VARIADIC") {
+        start = p.i
+        val_standalone_type(mut p)?
+    }
+    val_pg_column_type(mut p)?
+    if variadic { val_type_text(p.t, start, p.i, p.dialect) } else { "" }
+}
+
+// (*) denotes a zero-input aggregate. Ordered-set aggregates can have
+// zero direct arguments, but ORDER BY always introduces at least one.
+priv fn val_pg_aggregate_args(mut p: ValParser) -> bool fails { ValError } {
+    val_need(mut p, "(")?
+    if val_take(mut p, "*") { val_need(mut p, ")")?; return false }
+    let direct = ""
+    if !val_matches(p, "ORDER") {
+        loop {
+            direct = val_pg_aggregate_argument(mut p)?
+            if !direct.is_empty() || !val_take(mut p, ",") { break }
+        }
+    }
+    let ordered = val_take(mut p, "ORDER")
+    if ordered {
+        val_need(mut p, "BY")?
+        loop {
+            let arg = val_pg_aggregate_argument(mut p)?
+            if !direct.is_empty() && direct != arg {
+                fail val_expected(p, "a matching VARIADIC argument after ORDER BY")
+            }
+            if !arg.is_empty() || !val_take(mut p, ",") { break }
+        }
+    }
+    val_need(mut p, ")")?
+    ordered
+}
+
+priv fn val_pg_aggregate_signature(mut p: ValParser) fails { ValError } {
+    val_pg_name(mut p)?
+    let _ = val_pg_aggregate_args(mut p)?
+}
+
+priv fn val_pg_aggregate(mut p: ValParser) fails { ValError } {
+    val_pg_name(mut p)?
+    // Legacy aggregates have a single definition list. The first '='
+    // distinguishes it from the signature that precedes modern options.
+    let legacy = val_matches(p, "(") && val_at(p.t, p.i + 2) == "="
+    let ordered = !legacy && val_pg_aggregate_args(mut p)?
+    val_need(mut p, "(")?
+    let seen = Set.new<str>()
+    loop {
+        let key = match val_key(p) {
+            "SFUNC1" => "SFUNC",
+            "STYPE1" => "STYPE",
+            "INITCOND1" => "INITCOND",
+            _ => val_key(p).to_owned(),
+        }
+        if !seen.insert(key.clone()) { fail val_expected(p, "a distinct aggregate option") }
+        val_pg_ident(mut p, true)?
+        if key is "FINALFUNC_EXTRA" | "MFINALFUNC_EXTRA" | "HYPOTHETICAL" {
+            if key == "HYPOTHETICAL" && !ordered { fail val_expected(p, "an ordered-set aggregate") }
+            if val_take(mut p, "=") && !val_pg_boolean(mut p) { fail val_expected(p, "a boolean flag") }
+        } else {
+            val_need(mut p, "=")?
+            val_pg_aggregate_option(mut p, key, legacy)?
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    if legacy && !seen.contains("BASETYPE") { fail val_expected(p, "BASETYPE") }
+    if !seen.contains("SFUNC") || !seen.contains("STYPE") { fail val_expected(p, "SFUNC and STYPE") }
+    val_need(mut p, ")")?
+}
+
+priv fn val_pg_aggregate_option(mut p: ValParser, key: str, legacy: bool) fails { ValError } {
+    match key {
+        "SFUNC" | "COMBINEFUNC" | "SERIALFUNC" | "DESERIALFUNC" | "FINALFUNC" | "MSFUNC" |
+        "MINVFUNC" | "MFINALFUNC" => val_pg_conversion_function(mut p)?,
+        "STYPE" | "MSTYPE" | "BASETYPE" => {
+            if key == "BASETYPE" && !legacy { fail val_expected(p, "an aggregate definition without BASETYPE") }
+            if val_kind(p, "string") { val_pg_string(mut p)? }
+            else { val_standalone_type(mut p)? }
+        },
+        "INITCOND" | "MINITCOND" => {
+            if val_key(p) is "+" | "-" { val_ddl_number(mut p)? }
+            else { val_value(mut p)? }
+        },
+        "SSPACE" | "MSSPACE" => val_pg_unsigned_integer(mut p, "a state size")?,
+        "SORTOP" => val_ddl_operator_reference(mut p)?,
+        "FINALFUNC_MODIFY" | "MFINALFUNC_MODIFY" => {
+            if !(val_key(p) is "READ_ONLY" | "SHAREABLE" | "READ_WRITE") {
+                fail val_expected(p, "READ_ONLY, SHAREABLE or READ_WRITE")
+            }
+            p.i += 1
+        },
+        "PARALLEL" => {
+            if !(val_key(p) is "SAFE" | "UNSAFE" | "RESTRICTED") {
+                fail val_expected(p, "SAFE, RESTRICTED or UNSAFE")
+            }
+            p.i += 1
+        },
+        _ => fail val_error(p, "Unknown aggregate option $key"),
+    }
+}

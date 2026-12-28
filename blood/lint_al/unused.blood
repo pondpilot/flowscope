@@ -4,78 +4,340 @@ namespace flowscope
 // uniqueness checks. Some engines fold quoted identifiers as well.
 priv fn al_usage_key(name: str, quoted: bool, mode: str, dialect: str) -> str {
     if mode != "dialect" { return al_fold(name, quoted, mode) }
-    if quoted && !(dialect is "duckdb" | "hive" | "sqlite" | "databricks") { return name.clone() }
-    if dialect is "postgres" | "redshift" | "mysql" | "sqlite" | "mssql" | "clickhouse" {
-        return lower(name)
-    }
-    upper(name)
+    al_rf_identifier_key(name, quoted, dialect)
 }
 
 priv fn al_prefix(token: Token, mode: str, dialect: str) -> str {
     al_usage_key(unquote(token.text), token.kind != "word", mode, dialect)
 }
 
+// Compare aliases with SQLFluff's normalization. The fix guard also
+// checks al_prefix() in case the database folds a delimited alias.
+priv fn al_reference_key(token: Token, mode: str, dialect: str) -> str {
+    if mode == "dialect" { return al_rf_lookup_key(token, dialect) }
+    al_usage_key(al_rf_name(token, dialect), token.kind != "word", mode, dialect)
+}
+
 priv fn al_array_prefix(factor: AlFactor, doc: LintInput) -> Option<str> {
     if !(doc.dialect is "bigquery" | "redshift") || factor.kind != .Table { return .None }
     let first = doc.tokens[factor.start]
-    if factor.name_end == factor.start + 3 && doc.tokens[factor.start + 1].text == "." {
+    if factor.name_end >= factor.start + 3 &&
+        doc.tokens[factor.start + 1].text == "." {
         return .Some(unquote(first.text))
     }
     if doc.dialect == "bigquery" && factor.name_end == factor.start + 1 && first.kind == "quoted" {
         let path = unquote(first.text)
         let dot = path.find(".") ?? path.len()
-        if dot < path.len() && !path[dot + 1..].contains(".") { return .Some(path[..dot].clone()) }
+        if dot < path.len() { return .Some(path[..dot].clone()) }
     }
     .None
 }
 
-priv fn al_unused(doc: LintInput, options: AlOptions, query: AlQuery,
-                  factors: Vec<AlFactor>, move expressions: AlExpressions, mut unused: Vec<(u64, str)>) {
-    let aliases: Map<str, u64> = []
-    let prior: Set<str> = []
-    for i in 0..factors.len() {
-        let factor = factors[i]
-        let .Some(alias) = factor.alias else { continue }
-        let name = unquote(doc.tokens[alias].text)
-        if factor.kind == .Table {
-            if std.text.eq_ignore_ascii_case(name, al_object(doc, factor)) { continue }
-            if al_array_prefix(factor, doc) is .Some(prefix) && prior.contains(upper(prefix)) { continue }
-        } else if factor.kind != .Lateral && !(factor.kind == .Values && doc.dialect == "databricks") {
-            continue
-        }
-        let _ = prior.insert(upper(name))
-        aliases.insert(move name, i)
-    }
-    if aliases.is_empty() { return }
+@derive(Copy)
+priv struct AlUnused {
+    priv close: u64
+    priv alias: u64
+    priv leading: u64
+    priv blocked: bool = false
+}
 
-    let used = al_references(doc, query, factors, options.unused_case, prior, move expressions)
-    let relations: Set<str> = []
-    let candidates: Vec<(str, str)> = []
-    for name in aliases.keys_view() {
-        let factor = factors[aliases.get(name) ?? 0]
-        let .Some(at) = factor.alias else { continue }
-        let key = al_prefix(doc.tokens[at], options.unused_case, doc.dialect)
-        let relation = if factor.kind == .Table { upper(al_object(doc, factor)) } else { "" }
-        if used.contains(key) {
-            if !relation.is_empty() { let _ = relations.insert(move relation) }
-        } else {
-            candidates.push((name.clone(), move relation))
-        }
+// In these profiles LATERAL (...) is parsed as a table function. An
+// APPLY or a dialect with a real LATERAL modifier keeps its own rules.
+priv fn al_rf_lateral_call(dialect: str) -> bool {
+    !(dialect is "generic" | "postgres" | "greenplum" | "materialize" | "redshift" |
+        "duckdb" | "snowflake" | "oracle" | "db2" | "flink")
+}
+
+priv fn al_optional_alias(doc: LintInput, factor: AlFactor, at: u64, multiple: bool) -> bool {
+    // An alias column list renames the output, even if the alias itself
+    // never occurs in a qualifier. Removing it changes SELECT * as well.
+    if factor.indexed_element || factor.offset_alias.is_some() && doc.dialect == "bigquery" && factor.kind == .Table ||
+        at < factor.end && doc.dialect != "generic" || al_value_table(doc, factor) {
+        return false
     }
-    // If at least one alias of a repeated base table was used, its other
-    // aliases still disambiguate the relations in a self-join.
-    for pair in candidates {
-        if !relations.contains(pair.1) { unused.push((query.end, pair.0.clone())) }
+    if factor.next > at + 1 && doc.tokens[at + 1].text == "(" { return false }
+    if doc.dialect == "redshift" && factor.next < doc.tokens.len() && doc.tokens[factor.next].word("QUALIFY") {
+        return false
+    }
+    match factor.kind {
+        .Table => true,
+        .Wrapper => doc.tokens[factor.start].text == "(" ||
+            doc.dialect == "oracle" && (doc.tokens[factor.start].text is "&" | "&&"),
+        .Derived => {
+            if factor.lateral && al_rf_lateral_call(doc.dialect) &&
+                !(doc.dialect == "clickhouse" && multiple) { return true }
+            if lint_output_source(doc.tokens, factor.start + 1, factor.end - 1, doc.dialect) { return true }
+            if doc.dialect == "generic" { return false }
+            let groups = st_outer_groups(doc.tokens, factor.start, factor.end)
+            let first = factor.start + groups
+            // AL05 looks through one pair of parentheses on each
+            // side of the table expression. AL10 can look deeper.
+            groups > 2 || (dialect_family(doc.dialect) is "postgres" | "duckdb" | "redshift") &&
+                first + 1 < factor.end - groups && doc.tokens[first].word("TABLE") &&
+                qualified_end(doc.tokens, first + 1) == factor.end - groups
+        },
+        .TableFunction => {
+            if doc.dialect == "generic" || doc.dialect == "clickhouse" && multiple { return false }
+            (doc.tokens[factor.start].upper is "TABLE" | "JSON_TABLE" | "XMLTABLE") ||
+                dialect_family(doc.dialect) == "mssql" && doc.tokens[factor.start].word("OPENJSON") ||
+                al_rf_snow_stage(doc.tokens[factor.start], doc.dialect)
+        },
+        .Values => {
+            if doc.dialect == "generic" { return false }
+            let groups = st_outer_groups(doc.tokens, factor.start, factor.end)
+            if groups > 2 { return true }
+            if groups > 0 && lint_set_source(doc.tokens, factor.start, factor.end - 1, doc.dialect, doc.sql) {
+                return false
+            }
+            // A direct VALUES clause requires an alias in only these
+            // dialects. A second group wraps the entire relation.
+            groups > 1 || !(doc.dialect is "athena" | "snowflake" | "mariadb" | "postgres") &&
+                dialect_family(doc.dialect) != "mssql"
+        },
+        .Nested => {
+            // A single grouped function, including a function named
+            // VALUE, can have an independent alias outside the group.
+            if doc.dialect == "generic" || doc.dialect == "clickhouse" && multiple { return false }
+            let first = factor.start + 1
+            let stop = factor.end - 1
+            if al_rf_mssql_group(doc.tokens, factor.start, stop, factor.next, doc.dialect) is .Relation(_) { return true }
+            if doc.dialect != "postgres" && al_rf_mapped_rows(doc.tokens, first, stop, doc.dialect) { return true }
+            let open = qualified_end(doc.tokens, first)
+            if open == first || open >= stop || doc.tokens[open].text != "(" ||
+                matching_paren(doc.tokens, open) + 1 != stop { return false }
+            dialect_family(doc.dialect) != "mssql" || !(doc.tokens[open - 1].upper is "NODES" | "OPENROWSET")
+        },
+        .Call | .Lateral => {
+            if doc.dialect == "generic" { return factor.lateral }
+            if doc.dialect == "clickhouse" && multiple { return false }
+            if factor.kind == .Lateral && dialect_family(doc.dialect) == "databricks" { return false }
+            if dialect_family(doc.dialect) == "mssql" {
+                if doc.tokens[factor.name_end - 1].word("NODES") { return false }
+                if doc.tokens[factor.start].word("OPENROWSET") {
+                    for i in factor.name_end..factor.end {
+                        if doc.tokens[i].word("BULK") { return false }
+                    }
+                }
+            }
+            true
+        },
     }
 }
 
-@derive(Copy)
+// MySQL and MariaDB require an alias on every native derived
+// table, including rows. The lint-only VALUES syntax can still
+// be checked independently of native parsing.
+priv fn al_mysql_required_alias(doc: LintInput, factor: AlFactor) -> bool {
+    if !(doc.dialect is "mysql" | "mariadb") { return false }
+    if factor.kind == .TableFunction && doc.tokens[factor.start].word("JSON_TABLE") { return true }
+    if factor.kind != .Values && !(factor.kind == .Derived && factor.lateral) { return false }
+    let p = ValParser { t: doc.tokens.view_of()[..factor.next], i: factor.start, sql: doc.sql, dialect: doc.dialect }
+    let .Ok(info) = try val_factor(mut p) else { return false }
+    info.derived && info.alias.is_some() && p.i == factor.next
+}
+
+// Redshift and BigQuery allow one FROM item to unnest a path from
+// another. If a name component can refer to an alias in this list,
+// including an inferred alias, AL05 leaves the whole list intact.
+priv fn al_unnesting(doc: LintInput, factors: Vec<AlFactor>, mode: str) -> bool {
+    if !(doc.dialect is "bigquery" | "redshift") { return false }
+    let aliases: Set<str> = []
+    for factor in factors {
+        if factor.alias is .Some(at) {
+            let _ = aliases.insert(al_prefix(doc.tokens[at], mode, doc.dialect))
+        } else if doc.dialect == "bigquery" && factor.offset_alias is .Some(offset) {
+            let _ = aliases.insert(al_prefix(doc.tokens[offset], mode, doc.dialect))
+        } else if factor.kind == .Table && factor.name_end > factor.start {
+            return true
+        }
+    }
+    for factor in factors {
+        if factor.kind != .Table { continue }
+        for i in factor.start..factor.name_end {
+            let token = doc.tokens[i]
+            if token.ident() && !al_rf_dash_suffix(doc.tokens, i, doc.dialect) &&
+                aliases.contains(al_prefix(token, mode, doc.dialect)) { return true }
+        }
+    }
+    false
+}
+
+priv fn al_unused(doc: LintInput, options: AlOptions, query: AlQuery,
+                  factors: Vec<AlFactor>, move expressions: AlExpressions, mut found: AlFindings) {
+    let candidates: Vec<u64> = []
+    let offsets: Vec<u64> = []
+    let prior: Set<str> = []
+    let tables: Set<str> = []
+    let repeated: Set<str> = []
+    let functions: Set<str> = []
+    for i in 0..factors.len() {
+        let factor = factors[i]
+        if factor.kind == .Table {
+            let table = al_prefix(doc.tokens[factor.name_end - 1], options.unused_case, doc.dialect)
+            if !tables.insert(table.clone()) { let _ = repeated.insert(move table) }
+        }
+        // Ordinary BigQuery calls can supply two range names. An
+        // implicit array source with two labels repeats the same
+        // relation, so leave the pair intact like a self join.
+        if doc.dialect == "bigquery" && !factor.hidden_member &&
+            ((factor.kind is .Call | .TableFunction) || factor.alias.is_none()) &&
+            al_offset_table(doc, factor) is .Some(offset) {
+            offsets.push(offset.index)
+        }
+        let .Some(alias) = factor.alias else { continue }
+        let name = unquote(doc.tokens[alias].text)
+        if al_array_prefix(factor, doc) is .Some(prefix) && prior.contains(upper(prefix)) { continue }
+        let _ = prior.insert(upper(name))
+        if factor.hidden_member || !al_optional_alias(doc, factor, alias, factors.len() > 1) { continue }
+        if doc.dialect == "generic" && factor.kind == .Table &&
+            std.text.eq_ignore_ascii_case(name, al_object(doc, factor)) { continue }
+        if factor.kind is .Call | .Lateral | .TableFunction {
+            let _ = functions.insert(upper(name))
+            if doc.dialect == "ansi" && factor.offset_alias is .Some(offset) {
+                let _ = functions.insert(upper(unquote(doc.tokens[offset].text)))
+            }
+        }
+        candidates.push(i)
+    }
+    if candidates.is_empty() && offsets.is_empty() || al_unnesting(doc, factors, options.unused_case) { return }
+    let all_columns = expressions.all_columns
+
+    let bare_rows: Set<str> = []
+    let used = al_references(doc, query, factors, options.unused_case, functions,
+                             move expressions, mut found.shadowed, mut bare_rows)
+    let blocked = al_unvisited_qualifiers(doc, query, options.unused_case, found.shadowed)
+    for at in offsets {
+        let name = al_reference_key(doc.tokens[at], options.unused_case, doc.dialect)
+        if used.contains(name) { continue }
+        let before = if doc.tokens[at - 1].word("AS") { at - 2 } else { at - 1 }
+        // Removing the index name changes the output label of SELECT *.
+        found.unused.push(AlUnused { close: query.end, alias: at, leading: doc.tokens[before].end,
+            blocked: all_columns || blocked.contains(name) || al_binding_after_query(doc, query, name, options.unused_case) })
+    }
+    for index in candidates {
+        let factor = factors[index]
+        let .Some(at) = factor.alias else { continue }
+        // Both labels belong to the same UNNEST. Removing either
+        // alias can leave an incomplete WITH OFFSET clause.
+        if doc.dialect == "ansi" && factor.offset_alias is .Some(offset) &&
+            !used.contains(al_reference_key(doc.tokens[offset], options.unused_case, doc.dialect)) {
+            found.unused.push(AlUnused { close: query.end, alias: offset,
+                leading: doc.tokens[offset - 1].end, blocked: true })
+        }
+        let name = al_prefix(doc.tokens[at], options.unused_case, doc.dialect)
+        if used.contains(al_reference_key(doc.tokens[at], options.unused_case, doc.dialect)) { continue }
+        if factor.kind == .Table &&
+            repeated.contains(al_prefix(doc.tokens[factor.name_end - 1], options.unused_case, doc.dialect)) { continue }
+        let explicit = at > 0 && doc.tokens[at - 1].word("AS")
+        if at <= query.start + 1 { continue }
+        let before = if explicit { at - 2 } else { at - 1 }
+        found.unused.push(AlUnused { close: query.end, alias: at, leading: doc.tokens[before].end,
+            // OUTPUT is still a derived table in SQL Server and requires
+            // an alias, even if the outer projection never qualifies it.
+            // Dropping the alias before a parenthesized hint can
+            // turn the hint into a function argument in SQL Server.
+            // A label inside a grouped VALUES source belongs to the
+            // inner relation. The enclosing join can still depend on it.
+            blocked: factor.nested_member && (factor.kind == .Values || !st_nested_from(doc.dialect) &&
+                factor.start >= 2 && doc.tokens[factor.start - 1].text == "(" && doc.tokens[factor.start - 2].word("JOIN") &&
+                val_lint_join_after(doc.tokens.view_of()[..query.end], factor.next, doc.dialect)) ||
+                factor.offset_alias.is_some() && doc.dialect != "bigquery" ||
+                (at + 1 < query.end && doc.tokens[at + 1].text == "(" && dialect_family(doc.dialect) == "mssql") ||
+                (!explicit && al_join_modifier(doc.tokens, at, query.end, doc.dialect)) ||
+                blocked.contains(name) || bare_rows.contains(name) || al_mysql_required_alias(doc, factor) ||
+                (!found.hint_names.is_empty() && found.hint_names.contains(al_prefix(doc.tokens[at], "dialect", doc.dialect))) ||
+                // Restoring a table's name in a child query can capture
+                // a reference to an outer table with that name.
+                (factor.kind == .Table && doc.tokens[query.start].depth > 0 &&
+                    blocked.contains(al_prefix(doc.tokens[factor.name_end - 1], options.unused_case, doc.dialect))) ||
+                al_binding_after_query(doc, query, name, options.unused_case) ||
+                (factor.kind is .Derived | .Values) && dialect_family(doc.dialect) == "mssql" ||
+                // The alias may still be required for the enclosed
+                // SELECT or set, even when AL05 reports it as unused.
+                al_required_source(doc, factor) })
+    }
+}
+
 priv struct AlReferenceScope {
     priv depth: u64
+    priv limit: u64 = 0
     priv from: bool = false
-    priv filtered: bool = false
-    priv qualify: bool = false
     priv skip_on: bool = false
+    priv paging: bool = false
+    // AL07 may expand whole rows as well as dotted references. Track
+    // output declarations independently in each nested SELECT.
+    priv projection_item: Option<u64> = .None
+    priv output_reference: bool = false
+    priv local: Map<str, u64> = []
+    priv rowsets: Vec<AlRfRowsetBinding> = []
+    priv captures_target: bool = false
+}
+
+// SELECT expressions precede FROM in the token stream. Gather local names
+// before resolving any qualifier, and reset them at each set branch.
+priv fn al_child_scope(doc: LintInput, start: u64, limit: u64, mode: str, parent: AlReferenceScope,
+                       target: str, source: str) -> AlReferenceScope {
+    let depth = doc.tokens[start].depth
+    let end = std.num.max(start + 1, al_rf_leading_end(doc, start, limit))
+    while end < limit && doc.tokens[end].depth >= depth {
+        if doc.tokens[end].depth == depth && lint_set_rhs(doc.tokens, end, limit, doc.dialect).is_some() { break }
+        end += 1
+    }
+    let scope = AlReferenceScope {
+        depth, local: parent.local.clone(), captures_target: parent.captures_target, rowsets: parent.rowsets.clone(),
+    }
+    let first = end
+    for factor in al_factors(doc.tokens, AlQuery { start, end }, doc.dialect) {
+        first = std.num.min(first, factor.start)
+        if al_mssql_factor_rowset(doc, factor) is .Some(call) {
+            for item in [al_rf_rowset_input(doc.tokens, call, doc.dialect), factor.alias] {
+                if item is .Some(token) {
+                    scope.rowsets.push(AlRfRowsetBinding {
+                        name: al_prefix(doc.tokens[token], mode, doc.dialect), token, hidden: Span { start: first, end: factor.end },
+                    })
+                }
+            }
+            continue
+        }
+        // AL07 may also remove the inner alias in the same fix pass.
+        if !target.is_empty() && factor.kind == .Table {
+            let table = al_prefix(doc.tokens[factor.name_end - 1], mode, doc.dialect)
+            // Removing a conditional alias on an inner table named like
+            // the outer alias would turn a local use into a correlation.
+            if table == target || (table == source && factor.alias is .Some(alias) &&
+                !doc.executable.is_empty() && lint_script_overlap(doc.executable, doc.sql.len(), doc.tokens[alias].span())) {
+                scope.captures_target = true
+            }
+        }
+        if al_table_name(factor) is .Some(name) {
+            let binding = doc.tokens[name.index]
+            scope.local.insert(al_prefix(binding, mode, doc.dialect), name.index)
+        }
+    }
+    move scope
+}
+
+// Set branches at the same depth are siblings. Each branch can shadow
+// different names, even before reaching its own FROM clause.
+priv fn al_enter_scope(doc: LintInput, query: AlQuery, at: u64, mode: str,
+                       mut scope: AlReferenceScope, mut parents: Vec<AlReferenceScope>,
+                       target: str = "", source: str = "") {
+    let t = doc.tokens[at]
+    while (t.depth < scope.depth || scope.limit > 0 && at >= scope.limit) &&
+        parents.try_pop() is .Some(parent) { scope = move parent }
+    if lint_select_keyword(t, doc.dialect) && t.depth > doc.tokens[query.start].depth {
+        let stop = if t.depth == scope.depth { scope.limit } else { 0 }
+        if t.depth == scope.depth && parents.try_pop() is .Some(parent) { scope = move parent }
+        if al_rf_query_argument(doc.tokens, at, query.end, doc.dialect) {
+            if doc.tokens[at - 1].text == "(" {
+                let close = std.num.min(matching_paren(doc.tokens, at - 1), query.end)
+                if at < close { stop = al_rf_call_limit(doc.tokens, at, at - 1, close, doc.dialect) }
+            } else { stop = st_argument_query_end(doc.tokens, at, query.end, doc.dialect) }
+        }
+        let child = al_child_scope(doc, at, if stop > at { stop } else { query.end }, mode, scope, target, source)
+        if stop > at { child.limit = stop }
+        parents.push(std.mem.replace(mut scope, move child))
+    }
 }
 
 // The AL05 collector only visits ON for ordinary joins and left/right
@@ -87,9 +349,18 @@ priv fn al_skip_join(tokens: Vec<Token>, at: u64) -> bool {
     (prev is "SEMI" | "ANTI") && (at < 2 || !(tokens[at - 2].upper is "LEFT" | "RIGHT"))
 }
 
-// XMLTABLE visits its row expression. Namespace declarations, PASSING
-// arguments and column definitions do not contribute alias references.
-priv fn al_skip_xml_options(tokens: Vec<Token>, factor: AlFactor, mut skip: Map<u64, u64>) {
+// A complete XMLTABLE can reference an earlier source in the row,
+// namespace or PASSING expressions. Preserve the narrower walk for the
+// generic dialect and incomplete forms, such as a missing PASSING in PG.
+priv fn al_skip_xml_options(doc: LintInput, factor: AlFactor, mut skip: Map<u64, u64>) {
+    let tokens = doc.tokens
+    if doc.dialect != "generic" {
+        let p = ValParser {
+            t: tokens.view_of()[..factor.end], sql: doc.sql, dialect: doc.dialect,
+            i: factor.name_end, lint_extensions: true,
+        }
+        if (try val_xml_table(mut p)).is_ok() { return }
+    }
     let start = factor.name_end + 1
     if start + 1 < factor.end && tokens[start].word("XMLNAMESPACES") && tokens[start + 1].text == "(" {
         let close = matching_paren(tokens, start + 1)
@@ -105,28 +376,97 @@ priv fn al_skip_xml_options(tokens: Vec<Token>, factor: AlFactor, mut skip: Map<
     }
 }
 
-priv fn al_references(doc: LintInput, query: AlQuery, factors: Vec<AlFactor>,
-                      mode: str, names: Set<str>, move expressions: AlExpressions) -> Set<str> {
+// A column path ends in table.column, or in just table for table.*.
+// DuckDB also permits alias.struct.field and BigQuery can start a
+// nested column path with any of project, dataset and table. The fix
+// guard separately protects any possible leading struct qualifier.
+priv fn al_path_use(
+    doc: LintInput, first: u64, tail: u64, end: u64, mode: str, local: Map<str, u64>, mut used: Set<str>
+) {
+    let t = doc.tokens
+    let star = al_rf_wildcard_path(t, first, tail, end, doc.dialect)
+    if star && doc.dialect == "oracle" && t[tail].end != t[tail + 1].start { return }
+    if doc.dialect == "databricks" {
+        let end_name = al_rf_spark_name(t, first, tail, end, doc.dialect)
+        if end_name > tail {
+            if end_name < end && t[end_name].text == "(" { return }
+            let parts = rf_spark_parts(t, first, end_name)
+            if parts.len() > 1 {
+                let name = al_prefix(t[parts[parts.len() - 2]], mode, doc.dialect)
+                if !local.contains(name) { let _ = used.insert(move name) }
+            }
+            return
+        }
+    }
+    let stop = if star { tail }
+    else if tail < end && t[tail].text == "(" && al_rf_method(t, first, tail, doc.dialect) {
+        tail - 2
+    } else { al_rf_reference_end(t, first, tail, doc.dialect) }
+    if stop == first + 1 && stop < tail && !al_rf_whole_row(doc.dialect) { return }
+    if dialect_family(doc.dialect) == "mssql" &&
+        al_rf_mssql_components(t, first, stop, doc.dialect) is .Some(names) {
+        let need: u64 = if star { 1 } else { 2 }
+        if names.len() >= need {
+            let name = al_reference_key(t[names[names.len() - need]], mode, doc.dialect)
+            if !local.contains(name) { let _ = used.insert(move name) }
+        }
+        return
+    }
+    let at = if doc.dialect == "generic" || stop < first + 3 { first }
+        else if star { stop - 1 } else { stop - 3 }
+    let name = al_reference_key(t[at], mode, doc.dialect)
+    if !local.contains(name) { let _ = used.insert(move name) }
+    if star { return }
+    if doc.dialect == "duckdb" && at != first { let _ = used.insert(al_prefix(t[first], mode, doc.dialect)) }
+    if doc.dialect == "bigquery" {
+        let i = first
+        while i < stop && i <= first + 4 {
+            let key = al_prefix(t[i], mode, doc.dialect)
+            if !local.contains(key) { let _ = used.insert(move key) }
+            i += 2
+        }
+    }
+}
+
+priv fn al_references(doc: LintInput, selection: AlQuery, factors: Vec<AlFactor>,
+                      mode: str, functions: Set<str>, move expressions: AlExpressions,
+                      mut shadowed: Set<u64>, mut bare_rows: Set<str>) -> Set<str> {
     let tokens = doc.tokens
+    let query = selection
+    let argument = query.end + 1
+    if doc.dialect == "duckdb" && query.binding_end > query.end { query.end = query.binding_end }
     let used: Set<str> = []
     for index in expressions.wildcard_prefixes {
         let token = tokens[index]
-        let end = token.text.find(".") ?? token.text.len()
-        let name = token.text[..end].trim_bytes { c => c == '"' || c == '`' || c == '\'' || c == '[' || c == ']' }
+        // Multi-part wildcards are resolved with ordinary paths below.
+        if doc.dialect != "generic" && index + 2 < query.end && tokens[index + 2].ident() { continue }
+        // Delimiters inside a quoted name belong to the alias. Only
+        // BigQuery can quote a complete dotted path as one token.
+        let name = unquote(token.text)
+        if doc.dialect == "bigquery" {
+            let dot = name.find(".") ?? name.len()
+            if dot < name.len() { name = name[..dot].clone() }
+        }
         let _ = used.insert(al_usage_key(name, token.kind != "word", mode, doc.dialect))
     }
     for factor in factors {
         if al_array_prefix(factor, doc) is .Some(prefix) {
             let _ = used.insert(al_usage_key(prefix, tokens[factor.start].kind != "word", mode, doc.dialect))
         }
-        if al_base(factor) || (factor.kind == .Derived && !factor.lateral) || factor.kind == .Values {
+        if factor.kind == .Table && dialect_family(doc.dialect) == "mssql" && factor.name_end <= factor.end {
+            al_mssql_hint_uses(doc, factor, query.end, mut expressions.skip)
+        } else if factor.kind == .Table || (doc.dialect == "generic" &&
+            ((factor.kind is .Call | .Values) || (factor.kind == .Derived && !factor.lateral))) {
             expressions.skip.insert(factor.start, factor.next)
-        } else if factor.kind == .TableFunction && tokens[factor.start].word("XMLTABLE") {
-            al_skip_xml_options(tokens, factor, mut expressions.skip)
+        } else {
+            if factor.end < factor.next { expressions.skip.insert(factor.end, factor.next) }
+            if factor.kind == .TableFunction && tokens[factor.start].word("XMLTABLE") {
+                al_skip_xml_options(doc, factor, mut expressions.skip)
+            }
         }
     }
     let depth = tokens[query.start].depth
-    let select = al_select(tokens[query.start])
+    let select = al_select(tokens[query.start], doc.dialect)
     let scope = AlReferenceScope { depth, from: tokens[query.start].word("FROM") }
     let parents: Vec<AlReferenceScope> = []
     let i = query.start + 1
@@ -136,16 +476,48 @@ priv fn al_references(doc: LintInput, query: AlQuery, factors: Vec<AlFactor>,
             continue
         }
         let t = tokens[i]
-        while t.depth < scope.depth && parents.try_pop() is .Some(parent) { scope = move parent }
-        if t.word("SELECT") && t.depth > scope.depth {
-            parents.push(move scope)
-            scope = AlReferenceScope { depth: t.depth }
+        if i == argument {
+            // A query argument can refer to outer aliases. Its
+            // locally declared aliases still shadow those bindings.
+            scope = al_child_scope(doc, i, query.end, mode, scope, "", "")
+            scope.from = t.word("FROM")
+            i += 1
+            continue
+        }
+        al_enter_scope(doc, query, i, mode, mut scope, mut parents)
+        if scope.paging {
+            // LIMIT expressions are outside the SELECT's references.
+            // A nested SELECT still resolves its correlated aliases.
+            if t.depth != scope.depth || !t.word("FOR") || al_rf_lock_targets(doc, i, query.end).is_none() {
+                i += 1
+                continue
+            }
+            scope.paging = false
+        }
+        if (t.upper is "PREDICT" | "VECTOR_SEARCH") &&
+            al_mssql_rowset_paths(doc, i, query.end, mut expressions.skip) is .Some(input) {
+            let key = al_reference_key(tokens[input], mode, doc.dialect)
+            if al_local_binding(scope, key, input).is_none() {
+                for source in factors {
+                    if t.depth == depth && source.start >= i { break }
+                    if source.alias is .Some(alias) &&
+                        al_rf_lookup_key(tokens[alias], doc.dialect) == al_rf_lookup_key(tokens[input], doc.dialect) {
+                        // An outer name inside a subquery might instead
+                        // denote a physical table. Preserve it on edits.
+                        if t.depth == depth { let _ = used.insert(key.clone()) }
+                        let _ = bare_rows.insert(al_prefix(tokens[alias], mode, doc.dialect))
+                        break
+                    }
+                }
+            }
         }
         if t.depth == scope.depth {
-            if t.word("FROM") { scope.from = true }
-            if t.word("JOIN") || t.word("STRAIGHT_JOIN") {
-                scope.from = true
-                scope.skip_on = al_skip_join(tokens, i)
+            if al_table_from(tokens, query.start, i, doc.dialect) { scope.from = true }
+            // JOIN and STRAIGHT_JOIN can also be local MySQL
+            // projection values. Neither opens a FROM clause.
+            if (t.word("JOIN") || t.word("STRAIGHT_JOIN")) && (scope.from || dialect_family(doc.dialect) != "mysql") {
+                scope.from = !lint_array_join(tokens, i, doc.dialect)
+                scope.skip_on = doc.dialect == "generic" && al_skip_join(tokens, i)
             }
             if t.word("ON") && scope.skip_on {
                 i += 1
@@ -156,51 +528,84 @@ priv fn al_references(doc: LintInput, query: AlQuery, factors: Vec<AlFactor>,
                 }
                 continue
             }
-            if t.word("WHERE") { scope.filtered = true }
-            if t.word("QUALIFY") { scope.qualify = true }
-            if t.word("ORDER") || t.word("WINDOW") {
-                if t.depth == depth && query.set_rhs && t.word("ORDER") { break }
-                scope.qualify = false
-            }
-            if (select || t.depth > depth) && (t.upper is "LIMIT" | "OFFSET" | "FETCH" | "RETURNING") {
-                if t.depth == depth { break }
-                while i < query.end && tokens[i].depth >= scope.depth { i += 1 }
+            if t.depth == depth && query.set_rhs && t.word("ORDER") { break }
+            let tail = t.upper is "LIMIT" | "OFFSET" | "FETCH" | "RETURNING"
+            let operand = tail && !al_rf_tail_start(tokens, i, query.end, doc.dialect)
+            if tail && !operand && (select || t.depth > depth) && dialect_family(doc.dialect) != "mssql" {
+                scope.from = false
+                i += 1
+                if doc.dialect == "generic" || t.word("RETURNING") {
+                    while i < query.end && tokens[i].depth >= scope.depth { i += 1 }
+                } else { scope.paging = true }
                 continue
             }
-            if al_clause(t) && !t.word("FROM") { scope.from = false }
-            if scope.from && t.text == "(" && i + 1 < query.end && al_query_start(tokens[i + 1]) &&
+            // PostgreSQL lock targets are table names. Only an
+            // unqualified target can refer to a local alias.
+            if t.word("FOR") && (dialect_family(doc.dialect) is "postgres" | "redshift") &&
+                al_rf_lock_targets(doc, i, query.end) is .Some(names) {
+                for at in names.start..names.end {
+                    if !tokens[at].ident() || tokens[at - 1].text == "." ||
+                        at + 1 < names.end && tokens[at + 1].text == "." { continue }
+                    let key = al_reference_key(tokens[at], mode, doc.dialect)
+                    if al_local_binding(scope, key, at).is_none() { let _ = used.insert(move key) }
+                }
+                i = names.end
+                continue
+            }
+            if !operand && al_clause(t) && !t.word("FROM") { scope.from = false }
+            if doc.dialect == "generic" && scope.from && t.text == "(" && i + 1 < query.end && al_query_start(tokens[i + 1], doc.dialect) &&
                 (tokens[i - 1].upper is "FROM" | "JOIN" | ",") {
                 i = matching_paren(tokens, i) + 1
                 continue
             }
         }
-        if !t.ident() || tokens[i - 1].text == "." || (scope.qualify && scope.filtered && doc.dialect == "redshift") {
+        let sqlite_name = doc.dialect == "sqlite" && t.kind == "string" && i + 2 < query.end &&
+            tokens[i + 1].text == "." && (tokens[i + 2].ident() || tokens[i + 2].kind == "string")
+        if (!t.ident() && !sqlite_name && !al_rf_string_path(tokens, i, query.end, doc.dialect)) ||
+            (tokens[i - 1].upper is "." | "COLLATE" | "AS" | "::") {
             i += 1
             continue
         }
-        if i + 2 < query.end && tokens[i + 1].text == "." {
-            let tail = qualified_end(tokens, i)
-            let field_access = tail < query.end && (tokens[tail].text is "(" | "[")
-            let relation = ((tokens[i - 1].upper is "FROM" | "JOIN" | "USING") ||
-                (scope.from && t.depth == scope.depth && tokens[i - 1].text == ",")) &&
-                !((doc.dialect is "bigquery" | "redshift") && tail == i + 3)
-            let wildcard_arg = tokens[i + 2].text == "*" && t.depth > scope.depth
-            if !field_access && !relation && !wildcard_arg {
-                let _ = used.insert(al_prefix(t, mode, doc.dialect))
+        let typed = al_rf_typed_end(tokens, query.start, i, query.end, doc.dialect)
+        if typed > i { i = typed; continue }
+        let key = al_prefix(t, mode, doc.dialect)
+        if al_local_binding(scope, key, i) is .Some(binding) {
+            // The qualifier can resolve to an outer alias when an
+            // executable comment that shadows the alias is inactive.
+            if i + 1 < query.end && tokens[i + 1].text == "." &&
+                al_rf_binding_visible(doc, tokens[binding].span(), t.span()) { let _ = shadowed.insert(t.start) }
+            i += 1
+            continue
+        }
+        if i + 2 < query.end && (tokens[i + 1].text == "." ||
+            al_rf_spark_identifier(tokens, i + 1, query.end, doc.dialect)) {
+            if tokens[i - 1].text == ":" && dialect_family(doc.dialect) == "databricks" &&
+                (doc.dialect != "databricks" || !rf_spark_parameter(tokens, query.start, i - 1, query.end)) {
+                i += 1
+                continue
             }
-        } else if doc.dialect == "bigquery" && i >= query.start + 2 && tokens[i - 1].text == "(" &&
-            tokens[i - 2].word("TO_JSON_STRING") && i + 1 < query.end && (tokens[i + 1].text is "," | ")") {
-            let _ = used.insert(al_prefix(t, mode, doc.dialect))
-        } else if scope.qualify && doc.dialect == "redshift" {
-            let value = upper(unquote(t.text))
-            for k in 1..value.len() {
-                if value.byte(k) == '_' && names.contains(value[..k]) {
-                    for factor in factors {
-                        if factor.alias is .Some(at) && std.text.eq_ignore_ascii_case(unquote(tokens[at].text), value[..k]) {
-                            let _ = used.insert(al_prefix(tokens[at], mode, doc.dialect))
-                        }
-                    }
-                }
+            let tail = al_rf_column_end(tokens, i, query.end, doc.dialect)
+            let field_access = tail < query.end && ((tokens[tail].text == "(" &&
+                !al_rf_outer_join(tokens, tail, query.end, doc.dialect) &&
+                !al_rf_spark_identifier(tokens, tail, query.end, doc.dialect) && !(tail > i + 3 && al_rf_method(tokens, i, tail, doc.dialect))) ||
+                (doc.dialect == "generic" && tokens[tail].text == "["))
+            let relation = t.depth == scope.depth && (al_table_from(tokens, query.start, i - 1, doc.dialect) ||
+                tokens[i - 1].word("USING") || (scope.from && (tokens[i - 1].upper is "JOIN" | ","))) &&
+                !((doc.dialect is "bigquery" | "redshift") && tail == i + 3) &&
+                (t.depth == depth || doc.dialect == "generic")
+            let wildcard_arg = tokens[i + 2].text == "*" && t.depth > scope.depth
+            if !field_access && !relation && (!wildcard_arg || doc.dialect != "generic") {
+                al_path_use(doc, i, tail, query.end, mode, scope.local, mut used)
+            }
+        } else if !(tokens[i - 1].upper is "JOIN" | "WINDOW" | "OVER") &&
+            !(t.depth == scope.depth && al_table_from(tokens, query.start, i - 1, doc.dialect)) &&
+            (i + 1 == query.end || tokens[i + 1].text != "(") {
+            if al_rf_whole_row(doc.dialect) || functions.contains(upper(unquote(t.text))) {
+                let _ = used.insert(move key)
+            } else if dialect_family(doc.dialect) is "duckdb" | "postgres" {
+                // A bare name can still supply a whole row in DuckDB
+                // and PostgreSQL derivatives. Preserve its binding.
+                let _ = bare_rows.insert(move key)
             }
         }
         i += 1
@@ -209,10 +614,22 @@ priv fn al_references(doc: LintInput, query: AlQuery, factors: Vec<AlFactor>,
 }
 
 priv fn al_emit_unused(doc: LintInput, options: AlOptions, stmt: AlStatement,
-                       names: Vec<(u64, str)>, mut issues: Vec<Issue>) {
-    for i in 0..names.len() {
-        let issue = al_issue(stmt, "LINT_AL_005", "Table alias '${names[i].1}' is defined but never referenced.")
-        if i == 0 { issue.autofix = al_safe(al_unused_edits(doc, stmt, options.unused_case)) }
+                       unused: Vec<AlUnused>, shadowed: Set<u64>, mut issues: Vec<Issue>) {
+    let generic = doc.dialect == "generic"
+    let edits: Vec<IssuePatchEdit> = if generic { al_unused_edits(doc, stmt, unused, options.unused_case, shadowed) }
+        else { [] }
+    for i in 0..unused.len() {
+        let token = doc.tokens[unused[i].alias]
+        let name = al_rf_name(token, doc.dialect)
+        let message = if generic { "Table alias '$name' is defined but never referenced." }
+            else { "Alias ${rf_label(name)} is never used in SELECT statement." }
+        let issue = al_issue(stmt, "LINT_AL_005", message)
+        issue.span = .Some(token.span())
+        if generic {
+            if i == 0 { issue.autofix = al_safe(std.mem.take(mut edits)) }
+        } else if !stmt.tokenizer_failed && al_unused_edit(doc, unused[i]) is .Some(edit) {
+            issue.autofix = al_safe([move edit])
+        }
         issues.push(move issue)
     }
 }

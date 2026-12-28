@@ -1,0 +1,29 @@
+namespace flowscope
+
+test "SQLite lint accepts complete default expressions and JSON paths only during the lint retry" {
+    let ranges: Vec<Span> = []
+    for sql in [
+        "CREATE TABLE t (id TEXT DEFAULT datetime('now'))",
+        "CREATE TABLE t (i INT DEFAULT 1 + 2 NOT NULL ON CONFLICT FAIL, x TEXT DEFAULT 'a' || 'b' COLLATE NOCASE)",
+        "CREATE TABLE t (id INT DEFAULT coalesce(NULL, 1 + 2), d INT DEFAULT (2 * 3) NOT NULL)",
+        "SELECT value FROM '[11,22,33,44]' -> 3 WHERE a IS NOT NULL",
+        "SELECT value FROM main.items ->> 'field' AS i",
+    ] {
+        let tokens = lex(sql, "sqlite")
+        assert (try val_parse_attempt(sql, tokens.view_of(), "sqlite", mut ranges)).is_err()
+        val_parse_attempt(sql, tokens.view_of(), "sqlite", mut ranges, true)?
+        assert ranges == [Span { start: 0, end: tokens.len() }]
+    }
+    let sql = "SELECT COUNT(1) FROM '[3, 4]' -> 0"
+    let fixed = fix_sql(sql, "sqlite", fix_config(["LINT_CV_004"]), FixOptions {})
+    assert fixed.sql == "SELECT COUNT(*) FROM '[3, 4]' -> 0"
+    for bad in [
+        "CREATE TABLE t (x DEFAULT 1 + NOT NULL)", "CREATE TABLE t (x DEFAULT NOT NULL)",
+        "CREATE TABLE t (x DEFAULT datetime('now') NOT NULL ON CONFLICT)",
+        "CREATE TABLE t (x DEFAULT 2 + 3 COLLATE)", "CREATE TABLE t (x DEFAULT)",
+        "SELECT value FROM t ->", "SELECT value FROM t ->> c", "SELECT value FROM t -> 3 + 2",
+    ] {
+        let tokens = lex(bad, "sqlite")
+        assert (try val_parse_attempt(bad, tokens.view_of(), "sqlite", mut ranges, true)).is_err()
+    }
+}

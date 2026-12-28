@@ -1,67 +1,174 @@
 namespace flowscope
 
-// LT10 and LT11 aggregate their edits per statement. A violation may be
-// detection-only if no whitespace can be changed without touching a comment.
-priv fn lt_group_issue(code: str, message: str, index: u64, move edits: Vec<IssuePatchEdit>) -> Issue {
-    let span: Option<Span> = if edits.is_empty() { .None } else { .Some(edits[0].span) }
-    lt_issue(code, message, index, span, move edits)
+priv fn lt_projection_protected(text: str) -> bool {
+    lt_template(text) || text.contains("/*+") || text.contains("/*!") || text.contains("/*M!") || text.contains("/*m!")
 }
 
-priv fn lt_modifiers(sql: str, tokens: [Token], st: LtStatement, mut issues: Vec<Issue>) {
-    let simple: Vec<IssuePatchEdit> = []
-    let comments: Vec<IssuePatchEdit> = []
-    for i in 1..tokens.len() {
-        let modifier = tokens[i]
-        if !tokens[i - 1].word("SELECT") || !(modifier.word("DISTINCT") || modifier.word("ALL")) { continue }
-        let start = tokens[i - 1].end
-        let gap = sql[start..modifier.start]
-        if !gap.contains("\n") { continue }
-        let first = lt_nonspace_start(gap)
-        if first == gap.len() {
-            simple.push(lt_edit(start, modifier.start, " "))
+priv fn lt_first_line_space(sql: str, start: u64, limit: u64) -> u64 {
+    let end = start + lt_nonspace_start(sql[start..limit])
+    let at = start
+    while at < end && !(sql.byte(at) is '\n' | '\r') { at += 1 }
+    at
+}
+
+// A break directly before a modifier expands an inline subquery and
+// puts its header one indent beyond the opening bracket. A comment
+// separating SELECT and the modifier can keep that query hanging.
+priv fn lt_modifier_margin(doc: LintInput, st: LtStatement, select: u64, options: LtTargetOptions) -> str {
+    let t = doc.tokens
+    let base = lt_indent(doc.sql, t[select].start, st.start)
+    if select > st.first && t[select - 1].text == "(" && options.indentation.unit <= 1024 &&
+        !lt_newline(doc.sql[t[select - 1].end..t[select].start]) &&
+        lt_whitespace(doc.sql[t[select].end..t[select + 1].start]) {
+        base.push(indent_text(options.indentation, options.indentation.unit))
+    }
+    base
+}
+
+// SQLFluff moves the modifier over the initial whitespace only. A comment
+// ends that run. If the target is still on the modifier's line, the old
+// leading spaces become the indentation after one new line break.
+priv fn lt_modifier_edits(doc: LintInput, st: LtStatement, first: u64, target: u64,
+                          prefix: str, newline: str, target_break: bool, options: LtTargetOptions) -> Vec<IssuePatchEdit> {
+    let sql = doc.sql
+    let t = doc.tokens
+    let start = t[first - 1].end
+    let gap = sql[start..t[first].start]
+    let end = t[target - 1].end
+    let text = sql[t[first].start..end]
+    let stop = lt_first_line_space(sql, end, t[target].start)
+    let comment = stop < t[target].start && !(sql.byte(stop) is '\r' | '\n')
+    let align = doc.dialect != "generic" && options.indent && prefix.starts_with(newline)
+    let replacement = ""
+    // When LT09 is already separating the target, leave its gap to that
+    // edit. This also keeps a comment above the target on the right side
+    // of the modifier when both rules apply in one pass.
+    if target_break && stop == t[target].start {
+        stop = end
+    } else if stop == t[target].start || !(sql.byte(stop) is '\n' | '\r') {
+        replacement = newline.clone()
+        if doc.dialect == "generic" && !lt_newline(prefix) {
+            replacement.push(lt_indent(sql, t[first].start, st.start))
+        } else if align && (comment || (!options.active && prefix.len() < gap.len())) {
+            // A comment following a split modifier belongs at the
+            // SELECT margin. The target has its own LT02 indentation.
+            replacement.push(lt_modifier_margin(doc, st, first - 1, options))
         } else {
-            let indent = lt_indent(sql, modifier.start, st.start)
-            comments.push(lt_edit(start, start + first, " ${modifier.text}\n$indent"))
-            let end = modifier.end
-            while end < st.end && sql.byte(end) == ' ' { end += 1 }
-            comments.push(lt_edit(modifier.start, end, ""))
+            for ch in prefix.chars() {
+                if ch != '\n' && ch != '\r' { replacement.push_char(ch) }
+            }
         }
     }
-    if comments.is_empty() && simple.is_empty() { return }
-    let edits = if comments.is_empty() { move simple } else { move comments }
-    issues.push(lt_group_issue("LINT_LT_010", "SELECT modifiers (DISTINCT/ALL) should be consistently formatted.",
-        st.index, move edits))
+    // LT09 removes the gap before an inline comment and puts a break
+    // after it. Leave both ranges available to that transaction.
+    if target_break && comment && !lt_newline(sql[end..t[target].start]) { stop = end }
+    if doc.is_templated && !lint_is_literal(doc, Span { start, end: stop }) { return [] }
+    if prefix.len() == gap.len() {
+        // Include the modifier so a simultaneous LT02 insertion at its
+        // old start cannot add a second margin after SELECT.
+        return [lt_edit(start, stop, " $text$replacement")]
+    }
+    if !lt_separator_comment(gap, doc.dialect) || lt_projection_protected(gap) || lt_template(text) ||
+        lt_target_comments(sql, t, first, target) { return [] }
+    let remove = t[first].start
+    let margin = ""
+    if align && comment {
+        let line = lt_line_start(sql, remove, start + prefix.len())
+        if lt_whitespace(sql[line..remove]) {
+            remove = line
+            margin = lt_modifier_margin(doc, st, first - 1, options)
+        }
+    }
+    [lt_edit(start, start + prefix.len(), " $text$replacement"), lt_edit(remove, stop, margin)]
 }
 
-priv fn lt_set_operators(sql: str, tokens: [Token], index: u64, position: str, mut issues: Vec<Issue>) {
+priv fn lt_modifiers(doc: LintInput, st: LtStatement, options: LtTargetOptions, newline: str, mut issues: Vec<Issue>) {
+    let tokens = doc.tokens.view_of()[..st.limit]
+    let sql = doc.sql
+    for i in st.first + 1..st.limit {
+        if !lt_projection_head(doc, st, i - 1) { continue }
+        let select = tokens[i - 1]
+        let (target, _) = lint_projection_start(doc.tokens, i, st.limit, doc.dialect)
+        if target == i || target >= st.limit { continue }
+        let gap = sql[select.end..tokens[i].start]
+        if !gap.contains("\n") { continue }
+        let prefix = gap[..lt_nonspace_start(gap)]
+        if doc.dialect != "generic" && !lt_newline(prefix) { continue }
+        let limit = lt_projection_end(doc, target, st.limit, select.depth)
+        let clause = Span { start: select.start, end: tokens[limit - 1].end }
+        if doc.is_templated && lint_ignored_anchor(doc, clause) { continue }
+        let target_break = false
+        let after = sql[tokens[target - 1].end..tokens[target].start]
+        if doc.dialect != "generic" && options.active && !lt_projection_protected(after) &&
+            (!options.indent || prefix.len() < gap.len() || !lt_whitespace(after)) {
+            let targets = lt_targets(doc, target, limit)
+            target_break = !targets.is_empty() && !lt_inline_target(tokens, targets, options)
+        }
+        let edits = lt_modifier_edits(doc, st, i, target, prefix, newline, target_break, options)
+        let anchor = if doc.dialect == "generic" { select.span() } else { clause }
+        issues.push(lt_issue("LINT_LT_010",
+            "'SELECT' modifiers (e.g. 'DISTINCT') must be on the same line as 'SELECT'.",
+            st.index, .Some(anchor), move edits))
+    }
+}
+
+priv fn lt_set_operators(doc: LintInput, st: LtStatement, positions: LtPositions, newline: str,
+                         mut issues: Vec<Issue>) {
+    let sql = doc.sql
+    let index = st.index
+    let tokens = doc.tokens.view_of()[..st.limit]
     let violation = false
-    let edits: Vec<IssuePatchEdit> = []
-    for i in 1..tokens.len() {
-        let op = tokens[i]
-        if !(op.word("UNION") || op.word("EXCEPT") || op.word("INTERSECT")) { continue }
-        let last = if op.word("UNION") && i + 1 < tokens.len() && tokens[i + 1].word("ALL") { i + 1 } else { i }
-        if last + 1 >= tokens.len() { continue }
-        let prev = tokens[i - 1]
-        let next = tokens[last + 1]
-        let before = sql[prev.start..op.start].contains("\n")
-        let after = sql[op.start..next.start].contains("\n")
-        if position == "leading" {
+    for i in st.first + 1..st.limit {
+        if !lint_set_operator(tokens[i]) { continue }
+        // The right operand distinguishes set operators from wildcard
+        // EXCEPT, type constructors, index options and privilege lists.
+        let .Some(rhs) = lint_set_rhs(doc.tokens, i, st.limit, doc.dialect) else { continue }
+        let at = i
+        if doc.dialect is "bigquery" | "generic" {
+            let prefix = if i >= st.first + 2 && tokens[i - 1].word("OUTER") &&
+                (tokens[i - 2].upper is "LEFT" | "FULL") { i - 2 } else { i - 1 }
+            if prefix > st.first && val_set_prefix(ValParser { t: tokens, sql, dialect: doc.dialect, i: prefix }) {
+                at = prefix
+            }
+        }
+        let op = tokens[at]
+        let prev = tokens[at - 1]
+        if prev.word("MULTISET") { continue }
+        let next = tokens[rhs]
+        let end = tokens[rhs - 1].end
+        let before = lt_newline(sql[prev.end..op.start])
+        let after = lt_newline(sql[end..next.start])
+        // A direct LT11 override is the legacy detection-only setting.
+        // SQLFluff's layout.type.set_operator uses the same reflow
+        // policy as expression operators, including attached positions.
+        if positions.legacy_set == "leading" {
             if !before || after { violation = true }
-        } else if position == "trailing" {
+        } else if positions.legacy_set == "trailing" {
             if before || !after { violation = true }
+        } else if doc.dialect != "generic" {
+            let position = positions.set_operator
+            // A one-sided strict insertion only needs its own literal
+            // gap. Moving an operator requires the entire range.
+            let inline = !before && !after && !position.alone
+            let start = if inline && !position.leading { op.start } else { prev.end }
+            let stop = if inline && position.leading { end } else { next.start }
+            let generated = doc.is_templated && !lint_is_literal(doc, Span { start, end: stop })
+            lt_operator_issue(doc, "LINT_LT_011", index, tokens, at, rhs, position,
+                positions.styles, generated || lt_template(sql[op.start..end]), false, newline, mut issues)
         } else if !before || !after {
-            violation = true
+            let edits: Vec<IssuePatchEdit> = []
+            let indent = lt_indent(sql, op.start, 0)
             if !before && lt_whitespace(sql[prev.end..op.start]) {
-                edits.push(lt_edit(prev.end, op.start, "\n"))
+                edits.push(lt_edit(prev.end, op.start, "$newline$indent"))
             }
-            let end = tokens[last].end
             if !after && lt_whitespace(sql[end..next.start]) {
-                edits.push(lt_edit(end, next.start, "\n"))
+                edits.push(lt_edit(end, next.start, "$newline$indent"))
             }
+            issues.push(lt_issue("LINT_LT_011", "Set operators should always have a line break both before and after.",
+                index, .Some(Span { start: op.start, end }), move edits))
         }
     }
     if violation {
-        issues.push(lt_group_issue("LINT_LT_011", "Set operator line placement appears inconsistent.",
-            index, move edits))
+        issues.push(lt_issue("LINT_LT_011", "Set operator line placement appears inconsistent.", index, .None, []))
     }
 }

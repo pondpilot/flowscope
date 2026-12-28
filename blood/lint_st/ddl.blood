@@ -1,0 +1,161 @@
+namespace flowscope
+
+priv fn st_ddl_object(doc: LintInput, start: u64, end: u64) -> u64 {
+    let t = doc.tokens
+    if !(t[start].upper is "CREATE" | "ALTER") { return end }
+    // Reuse the grammar for CREATE modifiers and MySQL's DEFINER, which
+    // can itself name an account called TABLE or VIEW.
+    let first = lint_create_kind(doc, start, end)
+    for i in first..end {
+        if i + 1 < end && t[i].word("MASKING") && t[i + 1].word("POLICY") { return i + 1 }
+        if i + 2 < end && t[i].word("ROW") && t[i + 1].word("ACCESS") && t[i + 2].word("POLICY") { return i + 2 }
+        if !(t[i].upper is "OR" | "REPLACE" | "ALTER" | "IF" | "NOT" | "EXISTS" | "TEMP" |
+            "TEMPORARY" | "EXTERNAL" | "MATERIALIZED" | "TRANSIENT" | "GLOBAL" | "LOCAL" |
+            "UNLOGGED" | "SECURE" | "RECURSIVE" | "EDITIONABLE" | "NONEDITIONABLE" | "CONSTRAINT") { return i }
+    }
+    end
+}
+
+// A terminal CHECK OPTION, READ ONLY or WITH [NO] DATA belongs to the
+// object definition. Retain the prefix for positional target checks.
+priv fn st_ddl_query_end(doc: LintInput, object: u64, end: u64) -> u64 {
+    let .Some(body) = lint_view_query(doc, object, end) else { return end }
+    let t = doc.tokens
+    let limit = body.end
+    if limit >= body.start + 3 && t[limit - 1].word("DATA") {
+        let with_at = if t[limit - 2].word("NO") { limit - 3 } else { limit - 2 }
+        if t[with_at].word("WITH") && t[with_at].depth == t[object].depth { return with_at }
+    }
+    if doc.dialect == "oracle" && limit >= body.start + 3 &&
+        t[limit - 3].word("WITH") && t[limit - 2].word("READ") && t[limit - 1].word("ONLY") {
+        return limit - 3
+    }
+    limit
+}
+
+// Trigger events do not bind the columns of a SELECT in the body.
+// A WHEN expression belongs to the header and can occur without a body
+// of SQL statements, as in a PostgreSQL EXECUTE FUNCTION trigger.
+priv fn st_trigger_body(
+    doc: LintInput, object: u64, end: u64, index: u64, mode: str, order: StJoinOrder, mut issues: Vec<Issue>
+) -> u64 {
+    let t = doc.tokens
+    let family = dialect_family(doc.dialect)
+    for i in object + 1..end {
+        if t[i].depth != t[object].depth || t[i - 1].text == "." { continue }
+        if family == "mssql" {
+            if t[i].word("AS") && !t[i - 1].word("EXECUTE") { return i + 1 }
+            continue
+        }
+        if t[i].word("WHEN") {
+            let limit = st_predicate_expr(doc, i + 1, end, index, mut issues)
+            st_command_queries(doc, i, limit, index, mode, order, mut issues)
+        }
+        if t[i].upper is "BEGIN" | "DECLARE" { return i }
+        if (family is "mysql" | "duckdb") && (t[i].upper is "ROW" | "STATEMENT") && t[i - 1].word("EACH") {
+            if i + 2 < end && (t[i + 1].upper is "FOLLOWS" | "PRECEDES") { return i + 3 }
+            return i + 1
+        }
+    }
+    end
+}
+
+// A procedural statement can own several mutations. Parse complete
+// commands and conditions so a later branch cannot extend an expression.
+// The end of an IF condition can be a statement boundary without THEN.
+priv fn st_block_commands(
+    doc: LintInput, start: u64, end: u64, index: u64, mut scopes: StScopes, mut issues: Vec<Issue>
+) {
+    let t = doc.tokens
+    let i = start
+    let after_condition = start
+    let declaration = false
+    while i < end {
+        let at = i
+        i += 1
+        if t[at].depth != t[start].depth || (at > start && t[at - 1].text == ".") { continue }
+        let command = at == after_condition || (t[at - 1].upper is "BEGIN" | "THEN" | "ELSE" | "LOOP" |
+            "DO" | ";" | "AS")
+        if command { declaration = t[at].word("DECLARE") }
+        if command && (t[at].upper is "INSERT" | "UPDATE" | "DELETE" | "MERGE") {
+            let p = st_command_cursor(doc, at, end)
+            if (try val_dml(mut p)).is_ok() {
+                scopes.dml.push((at, p.i))
+                i = p.i
+            }
+        } else if command && (t[at].upper is "IF" | "WHILE" | "ELSIF" | "ELSEIF") {
+            i = st_predicate_expr(doc, i, end, index, mut issues)
+            after_condition = i
+        } else if command && t[at].word("SET") && dialect_family(doc.dialect) == "mysql" {
+            i = st_mysql_settings(doc, at, end, index, mut issues)
+        } else if command && t[at].word("SET") {
+            i = st_assignment_predicates(doc, i, end, index, mut issues)
+        } else if command && (t[at].upper is "EXEC" | "EXECUTE") {
+            st_execute_predicates(doc, at, end, index, mut issues)
+        } else if (command && (t[at].upper is "ASSERT" | "PRINT")) || t[at].word("RETURN") || t[at].text == ":=" ||
+            (declaration && (t[at].word("DEFAULT") || (dialect_family(doc.dialect) == "mssql" && t[at].text == "="))) {
+            i = st_predicate_expr(doc, i, end, index, mut issues)
+        } else if command && doc.dialect == "oracle" && t[at].ident() && i < end && t[i].text == "(" {
+            i = std.num.max(i, st_predicate_expr(doc, at, end, index, mut issues))
+        }
+    }
+}
+
+// The event in AS ON SELECT or INSERT is not a query. Each command after
+// DO has independent bindings, even when the list shares one statement span.
+priv fn st_rule_actions(
+    doc: LintInput, object: u64, end: u64, index: u64, mode: str, order: StJoinOrder, mut issues: Vec<Issue>
+) {
+    let t = doc.tokens
+    let condition = end
+    for i in object + 1..end {
+        if t[i].depth != t[object].depth || t[i - 1].text == "." { continue }
+        if t[i].word("WHERE") { condition = i + 1 }
+        if !t[i].word("DO") { continue }
+        if condition < i {
+            st_constant_range(doc, condition, i, index, mut issues)
+            st_query_rules(doc, condition, i, index, mode, order, mut issues)
+        }
+        let start = i + 1
+        if start < end && (t[start].upper is "ALSO" | "INSTEAD") { start += 1 }
+        if start >= end || t[start].word("NOTHING") { return }
+        if t[start].text != "(" {
+            st_query_rules(doc, start, end, index, mode, order, mut issues)
+            return
+        }
+        let depth = t[start].depth + 1
+        let close = std.num.min(matching_paren(t, start), end)
+        start += 1
+        for j in start..close {
+            if t[j].depth != depth || t[j].text != ";" { continue }
+            if start < j { st_query_rules(doc, start, j, index, mode, order, mut issues) }
+            start = j + 1
+        }
+        if start < close { st_query_rules(doc, start, close, index, mode, order, mut issues) }
+        return
+    }
+}
+
+// Only visit actual expressions. Option assignments such as WITH (x = x)
+// have no comparison operator, and SELECTs have their own expression walker.
+priv fn st_ddl_predicates(doc: LintInput, object: u64, end: u64, index: u64, mut issues: Vec<Issue>) {
+    let t = doc.tokens
+    let publication = t[object].word("PUBLICATION")
+    let policy = t[object].word("POLICY")
+    let keyword = if publication { "WHERE" } else { "CHECK" }
+    let i = object + 1
+    while i + 1 < end {
+        let at = i
+        i += 1
+        if t[at - 1].text == "." { continue }
+        if lint_select_keyword(t[at], doc.dialect) { break }
+        if (t[at].word(keyword) || (policy && t[at].word("USING"))) && t[i].text == "(" {
+            let close = matching_paren(t, i)
+            if close >= end { break }
+            st_constant_range(doc, i + 1, close, index, mut issues)
+            i = close + 1
+        } else if (policy && t[at].text == "->") || (!policy && !publication && t[at].word("DEFAULT")) {
+            i = st_predicate_expr(doc, i, end, index, mut issues)
+        }
+    }
+}

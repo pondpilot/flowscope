@@ -6,10 +6,29 @@ priv struct LtTarget {
     priv last: u64
 }
 
-priv fn lt_multiple_wildcard(doc: LintInput) -> bool {
-    match lt_string(lint_options(doc, "LINT_LT_009"), "wildcard_policy") {
-        "multiple" | "multi" | "allow_multiple" => true,
-        _ => false,
+@derive(Copy)
+priv struct LtTargetOptions {
+    active: bool
+    spacing: bool
+    multiple: bool
+    new_line: bool
+    indent: bool
+    indentation: IndentOptions
+    max_length: u64
+}
+
+priv fn lt_target_options(doc: LintInput) -> LtTargetOptions {
+    let config = lint_options(doc, "LINT_LT_009")
+    let policy = lt_string(config, "wildcard_policy")
+    let disabled = lint_disabled(doc.config)
+    LtTargetOptions {
+        active: !disabled.contains("LINT_LT_009")
+        spacing: !disabled.contains("LINT_LT_001")
+        multiple: policy is "multiple" | "multi" | "allow_multiple"
+        new_line: lt_string(config, "single_target_policy") == "new_line"
+        indent: !disabled.contains("LINT_LT_002")
+        indentation: indent_options(doc)
+        max_length: lt_long_options(doc).limit
     }
 }
 
@@ -34,17 +53,70 @@ priv fn lt_first_target(tokens: [Token], select: u64, end: u64) -> u64 {
     i
 }
 
-priv fn lt_targets(tokens: [Token], select: u64, end: u64) -> Vec<LtTarget> {
+// Commas in arrays, object literals, lambda arguments and nested
+// type parameters belong to their expression, even at SELECT depth.
+priv fn lt_targets(doc: LintInput, start: u64, end: u64) -> Vec<LtTarget> {
     let targets: Vec<LtTarget> = []
-    let start = lt_first_target(tokens, select, end)
-    for i in start..end {
-        if tokens[i].text == "," && tokens[i].depth == tokens[select].depth {
-            if i > start { targets.push(LtTarget { first: start, last: i - 1 }) }
-            start = i + 1
+    let i = start
+    while i < end {
+        let comma = projection_item_end(doc.tokens, i, end, doc.dialect)
+        if comma > i { targets.push(LtTarget { first: i, last: comma - 1 }) }
+        i = comma + 1
+    }
+    move targets
+}
+
+// Only a query SELECT starts a projection. Privilege lists and CACHE
+// SELECT use the same word without a select clause.
+priv fn lt_projection_head(doc: LintInput, st: LtStatement, i: u64) -> bool {
+    let tokens = doc.tokens
+    if !lint_select_keyword(tokens[i], doc.dialect) { return false }
+    if i == st.first { return true }
+    if doc.dialect == "postgres" && tokens[st.first].text == "\\" { return false }
+    // Materialize treats the body of CREATE MATERIALIZED VIEW as raw
+    // text. Plain views still contain an ordinary SELECT clause.
+    if doc.dialect == "materialize" && tokens[st.first].word("CREATE") {
+        let kind = st.first + (if tokens[st.first + 1].word("OR") { 3 } else { 1 })
+        if kind + 1 < i && tokens[kind].word("MATERIALIZED") && tokens[kind + 1].word("VIEW") { return false }
+    }
+    if doc.dialect == "sparksql" && tokens[st.first].word("INSERT") && tokens[i].depth == tokens[st.first].depth {
+        // A FROM-first source is an insert clause in Spark's grammar.
+        for j in st.first + 1..i {
+            if tokens[j].depth != tokens[i].depth { continue }
+            if tokens[j].word("FROM") { return false }
+            if tokens[j].word("SELECT") { break }
         }
     }
-    if start < end { targets.push(LtTarget { first: start, last: end - 1 }) }
-    targets
+    if tokens[i - 1].upper is "." | ":" | "CACHE" | "GRANT" | "DENY" | "REVOKE" { return false }
+    if tokens[i].depth == tokens[st.first].depth &&
+        (tokens[st.first].upper is "GRANT" | "DENY" | "REVOKE") { return false }
+    true
+}
+
+priv fn lt_projection_end(doc: LintInput, start: u64, limit: u64, depth: u64) -> u64 {
+    let tokens = doc.tokens
+    let i = start
+    while i < limit {
+        let t = tokens[i]
+        if t.depth < depth { break }
+        if t.depth > depth { i += 1; continue }
+        if t.text is "(" | "[" | "{" {
+            i = infer_step(tokens, i, limit)
+            continue
+        }
+        if t.text is ";" | "|>" { break }
+        if i > start && !(tokens[i - 1].upper is "." | ":" | "AS") {
+            if t.word("EXCLUDE") && doc.dialect == "redshift" && i + 1 < limit && tokens[i + 1].text != "," { break }
+            if t.word("FOR") && i + 1 < limit && (tokens[i + 1].upper is "JSON" | "XML" | "BROWSE") { break }
+            if t.word("GROUP") && tokens[i - 1].word("WITHIN") { i += 1; continue }
+            if t.word("FROM") && tokens[i - 1].word("DISTINCT") { i += 1; continue }
+            if lint_set_operator(t) {
+                if lint_set_rhs(tokens, i, limit, doc.dialect).is_some() { break }
+            } else if lt_target_boundary(t) { break }
+        }
+        i += 1
+    }
+    i
 }
 
 priv fn lt_wildcard(tokens: [Token], target: LtTarget) -> bool {
@@ -59,121 +131,277 @@ priv fn lt_wildcard(tokens: [Token], target: LtTarget) -> bool {
     }
 }
 
-priv fn lt_target_comment(sql: str, tokens: [Token], target: LtTarget, end: u64) -> Option<u64> {
-    let offset = tokens[target.last].end
-    for i in target.last + 1..=tokens.len() {
-        let next = if i == tokens.len() { end } else { tokens[i].start }
-        let first = offset + lt_nonspace_start(sql[offset..std.bytes.find_byte(sql, offset, next, '\n')])
-        if first < next {
-            if sql.byte(first) == '\n' || sql.byte(first) == '\r' { return .None }
-            return .Some(first)
-        }
-        if i == tokens.len() || lt_newline(tokens[i].text) { break }
-        offset = tokens[i].end
+priv fn lt_wildcard_except(tokens: [Token], at: u64) -> bool {
+    tokens[at].word("EXCEPT") && at + 2 < tokens.len() && tokens[at + 1].text == "(" &&
+        !(tokens[at + 2].upper is "SELECT" | "WITH" | "VALUES") && lt_after_wildcard(tokens, at)
+}
+
+// Newlines and comment markers inside a quoted token are data. Only
+// gaps between the expression's tokens can contain layout or comments.
+priv fn lt_target_multiline(sql: str, tokens: [Token], target: LtTarget) -> bool {
+    for i in target.first + 1..target.last + 1 {
+        if lt_newline(sql[tokens[i - 1].end..tokens[i].start]) { return true }
     }
-    .None
+    false
 }
 
-priv fn lt_comment_end(sql: str, start: u64, end: u64) -> u64 {
-    let last = start + lt_nonspace_end(sql[start..end])
-    if sql[start..last].ends_with("*/") { return last }
-    // A line comment's token owns its terminating newline.
-    let next = std.bytes.find_byte(sql, last, end, '\n')
-    if next < end { next + 1 } else { last }
+priv fn lt_target_comments(sql: str, tokens: [Token], first: u64, limit: u64) -> bool {
+    for i in first + 1..limit {
+        if !lt_whitespace(sql[tokens[i - 1].end..tokens[i].start]) { return true }
+    }
+    false
 }
 
-priv fn lt_collapse_target(sql: str, tokens: [Token], st: LtStatement, target: LtTarget, has_from: bool) -> Vec<IssuePatchEdit> {
-    let gap_start = tokens[target.first - 1].end
+// A modifier below SELECT moves with an inline target. The spaces
+// before the modifier and after it belong to different source lines.
+// Leave intervening comments in place when removing the old tokens.
+priv fn lt_collapse_modifier(doc: LintInput, tokens: [Token], first: u64, target: LtTarget,
+                             limit: u64, next: bool, options: LtTargetOptions, newline: str) -> Vec<IssuePatchEdit> {
+    let sql = doc.sql
+    let header = tokens[first - 1].end
+    let at = tokens[first].start
+    let end = tokens[limit - 1].end
     let start = tokens[target.first].start
-    let end = tokens[target.last].end
-    let gap = sql[gap_start..start]
-    let first_comment = gap_start + lt_nonspace_start(gap)
-    let trailing = lt_target_comment(sql, tokens, target, st.end)
-    if first_comment == start && trailing.is_none() {
-        if gap.contains("\n") { return [lt_edit(gap_start, start, " ")] }
-        return []
+    let target_end = tokens[target.last].end
+    let last = tokens[target.first - 1].end
+    let break_at = lt_first_line_space(sql, header, at)
+    if break_at == at || !(sql.byte(break_at) is '\r' | '\n') ||
+        lt_projection_protected(sql[header..at]) || lt_projection_protected(sql[last..start]) ||
+        lt_projection_protected(sql[target_end..end]) || lt_template(sql[at..target_end]) ||
+        (doc.is_templated && !lint_is_literal(doc, Span { start: header, end })) { return [] }
+    let after = break_at + (if sql[break_at..at].starts_with("\r\n") { 2 } else { 1 })
+    let modifier = sql[at..last]
+    let text = sql[start..target_end]
+    let leading = lt_separator_comment(sql[after..at], doc.dialect)
+    if (leading && lt_target_comments(sql, tokens, first, target.first)) ||
+        ((leading || lt_separator_comment(sql[last..start], doc.dialect)) &&
+            lt_target_comments(sql, tokens, target.first, target.last + 1)) { return [] }
+    let prefix = sql[header..break_at]
+    let insert = lt_edit(header, after, "$prefix $modifier $text")
+    // When the projection is already indented below the modifier, LT02
+    // separates the next clause. Consume the first break after the
+    // modifier in that case, just as for a clause already on its own line.
+    let separate = next && options.indent && lt_newline(sql[last..start]) &&
+        !lt_newline(sql[end..tokens[limit].start]) && lt_whitespace(sql[end..tokens[limit].start])
+    if next && !separate && !(sql.byte(end) is '\r' | '\n') {
+        let stop = lt_first_line_space(sql, end, tokens[limit].start)
+        if stop == tokens[limit].start && sql[last..start].ends_with("*/") { return [] }
+        // A trailing comma belongs to the clause, outside the moved
+        // expression. Never swap its comments with those before the target.
+        let tail = sql[target_end..end]
+        if lt_separator_comment(tail, doc.dialect) && lt_separator_comment(sql[last..start], doc.dialect) { return [] }
+        return [move insert, lt_edit(at, last, "$tail$newline"), lt_edit(start, stop, "")]
     }
-    let indent = lt_indent(sql, start, st.start)
-    if first_comment == start {
-        return [lt_edit(gap_start, start, " "), lt_append_after(sql, end, true, "\n$indent")]
+    let line = lt_line_start(sql, at, after)
+    let trim = if next { line + lt_nonspace_end(sql[line..at]) } else { at }
+    let extra = if trim < at && trim > line { newline } else { "" }
+    let space = lt_first_line_space(sql, last, start)
+    let skip = if (space == last || options.spacing) && space < start && (sql.byte(space) is '\n' | '\r') {
+        lex_after_newline(sql, space)
+    } else { space }
+    let margin = lt_line_start(sql, start, skip)
+    let remove = margin + lt_nonspace_end(sql[margin..start])
+    let edits: Vec<IssuePatchEdit> = [move insert]
+    if skip == remove {
+        edits.push(lt_edit(trim, target_end, extra))
+    } else {
+        edits.push(lt_edit(trim, skip, ""))
+        edits.push(lt_edit(remove, target_end, extra))
     }
+    if separate { edits.push(lt_edit(end, tokens[limit].start, newline)) }
+    move edits
+}
+
+// A single target replaces the first newline. Preserve any remaining
+// blank lines and comments. With a following clause, its first gap takes
+// the old target's place, including the original indentation.
+priv fn lt_collapse_target(doc: LintInput, tokens: [Token], select: u64, target: LtTarget, limit: u64,
+                           options: LtTargetOptions, newline: str) -> Vec<IssuePatchEdit> {
+    let sql = doc.sql
+    let next_clause = limit < tokens.len() && tokens[limit].depth == tokens[target.first].depth &&
+        !(tokens[limit].text is ";" | "|>") && !lint_set_operator(tokens[limit])
+    if target.first > select + 1 {
+        let before = sql[tokens[select].end..tokens[select + 1].start]
+        if lt_newline(before) {
+            return lt_collapse_modifier(doc, tokens, select + 1, target, limit, next_clause, options, newline)
+        }
+        if !lt_whitespace(before) { return [] }
+    }
+    let header = tokens[target.first - 1].end
+    let start = tokens[target.first].start
+    let end = tokens[if next_clause { limit - 1 } else { target.last }].end
+    let gap = sql[header..start]
+    let lf = std.bytes.find_byte(sql, header, start, '\n')
+    if lf == start || lt_projection_protected(gap) { return [] }
+    if doc.is_templated && !lint_is_literal(doc, Span { start: header, end }) { return [] }
+    let first = if lf > header && sql.byte(lf - 1) == '\r' { lf - 1 } else { lf }
+    // A comment on the SELECT line must remain with that header.
+    if !lt_whitespace(sql[header..first]) { return [] }
+    let line = lt_line_start(sql, start, lf + 1)
+    let trim = line + lt_nonspace_end(sql[line..start])
+    let remove = trim
+    let stop = end
+    let extra = ""
+    let suffix = ""
+    if next_clause {
+        let after = tokens[limit].start
+        let next = sql[end..after]
+        if next.starts_with("\n") || next.starts_with("\r\n") {
+            if trim < start {
+                extra = newline.clone()
+                if trim == line { stop += if next.starts_with("\r\n") { 2 } else { 1 } }
+            }
+        } else {
+            extra = newline.clone()
+            remove = start
+            stop = lt_first_line_space(sql, end, after)
+            if stop == after && gap.ends_with("*/") { return [] }
+            if options.indent && trim > line && stop == after {
+                // The target shared its line with a block comment. Keep
+                // the LT02 break after the comment as well as before it.
+                remove = trim
+                suffix = newline.clone()
+            }
+        }
+    }
+    let rest = sql[lf + 1..remove]
+    if lt_whitespace(rest) {
+        // Avoid rewriting the expression or a template inside it.
+        let edits: Vec<IssuePatchEdit> = [lt_edit(first, start, " ")]
+        let padding = "$extra$rest"
+        if sql[end..stop] != padding { edits.push(lt_edit(end, stop, padding)) }
+        return move edits
+    }
+    // Moving the target across trivia must never swap two comments or
+    // copy text from a non-literal region of the source map.
     let text = sql[start..end]
-    let last_comment_end = lt_comment_end(sql, first_comment, start)
-    if trailing is .Some(tail) {
-        return [
-            lt_edit(gap_start, first_comment, " $text\n$indent"),
-            lt_edit(last_comment_end, tail, indent)
-        ]
-    }
-    let subsequent = has_from || lt_newline(sql[end..tokens[tokens.len() - 1].end])
-    if !subsequent {
-        return [lt_edit(gap_start, first_comment, " $text "), lt_edit(last_comment_end, end, "")]
-    }
-    let line = lt_line_start(sql, start, st.start)
-    let remove = if line > st.start && first_comment < line { line - 1 } else { last_comment_end }
-    [lt_edit(gap_start, first_comment, " $text\n$indent"), lt_edit(remove, end, "")]
+    if !lt_separator_comment(rest, doc.dialect) || lt_target_comments(sql, tokens, target.first,
+        if next_clause { limit } else { target.last + 1 }) ||
+        lt_template(text) || (doc.is_templated && !lint_is_literal(doc, Span { start: first, end: stop })) { return [] }
+    [lt_edit(first, lf + 1, " $text$extra"), lt_edit(remove, stop, suffix)]
 }
 
-priv fn lt_reflow_targets(sql: str, tokens: [Token], st: LtStatement, select: u64, targets: [LtTarget],
-    from: u64, only_from: bool) -> Vec<IssuePatchEdit> {
-    if from >= tokens.len() || !tokens[from].word("FROM") { return [] }
-    let first = targets[0].first
-    let comments = for i in first..=from {
-        if !lt_whitespace(sql[tokens[i - 1].end..tokens[i].start]) { break true }
-    } else { false }
-    let end = tokens[from].start
-    if targets.len() < 2 || comments {
-        let last = tokens[targets[targets.len() - 1].last].end
-        if only_from && lt_whitespace(sql[last..end]) && !lt_newline(sql[last..end]) {
-            return [lt_edit(last, end, "\n")]
+// Delete horizontal whitespace up to the first comment in the current
+// separator. Further spaces belong to that comment, not to the comma.
+priv fn lt_target_space(sql: str, at: u64, stop: u64, mut edits: Vec<IssuePatchEdit>) -> bool {
+    let end = at + lt_nonspace_start(sql[at..stop])
+    if end > at { edits.push(lt_edit(at, end, "")) }
+    end == stop
+}
+
+// Whitespace before FROM is outside the projection. Preserve each
+// comment separately and change only the gaps around it.
+priv fn lt_from_break(sql: str, start: u64, end: u64, dialect: str, line: str,
+                      indented: bool, mut edits: Vec<IssuePatchEdit>) {
+    let gap = sql[start..end]
+    if lt_projection_protected(gap) { return }
+    let at = start
+    let spaces: Vec<Span> = []
+    while at < end {
+        let next = at + lt_nonspace_start(sql[at..end])
+        if next == end { break }
+        let (stop, kind) = lex_read(sql[..end], next, dialect, 0, false)
+        if kind != "comment" || stop <= next { return }
+        if next > at && !indented { spaces.push(Span { start: at, end: next }) }
+        at = stop
+    }
+    for space in spaces { edits.push(lt_edit(space.start, space.end, "")) }
+    edits.push(lt_edit(at, end, line))
+}
+
+// LT09 owns the line breaks. Preserve existing target indentation, and
+// only supply new indentation when the indentation rule is also enabled.
+priv fn lt_reflow_targets(doc: LintInput, tokens: [Token], st: LtStatement, select: u64, targets: [LtTarget],
+    from: u64, options: LtTargetOptions, newline: str) -> Vec<IssuePatchEdit> {
+    let sql = doc.sql
+    let edits: Vec<IssuePatchEdit> = []
+    let indent = options.indent
+    let base = if indent { lt_indent(sql, tokens[select].start, st.start) } else { "" }
+    if indent && options.indentation.unit > 1024 { return [] }
+    let unit = if indent { indent_text(options.indentation, options.indentation.unit) } else { "" }
+    let target_break = "$newline$base$unit"
+    if target_break.len() > (MAX_SOURCE_BYTES - std.num.min(sql.len(), MAX_SOURCE_BYTES)) / targets.len() { return [] }
+    for target in targets {
+        let prev = target.first - 1
+        let start = tokens[target.first].start
+        let left = if prev > select && tokens[prev].text == "," { prev - 1 } else { prev }
+        let anchor = tokens[left].end
+        if lt_newline(sql[tokens[left].start..start]) || lt_projection_protected(sql[anchor..start]) { continue }
+        let clear = prev == select || tokens[prev].text != "," ||
+            lt_target_space(sql, anchor, tokens[prev].start, mut edits)
+        let gap = tokens[prev].end
+        if clear && lt_whitespace(sql[gap..start]) {
+            edits.push(lt_edit(gap, start, target_break))
+        } else {
+            if clear { let _ = lt_target_space(sql, gap, start, mut edits) }
+            edits.push(lt_edit(start, start, target_break))
         }
-        return []
     }
-    let base = lt_indent(sql, tokens[select].start, st.start)
-    let replacement = "\n"
-    for i in 0..targets.len() {
-        let target = targets[i]
-        replacement.push(base)
-        replacement.push("    ")
-        replacement.push(sql[tokens[target.first].start..tokens[target.last].end])
-        if i + 1 < targets.len() { replacement.push(",") }
-        replacement.push("\n")
+    if from < tokens.len() && tokens[from].word("FROM") {
+        let end = tokens[from].start
+        let last = tokens[from - 1].end
+        if !lt_newline(sql[tokens[targets[targets.len() - 1].first].start..end]) {
+            let first = targets[0].first
+            let indented = indent && lt_newline(sql[tokens[first - 1].end..tokens[first].start])
+            lt_from_break(sql, last, end, doc.dialect, "$newline$base", indented, mut edits)
+        }
     }
-    replacement.push(base)
-    [lt_edit(tokens[first - 1].end, end, replacement)]
+    move edits
 }
 
-priv fn lt_select_targets(sql: str, tokens: [Token], st: LtStatement, multiple: bool, mut issues: Vec<Issue>) {
-    for i in 0..tokens.len() {
+priv fn lt_inline_target(tokens: [Token], targets: [LtTarget], options: LtTargetOptions) -> bool {
+    targets.len() == 1 && !options.new_line && !(options.multiple && lt_wildcard(tokens, targets[0]))
+}
+
+priv fn lt_select_targets(doc: LintInput, st: LtStatement, options: LtTargetOptions, newline: str, mut issues: Vec<Issue>) {
+    let sql = doc.sql
+    let tokens = doc.tokens.view_of()[..st.limit]
+    for i in st.first..st.limit {
+        if !lt_projection_head(doc, st, i) { continue }
         let select = tokens[i]
-        if !select.word("SELECT") { continue }
-        let end = i + 1
-        while end < tokens.len() {
-            let t = tokens[end]
-            if t.depth < select.depth || (t.depth == select.depth && lt_target_boundary(t)) { break }
-            end += 1
-        }
-        let targets = lt_targets(tokens, i, end)
+        let (first, _) = lint_projection_start(doc.tokens, i + 1, st.limit, doc.dialect)
+        let end = lt_projection_end(doc, first, st.limit, select.depth)
+        let targets = lt_targets(doc, first, end)
         if targets.is_empty() { continue }
+        let clause = Span { start: select.start, end: tokens[end - 1].end }
+        if doc.is_templated && lint_ignored_anchor(doc, clause) { continue }
         let has_from = end < tokens.len() && tokens[end].word("FROM")
         let edits: Vec<IssuePatchEdit> = []
-        if targets.len() == 1 && !(multiple && lt_wildcard(tokens, targets[0])) {
+        if lt_inline_target(tokens, targets, options) {
             let target = targets[0]
             let start = tokens[target.first].start
-            if !sql[select.start..start].contains("\n") || sql[start..tokens[target.last].end].contains("\n") { continue }
-            edits = lt_collapse_target(sql, tokens, st, target, has_from)
+            let header = tokens[target.first - 1].end
+            let split = target.first > i + 1 && lt_newline(sql[select.end..tokens[i + 1].start])
+            if (!split && !lt_newline(sql[header..start])) || lt_target_multiline(sql, tokens, target) { continue }
+            let line = lt_line_start(sql, select.start, 0)
+            // LT05 may have put the target on a new line to fit the
+            // terminator or another clause. Include that suffix when
+            // checking whether a join would undo its work. The lint
+            // finding itself still applies to a single-line target.
+            let stop = std.bytes.find_byte(sql, tokens[target.last].end, sql.len(), '\n')
+            if stop > start && sql.byte(stop - 1) == '\r' { stop -= 1 }
+            let width = if split {
+                let modifier = tokens[i + 1].start
+                sql[line..lt_first_line_space(sql, select.end, modifier)].char_count() +
+                    1 + sql[modifier..header].char_count()
+            } else { sql[line..lt_first_line_space(sql, header, start)].char_count() }
+            if options.max_length == 0 || width + 1 +
+                sql[start..stop].char_count() <= options.max_length {
+                edits = lt_collapse_target(doc, tokens, i, target, end, options, newline)
+            }
         } else {
             let same_line = for target in targets {
                 let prev = target.first - 1
                 while prev > i && tokens[prev].text == "," { prev -= 1 }
-                if !sql[tokens[prev].end..tokens[target.first].start].contains("\n") { break true }
+                if !lt_newline(sql[tokens[prev].start..tokens[target.first].start]) { break true }
             } else { false }
             let last = targets[targets.len() - 1]
             let shares_from = has_from && !sql[tokens[last.first].start..tokens[end].start].contains("\n")
             if !same_line && !shares_from { continue }
-            edits = lt_reflow_targets(sql, tokens, st, i, targets, end, !same_line && shares_from)
+            edits = lt_reflow_targets(doc, tokens, st, i, targets, end, options, newline)
         }
-        issues.push(lt_issue("LINT_LT_009", "Select targets should be on a new line unless there is only one target.",
-            st.index, .Some(select.span()), move edits))
+        let anchor = if doc.dialect == "generic" { select.span() } else { clause }
+        issues.push(lt_issue("LINT_LT_009", "Select targets should be on a new line unless there is only one select target.",
+            st.index, .Some(anchor), move edits))
     }
 }

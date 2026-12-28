@@ -11,16 +11,31 @@ pub fn analyze_expression(mut ctx: Context, tokens: Vec<Token>, start: u64, end:
         if scan.limited_after == .Some(i) { expr_warn_depth(mut ctx) }
         if i == scan.queries.len() { break }
         let query = scan.queries[i]
-        analyze_expression_subquery(mut ctx, tokens, query.start, query.end)
+        let quantified = query.start >= start + 2 && tokens[query.start - 1].text == "(" &&
+            (tokens[query.start - 2].upper is "ANY" | "ALL" | "SOME")
+        if quantified || ctx.projection.is_some() {
+            // A predicate supplies a row dependency. Its projected columns
+            // do not become output fields of the enclosing relation.
+            let operand = rel_derived_query(mut ctx, tokens, query.start, query.end, .None)
+            if ctx.projection is .Some(result) {
+                column_flow(mut ctx, operand.id, result.owner, .None, false)
+            } else if ctx.sink is .Some(sink) { column_flow(mut ctx, operand.id, sink, .None, false) }
+        } else { analyze_expression_subquery(mut ctx, tokens, query.start, query.end) }
     }
+    expr_validate(mut ctx, tokens, start, end, clause)
+}
+
+priv fn expr_validate(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64, clause: str) {
     let refs = column_refs_with_warning(mut ctx, tokens, start, end)
     for reference in refs {
-        if reference.table.is_none() { continue }
-        let .Some(relation) = resolve_column(ctx, reference) else { continue }
-        if schema_validate_column(ctx.reg, relation.canonical, reference.column, ctx.index) is .Some(issue) {
-            ctx.issues.push(issue)
-        }
-        record_source_column(mut ctx, relation.canonical, reference.column, .None)
+        if reference.table.is_none() || reference.pseudocolumn { continue }
+        if (ctx.reg.dialect is "snowflake" | "flink") && rel_generated_column(ctx, reference).is_some() { continue }
+        // A BigQuery pipe AS can qualify a computed field. Validate
+        // the underlying inputs and retain the written filter below.
+        if query_bigquery_pipe(ctx) && column_alias_refs(ctx, reference) is .Some(inputs) {
+            let sources = inputs.to_owned()
+            for source in sources { expr_validate_source(mut ctx, source) }
+        } else { expr_validate_source(mut ctx, reference) }
     }
     check_expr_types(tokens, start, end, ctx.reg.dialect, ctx.index, mut ctx.issues, ctx.requested_dialect)
     if !(clause is "WHERE" | "HAVING" | "JOIN_ON") { return }
@@ -35,6 +50,16 @@ pub fn analyze_expression(mut ctx: Context, tokens: Vec<Token>, start: u64, end:
         let sources = column_refs(tokens, predicate.start, predicate.end, ctx.reg.dialect, ctx.requested_dialect)
         expr_capture(mut ctx, tokens, predicate, sources, clause)
     }
+}
+
+priv fn expr_validate_source(mut ctx: Context, reference: ColumnRef) {
+    let .Some(relation) = resolve_column(ctx, reference) else { return }
+    // Positional aliases were validated against the exposed fields.
+    if relation.exposed.is_some() { return }
+    if schema_validate_column(ctx.reg, relation.canonical, reference.column, ctx.index) is .Some(issue) {
+        ctx.issues.push(issue)
+    }
+    record_source_column(mut ctx, relation.canonical, reference.column, .None)
 }
 
 // Use the expression grammar to distinguish logical operators from bare

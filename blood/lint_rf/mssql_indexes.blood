@@ -1,0 +1,49 @@
+namespace flowscope
+
+// Index keys, ordered columns, included columns and filtered statistics
+// share a table scope. Never treat WITH options, geometry grid settings
+// or path text as column references.
+priv fn rf_mssql_index(
+    doc: LintInput, start: u64, first: u64, end: u64, rules: RfOptions, mut out: RfFindings
+) {
+    let t = doc.tokens
+    let depth = t[start].depth
+    let i = rf_name_list(t, first, end, rules, mut out)
+    if i < end && (t[i].upper is "ORDER" | "INCLUDE") {
+        i = rf_name_list(t, i + 1, end, rules, mut out)
+    }
+    if i < end && t[i].word("WHERE") {
+        let p = ValParser { t: t.view_of()[..end], sql: doc.sql, i: i + 1, dialect: rules.dialect, lint_extensions: true }
+        if (try val_mssql_index_filter(mut p)).is_err() { return }
+        let block = RfBlock {}
+        rf_add(mut block, i + 1, p.i, .Expressions)
+        rf_visit_block(doc, rules, start, end, block, mut out)
+        i = p.i
+    }
+    if start > 0 && t[start - 1].word("XML") {
+        // A secondary XML index can name a primary index and one of
+        // its promoted paths. A selective index declares the paths.
+        if i + 3 < end && am_pair(t, i, end, "USING", "XML") && t[i + 2].word("INDEX") {
+            rf_candidate(t[i + 3], .Other, rules, mut out)
+            i += 4
+        }
+        if i + 2 < end && am_pair(t, i, end, "WITH", "XMLNAMESPACES") && t[i + 2].text == "(" {
+            let close = rf_close(t, i + 2, end)
+            for j in i + 3..close {
+                if t[j - 1].word("AS") && t[j].ident() { rf_candidate(t[j], .Other, rules, mut out) }
+            }
+            i = close + 1
+        }
+        if i < end && t[i].word("FOR") { let _ = rf_name_list(t, i + 1, end, rules, mut out) }
+        return
+    }
+    // ON filegroup or ON partition_scheme(column) follows any WITH
+    // options. The option values themselves may contain ON.
+    for at in i..end {
+        if t[at].depth != depth || !(t[at].upper is "ON" | "FILESTREAM_ON") || at + 1 >= end { continue }
+        if t[at + 1].ident() {
+            rf_candidate(t[at + 1], .Other, rules, mut out)
+            let _ = rf_name_list(t, at + 2, end, rules, mut out)
+        }
+    }
+}

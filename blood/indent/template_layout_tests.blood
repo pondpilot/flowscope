@@ -1,0 +1,225 @@
+namespace flowscope
+
+test "LT02 reports the source extent of a word adjoining a template expression" {
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let config = lint_test_selection("LINT_LT_002")?
+    let prefix = "SELECT\n    a,\n"
+    for pair in [("col{{ 'suffix' }}", "col{{ 'suffix' }}"), ("col{{ ' alias_name' }}", "col"),
+                 ("{{ 'first' }}_{{ 'second' }}", "{{ 'first' }}_{{ 'second' }}")] {
+        let sql = "$prefix${pair.0}\nFROM src"
+        let issues = lint_source(sql, "ansi", config, template)
+        let start = prefix.len()
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + pair.1.len() })
+        assert issues[0].autofix is .Some(fix) && fix.edits == [lt_edit(start, start, "    ")]
+    }
+}
+
+test "LT02 anchors consumed whitespace but only edits the final line margin" {
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let config = lint_test_selection("LINT_LT_002")?
+    let opening = "{% if true -%}"
+    let body = "SELECT '茶'"
+    let closing = "{%- endif %}\r\n"
+    let sql = "$opening \r\n\r\n  $body\r\n  $closing"
+    let issues = lint_source(sql, "ansi", config, template)
+    assert issues.len() == 2
+    let at = sql.find(body)?
+    assert issues[0].span == .Some(Span { start: opening.len(), end: at })
+    assert issues[0].message == "Expected indent of 4 spaces."
+    assert issues[0].autofix is .Some(fix) && fix.edits == [lt_edit(at - 2, at, "    ")]
+    let close = sql.find(closing)?
+    assert issues[1].span == .Some(Span { start: at + body.len(), end: close })
+    assert issues[1].message == "Expected no indent."
+    assert issues[1].autofix is .Some(fix) && fix.edits == [lt_edit(close - 2, close, "")]
+    let fixed = fix_sql(sql, "ansi", config, FixOptions {}, template)
+    assert fixed.sql == "$opening \r\n\r\n    $body\r\n$closing"
+    assert lint_source(fixed.sql, "ansi", config, template).is_empty()
+}
+
+test "LT02 corrects a consumed outer block margin and its SQL body independently" {
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let config = lint_test_selection("LINT_LT_002")?
+    let sql = "  {%- if true -%}\nSELECT 1\n  {%- endif %}\n"
+    let issues = lint_source(sql, "ansi", config, template)
+    assert issues.len() == 2
+    assert issues[0].span == .Some(Span { start: 0, end: 2 })
+    assert issues[0].message == "First line should not be indented."
+    assert issues[1].span == .Some(Span { start: 17, end: 18 })
+    let fixed = fix_sql(sql, "ansi", config, FixOptions {}, template)
+    assert fixed.sql == "{%- if true -%}\n    SELECT 1\n{%- endif %}\n"
+    assert lint_source(fixed.sql, "ansi", config, template).is_empty()
+}
+
+test "LT02 template margin pairing ignores noqa inside an escaped quoted identifier" {
+    let name = "`a\\` -- noqa: LT02\n   x`"
+    let sql = "  {%- if true -%}\nSELECT $name\n  {%- endif %}\n"
+    let fixed = "{%- if true -%}\n    SELECT $name\n{%- endif %}\n"
+    for dialect in ["clickhouse", "bigquery"] {
+        let issues = indent_run(sql, dialect, .Null)
+        assert issues.len() == 2 && issues[0].autofix is .Some(fix) && fix.edits.len() == 2
+        assert lt_fixed(sql, issues) == fixed && indent_run(fixed, dialect, .Null).is_empty()
+        let actual = "  {%- if true -%}\nSELECT 1 -- noqa: LT02\n  {%- endif %}\n"
+        let separate = indent_run(actual, dialect, .Null)
+        assert separate.len() == 3 && separate[0].autofix is .Some(open) && open.edits.len() == 1
+    }
+}
+
+test "LT02 repeated statements use one source margin and the first rendered statement index" {
+    let begin = "SELECT 'λ';\r\n{% for x in [1,2,3] %}"
+    let tail = "\r\n{% endfor %}\r\nSELECT\r\n"
+    let raw = "${begin}SELECT\r\n  a\r\nFROM t;$tail  z;\r\n"
+    let expected = "$begin\r\n    SELECT\r\n        a\r\n    FROM t;$tail    z;\r\n"
+    let config = lint_test_selection("LINT_LT_002")?
+    let flat = lint_test_selection("LINT_LT_002", r#"{"indentation":{"template_blocks_indent":false}}"#)?
+    for mode in ["jinja", "dbt"] {
+        let template: Option<std.json.Value> = .Some(tmpl_mode_config(mode))
+        let reports = lint_source(raw, "ansi", config, template)
+        assert reports.len() == 4
+        assert reports[0].span == .Some(Span { start: begin.len(), end: begin.len() + 6 })
+        for i in 0..3 { assert reports[i].statement_index == .Some(1) }
+        assert reports[3].statement_index == .Some(4)
+        let at = raw.find("  z;")?
+        assert reports[3].span == .Some(Span { start: at, end: at + 2 })
+        assert fix_sql(raw, "ansi", config, FixOptions {}, template).sql == expected
+        assert lint_source(expected, "ansi", config, template).is_empty()
+        assert fix_sql(raw, "ansi", flat, FixOptions {}, template).sql ==
+            "${begin}SELECT\r\n    a\r\nFROM t;$tail    z;\r\n"
+    }
+}
+
+test "LT02 protects generated quoted content in loops and still fixes adjacent source lines" {
+    let config = lint_test_selection("LINT_LT_002")?
+    let head = "SELECT 0;\r\n{% for x in [1,2,3] %}\r\n"
+    let tail = "\r\n{% endfor %}\r\nSELECT\r\n"
+    for (dialect, delimiter) in [
+        ("ansi", "{{ \"'\" }}"), ("ansi", "{{ '\"' }}"), ("postgres", r"{{ '$$' }}"),
+        ("mysql", "{{ '`' }}"), ("bigquery", "{{ '`' }}"),
+    ] {
+        let body = "SELECT ${delimiter}α\r\n  β$delimiter;"
+        let raw = "$head$body$tail   z;\r\n"
+        let expected = "$head    $body$tail    z;\r\n"
+        for mode in ["jinja", "dbt"] {
+            let template: Option<std.json.Value> = .Some(tmpl_mode_config(mode))
+            let reports = lint_source(raw, dialect, config, template)
+            assert reports.len() == 2 && reports[0].code == "LINT_LT_002"
+            assert reports[0].autofix is .Some(first) && first.edits == [lt_edit(head.len(), head.len(), "    ")]
+            assert reports[1].statement_index == .Some(4)
+            for unsafe in [false, true] {
+                let options = FixOptions { include_unsafe: unsafe }
+                assert fix_sql(raw, dialect, config, options, template).sql == expected
+                assert !fix_sql(expected, dialect, config, options, template).changed
+            }
+        }
+    }
+}
+
+test "LT02 respects the render limit for two absent branches with generated quotes" {
+    let first = "SELECT {{ \"'\" }}a\n  b{{ \"'\" }};"
+    let second = "SELECT {{ \"'\" }}c\n  d{{ \"'\" }};"
+    let raw = "{% if false %}\n$first\n{% elif false %}\n$second\n{% else %}\nSELECT\nx\nFROM tt;\n{% endif %}\n"
+    for mode in ["jinja", "dbt"] {
+        let template: Option<std.json.Value> = .Some(tmpl_mode_config(mode))
+        for (limit, left, right, count) in [(1u64, "", "", 3u64), (2u64, "    ", "", 4u64), (3u64, "    ", "    ", 5u64)] {
+            let config = lint_test_selection("LINT_LT_002", "{\"core\":{\"render_variant_limit\":$limit}}")?
+            let top = "{% if false %}\n$left$first\n{% elif false %}\n$right$second\n"
+            let expected = "$top{% else %}\n    SELECT\n        x\n    FROM tt;\n{% endif %}\n"
+            let reports = lint_source(raw, "ansi", config, template)
+            assert reports.len() == count
+            for issue in reports { assert issue.code == "LINT_LT_002" && issue.statement_index == .Some(0) }
+            assert fix_sql(raw, "ansi", config, FixOptions {}, template).sql == expected
+            assert lint_source(expected, "ansi", config, template).is_empty()
+            assert !fix_sql(expected, "ansi", config, FixOptions { include_unsafe: true }, template).changed
+        }
+    }
+}
+
+test "LT02 skips failed alternate SQL and empty loops, including their closing margins" {
+    let config = lint_test_selection("LINT_LT_002")?
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    for hidden in [
+        "{% if false %}\nSELECT\nx FROM;\n  {% endif %}",
+        "{% if false %}\nSELECT\n  {{ missing }};\n  {% endif %}",
+        "{% for k in [] %}\nSELECT\n  q;\n  {% endfor %}",
+        "{% for k in [] %}SELECT x /*\n  untouched */ FROM t;\n{% endfor %}",
+    ] {
+        assert lint_source(hidden, "ansi", config, template).is_empty()
+        let raw = "$hidden\nSELECT\nz;\n"
+        let issues = lint_source(raw, "ansi", config, template)
+        assert issues.len() == 1 && issues[0].span is .Some(at) && at.start == raw.find("z;")?
+        assert fix_sql(raw, "ansi", config, FixOptions {}, template).sql == "$hidden\nSELECT\n    z;\n"
+    }
+    let head = "{% for k in [1,2] %}\n"
+    let end = "\n{% endfor %}\n"
+    let nested = "$head{% for x in [1,2] %}\nSELECT\n  b -- noqa: LT02\nFROM t;\n{% endfor %}$end"
+    let expected = "$head    {% for x in [1,2] %}\n        SELECT\n  b -- noqa: LT02\n        FROM t;\n    {% endfor %}$end"
+    assert fix_sql(nested, "ansi", config, FixOptions {}, template).sql == expected
+    assert lint_source(expected, "ansi", config, template).is_empty()
+}
+
+test "LT02 anchors the report inside a split quoted operand and edits only the outer margins" {
+    let config = lint_test_selection("LINT_LT_002")?
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let head = "SELECT\n"
+    for tag in ["{{ '' }}", "{# removed #}", "{% if true %}"] {
+        let end = if tag.starts_with("{%") { "{% endif %}" } else { "" }
+        let value = "'a$tag$end\n  b' AS name FROM t;"
+        let raw = "$head$value"
+        let reports = lint_source(raw, "ansi", config, template)
+        let at = head.len() + 2
+        assert reports.len() == 2 && reports[0].span == .Some(Span { start: at, end: at + tag.len() })
+        assert reports[0].autofix is .Some(fix) && fix.edits == [lt_edit(head.len(), head.len(), "    ")]
+        let from = raw.find(" FROM")?
+        assert reports[1].autofix is .Some(split) && split.edits == [lt_edit(from, from + 1, "\n")]
+        let expected = value.replace(" FROM", "\nFROM")
+        assert fix_sql(raw, "ansi", config, FixOptions {}, template).sql == "$head    $expected"
+    }
+}
+
+test "LT02 respects physical suppression and indentation when a named template has no tags" {
+    let config = lint_test_selection("LINT_LT_002")?
+    let sql = "SELECT\r\n  x, -- noqa: LT02\r\n y\r\nFROM t;\r\n"
+    let raw = lint_source(sql, "ansi", config, .None)
+    assert raw.len() == 1 && raw[0].span is .Some(at) && at.start == sql.find(" y")?
+    for mode in ["jinja", "dbt"] {
+        let template: Option<std.json.Value> = .Some(tmpl_mode_config(mode))
+        let reports = lint_source(sql, "ansi", config, template)
+        assert reports.len() == 1 && reports[0].span == raw[0].span
+        assert reports[0].autofix == raw[0].autofix
+        let fixed = fix_sql(sql, "ansi", config, FixOptions {}, template)
+        assert fixed.sql == "SELECT\r\n  x, -- noqa: LT02\r\n    y\r\nFROM t;\r\n"
+        assert lint_source(fixed.sql, "ansi", config, template).is_empty()
+    }
+}
+
+test "LT02 shares the render cap across separate conditionals" {
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let sql = "SELECT 0;\n"
+    let arm = "{% if false %}\nSELECT 1;\n{% endif %}\n"
+    let indented = arm.replace("SELECT 1;", "    SELECT 1;")
+    for _ in 0..12 { sql.push(arm) }
+    for (limit, count) in [(1u64, 0u64), (5u64, 4u64), (30u64, 9u64)] {
+        let config = lint_test_selection("LINT_LT_002", "{\"core\":{\"render_variant_limit\":$limit}}")?
+        let issues = lint_source(sql, "ansi", config, template)
+        assert issues.len() == count
+        let expected = "SELECT 0;\n"
+        for i in 0..12 { expected.push(if i < count { indented } else { arm }) }
+        assert fix_sql(sql, "ansi", config, FixOptions {}, template).sql == expected
+        assert lint_source(expected, "ansi", config, template).is_empty()
+    }
+}
+
+test "LT02 rebases source margins after repeated statements in a named input" {
+    let config = lint_test_selection("LINT_LT_002")?
+    let raw = "SELECT '茶';\n{% for i in [1,2] %}\nSELECT 1;\n{% endfor %}\nSELECT\n z;\n"
+    let errors: Vec<Issue> = []
+    let mapping = TemplateSourceMap { track: true }
+    let sql = tmpl_render(raw, tmpl_mode_config("jinja"), mut errors, mut mapping)
+    let spans = statement_spans(sql, "ansi")
+    assert spans.len() == 4 && errors.is_empty()
+    let issues = lint_template_document(sql, "ansi", config, spans, 7, .Some("model.sql"), raw,
+        [.None, .None, .None, .None], false, mapping)
+    assert issues.len() == 2
+    assert issues[0].statement_index == .Some(8) && issues[0].source_name == .Some("model.sql")
+    assert issues[1].statement_index == .Some(10) && issues[1].source_name == .Some("model.sql")
+    assert issues[1].span is .Some(margin) && margin.start == raw.find(" z")?
+}

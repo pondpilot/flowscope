@@ -1,0 +1,160 @@
+namespace flowscope
+
+// Type names can also be ordinary identifiers (SELECT date, text) or
+// constructors (DATE(ts)). Only start a type in a grammatical type slot.
+priv fn cp_type_site(t: [Token], i: u64, dialect: str, declaration: bool, groups: Vec<CpCall>) -> bool {
+    if i == 0 { return false }
+    let prev = t[i - 1]
+    if prev.text == "::" { return dialect_family(dialect) != "mssql" }
+    if dialect == "vertica" && i >= 2 && prev.text == "!" && t[i - 2].text == "::" &&
+        t[i - 2].end == prev.start { return true }
+    if i >= 2 && prev.word("TYPE") && (t[i - 2].upper is "CREATE" | "ALTER") {
+        return dialect_family(dialect) != "mssql"
+    }
+    // Only a declaration's outer column or parameter list introduces
+    // name/type pairs. CHECK and DEFAULT groups contain expressions.
+    if declaration && (groups.is_empty() || groups.len() == 1 && groups[0].open > 0 &&
+        !(t[groups[0].open - 1].upper is "CHECK" | "DEFAULT" | "AS")) {
+        if prev.word("RETURNS") { return true }
+        if i >= 2 && prev.ident() && (t[i - 2].upper is "(" | "," | "COLUMN" | "ADD") &&
+            !(prev.upper is "PRIMARY" | "FOREIGN" | "CONSTRAINT" | "UNIQUE" | "CHECK" | "INDEX" | "KEY") &&
+            !fmt_column_option(t[i].upper) { return true }
+    }
+    if groups.is_empty() { return false }
+    let group = groups[groups.len() - 1]
+    if group.open == 0 { return false }
+    let function = t[group.open - 1]
+    // The PostgreSQL function grammar accepts a cast-like argument,
+    // including XMLFOREST and XMLATTRIBUTES. A SELECT alias in the
+    // same parentheses does not follow a single complete expression.
+    if dialect == "postgres" && prev.word("AS") && group.open + 2 < i &&
+        function.kind == "word" && !(t[group.open + 1].upper is "SELECT" | "WITH" | "VALUES") &&
+        (cp_function(t, group.open - 1, dialect) || group.open > 1 && t[group.open - 2].text == ".") {
+        let mode = function.word("XMLSERIALIZE") && (t[group.open + 1].upper is "DOCUMENT" | "CONTENT")
+        let start = if mode { group.open + 2 } else { group.open + 1 }
+        let p = ValParser { t: t[..i - 1], i: start, dialect, sql: "", lint_extensions: true }
+        if (try val_expr(mut p)).is_ok() && p.i == i - 1 { return true }
+    }
+    if function.kind != "word" || (group.open > 1 && t[group.open - 2].text == ".") { return false }
+    match function.upper {
+        "CAST" | "TRY_CAST" | "SAFE_CAST" => prev.word("AS"),
+        "TRYCAST" if dialect == "teradata" => prev.word("AS"),
+        "WEIGHT_STRING" if dialect is "mysql" | "mariadb" => prev.word("AS") && (t[i].upper is "CHAR" | "BINARY"),
+        "CONVERT" | "TRY_CONVERT" => match dialect_family(dialect) {
+            "mssql" | "redshift" => prev.text == "(",
+            "mysql" => group.argument == 2 && prev.text == "," &&
+                cp_mysql_keyword_call(t, group.open - 1, dialect),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+// The native parser can consume a longer cast target than SQLFluff's
+// datatype segment. Trailing fields in a cast can then be references,
+// even though the same words in a column definition remain type syntax.
+priv fn cp_cast_suffix(t: [Token], start: u64, end: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    let key = t[start].upper
+    if dialect == "materialize" {
+        // Materialize extends PostgreSQL's complete type (including
+        // dimensions) by one LIST. Additional words in CAST are separate
+        // expressions, or an implicit projection alias following ::.
+        let base = cp_path_end(t, start)
+        for i in base..end {
+            if !t[i].word("LIST") || t[i].depth != t[start].depth { continue }
+            for j in i + 1..end {
+                if !(t[j].upper is "LIST" | "ARRAY") { continue }
+                let alias = t[start - 1].text == "::" && cp_implicit_column(t, j, dialect)
+                words.insert(t[j].start, if alias { .ColumnAlias } else { .Identifier })
+            }
+            return
+        }
+        if val_at(t, end) == "LIST" && end > base && (t[end - 1].upper is "ARRAY" | "]") {
+            words.insert(t[end].start, .Type)
+        }
+    }
+    if dialect == "snowflake" {
+        if end > start + 2 && t[start - 1].text == "::" && t[start + 1].text == "." && cp_snow_gap(t, start + 1) {
+            words.insert(t[start].start, .Type)
+            cp_mark_words(t[start + 2..end], .Protected, mut words)
+        }
+        if key == "OBJECT" && (val_at(t, end) is "RENAME" | "ADD") && val_at(t, end + 1) == "FIELDS" {
+            cp_mark_words(t[end..end + 2], .Identifier, mut words)
+        }
+        if (key is "CHAR" | "BINARY") && val_at(t, start + 1) == "VARYING" {
+            let role: CpWord = if key == "BINARY" { .Type }
+                else if val_at(t, start + 2) == "(" { .Function }
+                else if t[start - 1].text == "::" { .ColumnAlias }
+                else { .Identifier }
+            words.insert(t[start + 1].start, role)
+        }
+    }
+    if dialect == "databricks" && t[start - 1].word("AS") && (key is "STRING" | "VARCHAR" | "CHAR" | "CHARACTER") {
+        let at = if val_at(t, start + 1) == "(" { cp_group_end(t, start + 1) } else { start + 1 }
+        if val_at(t, at) == "COLLATE" { words.insert(t[at].start, .Identifier) }
+    }
+    if key == "DOUBLE" && val_at(t, start + 1) == "PRECISION" &&
+        (dialect_family(dialect) == "databricks" || (dialect is "trino" | "teradata")) {
+        words.insert(t[start + 1].start, .Identifier)
+    } else if (key is "TIME" | "TIMESTAMP") && (dialect is "databricks" | "sqlite" | "teradata") {
+        for i in start + 1..end {
+            if t[i].depth == t[start].depth && (t[i].upper is "WITH" | "WITHOUT" | "TIME" | "ZONE") {
+                words.insert(t[i].start, .Identifier)
+            }
+        }
+    } else if key == "INTERVAL" && !(dialect is "vertica" | "exasol" | "clickhouse") &&
+        cp_time_unit(val_at(t, start + 1)) {
+        if dialect == "oracle" && end > start + 2 && (t[start..end].any { token => token.word("TO") }) { return }
+        words.insert(t[start].start, .Type)
+        for i in start + 1..std.num.max(end, start + 2) {
+            if t[i].depth != t[start].depth || !(t[i].word("TO") || cp_time_unit(t[i].upper)) { continue }
+            if dialect == "flink" && t[i].word("TO") && i + 1 < end && t[i - 1].text == ")" {
+                // In Flink the precision call is followed by a unit
+                // range, whose upper field can itself have precision.
+                cp_mark_words(t[i..i + 2], .Keyword, mut words)
+                break
+            }
+            let role: CpWord = if val_at(t, i + 1) == "(" { .Function }
+                else if t[start - 1].text == "::" && cp_implicit_column(t, i, dialect) { .ColumnAlias }
+                else { .Identifier }
+            words.insert(t[i].start, role)
+        }
+    }
+}
+
+priv fn cp_type_words(t: Vec<Token>, start: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    if dialect_family(dialect) == "databricks" && (t[start].upper is "STRUCT" | "ARRAY") {
+        words.insert(t[start].start, .Keyword)
+        if val_at(t, start + 1) != "<" { return }
+    }
+    if dialect != "generic" {
+        let end = cp_declared_type(t, start, dialect, mut words)
+        if end > start {
+            if cp_cast_context(t, start) { cp_cast_suffix(t, start, end, dialect, mut words) }
+            return
+        }
+    }
+    let end = fmt_type_end(t, start, t.len(), dialect_family(dialect))
+    let head = start
+    while head + 2 < end && t[head + 1].text == "." {
+        words.insert(t[head].start, .Protected)
+        head += 2
+    }
+    // Only the last component of a qualified type is the type name.
+    if t[head].kind == "word" || dialect_family(dialect) == "mssql" && cp_mssql_bracket_name(t[head].text) {
+        words.insert(t[head].start, .Type)
+    }
+    let angle = false
+    for i in head + 1..end {
+        if t[i].text == "<" { angle = true }
+        if t[i].kind != "word" || t[i].depth != t[head].depth { continue }
+        if angle {
+            // STRUCT<field TYPE> and STRUCT<field: TYPE> leave field
+            // names alone even when a field is itself called "date".
+            if (t[i - 1].text is "<" | ",") && i + 1 < end &&
+                (t[i + 1].text == ":" || (t[i + 1].ident() && !fmt_type_suffix(t[i + 1].upper))) { continue }
+            if !val_literal_type(t[i].upper) && !(t[i].upper is "STRUCT" | "ARRAY" | "MAP") { continue }
+        } else if !fmt_type_suffix(t[i].upper) && !(t[i].upper is "TIME" | "INTEGER") { continue }
+        words.insert(t[i].start, .Type)
+    }
+}

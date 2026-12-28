@@ -5,6 +5,7 @@ namespace flowscope
 priv struct ColumnBinding {
     priv canonical: str
     priv position: Option<(u64, u64)> = .None
+    priv qualified_input: bool = false
 }
 
 priv enum ColumnMatch {
@@ -17,6 +18,7 @@ priv fn column_bound_relation(ctx: Context, owner: ColumnBinding) -> Option<view
     if owner.position is .Some(pos) {
         let (depth, index) = pos
         if depth >= ctx.scopes.len() { return .None }
+        if owner.qualified_input { return ctx.scopes[depth].qualified_inputs.get_view(index) }
         return ctx.scopes[depth].relations.get_view(index)
     }
     ctx.ctes.get_view(owner.canonical)
@@ -65,6 +67,12 @@ pub fn resolve_column(ctx: Context, reference: ColumnRef) -> Option<Relation> {
 /// Predicates can be routed to every instance of a single canonical table.
 /// Projections require an unambiguous instance to own the source column.
 pub fn resolve_filter_column(mut ctx: Context, reference: ColumnRef) -> Option<Relation> {
+    if column_alias_refs(ctx, reference) is .Some(sources) {
+        // A merged key may represent more than one table. Never broadcast a
+        // filter to one arbitrary owner of a multi-source expression.
+        if sources.len() != 1 { return .None }
+        return column_relation(ctx, column_match(ctx, sources[0], true))
+    }
     let resolved = column_match(ctx, reference, true)
     column_report(mut ctx, reference, resolved)
     column_relation(ctx, resolved)
@@ -124,10 +132,44 @@ priv fn column_qualified(ctx: Context, qualifier: str) -> ColumnMatch {
     while depth > 0 {
         depth -= 1
         let scope = ctx.scopes[depth]
+        if scope.has_oracle_link && position.is_none() && rel_oracle_qualified(ctx, depth, qualifier) is .Some(result) {
+            return move result
+        }
+        // A short range variable like t in db.t identifies the registered
+        // relation, including its catalog. Keep the declaration spelling for
+        // display, even if the reference used a different case.
+        if position.is_none() && !scope.has_oracle_link && ctx.reg.dialect != "generic" && !scope.registered_tables.is_empty() &&
+            !ctx.table_aliases.contains(qualifier) &&
+            rel_range_instance(ctx, scope, qualifier) is .Some(owner) && owner < scope.relations.len() {
+            let relation = scope.relations[owner]
+            let key = relation.alias.clone() ?? relation.canonical.clone()
+            let name = normalize_identifier(ctx.reg, qualifier)
+            if normalize_identifier(ctx.reg, key) == name ||
+                ctx.reg.dialect == "sparksql" && relation.alias.is_some() && key == name ||
+                relation.alias.is_none() && normalize_identifier(ctx.reg, simple_name(key)) == name {
+                return .Bound(ColumnBinding { canonical: relation.canonical.clone(), position: .Some((depth, owner)) })
+            }
+        }
         if position.is_none() && column_registered_owner(scope, qualifier) is .Some(owner) {
             position = .Some((depth, owner))
         }
-        if scope.subquery_aliases.contains(qualifier) { subquery_alias = true }
+        if position.is_none() && !scope.qualified_inputs.is_empty() {
+            let key = normalize_table(ctx.reg, qualifier)
+            for i in 0..scope.qualified_inputs.len() {
+                let input = scope.qualified_inputs[i]
+                let name = input.alias ?? input.canonical.clone()
+                if normalize_table(ctx.reg, name) == key ||
+                    input.alias.is_none() && normalize_identifier(ctx.reg, simple_name(name)) == key {
+                    return .Bound(ColumnBinding {
+                        canonical: input.canonical.clone(), position: .Some((depth, i)), qualified_input: true
+                    })
+                }
+            }
+        }
+        if scope.subquery_aliases.contains(qualifier) {
+            if scope.has_dynamic_source { return .Ignored }
+            subquery_alias = true
+        }
         // Every explicit alias is also recorded statement-wide. Only scan
         // for a shadowing alias when this name was ever used as one.
         if !scope.registered_tables.is_empty() && !ctx.table_aliases.contains(qualifier) { continue }
@@ -166,6 +208,11 @@ priv fn column_qualified(ctx: Context, qualifier: str) -> ColumnMatch {
                 return .Bound(ColumnBinding { canonical, position: .Some((depth, i)) })
             }
         }
+    }
+    // A database link or its last component is not a new source table.
+    // A quoted name containing @ is independent of the same unquoted link.
+    if ctx.reg.dialect == "oracle" && (ctx.scopes.any { s => s.has_oracle_link }) {
+        return .Unresolved { message: "Qualifier '$qualifier' does not match a table in scope", definite: false }
     }
     .Bound(ColumnBinding { canonical })
 }
@@ -224,10 +271,13 @@ priv fn column_named_outputs(ctx: Context, name: str) -> Option<view Relation> {
             i -= 1
             let relation = relations[i]
             if relation.kind != "cte" { continue }
+            if !relation.column_names.is_empty() && relation.canonical == name {
+                return ctx.scopes[depth].relations.get_view(i)
+            }
             if relation.alias is .Some(alias) {
                 if alias != name { continue }
             } else if relation.canonical != name { continue }
-            if ctx.ctes.get_view(relation.canonical) is .Some(cte) && cte.id == relation.id {
+            if relation.column_names.is_empty() && ctx.ctes.get_view(relation.canonical) is .Some(cte) && cte.id == relation.id {
                 continue
             }
             return ctx.scopes[depth].relations.get_view(i)
@@ -244,10 +294,12 @@ priv fn column_projected_id(relation: Relation, normalized: str) -> Option<str> 
 }
 
 priv fn column_candidate(ctx: Context, relation: Relation, normalized: str, has_subqueries: bool) -> bool {
+    if relation.exposed.is_some() { return rel_field(relation, normalized).is_some() }
     if has_subqueries && column_named_outputs(ctx, relation.canonical) is .Some(projected) {
         if (projected.columns.any { output => output.name == normalized }) { return true }
     } else if (relation.columns.any { output => output.name == normalized }) { return true }
-    if ctx.reg.tables.get_view(relation.canonical) is .Some(table) {
+    if relation.kind != "cte" && ctx.reg.tables.get_view(relation.canonical) is .Some(table) {
+        if ctx.reg.field_indexes.get_view(relation.canonical) is .Some(fields) { return fields.positions.contains(normalized) }
         for column in table.columns {
             if normalize_identifier(ctx.reg, column.name) == normalized { return true }
         }
@@ -256,7 +308,62 @@ priv fn column_candidate(ctx: Context, relation: Relation, normalized: str, has_
 }
 
 priv fn column_match(ctx: Context, reference: ColumnRef, filter: bool) -> ColumnMatch {
+    if reference.table.is_none() && !ctx.scopes.is_empty() &&
+        !ctx.scopes[ctx.scopes.len() - 1].generated_conflicts.is_empty() &&
+        ctx.scopes[ctx.scopes.len() - 1].generated_conflicts.contains(normalize_identifier(ctx.reg, reference.column)) {
+        let source = if ctx.reg.dialect == "flink" { "window fields" } else { "JSON_TABLE" }
+        return .Unresolved {
+            message: "Column '${reference.column}' is ambiguous across $source and other inputs"
+            definite: true
+        }
+    }
+    let resolved = column_owner(ctx, reference, filter)
+    if reference.pseudocolumn && resolved is .Bound(owner) &&
+        !ctx.node_index.contains(column_instance_id(ctx, owner)) { return .Ignored }
+    if (ctx.reg.dialect is "sparksql" | "bigquery" | "oracle") && reference.column != "*" && resolved is .Bound(owner) &&
+        column_bound_relation(ctx, owner) is .Some(relation) && relation.kind == "cte" &&
+        relation.exposed.is_none() && relation.columns.len() > 1 {
+        let key = normalize_identifier(ctx.reg, reference.column)
+        let first: Option<str> = .None
+        for column in relation.columns {
+            if column.name != key { continue }
+            if first is .Some(id) && id != column.node_id {
+                return .Unresolved {
+                    message: "Column '${reference.column}' matches multiple projected fields"
+                    definite: true
+                }
+            }
+            first = .Some(column.node_id.clone())
+        }
+    }
+    if reference.column != "*" && resolved is .Bound(owner) &&
+        column_bound_relation(ctx, owner) is .Some(relation) && relation.exposed is .Some(fields) {
+        let key = rel_field_key(ctx.reg, reference.column)
+        let matched = false
+        for field in fields {
+            if field.name != key { continue }
+            if matched {
+                return .Unresolved {
+                    message: "Column '${reference.column}' matches multiple entries in the alias column list"
+                    definite: true
+                }
+            }
+            matched = true
+        }
+        if !matched && !relation.unknown_keys {
+            let label = relation.alias ?? relation.canonical.clone()
+            return .Unresolved {
+                message: "Column '${reference.column}' is not exposed by alias '$label'"
+                definite: false
+            }
+        }
+    }
+    move resolved
+}
+
+priv fn column_owner(ctx: Context, reference: ColumnRef, filter: bool) -> ColumnMatch {
     if reference.table is .Some(q) { return column_qualified(ctx, q) }
+    if !ctx.scopes.is_empty() && ctx.scopes[ctx.scopes.len() - 1].has_dynamic_source { return .Ignored }
     let column = reference.column
     let instances = if ctx.scopes.is_empty() { [] } else { column_instances(ctx.scopes[ctx.scopes.len() - 1]) }
     if instances.is_empty() {
@@ -277,23 +384,51 @@ priv fn column_match(ctx: Context, reference: ColumnRef, filter: bool) -> Column
 
     // A reused alias can hide an instance without removing its canonical
     // table from schema lookup. Count candidates and visible owners separately.
-    let normalized = normalize_identifier(ctx.reg, column)
+    let normalized = rel_field_key(ctx.reg, column)
     let tables: Set<str> = []
     let candidates: Vec<u64> = []
     // Avoid a full search of the scope stack per table in ordinary joins.
     let has_subqueries = !ctx.ctes.is_empty() || (ctx.scopes.any { s =>
         s.relations.any { relation => relation.kind == "cte" }
     })
-    for i in 0..scope.relations.len() {
-        let relation = scope.relations[i]
-        if tables.insert(relation.canonical.clone()) && column_candidate(ctx, relation, normalized, has_subqueries) {
-            candidates.push(i)
+    // A self-join with positional aliases can expose different columns
+    // from the same canonical table on each side.
+    let renamed = instances.any { i => scope.relations[i].exposed.is_some() }
+    if renamed {
+        for i in instances {
+            if column_candidate(ctx, scope.relations[i], normalized, has_subqueries) { candidates.push(i) }
+        }
+    } else {
+        for i in 0..scope.relations.len() {
+            let relation = scope.relations[i]
+            if tables.insert(relation.canonical.clone()) && column_candidate(ctx, relation, normalized, has_subqueries) {
+                candidates.push(i)
+            }
         }
     }
     let definite = candidates.len() > 1
+    // PREDICT, VECTOR_SEARCH and AI_GENERATE_CHUNKS expose a complete
+    // generated schema alongside their input. A non-generated name
+    // still belongs to the sole input when its catalog is unavailable.
+    if candidates.is_empty() && renamed && dialect_family(ctx.reg.dialect) == "mssql" {
+        let possible: Option<u64> = .None
+        for i in instances {
+            let relation = scope.relations[i]
+            if relation.kind == "cte" && relation.exposed.is_some() { continue }
+            if possible.is_some() { possible = .None; break }
+            possible = .Some(i)
+        }
+        if possible is .Some(i) {
+            let input = scope.relations[i]
+            if input.kind != "cte" && input.exposed.is_none() && !ctx.reg.tables.contains(input.canonical) {
+                return .Bound(ColumnBinding { canonical: input.canonical.clone(), position: .Some((depth, i)) })
+            }
+        }
+    }
     if candidates.len() == 1 {
         let i = candidates[0]
         let canonical = scope.relations[i].canonical
+        if renamed { return .Bound(ColumnBinding { canonical: canonical.clone(), position: .Some((depth, i)) }) }
         let count: u64 = 0
         for j in instances {
             if scope.relations[j].canonical == canonical {

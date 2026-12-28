@@ -1,0 +1,66 @@
+namespace flowscope
+
+// A raw SQL lexer can read the # inside a Jinja comment as the start
+// of a SQL line comment. Hold its position with the original braces
+// while comparing source tokens, including strings and inactive SQL.
+// A second check on the rendered SQL catches joins across an empty tag.
+priv struct FixTemplateView {
+    source: str = ""
+    comments: Vec<Span> = []
+}
+
+priv fn fix_template_view(sql: str) -> FixTemplateView {
+    let view = FixTemplateView { comments: lt_template_comments(sql) }
+    let at: u64 = 0
+    for span in view.comments {
+        view.source.push(sql[at..span.start])
+        view.source.push("{}")
+        at = span.end
+    }
+    if at > 0 { view.source.push(sql[at..]) }
+    move view
+}
+
+@derive(Copy)
+priv struct FixSourceCheck {
+    tokens: bool = false
+    comments: bool = false
+}
+
+priv fn fix_lexical_check(before: str, after: str, dialect: str, layout: bool, spacing: bool, indent: bool) -> FixSourceCheck {
+    FixSourceCheck {
+        tokens: !layout || fix_same_tokens(before, after, dialect, spacing)
+        comments: !fix_comments_changed(before, after, dialect, indent)
+    }
+}
+
+// Validate both properties in one render of each candidate. Structural
+// rules may change SQL tokens, but must still preserve every SQL comment.
+priv fn fix_compare_source(before: str, after: str, dialect: str, template: Option<std.json.Value>,
+                           config: std.json.Value, layout: bool, spacing: bool = false, indent: bool = false) -> FixSourceCheck {
+    let .Some(settings) = template else { return fix_lexical_check(before, after, dialect, layout, spacing, indent) }
+    let old = fix_template_view(before)
+    let new = fix_template_view(after)
+    if old.comments.len() != new.comments.len() { return FixSourceCheck {} }
+    let source = if old.comments.is_empty() {
+        fix_lexical_check(before, after, dialect, layout, spacing, indent)
+    } else {
+        for i in 0..old.comments.len() {
+            let a = old.comments[i]
+            let b = new.comments[i]
+            if before[a.start..a.end] != after[b.start..b.end] { return FixSourceCheck {} }
+        }
+        fix_lexical_check(old.source, new.source, dialect, layout, spacing, indent)
+    }
+    // A print can supply a quote or a comment delimiter. Even a literal
+    // source margin can then be data. Check the complete layout proposal
+    // once, after the raw check has protected inactive source branches.
+    if !source.tokens || !source.comments || (!layout && old.comments.is_empty()) { return source }
+    let issues: Vec<Issue> = []
+    let map = TemplateSourceMap {}
+    let lint: Option<std.json.Value> = .Some(config.clone())
+    let a = tmpl_render(before, settings, mut issues, mut map, lint, true)
+    let b = tmpl_render(after, settings, mut issues, mut map, lint, true)
+    if !issues.is_empty() { return FixSourceCheck {} }
+    fix_lexical_check(a, b, dialect, layout, spacing, indent)
+}

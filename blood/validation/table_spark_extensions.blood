@@ -1,0 +1,147 @@
+namespace flowscope
+
+// Each Spark transformation takes the entire relation on its left.
+// In a pipe each is a separate stage. In FROM they can alternate with
+// joins, and each transformation can supply a single relation alias.
+priv fn val_spark_relation_extension(p: ValParser) -> bool {
+    (val_key(p) is "PIVOT" | "UNPIVOT") || val_has_pair(p, "BIN", "BY")
+}
+
+priv fn val_spark_extension(mut p: ValParser, pipe: bool = false) -> ValFactorInfo fails { ValError } {
+    let alias: Option<u64> = .None
+    if val_matches(p, "BIN") { alias = val_spark_bin_by(mut p)?.alias }
+    else {
+        if val_take(mut p, "PIVOT") { val_spark_pivot(mut p, pipe)? }
+        else { val_spark_unpivot(mut p)? }
+        alias = val_spark_result_alias(mut p, true)?
+    }
+    let info = ValFactorInfo { wrapped: true }
+    if alias is .Some(at) {
+        let start = if at > 0 && p.t[at - 1].word("AS") { at - 1 } else { at }
+        info.alias = .Some(Span { start, end: p.i })
+    }
+    info
+}
+
+priv fn val_spark_result_alias(mut p: ValParser, table: bool) -> Option<u64> fails { ValError } {
+    if !val_take(mut p, "AS") && (!val_ident_at(p) || table && val_reserved(p, true)) { return .None }
+    let name = p.i
+    val_spark_static_identifier(mut p)?
+    .Some(name)
+}
+
+// Keep key and input names separate from aggregate expressions. Spark
+// accepts named expressions before FOR and checks aggregation later.
+// SQLFluff also permits FOR x, y without parentheses in a FROM pivot.
+priv fn val_spark_pivot(mut p: ValParser, pipe: bool) fails { ValError } {
+    val_need(mut p, "(")?
+    val_pivot_aggregates(mut p)?
+    val_need(mut p, "FOR")?
+    let grouped = val_take(mut p, "(")
+    val_spark_static_identifier(mut p)?
+    while (grouped || !pipe) && val_take(mut p, ",") { val_spark_static_identifier(mut p)? }
+    if grouped { val_need(mut p, ")")? }
+    val_need(mut p, "IN")?
+    val_need(mut p, "(")?
+    loop {
+        val_expr(mut p)?
+        let _ = val_spark_result_alias(mut p, false)?
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+    val_need(mut p, ")")?
+}
+
+// A parenthesized output list selects the multi-value form, even with
+// just one output. Each entry must then be a parenthesized column set.
+// Spark checks the number of columns in those sets during analysis.
+priv fn val_spark_unpivot(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "UNPIVOT")?
+    if val_take(mut p, "INCLUDE") || val_take(mut p, "EXCLUDE") { val_need(mut p, "NULLS")? }
+    val_need(mut p, "(")?
+    let tuple = val_take(mut p, "(")
+    val_spark_static_identifier(mut p)?
+    if tuple {
+        while val_take(mut p, ",") { val_spark_static_identifier(mut p)? }
+        val_need(mut p, ")")?
+    }
+    val_need(mut p, "FOR")?
+    val_spark_static_identifier(mut p)?
+    val_need(mut p, "IN")?
+    val_need(mut p, "(")?
+    loop {
+        if tuple { val_need(mut p, "(")? }
+        val_spark_static_name(mut p)?
+        if tuple {
+            while val_take(mut p, ",") { val_spark_static_name(mut p)? }
+            val_need(mut p, ")")?
+        }
+        let _ = val_spark_result_alias(mut p, false)?
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+    val_need(mut p, ")")?
+}
+
+priv struct ValSparkBin {
+    priv lo: Span
+    priv hi: Span
+    priv width: Span
+    priv origin: Option<Span>
+    priv columns: Span
+    priv start_alias: Option<u64>
+    priv end_alias: Option<u64>
+    priv ratio_alias: Option<u64>
+    priv alias: Option<u64>
+}
+
+priv fn val_spark_bin_alias(mut p: ValParser, key: str) -> Option<u64> fails { ValError } {
+    if !val_take(mut p, key) { return .None }
+    val_need(mut p, "AS")?
+    let name = p.i
+    val_spark_static_identifier(mut p)?
+    .Some(name)
+}
+
+// Visitors use these half-open token ranges to track the source of
+// each bin boundary and the columns weighted by the distribution ratio.
+// Only WIDTH and ALIGN TO are expressions. All other inputs are names.
+priv fn val_spark_bin_by(mut p: ValParser) -> ValSparkBin fails { ValError } {
+    val_need(mut p, "BIN")?
+    val_need(mut p, "BY")?
+    val_need(mut p, "(")?
+    val_need(mut p, "RANGE")?
+    let first = p.i
+    val_spark_static_name(mut p)?
+    let lo = Span { start: first, end: p.i }
+    val_need(mut p, "TO")?
+    let last = p.i
+    val_spark_static_name(mut p)?
+    let hi = Span { start: last, end: p.i }
+    val_need(mut p, "BIN")?
+    val_need(mut p, "WIDTH")?
+    let size = p.i
+    val_expr(mut p)?
+    let width = Span { start: size, end: p.i }
+    let origin: Option<Span> = .None
+    if val_take(mut p, "ALIGN") {
+        val_need(mut p, "TO")?
+        let align = p.i
+        val_expr(mut p)?
+        origin = .Some(Span { start: align, end: p.i })
+    }
+    val_need(mut p, "DISTRIBUTE")?
+    val_need(mut p, "UNIFORM")?
+    val_need(mut p, "(")?
+    let start = p.i
+    val_spark_static_name(mut p)?
+    while val_take(mut p, ",") { val_spark_static_name(mut p)? }
+    let columns = Span { start, end: p.i }
+    val_need(mut p, ")")?
+    let start_alias = val_spark_bin_alias(mut p, "BIN_START")?
+    let end_alias = val_spark_bin_alias(mut p, "BIN_END")?
+    let ratio_alias = val_spark_bin_alias(mut p, "BIN_DISTRIBUTE_RATIO")?
+    val_need(mut p, ")")?
+    let alias = val_spark_result_alias(mut p, true)?
+    ValSparkBin { lo, hi, width, origin, columns, start_alias, end_alias, ratio_alias, alias }
+}

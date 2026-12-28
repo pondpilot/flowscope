@@ -1,0 +1,142 @@
+namespace flowscope
+
+@derive(Copy)
+priv struct LtLiteralScope {
+    priv array: bool
+    priv depth: u64
+    priv subscripts: u64
+    priv after: Option<LtSpace>
+    priv within: Option<LtSpace>
+}
+
+// An explicit 'any' on a literal extends to its value, including nested
+// elements. A nested constructor cannot shorten an enclosing range.
+priv fn lt_literal_inherit(t: [Token], open: u64, mode: LtSpace, mut angles: LtAngles, inside: bool = false) {
+    if open <= angles.literal_end { return }
+    angles.literal = mode
+    angles.literal_start = if inside { open + 1 } else { 0 }
+    angles.literal_end = if t[open].text == "[" { lt_expression_leaf(t, open, "") ?? open }
+        else { lt_close(t, open) }
+    if angles.literal_end == t.len() { angles.literal_end = open }
+}
+
+// Keep the value's after policy until its own closing bracket. A nested
+// constructor, accessor or argument list can have a different policy.
+priv fn lt_literal_edge(a: Token, b: Token, subscripts: u64, mut values: Vec<LtLiteralScope>) -> Option<LtSpace> {
+    let after: Option<LtSpace> = .None
+    if !values.is_empty() {
+        let top = values[values.len() - 1]
+        if top.depth == a.depth && ((top.array && a.text == "]" && top.subscripts == subscripts) ||
+            (!top.array && a.text == ")")) {
+            let _ = values.try_pop()
+            after = top.after
+        }
+    }
+    if !values.is_empty() && (a.text == "," || b.text == ",") {
+        let top = values[values.len() - 1]
+        if top.array && top.depth == a.depth && subscripts == top.subscripts + 1 && top.within is .Some(mode) {
+            return .Some(lt_combine_space(after ?? .Single, mode))
+        }
+    }
+    after
+}
+
+// BigQuery ARRAY and STRUCT have the same type/value boundary with or
+// without explicit angle parameters. ARRAY(SELECT ...) is an expression.
+priv fn lt_bigquery_literal_space(t: [Token], i: u64, limit: u64, styles: Map<str, LtStyle>,
+                                  subscripts: u64, mut angles: LtAngles) -> LtStyle {
+    let a = t[i - 1]
+    let b = t[i]
+    let side = LtStyle { after: lt_literal_edge(a, b, subscripts, mut angles.values) }
+    if (b.upper is "ARRAY" | "STRUCT") && lt_operand_position(t, i) {
+        let at = if val_at(t, i + 1) == "<" && limit > i + 1 { limit } else { i + 1 }
+        let array = b.word("ARRAY")
+        if val_at(t, at) == (if array { "[" } else { "(" }) {
+            let literal = if array { "typed_array_literal" } else { "typed_struct_literal" }
+            side.before = (styles.lookup("keyword") ?? LtStyle {}).before
+            if side.before.is_none() { side.before = lt_angle_style(b.upper, "bigquery", styles).before }
+            if side.before.is_none() { side.before = (styles.lookup(literal) ?? LtStyle {}).before }
+        }
+    }
+    if !(b.text is "(" | "[") { return side }
+    let array = b.text == "["
+    let plain = (if array { a.word("ARRAY") } else { a.word("STRUCT") }) && lt_operand_position(t, i - 1)
+    let explicit = i == limit && (if array { angles.typed } else { angles.structure })
+    let typed = plain || explicit
+    if !typed && !(array && lt_operand_position(t, i)) { return side }
+    let literal = if typed {
+        styles.lookup(if array { "typed_array_literal" } else { "typed_struct_literal" }) ?? LtStyle {}
+    } else { LtStyle {} }
+    let inner = styles.lookup(if array { "array_literal" } else { "struct_literal" }) ?? LtStyle {}
+    let within = literal.within ?? .Tight
+    if within is .Skip | .KeepInline { lt_literal_inherit(t, i, within, mut angles) }
+    if inner.within is .Some(mode) && (mode is .Skip | .KeepInline) {
+        lt_literal_inherit(t, i, mode, mut angles, true)
+    }
+    if inner.after.is_some() || literal.after.is_some() || (array && inner.within.is_some()) {
+        angles.values.push(LtLiteralScope {
+            array, depth: b.depth, subscripts, within: inner.within,
+            after: if inner.after.is_some() { inner.after } else { literal.after }
+        })
+    }
+    if !typed { side.before = inner.before; return side }
+    let before = (styles.lookup(if array { "start_square_bracket" } else { "start_bracket" }) ?? LtStyle {}).before
+    if !array && before.is_none() { before = (styles.lookup("bracketed") ?? LtStyle {}).before }
+    let after = if explicit { angles.after } else {
+        (styles.lookup("keyword") ?? LtStyle {}).after ?? (lt_angle_style(a.upper, "bigquery", styles).after ?? .Single)
+    }
+    side.within = .Some(lt_combine_space(within, lt_combine_space(after, before ?? (inner.before ?? .Single))))
+    side
+}
+
+// The token after an opening angle or comma can be a named field,
+// a scalar type, or the name of another container with its own style.
+priv fn lt_angle_element(t: [Token], i: u64, dialect: str) -> bool {
+    t[i].ident() && !(val_at(t, i + 1) is ":" | "<") &&
+        !val_named_type_field(ValParser { t, i, dialect, sql: "" })
+}
+
+// Hive and Trino constrain MAP keys to a primitive type. Its value and
+// ordinary array elements each have an enclosing data_type segment.
+priv fn lt_angle_scalar(token: Token, dialect: str, styles: Map<str, LtStyle>,
+                       before: bool, primitive_key: bool) -> LtSpace {
+    if styles.is_empty() { return .Single }
+    let identifier = dialect is "bigquery" | "flink" | "starrocks"
+    let name = if identifier { "data_type_identifier" } else { "primitive_type" }
+    if !identifier && token.kind == "word" && styles.lookup("keyword") is .Some(keyword) {
+        let side = if before { keyword.before } else { keyword.after }
+        if side is .Some(mode) { return mode }
+    }
+    if (!identifier || token.ident()) && styles.lookup(name) is .Some(scalar) {
+        let side = if before { scalar.before } else { scalar.after }
+        if side is .Some(mode) { return mode }
+    }
+    if primitive_key { return .Single }
+    let parent = styles.lookup("data_type") ?? LtStyle {}
+    if before { parent.before ?? .Single } else { parent.after ?? .Single }
+}
+
+// Apply only the sides meeting the field boundary. A comma within
+// DECIMAL(p, s) belongs to the argument list, not the enclosing schema.
+priv fn lt_angle_field(t: [Token], i: u64, dialect: str, styles: Map<str, LtStyle>,
+                      scope: LtAngleScope, base: LtSpace) -> LtSpace {
+    let a = t[i - 1]
+    let b = t[i]
+    if scope.body is .Skip | .KeepInline { return scope.body }
+    if scope.depth != b.depth { return base }
+    if b.text == "," {
+        let before = (styles.lookup("comma") ?? LtStyle {}).before ?? base
+        return lt_combine_space(before, lt_angle_scalar(a, dialect, styles, false, scope.primitive_key))
+    }
+    if b.text == ":" { return (styles.lookup("colon") ?? LtStyle {}).before ?? base }
+    let expected = base
+    if a.text is "," | ":" {
+        let delimiter = if a.text == "," { "comma" } else { "colon" }
+        expected = (styles.lookup(delimiter) ?? LtStyle {}).after ?? expected
+        expected = lt_within_space(a, b, expected, scope.body)
+    } else if i < 2 || !(t[i - 2].text is "<" | ",") || !a.ident() { return expected }
+    if lt_angle_element(t, i, dialect) {
+        expected = lt_within_space(a, b, expected, lt_angle_scalar(b, dialect, styles, true, false))
+    }
+    expected
+}

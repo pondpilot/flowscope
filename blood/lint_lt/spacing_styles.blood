@@ -1,0 +1,277 @@
+namespace flowscope
+
+// A missing property inherits the dialect's grammar. An explicit "any"
+// preserves the gap even when the opposite segment would normally touch.
+@derive(Copy)
+priv struct LtStyle {
+    priv before: Option<LtSpace> = .None
+    priv after: Option<LtSpace> = .None
+    priv within: Option<LtSpace> = .None
+}
+
+priv fn lt_spacing_mode(text: str) -> Option<LtSpace> {
+    match text {
+        "any" => .Some(.Skip),
+        "any:inline" => .Some(.KeepInline),
+        "single" => .Some(.Single),
+        "single:inline" => .Some(.Inline),
+        "touch" => .Some(.Tight),
+        "touch:inline" | "inline" => .Some(.Join),
+        _ => .None,
+    }
+}
+
+priv fn lt_space_styles(layout: std.json.Value) -> Map<str, LtStyle> {
+    let styles: Map<str, LtStyle> = []
+    let .Object { keys, values } = layout else { return styles }
+    for i in 0..keys.len() {
+        let rule = values.get(i)
+        let style = LtStyle {
+            before: lt_spacing_mode(lt_string(rule, "spacing_before"))
+            after: lt_spacing_mode(lt_string(rule, "spacing_after"))
+            within: lt_spacing_mode(lt_string(rule, "spacing_within"))
+        }
+        if style.before.is_some() || style.after.is_some() || style.within.is_some() {
+            styles.insert(lower(keys.get(i)), style)
+        }
+    }
+    move styles
+}
+
+priv fn lt_strip_breaks(mode: LtSpace) -> bool {
+    mode is .Join | .Inline | .KeepInline
+}
+
+priv fn lt_combine_space(a: LtSpace, b: LtSpace) -> LtSpace {
+    let inline = lt_strip_breaks(a) || lt_strip_breaks(b)
+    if a is .Skip | .KeepInline || b is .Skip | .KeepInline {
+        return if inline { .KeepInline } else { .Skip }
+    }
+    let tight = a is .Tight | .Join || b is .Tight | .Join
+    if tight { return if inline { .Join } else { .Tight } }
+    if inline { .Inline } else { .Single }
+}
+
+priv fn lt_style_name(t: [Token], i: u64, dialect: str, slice: bool) -> view str {
+    let token = t[i]
+    match token.text {
+        "(" => "start_bracket",
+        ")" => "end_bracket",
+        "[" => "start_square_bracket",
+        "]" => "end_square_bracket",
+        "," => "comma",
+        "." => "dot",
+        "::" => "casting_operator",
+        ":" if slice => "slice",
+        ":=" => "assignment_operator",
+        "|>" => "pipe_operator",
+        _ if lt_column_path_operator(token.text, dialect) => "column_path_operator",
+        "->" if dialect == "clickhouse" => "lambda",
+        "->" if dialect == "snowflake" && lt_snow_assigner(t, i) => "function_assigner",
+        _ if lt_lambda_arrow(t, i, dialect) => "lambda_arrow",
+        _ if lt_arrow(token.text) => "binary_operator",
+        ">" if i > 0 && val_spark_unsigned_shift(t, i - 1, dialect) => "binary_operator",
+        "-" | "+" if lt_prefix_sign(t, i, dialect) => "sign_indicator",
+        "~" if lt_prefix_sign(t, i, dialect) => "tilde",
+        "%" if i > 0 && !lt_infix_operator(t, i, dialect) => "",
+        "*" if i > 0 && lt_infix_operator(t, i) => "binary_operator",
+        "!" if (dialect is "oracle" | "mssql" | "fabric") && (val_at(t, i + 1) is "=" | "<" | ">") =>
+            "comparison_operator",
+        _ if lt_comparison(token.text, dialect) || lt_like_symbol(token.text) ||
+            lt_comparison_word(t, i, dialect) => "comparison_operator",
+        _ if lt_binary(token.text) || ((token.upper is "AND" | "OR") && lt_boolean_operator(t, i)) ||
+            lt_dialect_infix(t, i, dialect) || lt_binary_word(t, i, dialect) =>
+            "binary_operator",
+        _ if token.kind == "number" => "numeric_literal",
+        _ => "",
+    }
+}
+
+// Alias operators have their own policy inside an alias expression.
+// AS in a cast and the first word of a target or relation are not aliases.
+priv fn lt_style_alias(t: [Token], i: u64, ctx: LtNameContext) -> bool {
+    if i == 0 || !ctx.query || lt_operand_position(t, i) || lt_target_boundary(t[i]) { return false }
+    if t[i].word("AS") {
+        if ctx.open > 0 && (t[ctx.open - 1].upper is "CAST" | "TRY_CAST" | "SAFE_CAST") { return false }
+        return i + 1 < t.len() && (t[i + 1].ident() || t[i + 1].kind == "string")
+    }
+    lt_implicit_alias(t, i, true)
+}
+
+priv fn lt_group_style(t: [Token], open: u64, dialect: str, ctx: LtNameContext) -> view str {
+    if open == 0 || open >= t.len() || !lt_bracket_name(t[open - 1], dialect) { return "bracketed" }
+    match lt_bracket_role(t, open - 1, dialect, ctx) {
+        .Call => "function_contents",
+        .Parameters => "function_parameter_list",
+        .Type => "bracketed_arguments",
+        _ => "bracketed",
+    }
+}
+
+// A dotted identifier, function name or boolean operator can have the
+// same spelling as a keyword. Only apply keyword styles at grammar words.
+priv fn lt_style_keyword(t: [Token], i: u64, dialect: str, ctx: LtNameContext) -> bool {
+    if t[i].kind != "word" || (i > 0 && (t[i - 1].text is "." | ":")) { return false }
+    if lt_trigger_keyword(t, i, dialect) { return true }
+    if val_at(t, i + 1) == "." { return false }
+    if i > 0 && (t[i - 1].text == "::" || (t[i - 1].word("AS") && ctx.open > 0 &&
+        (t[ctx.open - 1].upper is "CAST" | "TRY_CAST" | "SAFE_CAST"))) { return lt_type_keyword(t[i], dialect) }
+    if (t[0].upper is "CREATE" | "ALTER" | "REPLACE" | "DECLARE") && lt_column_type(t, i, dialect) {
+        return lt_type_keyword(t[i], dialect)
+    }
+    if val_at(t, i + 1) == "(" {
+        if dialect == "mssql" && lt_mssql_call_keyword(t[i].upper) { return true }
+        return lt_bracket_role(t, i, dialect, ctx) is .Keyword | .Constructor
+    }
+    if (t[i].upper is "AND" | "OR") && lt_boolean_operator(t, i) { return false }
+    if t[i].word("ARRAY") && dialect == "bigquery" && val_at(t, i + 1) == "[" { return lt_operand_position(t, i) }
+    if i == 0 && (t[i].upper is "CREATE" | "ALTER" | "INSERT" | "DELETE" | "MERGE" | "TRUNCATE") { return true }
+    lt_plain_keyword(t, i, dialect)
+}
+
+// Segment-specific spacing has priority over an enclosing construct,
+// e.g. start_bracket before function_contents.
+priv fn lt_style_side(t: [Token], i: u64, dialect: str, ctx: LtNameContext, config: LtSpacing,
+                      before: bool, slice: bool) -> Option<LtSpace> {
+    let styles = config.styles
+    if styles.lookup("keyword") is .Some(style) && lt_style_keyword(t, i, dialect, ctx) {
+        let side = if before { style.before } else { style.after }
+        if side.is_some() { return side }
+    }
+    let name = lt_style_name(t, i, dialect, slice)
+    if (name == "comparison_operator" || (t[i].text is "<<" | ">>")) &&
+        styles.lookup("raw_comparison_operator") is .Some(raw) {
+        let side = if before { raw.before } else { raw.after }
+        if side.is_some() { return side }
+    }
+    if !name.is_empty() && styles.lookup(name) is .Some(style) {
+        let side = if before { style.before } else { style.after }
+        if side.is_some() { return side }
+    }
+    if before && i > 0 && t[i].text == "(" {
+        let group = lt_group_style(t, i, dialect, ctx)
+        return (styles.lookup(group) ?? LtStyle {}).before
+    }
+    if before && i > 0 && t[i].text == "[" && !t[i - 1].word("ARRAY") && !lt_operand_position(t, i) {
+        return (styles.lookup("array_accessor") ?? LtStyle {}).before
+    }
+    if !before && t[i].text == ")" {
+        if (styles.lookup("bracketed") ?? LtStyle {}).after is .Some(mode) { return .Some(mode) }
+        let group = lt_group_style(t, ctx.closed, dialect, ctx)
+        return (styles.lookup(group) ?? LtStyle {}).after
+    }
+    if dialect == "generic" && t[i].ident() && val_at(t, i + 1) == "(" && styles.lookup("function_name") is .Some(fn_name) &&
+        lt_bracket_role(t, i, dialect, ctx) == .Call {
+        return if before { fn_name.before } else { fn_name.after }
+    }
+    if t[i].word("AS") && styles.lookup("alias_operator") is .Some(op) && lt_style_alias(t, i, ctx) {
+        if !before || op.before.is_some() { return if before { op.before } else { op.after } }
+    }
+    if before && styles.lookup("alias_expression") is .Some(alias) && lt_style_alias(t, i, ctx) { return alias.before }
+    if before && name == "sign_indicator" && i + 1 < t.len() && t[i + 1].kind == "number" {
+        return (styles.lookup("numeric_literal") ?? LtStyle {}).before
+    }
+    .None
+}
+
+priv fn lt_word_byte(c: u8) -> bool {
+    std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) || c == '_' || c >= 128
+}
+
+priv fn lt_join_words(a: Token, b: Token) -> bool {
+    !a.text.is_empty() && !b.text.is_empty() &&
+        lt_word_byte(a.text.byte(a.text.len() - 1)) && lt_word_byte(b.text.byte(0))
+}
+
+// A parent's spacing_within applies at its own boundaries. A request
+// to touch two words still needs one space to preserve the token pair.
+priv fn lt_within_space(a: Token, b: Token, base: LtSpace, within: LtSpace) -> LtSpace {
+    let expected = lt_combine_space(base, within)
+    if (expected is .Join | .Tight | .KeepInline) && a.text == "-" && b.text == "-" { return .Skip }
+    if expected is .Join | .Tight {
+        if lt_join_words(a, b) { return if expected is .Join { .Inline } else { .Single } }
+    }
+    expected
+}
+
+// A requested tight gap must not form a comment or a different operator.
+// Verify only adjacent operators, without re-lexing entire expressions.
+priv fn lt_touch_safe(a: Token, b: Token, dialect: str) -> bool {
+    if a.end == b.start { return true }
+    if (a.text == "-" && b.text == "-") || (a.text == "/" && b.text == "*") { return false }
+    // Spark's lexer preserves the same two symbols on both sides of
+    // this change. Only the contiguous spelling is an unsigned shift.
+    if a.text == ">>" && b.text == ">" && dialect_family(dialect) == "databricks" { return false }
+    if a.kind != "operator" || b.kind != "operator" { return true }
+    let pair = lex("${a.text}${b.text}", dialect)
+    pair.len() == 2 && pair[0].text == a.text && pair[1].text == b.text
+}
+
+// A single lexer token may contain two or three raw layout segments.
+// Report the internal boundary without splitting an atomic operator into
+// a different expression in dialects that require the spelling to be intact.
+priv fn lt_operator_parts(token: Token, dialect: str, config: LtSpacing, mut gaps: Vec<LtGap>) {
+    let text = token.text
+    let pipe = text == "||" && !lt_mysql_boolean(text, dialect) && dialect != "mssql"
+    if text == "<=>" && (dialect is "sparksql" | "databricks") { return }
+    let shift = text is "<<" | ">>"
+    if !pipe && !shift && (!(text is "<=" | ">=" | "!=" | "<>" | "!<" | "!>" | "<=>") ||
+        !lt_comparison(text, dialect)) { return }
+    let style = if pipe || shift { "binary_operator" } else { "comparison_operator" }
+    let within = (config.styles.lookup(style) ?? LtStyle {}).within ?? .Tight
+    if !(within is .Single | .Inline) { return }
+    let kind: LtGapKind = if pipe { .PipePart } else { .ComparisonPart }
+    let split = dialect_family(dialect) == "mssql" && text.len() == 2 &&
+        !val_split_comparison(text[..1], text[1..], dialect).is_empty()
+    for at in token.start + 1..token.end {
+        let item = LtGap { span: Span { start: at, end: at }, kind }
+        if split { item.replacement = .Some(" ") }
+        gaps.push(move item)
+    }
+}
+
+priv fn lt_configured_space(t: [Token], i: u64, dialect: str, ctx: LtNameContext, config: LtSpacing,
+                            base: LtSpace, slice: bool, reference: LtStyle) -> LtSpace {
+    let a = t[i - 1]
+    let b = t[i]
+    let styles = config.styles
+    if lt_split_comparison(a, b, dialect) {
+        return (styles.lookup("comparison_operator") ?? LtStyle {}).within ?? base
+    }
+    let left = lt_style_side(t, i - 1, dialect, ctx, config, false, slice)
+    let right = lt_style_side(t, i, dialect, ctx, config, true, slice)
+    if left.is_none() { left = reference.after }
+    if right.is_none() { right = reference.before }
+    if a.text == "." || b.text == "." {
+        if reference.within is .Some(mode) {
+            let sides = lt_combine_space(left ?? (if a.text == "." { .Tight } else { .Single }),
+                right ?? (if b.text == "." { .Tight } else { .Single }))
+            return lt_combine_space(sides, mode)
+        }
+        let within = (styles.lookup("object_reference") ?? LtStyle {}).within
+        if within is .Some(.Skip) || left is .Some(.Skip) || right is .Some(.Skip) { return .Skip }
+        if within is .Some(result) { return lt_combine_space(result, .Tight) }
+        return base
+    }
+    let sign = lt_prefix_sign(t, i - 1, dialect)
+    if sign && b.kind == "operator" { return base }
+    if sign && (a.text is "+" | "-") && b.kind == "number" {
+        let within = (styles.lookup("numeric_literal") ?? LtStyle {}).within ?? .Join
+        return lt_combine_space(lt_combine_space(left ?? .Join, right ?? .Single), within)
+    }
+    if left.is_none() && right.is_none() { return base }
+    let after: LtSpace = match a.text {
+        "(" | "[" => .Tight,
+        ":" if slice => .Tight,
+        "::" => .Join,
+        _ if sign => .Join,
+        _ => .Single,
+    }
+    let before: LtSpace = match b.text {
+        ")" | "]" | "," | "::" => .Tight,
+        ":" if slice => .Tight,
+        "(" | "[" if base is .Join => base,
+        _ => .Single,
+    }
+    lt_within_space(a, b, left ?? after, right ?? before)
+}

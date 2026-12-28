@@ -1,0 +1,86 @@
+namespace flowscope
+
+// An operator class can follow a column, a call, or a collated
+// expression. Parenthesized options belong to the class, not a call.
+priv fn cp_pg_index_terms(t: [Token], open: u64, end: u64, mut words: Map<u64, CpWord>) {
+    for i in open + 1..end {
+        if t[i].depth != t[open].depth + 1 || !(t[i - 1].text is "(" | ",") { continue }
+        let p = ValParser { t, sql: "", dialect: "postgres", i }
+        if (try val_pg_key_expression(mut p)).is_err() { continue }
+        cp_ddl_expression(t, i, p.i, "postgres", mut words)
+        if val_ident_at(p) && !(val_key(p) is "ASC" | "DESC" | "WITH" | "WITHOUT") &&
+            !(val_key(p) == "NULLS" && (val_next(p) is "FIRST" | "LAST")) {
+            p.i = cp_object_name(t, p.i, .Identifier, mut words)
+            if val_key(p) == "(" { cp_pg_properties(t, p.i, mut words) }
+        }
+    }
+}
+
+priv fn cp_pg_exclusion(t: [Token], at: u64, mut words: Map<u64, CpWord>) {
+    words.insert(t[at].start, .Keyword)
+    let open = at + 1
+    if val_at(t, open) == "USING" {
+        words.insert(t[open].start, .Keyword)
+        open = cp_object_name(t, open + 1, .Identifier, mut words)
+    }
+    if val_at(t, open) == "(" { let _ = cp_constraint_group(t, open, "postgres", mut words, true) }
+}
+
+// PostgreSQL has distinct segments for declared constraints and the
+// names used by ALTER, VALIDATE, DROP or RENAME CONSTRAINT. Rule and
+// trigger switches and CLUSTER ON take the same raw parameter syntax.
+priv fn cp_pg_table_action(t: [Token], i: u64, mut words: Map<u64, CpWord>) {
+    let key = t[i].upper
+    let prev = t[i - 1].upper
+    let next = val_at(t, i + 1)
+    if key == "CONSTRAINT" && (prev is "ALTER" | "RENAME" | "DROP" | "VALIDATE") {
+        let start = if next == "IF" && val_at(t, i + 2) == "EXISTS" { i + 3 } else { i + 1 }
+        cp_mark_words(t[i..start], .Keyword, mut words)
+        let after = cp_object_name(t, start, .Protected, mut words)
+        if prev == "RENAME" && val_at(t, after) == "TO" {
+            let _ = cp_object_name(t, after + 1, .Protected, mut words)
+        }
+    } else if ((key is "RULE" | "TRIGGER") && (prev is "ENABLE" | "DISABLE" | "ALWAYS" | "REPLICA")) ||
+        (key == "ON" && prev == "CLUSTER") {
+        words.insert(t[i].start, .Keyword)
+        let _ = cp_object_name(t, i + 1, .Protected, mut words)
+    } else if key == "TO" && prev == "OWNER" && !(next is "CURRENT_USER" | "CURRENT_ROLE" | "SESSION_USER") {
+        let _ = cp_object_name(t, i + 1, .Identifier, mut words)
+    }
+}
+
+priv fn cp_pg_table(t: [Token], at: u64, mut words: Map<u64, CpWord>) {
+    let create = t[0].word("CREATE")
+    let ctas = create && t[at..].any { token => token.depth == 0 && token.word("AS") }
+    for i in at + 1..t.len() {
+        if t[i].kind != "word" || t[i].depth > 1 || t[i - 1].text == "." { continue }
+        let key = t[i].upper
+        let prev = t[i - 1].upper
+        let next = val_at(t, i + 1)
+        if t[i].depth == 0 {
+            if create && key == "AS" { return }
+            if !create { cp_pg_table_action(t, i, mut words) }
+            if create && key == "USING" && next != "INDEX" {
+                let _ = cp_object_name(t, i + 1, .Protected, mut words)
+            } else if create && key == "WITH" && next == "(" && prev != "VALUES" {
+                words.insert(t[i].start, .Keyword)
+                cp_pg_properties(t, i + 1, mut words, ctas)
+            }
+        }
+        if key == "COMPRESSION" && (next is "LZ4" | "PGLZ" | "DEFAULT") {
+            words.insert(t[i].start, .Keyword)
+            words.insert(t[i + 1].start, .Protected)
+        } else if key == "EXCLUDE" && (next is "(" | "USING") {
+            cp_pg_exclusion(t, i, mut words)
+        } else if (key is "MINVALUE" | "MAXVALUE") && (prev is "(" | ",") && (next is "," | ")") {
+            words.insert(t[i].start, .Identifier)
+        } else if key == "AS" && prev == "ALWAYS" && next == "(" {
+            let _ = cp_constraint_group(t, i + 1, "postgres", mut words)
+        } else if key == "NULL" && prev == "NOT" && i + 1 < t.len() && t[i + 1].ident() &&
+            ((i >= 4 && t[i - 3].word("CONSTRAINT") && (t[i - 4].upper is "(" | "," | "ADD")) ||
+                (i >= 2 && t[i - 2].word("ADD"))) {
+            words.insert(t[i].start, .Keyword)
+            words.insert(t[i + 1].start, .Identifier)
+        }
+    }
+}

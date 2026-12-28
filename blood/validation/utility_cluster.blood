@@ -1,0 +1,108 @@
+namespace flowscope
+
+priv fn val_exasol_kill(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "STATEMENT") {
+        if val_kind(p, "number") { val_uint(mut p)? }
+        val_need(mut p, "IN")?
+    }
+    val_need(mut p, "SESSION")?
+    if !val_take(mut p, "CURRENT_SESSION") { val_uint(mut p)? }
+    if val_pair(mut p, "WITH", "MESSAGE") { val_comment_value(mut p)? }
+}
+
+priv fn val_exasol_storage(mut p: ValParser) fails { ValError } {
+    let preload = val_matches(p, "PRELOAD")
+    p.i += 1
+    if preload && val_take(mut p, "DATABASE") { return }
+    if preload && (val_take(mut p, "SCHEMA") || val_take(mut p, "SCHEMAS")) {
+        val_ddl_ident_list(mut p)?
+        return
+    }
+    if !val_take(mut p, "TABLE") { val_need(mut p, "TABLES")? }
+    loop {
+        val_name(mut p)?
+        if val_matches(p, "(") { val_names(mut p)? }
+        if !val_take(mut p, ",") { break }
+    }
+    if !preload { let _ = val_take(mut p, "ENFORCE") }
+}
+
+priv fn val_truncate(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    if p.dialect == "bigquery" {
+        val_need(mut p, "TABLE")?
+        val_bigquery_path(mut p, .Table)?
+        return
+    }
+    if val_in_family(p, "databricks") {
+        val_need(mut p, "TABLE")?
+        val_spark_relation_name(mut p)?
+        if val_take(mut p, "PARTITION") {
+            // SQLGlot also supports partial partition specifications.
+            if p.dialect == "sparksql" { let _ = val_spark_partitions(mut p, true)? }
+            else { val_ddl_exprs(mut p)? }
+        }
+        return
+    }
+    if p.dialect == "exasol" && val_pair(mut p, "AUDIT", "LOGS") {
+        if val_take(mut p, "KEEP") {
+            if val_take(mut p, "FROM") { val_literal_string(mut p)? }
+            else {
+                val_need(mut p, "LAST")?
+                if val_kind(p, "number") { val_uint(mut p)? }
+                if !(val_key(p) is "DAY" | "DAYS" | "MONTH" | "MONTHS" | "YEAR" | "YEARS") {
+                    fail val_expected(p, "audit retention period")
+                }
+                p.i += 1
+            }
+        }
+        return
+    }
+    if p.dialect == "clickhouse" { val_click_detach_or_truncate(mut p, false)?; return }
+    let _ = val_take(mut p, "TABLE")
+    if p.dialect == "duckdb" {
+        val_table_name(mut p)?
+        if val_take(mut p, "AS") { val_duck_ident(mut p)? }
+        else if val_ident_at(p) && !(val_key(p) is "CASCADE" | "RESTRICT") { val_duck_ident(mut p)? }
+        if !val_take(mut p, "CASCADE") { let _ = val_take(mut p, "RESTRICT") }
+        return
+    }
+    let _ = val_pair(mut p, "IF", "EXISTS")
+    loop {
+        let _ = val_take(mut p, "ONLY")
+        val_table_name(mut p)?
+        let _ = val_take(mut p, "*")
+        if !val_take(mut p, ",") { break }
+        if p.dialect == "duckdb" && val_list_end(p) { break }
+    }
+    if val_take(mut p, "PARTITION") {
+        val_need(mut p, "(")?
+        val_expr_list(mut p)?
+        val_need(mut p, ")")?
+    }
+    if dialect_family(p.dialect) is "generic" | "postgres" {
+        if !val_pair(mut p, "RESTART", "IDENTITY") { let _ = val_pair(mut p, "CONTINUE", "IDENTITY") }
+        if !val_take(mut p, "CASCADE") { let _ = val_take(mut p, "RESTRICT") }
+    } else if val_in_family(p, "mssql") && val_take(mut p, "WITH") {
+        val_need(mut p, "(")?
+        val_need(mut p, "PARTITIONS")?
+        val_need(mut p, "(")?
+        loop {
+            val_uint(mut p)?
+            if val_take(mut p, "TO") { val_uint(mut p)? }
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+        val_need(mut p, ")")?
+    }
+}
+
+// A leading ON before a SYSTEM target always starts a cluster clause.
+// In other contexts it may belong to an object or privilege instead.
+priv fn val_click_cluster(mut p: ValParser, before_target: bool = false) fails { ValError } {
+    if val_matches(p, "ON") && (before_target || val_next_is(p, "CLUSTER")) {
+        p.i += 1
+        val_need(mut p, "CLUSTER")?
+        val_clickhouse_access_name(mut p, "a non-empty cluster name")?
+    }
+}

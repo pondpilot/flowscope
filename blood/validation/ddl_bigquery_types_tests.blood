@@ -1,0 +1,73 @@
+namespace flowscope
+
+test "BigQuery declaration types distinguish column schemas from routine and variable types" {
+    for (name, plain, column) in [
+        ("STRUCT<>", true, true), ("ARRAY<STRUCT< >>", true, true),
+        ("STRUCT<id INT64, s STRING COLLATE 'und:ci'>", true, true),
+        ("STRUCT<STRING NOT NULL>", false, true), ("ARRAY<STRING NOT NULL>", false, true),
+        ("STRUCT<s STRING(16) OPTIONS(description='label')>", false, true),
+        ("STRUCT<STRING(16) OPTIONS(description='label')>", false, false),
+        ("ARRAY<STRING(16) OPTIONS(description='label')>", false, true),
+        ("ARRAY<ANY TYPE>", false, false), ("ANY TYPE", false, false),
+        ("TIMESTAMP WITH TIME ZONE", false, false), ("DOUBLE PRECISION", false, false),
+        ("pkg.3col", true, true), ("`project-id`.ds.select", true, true),
+        ("t.3.", false, false), ("t.@x", false, false), ("t.1E+2", false, false),
+    ] {
+        let tokens = lex(name, "bigquery")
+        let p = ValParser { sql: name, t: tokens.view_of(), dialect: "bigquery" }
+        assert ((try val_bigquery_data_type(mut p)).is_ok() && p.i == tokens.len()) == plain
+        assert p.level == 0
+        p.i = 0
+        assert ((try val_bigquery_data_type(mut p, true)).is_ok() && p.i == tokens.len()) == column
+        assert p.level == 0
+    }
+}
+
+test "BigQuery empty structures and pending angles delimit nested fields and typed literals" {
+    check_val_accept("CREATE TABLE t (x STRUCT<a STRUCT<>, b ARRAY<STRUCT<>>>, y STRUCT< >)", "bigquery")
+    check_val_accept("SELECT STRUCT<>(), STRUCT< >(), STRUCT<x INT64>(), ARRAY<STRUCT<>>[STRUCT<>()]", "bigquery")
+    check_val_accept("SELECT STRUCT<a INT64, b STRING>(k, v), STRUCT<a INT64>(1) FROM t", "bigquery")
+    check_val_accept("SELECT CAST(v AS STRUCT<ARRAY<INT64>>(3)), CAST(v AS RANGE<`DATE`>) FROM t", "bigquery")
+    check_val_accept("CREATE TABLE t (x STRUCT<DOUBLE PRECISION, INT64 UNSIGNED>)", "bigquery")
+    check_val_error("CREATE TABLE t (x STRUCT)", "bigquery", "Expected: <, found: )")
+    check_val_error("CREATE TABLE t (x ARRAY<SELECT>)", "bigquery", "a data type name, found: SELECT")
+    check_val_error("CREATE TABLE t (x STRUCT<s SELECT>)", "bigquery", "a data type name, found: SELECT")
+    check_val_error("CREATE TABLE t (x STRUCT<STRING(10) OPTIONS(n=1)>)", "bigquery", "Expected: >, found: OPTIONS")
+    check_val_error("SELECT STRUCT<>(1 AS a)", "bigquery", "Typed syntax does not allow AS")
+    check_val_error("SELECT CAST(x AS ARRAY<STRUCT<>>>)", "bigquery", "unmatched >")
+    check_val_error("SELECT CAST(x AS INT64 ARRAY)", "bigquery", "Expected: ), found: ARRAY")
+    check_val_error("SELECT CAST(x AS ANY TYPE)", "bigquery", "a data type name, found: ANY")
+}
+
+test "BigQuery type parameters accept literals and MAX but exclude expressions" {
+    check_val_accept("CREATE TABLE t (a STRING(MAX), b BIGNUMERIC(64,23), c pkg.T(0x10, true, r'x' 'y', b'abc'), d STRUCT<INT64>(2))", "bigquery")
+    check_val_accept("SELECT SAFE_CAST(s AS STRING(10) COLLATE 'und:ci'), CAST(s AS ARRAY<INT64>(23)) FROM t", "bigquery")
+    check_utility("CREATE FUNCTION ds.3fn(x pkg.3type(1.5, 1e2)) RETURNS pkg.select(MAX) AS (x)", "bigquery")?
+    check_utility("ALTER TABLE t ALTER COLUMN x SET DATA TYPE ARRAY<STRUCT<id INT64>>(500)", "bigquery")?
+    check_val_error("CREATE TABLE t (x STRING())", "bigquery", "literal type parameter or MAX, found: )")
+    check_val_error("ALTER TABLE t ALTER COLUMN x SET DATA TYPE NUMERIC(12,-2)", "bigquery", "literal type parameter or MAX, found: -")
+    check_val_error("CREATE TABLE t (x T(name))", "bigquery", "literal type parameter or MAX, found: name")
+    check_val_error("CREATE TABLE t (x STRING(1+2))", "bigquery", "Expected: ), found: +")
+    check_val_error("CREATE TABLE t (x INT UNSIGNED)", "bigquery", "after column definition, found: UNSIGNED")
+    check_val_error("CREATE TABLE t (x TIMESTAMP WITH TIME ZONE)", "bigquery", "after column definition, found: WITH")
+    check_val_error("CREATE FUNCTION f(x DOUBLE PRECISION) AS (x)", "bigquery", "Expected: ), found: PRECISION")
+    check_val_error("SELECT CAST(x AS STRING COLLATE name)", "bigquery", "string literal, found: name")
+}
+
+test "BigQuery lint accepts SQLFluff type spellings only in complete declarations" {
+    for sql in [
+        "CREATE TABLE t (x STRUCT)", "CREATE TABLE t (x RANGE)",
+        "CREATE TABLE t (x STRING())", "CREATE TABLE t (x NUMERIC(12,-2))",
+        "CREATE TABLE t (x STRUCT<STRING OPTIONS(k=1)>)", "SELECT CAST(x AS ANY TYPE)",
+    ] {
+        assert (try parse_sql_with_dialect(sql, "bigquery")).is_err()
+        assert parse_sql_input(sql, "bigquery", true)?.len() == 1
+    }
+    for sql in [
+        "CREATE TABLE t (x NUMERIC(12,))", "CREATE TABLE t (x NUMERIC(12,-))",
+        "CREATE TABLE t (x NUMERIC(NULL))", "CREATE TABLE t (x STRUCT<id ARRAY<SELECT>>)",
+        "CREATE TABLE t (x T(@size))", "CREATE TABLE t (x T(?))", "SELECT CAST(x AS ANY)",
+    ] {
+        assert (try parse_sql_input(sql, "bigquery", true)).is_err()
+    }
+}

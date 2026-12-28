@@ -1,0 +1,68 @@
+namespace flowscope
+
+// SQLFluff's Trino grammar reads radix literals as digit-leading
+// identifiers. Preserve the native token and withhold edits to the number.
+priv fn cp_trino_radix(token: Token, dialect: str) -> bool {
+    dialect == "trino" && token.kind == "number" && token.text.len() > 2 && token.text.byte(0) == '0' &&
+        (std.text.ascii_lower(token.text.byte(1)) is 'x' | 'b' | 'o')
+}
+
+// Exponents can also match a bare output name after a complete
+// expression. A decimal point or a sign rules out that interpretation.
+priv fn cp_number_name(t: [Token], i: u64, dialect: str, projection: bool, mut words: Map<u64, CpWord>) {
+    if !(dialect is "trino" | "databricks") && dialect_family(dialect) != "mysql" { return }
+    if words.contains(t[i].start) { return }
+    let radix = cp_trino_radix(t[i], dialect)
+    if radix { words.insert(t[i].start, .ReadOnlyName) }
+    if !projection || i == 0 || !cp_implicit_column(t, i, dialect) { return }
+    let prev = t[i - 1]
+    if prev.kind == "word" {
+        if !val_literal_type(prev.upper) || prev.word("BINARY") || cp_date_constructor(prev.upper, t[i], dialect) ||
+            words.lookup(prev.start) == .Some(CpWord.Type) { return }
+    } else if prev.text != ")" { return }
+    let letter = false
+    for j in 0..t[i].text.len() {
+        let b = t[i].text.byte(j)
+        if std.text.is_ascii_alpha(b) { letter = true }
+        else if !std.text.is_ascii_digit(b) && b != '_' { return }
+    }
+    if letter { words.insert(t[i].start, .ColumnAlias) }
+}
+
+// The lexer keeps each prefixed string intact. SQLFluff may parse the
+// leading letter as a datatype, an identifier or part of the literal.
+// Only the first two cases have a spelling distinct from the payload.
+priv fn cp_string_prefix(token: Token, dialect: str) -> CpWord {
+    let text = token.text
+    if text.len() < 3 { return .Ordinary }
+    let prefix = std.text.ascii_upper(text.byte(0))
+    let family = dialect_family(dialect)
+    if family == "mysql" && (prefix is 'X' | 'B') && text.byte(1) == '\'' {
+        return if cp_mysql_radix_literal(text) { .Ordinary } else { .PrefixName }
+    }
+    if prefix == 'U' && family == "trino" && text.byte(1) == '&' && text.byte(2) == '\'' { return .PrefixName }
+    if prefix == 'X' && family == "databricks" && (text.byte(1) is '\'' | '"') {
+        return if text.byte(0) == 'x' { .PrefixName } else { .Ordinary }
+    }
+    if !(prefix is 'X' | 'N') || text.byte(1) != '\'' { return .Ordinary }
+    if dialect is "ansi" | "db2" | "flink" | "oracle" | "teradata" | "vertica" { return .Type }
+    if family == "trino" || (dialect is "bigquery" | "exasol" | "hive" | "snowflake") { return .PrefixName }
+    if prefix == 'N' {
+        if family == "postgres" || (dialect is "duckdb" | "sqlite") { return .Type }
+        if family == "databricks" || dialect == "redshift" { return .PrefixName }
+        // T-SQL recognizes an uppercase N as part of a national string.
+        if family == "mssql" && text.byte(0) == 'n' {
+            return if token.depth == 0 { .Type } else { .PrefixName }
+        }
+    }
+    .Ordinary
+}
+
+// For dialects that keep these sequences as multiple lexer tokens,
+// require byte adjacency before treating them as one string literal.
+priv fn cp_prefixed_literal(t: [Token], i: u64, dialect: str) -> bool {
+    if !(dialect is "duckdb" | "redshift") || i + 1 >= t.len() || t[i].end != t[i + 1].start { return false }
+    if dialect == "redshift" && t[i].word("B") { return t[i + 1].kind == "string" }
+    t[i].word("U") && t[i + 1].text == "&" && i + 2 < t.len() &&
+        t[i + 1].end == t[i + 2].start && t[i + 2].kind == "string"
+}

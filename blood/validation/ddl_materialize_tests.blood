@@ -1,0 +1,80 @@
+namespace flowscope
+
+test "Materialize clusters validate named replicas and distinguish default indexes" {
+    check_utility("CREATE CLUSTER app.workers REPLICAS (east (SIZE '1', AVAILABILITY ZONE 'a'), west (SIZE = '2', AVAILABILITY ZONE 'b'))", "materialize")?
+    check_utility("CREATE CLUSTER quick SIZE 'xsmall', REPLICATION FACTOR = 2, INTROSPECTION INTERVAL 0, INTROSPECTION DEBUGGING false", "materialize")?
+    check_utility("CREATE CLUSTER REPLICA app.r1 SIZE = 'medium', DISK true", "materialize")?
+    let idx = parse_sql_with_dialect("CREATE DEFAULT INDEX IN CLUSTER reporting ON app.logs USING arrangement", "materialize")?
+    assert idx[0].kind == "CREATE_INDEX"
+    check_val_accept("CREATE INDEX idx IN CLUSTER reporting ON app.logs (lower(name), id)", "materialize")
+    check_val_accept("CREATE OR REPLACE MATERIALIZED VIEW counts (id, total) IN CLUSTER reporting AS SELECT id, count(*) FROM events GROUP BY id", "materialize")
+    check_val_error("CREATE CLUSTER c REPLICAS (r1 (SIZE))", "materialize", "instance size")
+    check_val_error("CREATE CLUSTER c SIZE 'medium', REPLICATION FACTOR", "materialize", "literal int")
+    check_val_error("CREATE CLUSTER c SIZE 'small', SIZE 'large'", "materialize", "distinct cluster option")
+    check_val_error("CREATE DEFAULT INDEX IN CLUSTER c", "materialize", "ON, found: EOF")
+    check_val_error("CREATE INDEX idx IN CLUSTER c ON dst (id)", "postgres", "ON, found: IN")
+}
+
+test "Materialize connections distinguish object references, option lists and literal values" {
+    check_utility("CREATE SECRET IF NOT EXISTS private.pwd AS 'example'", "materialize")?
+    check_utility("CREATE CONNECTION c TO KAFKA (BROKERS ('one:9092', 'two:9092' USING SSH TUNNEL net.bastion), SASL USERNAME 'app', SASL PASSWORD = SECRET private.pwd)", "materialize")?
+    check_utility("CREATE CONNECTION c TO POSTGRES (HOST 'localhost', PORT 5432, USER 'app', PASSWORD SECRET private.pwd, SSL MODE 'require', SSH TUNNEL net.bastion, DATABASE 'sales')", "materialize")?
+    check_utility("CREATE CONNECTION net.bastion TO SSH TUNNEL (HOST 'localhost', PORT = 22, USER 'app',)", "materialize")?
+    check_utility("CREATE CONNECTION link TO AWS PRIVATELINK (SERVICE NAME 'endpoint', AVAILABILITY ZONES ('us1', 'us2'))", "materialize")?
+    check_utility("CREATE CONNECTION registry TO CONFLUENT SCHEMA REGISTRY (URL 'https://example.invalid', AWS PRIVATELINK link, SSL CERTIFICATE SECRET cert)", "materialize")?
+    check_val_error("CREATE SECRET name AS", "materialize", "an expression")
+    check_val_error("CREATE CONNECTION c TO UNKNOWN (HOST 'localhost')", "materialize", "connection type")
+    check_val_error("CREATE CONNECTION c TO KAFKA (BROKERS ())", "materialize", "string literal")
+    check_val_error("CREATE CONNECTION c TO POSTGRES (PORT '5432')", "materialize", "literal int")
+    check_val_error("CREATE CONNECTION c TO POSTGRES (PASSWORD SECRET)", "materialize", "secret name")
+    check_val_error("CREATE CONNECTION c TO SSH TUNNEL (HOST 'one' PORT 22)", "materialize", "Expected: ), found: PORT")
+    check_val_error("CREATE CONNECTION c TO KAFKA (BROKER 'one')", "postgres", "object type after CREATE")
+}
+
+test "Materialize Kafka sources and sinks parse format pairs, envelopes and metadata" {
+    let src = "CREATE SOURCE IF NOT EXISTS messages IN CLUSTER compute FROM KAFKA CONNECTION kafka (TOPIC 'events') "
+    check_utility("${src}KEY FORMAT TEXT VALUE FORMAT JSON INCLUDE KEY AS message_key, PARTITION, OFFSET AS message_offset ENVELOPE UPSERT", "materialize")?
+    check_utility("${src}FORMAT AVRO USING CONFLUENT SCHEMA REGISTRY CONNECTION registry WITH (SIZE = '3xsmall')", "materialize")?
+    check_utility("CREATE SOURCE events (id, event_time) FROM KAFKA CONNECTION kafka (TOPIC 'events', START OFFSET [0, 1]) FORMAT CSV WITH 2 COLUMNS DELIMITED BY ','", "materialize")?
+    check_utility("CREATE SINK out IN CLUSTER compute FROM events INTO KAFKA CONNECTION kafka (TOPIC 'dest', PARTITION COUNT 2, REPLICATION FACTOR = 3) KEY (id) NOT ENFORCED FORMAT JSON ENVELOPE DEBEZIUM WITH (SNAPSHOT = true)", "materialize")?
+    check_val_error("${src}KEY FORMAT TEXT ENVELOPE NONE", "materialize", "VALUE, found: ENVELOPE")
+    check_val_error("${src}FORMAT CSV WITH 3", "materialize", "COLUMNS, found: EOF")
+    check_val_error("${src}FORMAT AVRO USING CONFLUENT SCHEMA REGISTRY CONNECTION", "materialize", "identifier, found: EOF")
+    check_val_error("${src}FORMAT JSON ENVELOPE invalid", "materialize", "Kafka envelope")
+    check_val_error("CREATE SINK x FROM v INTO KAFKA CONNECTION k (TOPIC 'out', REPLICATION FACTOR)", "materialize", "literal int")
+    check_val_error("CREATE SINK x FROM v INTO KAFKA CONNECTION k (TOPIC 'out') ENVELOPE NONE", "materialize", "Kafka envelope")
+    check_val_error("CREATE SOURCE s FROM KAFKA CONNECTION c (TOPIC)", "materialize", "string literal")
+}
+
+test "Materialize database sources and webhooks require complete table lists and CHECK predicates" {
+    let hook = "CREATE SOURCE hooks FROM WEBHOOK BODY FORMAT JSON "
+    check_utility("${hook}INCLUDE HEADERS (NOT 'authorization', NOT 'x-api-key')", "materialize")?
+    check_utility("${hook}CHECK (WITH (HEADERS, BODY AS payload, SECRET app.shared_key AS k) decode(headers->'signature', 'base64') = hmac(payload, k, 'sha256'))", "materialize")?
+    check_utility("CREATE SOURCE ext IN CLUSTER c FROM POSTGRES CONNECTION db (PUBLICATION 'pub', TEXT COLUMNS (app.t.v)) FOR TABLES (app.t AS local_t, app.u) WITH (SIZE 'small')", "materialize")?
+    check_utility("CREATE SOURCE gen FROM LOAD GENERATOR TPCH (SCALE FACTOR 1, TICK INTERVAL '1s') FOR ALL TABLES WITH (SIZE='xsmall')", "materialize")?
+    check_val_error("${hook}CHECK (WITH (HEADERS, BODY))", "materialize", "an expression")
+    check_val_error("${hook}INCLUDE HEADERS (NOT)", "materialize", "string literal")
+    check_val_error("CREATE SOURCE s FROM LOAD GENERATOR unknown", "materialize", "load generator")
+    check_val_error("CREATE SOURCE s FROM POSTGRES CONNECTION db FOR TABLES (sales AS)", "materialize", "identifier, found: )")
+    check_val_error("CREATE SOURCE s FROM POSTGRES CONNECTION db FOR ALL", "materialize", "TABLES, found: EOF")
+}
+
+test "Materialize type, alter and drop extensions retain PostgreSQL fallbacks" {
+    check_val_accept("CREATE TYPE names AS LIST (element_type = TEXT)", "materialize")
+    check_val_accept("CREATE TYPE tags AS MAP (key_type = TEXT, value_type = UUID LIST)", "materialize")
+    check_val_accept("CREATE TYPE rec AS (id BIGINT, fields TEXT LIST)", "materialize")
+    check_utility("ALTER CONNECTION IF EXISTS c ROTATE KEYS; ALTER SECRET s AS 'value'; ALTER CLUSTER REPLICA c.r RENAME TO other", "materialize")?
+    check_utility("ALTER SOURCE IF EXISTS s SET (SIZE 'xsmall'); ALTER SINK x SET (SIZE 3xlarge); ALTER SOURCE s OWNER TO owner", "materialize")?
+    check_utility("ALTER DEFAULT PRIVILEGES FOR ALL ROLES IN DATABASE db GRANT USAGE ON CONNECTIONS TO reader", "materialize")?
+    check_val_accept("ALTER INDEX idx SET ENABLED", "materialize")
+    check_val_accept("ALTER INDEX idx SET TABLESPACE disk", "materialize")
+    check_val_accept("ALTER MATERIALIZED VIEW v IN CLUSTER compute", "materialize")
+    check_val_accept("ALTER MATERIALIZED VIEW v RENAME TO w", "materialize")
+    check_utility("DROP CLUSTER REPLICA IF EXISTS c.r CASCADE; DROP ROLE IF EXISTS mike CASCADE; DROP SECRET s RESTRICT", "materialize")?
+    check_val_error("CREATE TYPE tags AS MAP (key_type = TEXT)", "materialize", "Expected: ,")
+    check_val_error("CREATE TYPE names AS LIST (element_type = )", "materialize", "data type name")
+    check_val_error("ALTER CONNECTION c ROTATE", "materialize", "KEYS, found: EOF")
+    check_val_error("ALTER SINK s SET (SIZE 'invalid')", "materialize", "instance size")
+    check_val_error("DROP SOURCE IF EXISTS CASCADE", "materialize", "object name")
+    check_val_error("ALTER DEFAULT PRIVILEGES FOR ROLE joe IN DATABASE db GRANT USAGE ON CONNECTIONS TO reader", "postgres", "GRANT, found: IN")
+}

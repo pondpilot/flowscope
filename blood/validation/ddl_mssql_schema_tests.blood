@@ -1,0 +1,174 @@
+namespace flowscope
+
+test "T-SQL roles distinguish application settings and member actions" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE ROLE readers AUTHORIZATION [dbo]",
+            "CREATE SERVER ROLE r AUTHORIZATION owner1",
+            "ALTER SERVER ROLE r ADD MEMBER readers",
+            "ALTER SERVER ROLE r WITH NAME=[x.y]",
+            "ALTER ROLE r DROP MEMBER old1",
+            "CREATE APPLICATION ROLE app_role WITH PASSWORD='example', DEFAULT_SCHEMA=app",
+            "ALTER APPLICATION ROLE app_role WITH NAME=app2, LOGIN=u, DEFAULT_SCHEMA=other",
+            "DROP APPLICATION ROLE app2",
+            "DROP ROLE IF EXISTS readers",
+        ] { check_utility(sql, d)? }
+        for sql in [
+            "CREATE ROLE a,b",
+            "CREATE ROLE r WITH AUTHORIZATION dbo",
+            "ALTER ROLE dbo.r ADD MEMBER u",
+            "ALTER ROLE r ADD MEMBER PUBLIC",
+            "ALTER SERVER ROLE r DROP MEMBER a,b",
+            "CREATE APPLICATION ROLE r WITH LOGIN=u",
+            "ALTER APPLICATION ROLE r WITH PASSWORD=1",
+            "DROP SERVER ROLE IF EXISTS r",
+            "DROP APPLICATION ROLE r,r2",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+    }
+}
+
+test "T-SQL sequences share decimal seed grammar with IDENTITY" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE SEQUENCE seq START WITH -1.5 INCREMENT BY +0.5 AS NUMERIC(10,1) NO CACHE",
+            "CREATE SEQUENCE dbo.seq NO MAXVALUE INCREMENT BY -1 START WITH 1 AS INT NO CACHE NO CYCLE MINVALUE 1",
+            "CREATE SEQUENCE .s CACHE -1",
+            "ALTER SEQUENCE s",
+            "ALTER SEQUENCE s RESTART WITH 2147483648 NO MINVALUE",
+            "DROP SEQUENCE IF EXISTS s, dbo.t",
+        ] { check_utility(sql, d)? }
+        for sql in [
+            "CREATE SEQUENCE IF NOT EXISTS seq",
+            "CREATE SEQUENCE s AS INT AS BIGINT",
+            "CREATE SEQUENCE s CACHE 1E2",
+            "CREATE SEQUENCE s START WITH 0x10",
+            "CREATE SEQUENCE s NO MINVALUE MINVALUE 0",
+            "CREATE SEQUENCE s RESTART",
+            "ALTER SEQUENCE s START WITH 1",
+            "ALTER SEQUENCE s AS BIGINT",
+            "ALTER SEQUENCE s RESTART WITH -",
+            "DROP SEQUENCE db.dbo.seq",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+    }
+}
+
+test "T-SQL schema transfers and authorizations keep separate name grammars" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE SCHEMA app AUTHORIZATION owner1",
+            "CREATE SCHEMA AUTHORIZATION [u]",
+            "ALTER SCHEMA app TRANSFER TYPE::dbo.amount",
+            "ALTER SCHEMA app TRANSFER XML SCHEMA COLLECTION::dbo.docs",
+            "ALTER SCHEMA app TRANSFER OBJECT.t",
+            "ALTER AUTHORIZATION ON SERVICE::..s TO SCHEMA OWNER",
+            "ALTER AUTHORIZATION ON SERVER ROLE::r TO [owner]",
+            "CREATE XML SCHEMA COLLECTION app.docs AS @fragment",
+            "ALTER XML SCHEMA COLLECTION app.docs ADD N'<schema/>'",
+            "DROP XML SCHEMA COLLECTION app.docs",
+            "DROP SCHEMA IF EXISTS app RESTRICT",
+            "DROP SCHEMA x.y CASCADE",
+            "DROP TYPE IF EXISTS db..kind",
+        ] { check_utility(sql, d)? }
+        for sql in [
+            "CREATE SCHEMA a.b",
+            "CREATE SCHEMA AUTHORIZATION PUBLIC",
+            "ALTER SCHEMA a.b TRANSFER t",
+            "ALTER SCHEMA app TRANSFER USER::u",
+            "ALTER SCHEMA app TRANSFER OBJECT::db.dbo.t",
+            "ALTER AUTHORIZATION ON TABLE::t TO u",
+            "ALTER AUTHORIZATION ON SERVICE::s TO a.b",
+            "CREATE XML SCHEMA COLLECTION db.app.docs AS @fragment",
+            "DROP XML SCHEMA COLLECTION .docs",
+            "DROP SCHEMA a,b",
+            "DROP SCHEMA x.y",
+            "DROP TYPE a,b",
+            "CREATE SCHEMA s CREATE INDEX ix ON t(x)",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+    }
+}
+
+test "Security policy headers, predicates and replication actions enforce their own syntax" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE SECURITY POLICY dbo.sec",
+            "CREATE SECURITY POLICY p WITH (STATE=ON, SCHEMABINDING=OFF) NOT FOR REPLICATION",
+            "CREATE SECURITY POLICY p ADD FILTER PREDICATE f() ON t, ADD BLOCK PREDICATE dbo.blocker(DEFAULT,id) ON dbo.t AFTER INSERT",
+            "ALTER SECURITY POLICY p ALTER FILTER PREDICATE f(DEFAULT) ON t, DROP BLOCK PREDICATE ON t BEFORE UPDATE",
+            "ALTER SECURITY POLICY p DROP NOT FOR REPLICATION",
+            "ALTER SECURITY POLICY p ADD NOT FOR REPLICATION",
+            "ALTER SECURITY POLICY p WITH (STATE=OFF)",
+            "DROP SECURITY POLICY IF EXISTS dbo.p, p2",
+        ] { check_utility(sql, d)? }
+        for sql in [
+            "CREATE SECURITY POLICY db.dbo.p",
+            "CREATE SECURITY POLICY p ADD FILTER PREDICATE f(*) ON t",
+            "CREATE SECURITY POLICY p ADD FILTER PREDICATE f(x=1) ON t",
+            "CREATE SECURITY POLICY p ADD BLOCK PREDICATE f(x) ON t BEFORE INSERT",
+            "CREATE SECURITY POLICY p WITH (STATE=ON, STATE=OFF)",
+            "ALTER SECURITY POLICY p",
+            "ALTER SECURITY POLICY p ADD NOT FOR",
+            "ALTER SECURITY POLICY p DROP FILTER PREDICATE f(x) ON t",
+            "ALTER SECURITY POLICY p ADD FILTER PREDICATE f(x) ON t AFTER UPDATE",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+    }
+}
+
+test "T-SQL argument lists keep wildcard and default alternatives distinct" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "SELECT COUNT(*), f(*), SUM(*) FROM t",
+            "SELECT COUNT(DISTINCT x), SUM(ALL x), f(x*y) FROM t",
+            "SELECT dbo.f(DEFAULT, x), [f](x, DEFAULT), dbo.f(DISTINCT x,y) FROM t",
+            "CREATE SECURITY POLICY p ADD FILTER PREDICATE f(x) OVER (PARTITION BY k) ON t",
+        ] { check_utility(sql, d)? }
+        for sql in [
+            "SELECT COUNT(DISTINCT *) FROM t",
+            "SELECT COUNT(ALL *) FROM t",
+            "SELECT f(x,*) FROM t",
+            "SELECT COUNT(x,*) FROM t",
+            "SELECT SUM(x,*) FROM t",
+            "SELECT dbo.f(*) FROM t",
+            "SELECT dbo.f(DISTINCT x, DEFAULT) FROM t",
+            "SELECT [f](ALL x, DEFAULT) FROM t",
+            "CREATE SECURITY POLICY p ADD FILTER PREDICATE f(ALL x, DEFAULT) ON t",
+            "CREATE SECURITY POLICY p ADD FILTER PREDICATE f(DISTINCT x) OVER () ON t",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+    }
+}
+
+test "SQLFluff accepts extended policy settings and sequence qualifiers on lint retry" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE SEQUENCE db.s.seq START WITH 1",
+            "ALTER SEQUENCE db.dbo.s RESTART WITH 2",
+            "CREATE SECURITY POLICY p ADD FILTER PREDICATE f(x) ON db.dbo.t",
+            "ALTER SECURITY POLICY p WITH (SCHEMABINDING=ON)",
+            "ALTER SECURITY POLICY p ADD FILTER PREDICATE f(x) ON t WITH (STATE=ON)",
+        ] {
+            assert (try parse_sql_with_dialect(sql, d)).is_err()
+            let _ = parse_sql_input(sql, d, true)?
+        }
+    }
+}
+
+test "Schema elements keep independent parsed ranges and a visible table schema" {
+    let header = "CREATE SCHEMA sales AUTHORIZATION dbo"
+    let table = "CREATE TABLE sales.src(id INT PRIMARY KEY, amount INT)"
+    let view_sql = "CREATE VIEW sales.v AS SELECT id FROM sales.src"
+    let grant = "GRANT SELECT ON sales.v TO readers"
+    let deny = "DENY DELETE ON sales.src TO readers"
+    let revoke = "REVOKE UPDATE ON sales.src FROM readers"
+    let sql = "$header $table $view_sql $grant $deny $revoke"
+    let parts = [header, table, view_sql, grant, deny, revoke]
+    for d in ["mssql", "fabric"] {
+        let parsed = parse_sql_with_dialect(sql, d)?
+        assert parsed.len() == parts.len()
+        for i in 0..parts.len() { assert sql[parsed[i].span.start..parsed[i].span.end] == parts[i] }
+        assert parsed[1].kind == "CREATE_TABLE" && parsed[2].kind == "CREATE_VIEW"
+        let ctx = ddl_test_context(d, .None)
+        precollect_ddl(mut ctx, parsed[1].tokens, parsed[1].kind)
+        let src = schema_lookup(ctx.reg, "sales.src") ?? ResolvedSchemaTable { name: "" }
+        assert src.columns.len() == 2 && src.columns[0].name == "id" && src.columns[0].is_primary_key == .Some(true)
+        assert src.columns[1].name == "amount" && src.columns[1].data_type == .Some("INT")
+    }
+}

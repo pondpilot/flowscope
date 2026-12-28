@@ -1,0 +1,70 @@
+namespace flowscope
+
+test "foreign data wrapper functions, server versions and user mapping option actions" {
+    check_utility("CREATE FOREIGN DATA WRAPPER fdw VALIDATOR ext.checker NO HANDLER OPTIONS (retries '3')", "postgres")?
+    check_utility("ALTER FOREIGN DATA WRAPPER fdw OPTIONS (set 'x', DROP drop, SET \"debug\" 'true')", "postgres")?
+    check_utility("ALTER SERVER foo VERSION NULL OPTIONS (ADD port '5432', DROP dbname)", "postgres")?
+    check_utility("CREATE USER MAPPING IF NOT EXISTS FOR PUBLIC SERVER foo OPTIONS (user 'guest')", "postgres")?
+    check_utility("ALTER USER MAPPING FOR CURRENT_ROLE SERVER foo OPTIONS (SET password 'x')", "postgres")?
+    check_utility("DROP USER MAPPING IF EXISTS FOR SESSION_USER SERVER foo", "postgres")?
+    check_utility("DROP FOREIGN DATA WRAPPER IF EXISTS a, b CASCADE", "postgres")?
+    check_val_error("CREATE FOREIGN DATA WRAPPER fdw NO HANDLER HANDLER h", "postgres", "distinct wrapper option")
+    check_val_error("ALTER SERVER foo VERSION", "postgres", "string literal, found: EOF")
+    check_val_error("ALTER USER MAPPING FOR u SERVER s OPTIONS (DROP x 'value')", "postgres", "Expected: ), found: 'value'")
+    check_val_error("ALTER FOREIGN DATA WRAPPER fdw OPTIONS (SET a)", "postgres", "string literal, found: )")
+    check_val_error("CREATE USER MAPPING FOR u SERVER s OPTIONS (k v)", "postgres", "string literal, found: v")
+}
+
+test "PostgreSQL subscription publication lists and routine overloads" {
+    check_utility("CREATE SUBSCRIPTION data CONNECTION 'dbname=x' PUBLICATION p, q WITH (enabled = false)", "postgres")?
+    check_utility("ALTER SUBSCRIPTION data ADD PUBLICATION p WITH (refresh = true)", "postgres")?
+    check_utility("ALTER SUBSCRIPTION data SKIP (lsn = '0/ABC')", "postgres")?
+    check_utility("DROP SUBSCRIPTION IF EXISTS data RESTRICT", "postgres")?
+    check_utility("DROP ROUTINE IF EXISTS f(IN integer), p(a OUT text) CASCADE", "postgres")?
+    check_val_error("CREATE SUBSCRIPTION data CONNECTION 'dbname=x' PUBLICATION p,", "postgres", "identifier, found: EOF")
+    check_val_error("ALTER SUBSCRIPTION data REFRESH", "postgres", "PUBLICATION, found: EOF")
+    check_val_error("DROP ROUTINE f(text,)", "postgres", "a data type name, found: )")
+}
+
+test "PostgreSQL event triggers and trigger dependencies keep signatures distinct" {
+    check_utility("CREATE EVENT TRIGGER deny ON ddl_command_end WHEN TAG IN ('CREATE TABLE', 'DROP TABLE') EXECUTE FUNCTION s.deny()", "postgres")?
+    check_utility("ALTER EVENT TRIGGER deny ENABLE REPLICA", "postgres")?
+    check_utility("DROP EVENT TRIGGER IF EXISTS deny", "postgres")?
+    check_utility("ALTER TRIGGER audit ON s.t NO DEPENDS ON EXTENSION logger", "postgres")?
+    check_val_error("CREATE EVENT TRIGGER t ON sql_drop EXECUTE FUNCTION f('arg')", "postgres", "Expected: ), found: 'arg'")
+    check_val_error("CREATE EVENT TRIGGER t ON ddl_command_end WHEN TAG IN () EXECUTE FUNCTION f()", "postgres", "string literal, found: )")
+    check_val_error("ALTER TRIGGER audit ON s.t DEPENDS ON", "postgres", "EXTENSION, found: EOF")
+}
+
+test "PostgreSQL composite attributes and schema qualified operator references" {
+    check_utility("ALTER TYPE app.t ADD ATTRIBUTE a INT, DROP ATTRIBUTE IF EXISTS b, ALTER ATTRIBUTE c SET DATA TYPE TEXT COLLATE \"C\" CASCADE", "postgres")?
+    check_utility("ALTER TYPE t RENAME ATTRIBUTE old TO new RESTRICT", "postgres")?
+    check_utility("ALTER OPERATOR === (box, box) SET (COMMUTATOR = ===, NEGATOR = OPERATOR(bob.!==))", "postgres")?
+    check_val_error("ALTER TYPE t ADD ATTRIBUTE a", "postgres", "a data type name, found: EOF")
+    check_val_error("ALTER TYPE t ALTER ATTRIBUTE a SET DATA", "postgres", "TYPE, found: EOF")
+    check_val_error("ALTER OPERATOR === (box, box) SET (NEGATOR = OPERATOR(bob.))", "postgres", "operator name, found: )")
+}
+
+test "ANSI sequences, functions and triggers require their full clauses" {
+    check_utility("ALTER SEQUENCE foo NOORDER CACHE 5 NOCYCLE", "ansi")?
+    check_utility("CREATE OR REPLACE SEQUENCE seq SHARING=DATA NOSCALE SHARD EXTEND SESSION START WITH = 1 INCREMENT BY = 2", "generic")?
+    check_val_accept("CREATE SEQUENCE s START 99 INCREMENT BY -1 MAXVALUE 99", "duckdb")
+    check_utility("CREATE OR REPLACE FUNCTION a() RETURNS integer AS 'SELECT 1' LANGUAGE SQL", "ansi")?
+    check_utility("CREATE TRIGGER foo BEFORE UPDATE OF k ON t EXECUTE PROCEDURE proc(args)", "ansi")?
+    check_utility("CREATE MODEL m OPTIONS (model_type='LOGISTIC_REG', labels = ['id']) AS SELECT id FROM t", "ansi")?
+    check_utility("CREATE VIEW v AS SELECT * FROM t WITH NO SCHEMA BINDING", "ansi")?
+    check_val_error("ALTER SEQUENCE foo NOCACHE CACHE 5", "ansi", "distinct sequence option, found: CACHE")
+    check_val_error("CREATE SEQUENCE seq SESSION GLOBAL", "generic", "distinct sequence option, found: GLOBAL")
+    check_val_error("CREATE FUNCTION a() RETURNS INT LANGUAGE SQL", "ansi", "function body, found: EOF")
+    check_val_error("CREATE TRIGGER foo BEFORE INSERT ON t EXECUTE FUNCTION f", "ansi", "Expected: (, found: EOF")
+    check_val_error("CREATE MODEL m OPTIONS (model_type=) AS SELECT 1", "ansi", "an expression, found: )")
+}
+
+test "MySQL ordered triggers still parse the following statement" {
+    check_utility("CREATE TRIGGER IF NOT EXISTS tr AFTER DELETE ON t FOR EACH ROW FOLLOWS other DELETE FROM audit", "mysql")?
+    check_utility("CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW PRECEDES other SET NEW.a = 1", "mariadb")?
+    check_val_error("CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW FOLLOWS", "mysql", "identifier, found: EOF")
+    check_val_error("CREATE TRIGGER tr AFTER UPDATE ON t FOR ROW SET NEW.a = 1", "mysql", "EACH, found: ROW")
+    check_val_error("CREATE TRIGGER tr AFTER TRUNCATE ON t FOR EACH ROW SET NEW.a = 1", "mysql", "INSERT, UPDATE or DELETE")
+    check_val_error("CREATE TRIGGER tr AFTER DELETE ON t FOR EACH ROW PRECEDES other DELETE FROM", "mariadb", "found: EOF")
+}

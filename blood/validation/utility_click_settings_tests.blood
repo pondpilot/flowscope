@@ -1,0 +1,54 @@
+namespace flowscope
+
+test "ClickHouse SET names require literal values except for bare flags and query parameters" {
+    for sql in [
+        "SET max_threads", "SET optimize_on_insert, log_queries=0, allow_experimental_analyzer",
+        "SET x=1, y=-2, z=+0.5, flag=TRUE, k=DEFAULT, nullable=NULL",
+        "SET x=Infinity, y=-Infinity, z=+Infinity", "SELECT 1 SETTINGS x=+Infinity, y=-Infinity",
+        "SET max_threads={threads:UInt64}", "SET additional_table_filters={'a':'b','c':'d'}",
+        "SET x=map('a','b','c','d')", "SET param_x=abc.def, param_y=(1,2), param_z=[1,2]",
+        "SET param_x=(1, [1,2], {'a': [32]})", "SET param_map={10:[11,12], 13:[14,15]}",
+        "SET param_x=[{1:(2, 'foo'), 3:(4, 'bar')}]", "SET param_x=[], param_y=(), param_z={}",
+        "SET TIME ZONE = 'UTC'", "SET TIME ZONE 'UTC'",
+    ] { check_utility(sql, "clickhouse")? }
+    check_val_error("SET", "clickhouse", "a setting name, found: EOF")
+    check_val_error("SET x=", "clickhouse", "a setting value, found: EOF")
+    check_val_error("SET SESSION max_threads=1", "clickhouse", "end of statement, found: max_threads")
+    check_val_error("SET x=abc", "clickhouse", "a setting value, found: abc")
+    check_val_error("SET x=-Infinite", "clickhouse", "a number, found: Infinite")
+    check_val_error("SET x=1+2", "clickhouse", "end of statement, found: +")
+    check_val_error("SET x=[1,2]", "clickhouse", "a setting value, found: [")
+    check_val_error("SET param_x", "clickhouse", "=, found: EOF")
+    check_val_error("SET param_=1", "clickhouse", "parameter name after param_")
+    check_val_error("SET param_x=[1, a]", "clickhouse", "a setting value, found: a")
+    check_val_error("SET param_x=(1,)", "clickhouse", "a setting value, found: )")
+    check_val_error("SET param_x={'k': [1, 2}", "clickhouse", "], found: }")
+}
+
+test "ClickHouse SET ROLE and SET DEFAULT ROLE separate principals from settings" {
+    check_utility("SET ROLE ALL EXCEPT a, b; SET ROLE NONE; SET ROLE DEFAULT", "clickhouse")?
+    check_utility("SET DEFAULT ROLE admin, dev TO alice, bob ON CLUSTER prod", "clickhouse")?
+    check_utility("SET DEFAULT ROLE ON CLUSTER prod ALL EXCEPT guest TO alice", "clickhouse")?
+    check_val_error("SET DEFAULT ROLE admin", "clickhouse", "TO, found: EOF")
+    check_val_error("SET DEFAULT ROLE ON CLUSTER a NONE TO usr ON CLUSTER b", "clickhouse", "end of statement, found: ON")
+    check_val_error("SET ROLE ALL EXCEPT", "clickhouse", "identifier, found: EOF")
+}
+
+test "ClickHouse transaction snapshots require an unsigned integer" {
+    check_utility("SET TRANSACTION SNAPSHOT 0; SET TRANSACTION SNAPSHOT 1000000000000000", "clickhouse")?
+    check_val_error("SET TRANSACTION SNAPSHOT", "clickhouse", "literal int, found: EOF")
+    check_val_error("SET TRANSACTION SNAPSHOT 'abc'", "clickhouse", "literal int, found: 'abc'")
+    check_val_error("SET TRANSACTION SNAPSHOT -1", "clickhouse", "literal int, found: -")
+    check_val_error("SET TRANSACTION SNAPSHOT 1 + 2", "clickhouse", "end of statement, found: +")
+}
+
+test "ClickHouse bare setting values are limited to the SQLFluff lint retry" {
+    let sql = "CREATE DATABASE testdb ENGINE = Replicated('zoo_path', 'shard_name', 'replica_name') SETTINGS key1 = value1"
+    check_val_error(sql, "clickhouse", "a setting value, found: value1")
+    let ranges: Vec<Span> = []
+    let _ = val_parse_ranges_with_dialect(sql, lex(sql, "clickhouse"), "clickhouse", mut ranges, true)?
+    assert ranges.len() == 1
+    for invalid in ["SET k=value1", "SELECT 1 SETTINGS k=", "SELECT 1 SETTINGS k=value1 + 2"] {
+        assert (try val_parse_ranges_with_dialect(invalid, lex(invalid, "clickhouse"), "clickhouse", mut ranges, true)).is_err()
+    }
+}

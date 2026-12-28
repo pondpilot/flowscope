@@ -1,0 +1,178 @@
+namespace flowscope
+
+priv fn val_snow_contact(mut p: ValParser) fails { ValError } {
+    loop {
+        if !(val_key(p) is "STEWARD" | "SUPPORT" | "ACCESS_APPROVAL") {
+            fail val_expected(p, "STEWARD, SUPPORT or ACCESS_APPROVAL")
+        }
+        p.i += 1
+        val_need(mut p, "=")?
+        val_name(mut p)?
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_snow_governance(mut p: ValParser, definition: bool = false) fails { ValError } {
+    let _ = val_take(mut p, "WITH")
+    let access = val_pair(mut p, "ROW", "ACCESS")
+    if access || val_pair(mut p, "STORAGE", "LIFECYCLE") {
+        val_need(mut p, "POLICY")?
+        // GET_DDL redacts both the policy name and its column list when
+        // the current role lacks permission to see the policy.
+        if definition && access && val_take(mut p, "#UNKNOWN_POLICY") { return }
+        val_name(mut p)?
+        val_need(mut p, "ON")?
+        val_names(mut p)?
+    } else if val_pair(mut p, "AGGREGATION", "POLICY") {
+        val_name(mut p)?
+        if val_pair(mut p, "ENTITY", "KEY") { val_names(mut p)? }
+    } else if val_pair(mut p, "JOIN", "POLICY") {
+        val_name(mut p)?
+        if val_triple(mut p, "ALLOWED", "JOIN", "KEYS") { val_names(mut p)? }
+    } else if val_take(mut p, "TAG") { val_snow_tags(mut p)? }
+    else if val_take(mut p, "CONTACT") {
+        val_need(mut p, "(")?
+        val_snow_contact(mut p)?
+        val_need(mut p, ")")?
+    } else { fail val_expected(p, "policy, TAG or CONTACT") }
+}
+
+priv fn val_snow_cluster(mut p: ValParser, iceberg: bool = false) fails { ValError } {
+    val_need(mut p, "BY")?
+    let linear = val_take(mut p, "LINEAR")
+    if iceberg && !linear && !val_matches(p, "(") { val_expr(mut p)? }
+    else { val_ddl_exprs(mut p)? }
+}
+
+priv fn val_snow_grants(mut p: ValParser, mut specified: bool) fails { ValError } {
+    if specified { fail val_expected(p, "a single COPY GRANTS or IGNORE GRANTS clause") }
+    if !val_take(mut p, "COPY") { val_need(mut p, "IGNORE")? }
+    val_need(mut p, "GRANTS")?
+    specified = true
+}
+
+priv fn val_snow_copy_clause(mut p: ValParser, mut grants: bool, mut tags: bool) fails { ValError } {
+    if val_has_pair(p, "COPY", "TAGS") {
+        if tags { fail val_expected(p, "a single COPY TAGS clause") }
+        p.i += 2
+        tags = true
+    } else { val_snow_grants(mut p, mut grants)? }
+}
+
+priv fn val_snow_view(mut p: ValParser, materialized: bool) fails { ValError } {
+    val_if_not_exists(mut p)
+    val_name(mut p)?
+    let columns = false
+    let grants = false
+    let tags = false
+    loop {
+        if !columns && val_take(mut p, "(") {
+            columns = true
+            loop {
+                val_ident(mut p)?
+                val_column_options(mut p)?
+                if !val_take(mut p, ",") { break }
+            }
+            val_need(mut p, ")")?
+        } else if val_key(p) is "COPY" | "IGNORE" {
+            val_snow_copy_clause(mut p, mut grants, mut tags)?
+        } else if materialized && val_take(mut p, "CLUSTER") { val_snow_cluster(mut p)? }
+        else if val_key(p) is "COMMENT" | "CHANGE_TRACKING" | "DATA_METRIC_SCHEDULE" {
+            let key = p.i
+            p.i += 1
+            val_snow_property(mut p, key)?
+        } else if val_key(p) is "WITH" | "ROW" | "AGGREGATION" | "JOIN" | "TAG" | "CONTACT" {
+            val_snow_governance(mut p, true)?
+        } else { break }
+    }
+    val_need(mut p, "AS")?
+    val_query(mut p)?
+}
+
+// Dynamic tables can type only some of their output columns. Any omitted
+// type means a query must supply the corresponding column.
+priv fn val_snow_table_columns(mut p: ValParser) -> bool fails { ValError } {
+    let inferred = false
+    val_need(mut p, "(")?
+    if val_take(mut p, ")") { return false }
+    loop {
+        if !val_table_constraint(mut p)? {
+            val_ident(mut p)?
+            if val_key(p) is "," | ")" | "WITH" | "COMMENT" | "TAG" | "MASKING" | "PROJECTION" {
+                inferred = true
+            } else { val_type(mut p)? }
+            val_column_options(mut p)?
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+    inferred
+}
+
+priv fn val_snow_template(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "TEMPLATE")?
+    val_need(mut p, "(")?
+    val_query(mut p)?
+    val_need(mut p, ")")?
+}
+
+priv fn val_snow_execute_as(mut p: ValParser, unset: bool) fails { ValError } {
+    val_need(mut p, "AS")?
+    val_need(mut p, "USER")?
+    if unset { return }
+    val_ident(mut p)?
+    if val_triple(mut p, "USE", "SECONDARY", "ROLES") && !val_take(mut p, "ALL") &&
+        !val_take(mut p, "NONE") { val_ddl_ident_list(mut p)? }
+}
+
+priv fn val_snow_external(mut p: ValParser) fails { ValError } {
+    val_if_not_exists(mut p)
+    val_name(mut p)?
+    if val_matches(p, "(") { val_columns(mut p)? }
+    if val_take(mut p, "USING") { val_snow_template(mut p)? }
+    if val_pair(mut p, "PARTITION", "BY") { val_names(mut p)? }
+    // The generic external-table grammar also accepts Hive file formats.
+    if val_key(p) is "STORED" | "PARTITIONED" {
+        val_partition_columns(mut p)?
+        val_hive_formats(mut p)?
+        if val_take(mut p, "TBLPROPERTIES") { val_sql_options(mut p)? }
+        return
+    }
+    loop {
+        if val_take(mut p, "LOCATION") || val_pair(mut p, "WITH", "LOCATION") {
+            val_need(mut p, "=")?
+            if !val_matches(p, "@") { fail val_expected(p, "stage location") }
+            val_stage(mut p)?
+        } else if val_take(mut p, "FILE_FORMAT") {
+            val_need(mut p, "=")?
+            val_snow_format_value(mut p)?
+        } else if val_take(mut p, "PARTITION_TYPE") {
+            val_need(mut p, "=")?
+            val_need(mut p, "USER_SPECIFIED")?
+        } else if val_take(mut p, "TABLE_FORMAT") {
+            val_need(mut p, "=")?
+            val_need(mut p, "DELTA")?
+        } else if val_key(p) is "AUTO_REFRESH" | "REFRESH_ON_CREATE" | "AWS_SNS_TOPIC" | "PATTERN" |
+            "INTEGRATION" | "COMMENT" | "NOTIFICATION_INTEGRATION" {
+            let key = p.i
+            p.i += 1
+            val_snow_property(mut p, key)?
+        } else if val_key(p) is "WITH" | "ROW" | "TAG" | "CONTACT" {
+            val_snow_governance(mut p)?
+        } else if !val_pair(mut p, "COPY", "GRANTS") { break }
+    }
+}
+
+priv fn val_snow_table_property(key: str, iceberg: bool = false) -> bool {
+    if iceberg && (key is "ALLOW_V3_EXPRESSION_DEFAULTS" | "ENABLE_ICEBERG_MERGE_ON_READ" |
+        "ICEBERG_MERGE_ON_READ_BEHAVIOR" | "TABLE_PROPERTIES" | "ENABLE_DATA_COMPACTION") { return true }
+    key is "ENABLE_SCHEMA_EVOLUTION" | "CHANGE_TRACKING" | "DATA_RETENTION_TIME_IN_DAYS" |
+        "MAX_DATA_EXTENSION_TIME_IN_DAYS" | "DEFAULT_DDL_COLLATION" | "EXTERNAL_VOLUME" |
+        "CATALOG" | "BASE_LOCATION" | "CATALOG_SYNC" | "STORAGE_SERIALIZATION_POLICY" |
+        "TARGET_LAG" | "WAREHOUSE" | "REFRESH_MODE" | "INITIALIZE" | "INITIALIZATION_WAREHOUSE" |
+        "ROW_TIMESTAMP" | "ERROR_LOGGING" | "ICEBERG_DEFAULT_DDL_COLLATION" | "SCHEDULER" |
+        "DATA_METRIC_SCHEDULE" | "STAGE_FILE_FORMAT" | "STAGE_COPY_OPTIONS" | "TARGET_FILE_SIZE" |
+        "PATH_LAYOUT" | "ICEBERG_VERSION" | "CATALOG_TABLE_NAME" | "CATALOG_NAMESPACE" |
+        "METADATA_FILE_PATH" | "AUTO_REFRESH" | "REFRESH_ON_CREATE" | "COMMENT" |
+        "REPLACE_INVALID_CHARACTERS" | "LOG_LEVEL"
+}

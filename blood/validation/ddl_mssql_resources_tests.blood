@@ -1,0 +1,50 @@
+namespace flowscope
+
+test "Resource pools and workload groups distinguish settings, ranges and assignments" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE RESOURCE POOL p WITH (MIN_CPU_PERCENT=0, MAX_CPU_PERCENT=100, AFFINITY SCHEDULER=(1 TO 3,5), MAX_IOPS_PER_VOLUME=200)",
+            "ALTER EXTERNAL RESOURCE POOL ext WITH (AFFINITY CPU=AUTO, MAX_PROCESSES=8, MAX_MEMORY_PERCENT=75)",
+            "CREATE WORKLOAD GROUP g WITH (IMPORTANCE=HIGH, REQUEST_MIN_RESOURCE_GRANT_PERCENT=0.75, MAX_DOP=64) USING p, EXTERNAL ext",
+            "ALTER WORKLOAD GROUP g USING EXTERNAL ext, p",
+            "ALTER RESOURCE GOVERNOR WITH (CLASSIFIER_FUNCTION=dbo.classify)",
+            "ALTER RESOURCE GOVERNOR WITH (CLASSIFIER_FUNCTION=NULL)",
+            "ALTER RESOURCE GOVERNOR RESET STATISTICS",
+            "DROP EXTERNAL RESOURCE POOL ext",
+            "DROP WORKLOAD GROUP g",
+        ] { check_utility(sql, d)? }
+        for sql in [
+            "CREATE RESOURCE POOL p WITH (MAX_CPU_PERCENT=0)",
+            "ALTER RESOURCE POOL p WITH (MIN_CPU_PERCENT=101)",
+            "CREATE RESOURCE POOL p WITH (AFFINITY NUMANODE=AUTO)",
+            "CREATE RESOURCE POOL p WITH (AFFINITY SCHEDULER=(1 TO,4))",
+            "ALTER EXTERNAL RESOURCE POOL p WITH (MIN_MEMORY_PERCENT=20)",
+            "CREATE EXTERNAL RESOURCE POOL p WITH (MAX_PROCESSES=1, MAX_PROCESSES=2)",
+            "CREATE WORKLOAD GROUP g WITH (MAX_DOP=65)",
+            "ALTER WORKLOAD GROUP g WITH (REQUEST_MIN_RESOURCE_GRANT_PERCENT=1.2)",
+            "CREATE WORKLOAD GROUP g USING p,p2",
+            "ALTER RESOURCE GOVERNOR WITH (CLASSIFIER_FUNCTION=db.dbo.f)",
+            "CREATE OR ALTER RESOURCE POOL p",
+            "CREATE OR ALTER TABLE t (id INT)",
+            "CREATE TEMPORARY TABLE t (id INT)",
+            "CREATE OR REPLACE VIEW v AS SELECT 1",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+    }
+}
+
+test "Workload classifiers require a distinct option list and valid clock times" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE WORKLOAD CLASSIFIER c WITH (WORKLOAD_GROUP='g', MEMBERNAME='sales', START_TIME=N'9:30', END_TIME='23:59', IMPORTANCE=ABOVE_NORMAL)",
+            "DROP WORKLOAD CLASSIFIER c",
+        ] { check_utility(sql, d)? }
+        for sql in [
+            "CREATE WORKLOAD CLASSIFIER c",
+            "CREATE WORKLOAD CLASSIFIER c WITH (START_TIME='24:00')",
+            "CREATE WORKLOAD CLASSIFIER c WITH (END_TIME='12:60')",
+            "CREATE WORKLOAD CLASSIFIER c WITH (START_TIME='3:5')",
+            "ALTER WORKLOAD CLASSIFIER c WITH (MEMBERNAME='someone')",
+            "CREATE WORKLOAD CLASSIFIER c WITH (MEMBERNAME='user', MEMBERNAME='other')",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+    }
+}

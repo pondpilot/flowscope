@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 434" width="840" height="434" role="img" aria-labelledby="title desc">
+<title id="title">FlowScope speedup versus SQLGlot C and SQLFluff with its Rust parser</title>
+<desc id="desc">Median elapsed time per batch. Each pair has its own linear scale. Shorter is faster.</desc>
+<style>
+  :root { --bg:#f7f8fe; --ink:#181b39; --muted:#505877; --line:#dce0f1; --track:#e3e6f5; --ref:#8490b5; --highlight:#5444cc }
+  @media (prefers-color-scheme:dark) {
+    :root { --bg:#15182a; --ink:#f5f6ff; --muted:#b4bdd8; --line:#333952; --track:#313754; --ref:#7585ae; --highlight:#b6a5ff }
+  }
+  text { font: 16px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; fill:var(--ink); font-variant-numeric:tabular-nums }
+  .title { font-weight:700; font-size:23px; letter-spacing:-.55px }
+  .ratio { font-size:38px; font-weight:750; letter-spacing:-1.5px; fill:var(--highlight) }
+  .meta { fill:var(--muted); font-size:15px }
+  .label,.time { font-weight:600 }
+</style>
+<defs>
+  <linearGradient id="accent"><stop stop-color="#5764fb"/><stop offset="1" stop-color="#aa7afa"/></linearGradient>
+</defs>
+<rect width="840" height="434" rx="18" fill="var(--bg)"/>
+<path d="M32 56H808 M420 78V408 M32 242H808" fill="none" stroke="var(--line)"/>
+<g transform="translate(32 20)">
+  <rect x="0" y="9" width="20" height="9" rx="4.5" fill="#6874ff"/>
+  <rect x="8" y="0" width="17" height="9" rx="4.5" fill="#a78bfa"/>
+  <circle cx="25" cy="11" r="3.5" fill="#f4a462"/>
+</g>
+<text x="70" y="35" class="label">FlowScope speedup</text>
+<text x="808" y="35" text-anchor="end" class="meta">Median time per batch · shorter is faster</text>
+<g transform="translate(32 76)">
+  <text y="20" class="title">Parse</text>
+  <text y="43" class="meta">108 files</text>
+  <text x="356" y="35" text-anchor="end" class="ratio">6.3×</text>
+  <g transform="translate(0 69)">
+    <text class="label">FlowScope</text>
+    <text x="356" text-anchor="end" class="time">4.93 ms</text>
+    <rect y="10" width="356" height="10" rx="5" fill="var(--track)"/>
+    <rect y="10" width="56.22" height="10" rx="5" fill="url(#accent)"/>
+  </g>
+  <g transform="translate(0 117)">
+    <text class="label">SQLGlot C</text>
+    <text x="356" text-anchor="end" class="time">31.25 ms</text>
+    <rect y="10" width="356" height="10" rx="5" fill="var(--track)"/>
+    <rect y="10" width="356.00" height="10" rx="5" fill="var(--ref)"/>
+  </g>
+</g>
+<g transform="translate(452 76)">
+  <text y="20" class="title">Column lineage</text>
+  <text y="43" class="meta">98 views</text>
+  <text x="356" y="35" text-anchor="end" class="ratio">5.5×</text>
+  <g transform="translate(0 69)">
+    <text class="label">FlowScope</text>
+    <text x="356" text-anchor="end" class="time">26.48 ms</text>
+    <rect y="10" width="356" height="10" rx="5" fill="var(--track)"/>
+    <rect y="10" width="64.19" height="10" rx="5" fill="url(#accent)"/>
+  </g>
+  <g transform="translate(0 117)">
+    <text class="label">SQLGlot C</text>
+    <text x="356" text-anchor="end" class="time">146.86 ms</text>
+    <rect y="10" width="356" height="10" rx="5" fill="var(--track)"/>
+    <rect y="10" width="356.00" height="10" rx="5" fill="var(--ref)"/>
+  </g>
+</g>
+<g transform="translate(32 266)">
+  <text y="20" class="title">Lint</text>
+  <text y="43" class="meta">108 files</text>
+  <text x="356" y="35" text-anchor="end" class="ratio">37.1×</text>
+  <g transform="translate(0 69)">
+    <text class="label">FlowScope</text>
+    <text x="356" text-anchor="end" class="time">76.16 ms</text>
+    <rect y="10" width="356" height="10" rx="5" fill="var(--track)"/>
+    <rect y="10" width="9.59" height="10" rx="5" fill="url(#accent)"/>
+  </g>
+  <g transform="translate(0 117)">
+    <text class="label">SQLFluff Rust</text>
+    <text x="356" text-anchor="end" class="time">2.83 s</text>
+    <rect y="10" width="356" height="10" rx="5" fill="var(--track)"/>
+    <rect y="10" width="356.00" height="10" rx="5" fill="var(--ref)"/>
+  </g>
+</g>
+<g transform="translate(452 266)">
+  <text y="20" class="title">Auto-fix</text>
+  <text y="43" class="meta">108 files</text>
+  <text x="356" y="35" text-anchor="end" class="ratio">41.0×</text>
+  <g transform="translate(0 69)">
+    <text class="label">FlowScope</text>
+    <text x="356" text-anchor="end" class="time">187.27 ms</text>
+    <rect y="10" width="356" height="10" rx="5" fill="var(--track)"/>
+    <rect y="10" width="8.69" height="10" rx="5" fill="url(#accent)"/>
+  </g>
+  <g transform="translate(0 117)">
+    <text class="label">SQLFluff Rust</text>
+    <text x="356" text-anchor="end" class="time">7.67 s</text>
+    <rect y="10" width="356" height="10" rx="5" fill="var(--track)"/>
+    <rect y="10" width="356.00" height="10" rx="5" fill="var(--ref)"/>
+  </g>
+</g>
+</svg>

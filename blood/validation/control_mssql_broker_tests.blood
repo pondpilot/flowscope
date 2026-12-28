@@ -1,0 +1,62 @@
+namespace flowscope
+
+test "T-SQL dialog statements separate handles, service names and options" {
+    for dialect in ["mssql", "fabric"] {
+        for sql in [
+            "BEGIN DIALOG CONVERSATION @h FROM SERVICE [//initiator] TO SERVICE N'//target', @instance ON CONTRACT [contract] WITH RELATED_CONVERSATION_GROUP=@g, ENCRYPTION=OFF, LIFETIME=10",
+            "BEGIN DIALOG @h FROM SERVICE @local TO SERVICE @remote WITH RELATED_CONVERSATION=@other",
+            "BEGIN CONVERSATION TIMER (@h) TIMEOUT = @t + 60",
+            "SEND ON CONVERSATION (@h1, @h2) MESSAGE TYPE [//report] (CAST(@data AS VARBINARY(MAX)))",
+            "SEND ON CONVERSATION @h (@body)", "SEND ON CONVERSATION @h MESSAGE TYPE @m",
+            "SEND ON CONVERSATION (SELECT handle FROM inbox) MESSAGE TYPE msg (@body)",
+            "MOVE CONVERSATION @h TO @g", "END CONVERSATION @h WITH ERROR=@code DESCRIPTION=@description",
+            "BEGIN END CONVERSATION @c WITH CLEANUP; BEGIN CONVERSATION TIMER (@h) TIMEOUT=10; END"
+        ] { check_utility(sql, dialect)? }
+        for sql in [
+            "BEGIN DIALOG h FROM SERVICE a TO SERVICE @b", "BEGIN DIALOG @h FROM SERVICE 'a' TO SERVICE @b",
+            "BEGIN DIALOG @h FROM SERVICE a TO SERVICE b", "BEGIN DIALOG @h FROM SERVICE a TO SERVICE @b ON CONTRACT 'c'",
+            "BEGIN DIALOG @h FROM SERVICE a TO SERVICE @b WITH LIFETIME=2, LIFETIME=1",
+            "BEGIN DIALOG @h FROM SERVICE a TO SERVICE @b WITH RELATED_CONVERSATION=@c, RELATED_CONVERSATION_GROUP=@g",
+            "BEGIN DIALOG @h FROM SERVICE a TO SERVICE @b WITH ENCRYPTION=1",
+            "BEGIN CONVERSATION TIMER @h TIMEOUT=1", "MOVE CONVERSATION @h @g", "SEND ON CONVERSATION ()",
+            "SEND ON CONVERSATION @h (@a,@b)", "SEND ON CONVERSATION @h MESSAGE TYPE 'msg'",
+            "END CONVERSATION @c WITH ERROR=-1 DESCRIPTION='failed'"
+        ] { assert (try parse_sql_with_dialect(sql, dialect)).is_err() }
+    }
+}
+
+test "T-SQL RECEIVE and GET expose queue, projection, destination and TOP ranges" {
+    for dialect in ["mssql", "fabric"] {
+        let sql = "RECEIVE TOP ((SELECT n FROM limits)) @x=msg, msg AS body FROM db..q INTO @t WHERE conversation_handle=@h"
+        let t = lex(sql, dialect)
+        let p = ValParser { sql, t: t.view_of(), dialect }
+        let (queue, items, into, top) = val_mssql_queue(mut p)?
+        assert p.i == t.len()
+        assert queue == Span { start: 18, end: 22 } && items == .Some(Span { start: 10, end: 17 })
+        assert into == .Some(23) && top == .Some(Span { start: 3, end: 9 })
+        for statement in [
+            sql, "GET CONVERSATION GROUP @g FROM dbo.q",
+            "WAITFOR (GET CONVERSATION GROUP @g FROM ..q), TIMEOUT -1",
+            "WAITFOR (RECEIVE TOP (@n) @x+=msg, q.* FROM q INTO @t WHERE conversation_group_id='id'), TIMEOUT @ms",
+            "RECEIVE *, CAST(message_body AS XML) body FROM [queue]",
+            "SELECT 1 receive FROM t", "SELECT * FROM t JOIN u send ON send.id=t.id",
+            "SELECT x FROM t receive", "EXEC p receive"
+        ] { check_utility(statement, dialect)? }
+        for batch in ["SELECT 1 RECEIVE * FROM q", "EXEC p RECEIVE TOP (1) @x=message_body FROM q",
+            "PRINT 1 RECEIVE x FROM q", "BEGIN TRAN SEND ON CONVERSATION @h (@body)",
+            "EXEC p RECEIVE [message_body] FROM q", "BEGIN TRAN RECEIVE 1.25 FROM q"] {
+            let statements = parse_sql_with_dialect(batch, dialect)?
+            assert statements.len() == 2
+        }
+        for statement in [
+            "SELECT 1 RECEIVE x FROM q", "SELECT * FROM t SEND ON CONVERSATION @h (@body)",
+            "BEGIN TRAN MOVE CONVERSATION @h TO @g", "EXEC p GET CONVERSATION GROUP @g FROM q",
+            "RECEIVE * FROM a.b.c.d", "RECEIVE TOP 1 * FROM q", "RECEIVE TOP (SELECT n FROM limits) * FROM q",
+            "RECEIVE TOP (2) PERCENT * FROM q", "RECEIVE name = message_body FROM q",
+            "RECEIVE @x=1 AS c FROM q", "RECEIVE @x=a=b FROM q", "RECEIVE * FROM q INTO dest",
+            "RECEIVE * FROM q WHERE other_id=@h", "RECEIVE * FROM q WHERE conversation_handle=1",
+            "GET CONVERSATION GROUP g FROM q", "WAITFOR (SELECT 1)", "WAITFOR (RECEIVE * FROM q), TIMEOUT 1.5",
+            "WAITFOR (RECEIVE * FROM q), TIMEOUT = 1", "WAITFOR (GET CONVERSATION GROUP @g FROM q), TIMEOUT"
+        ] { assert (try parse_sql_with_dialect(statement, dialect)).is_err() }
+    }
+}

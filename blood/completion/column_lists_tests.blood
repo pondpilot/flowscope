@@ -1,0 +1,165 @@
+namespace flowscope
+
+test "completion preserves table column alias positions, metadata and wildcard names" {
+    for dialect in ["postgres", "duckdb", "trino", "sparksql", "databricks"] {
+        let request = completion_test_request("SELECT p.| FROM src AS p(x,y)")
+        request.schema = .Some(rel_alias_schema())
+        request.dialect = dialect.clone()
+        let context = completion_context(request)
+        let columns = context.columns_in_scope
+        assert columns.len() == 2 && columns[0].name == "x" && columns[1].name == "y"
+        assert columns[0].data_type == .Some("integer") && columns[0].canonical_table == .Some("src")
+        assert columns[1].data_type == .Some("varchar") && columns[1].table == .Some("p")
+        let direct = completion_items_from_context(request, context)
+        assert direct.items.len() == 2 && direct.items[0].label == "x" && direct.items[1].label == "y"
+        for sql in [
+            "SELECT p.| FROM src AS p(x,y)",
+            "SELECT p.| FROM (SELECT a,b FROM src) AS p(x,y)",
+            "WITH q AS (SELECT a,b FROM src) SELECT p.| FROM q AS p(x,y)",
+            "WITH q AS (SELECT a,b FROM src UNION ALL SELECT u,v FROM alt) SELECT p.| FROM q AS p(x,y)",
+            "SELECT p.| FROM (SELECT a,b FROM src UNION ALL SELECT b,a FROM alt) p(x,y)",
+            "WITH q AS (SELECT p.* FROM src AS p(x,y)) SELECT q.| FROM q",
+            "SELECT q.| FROM (SELECT * FROM src AS p(x,y)) q",
+            "WITH q AS (SELECT a,b FROM src), r AS (SELECT p.* FROM q AS p(x,y)) SELECT r.| FROM r",
+        ] {
+            let r = completion_test_request(sql)
+            r.schema = .Some(rel_alias_schema())
+            r.dialect = dialect.clone()
+            let result = completion_items(r)
+            assert result.items.map { item => item.label.clone() } == ["x", "y"]
+        }
+    }
+}
+
+test "completion applies explicit lists before filtering equal PostgreSQL and DuckDB names" {
+    let query = "SELECT a,b AS a FROM src"
+    for dialect in ["postgres", "duckdb"] {
+        for sql in [
+            "SELECT p.| FROM ($query) AS p(x,y)",
+            "WITH q(x,y) AS ($query) SELECT q.| FROM q",
+            "WITH q AS ($query) SELECT p.| FROM q p(x,y)",
+            "WITH q AS (SELECT p.* FROM ($query) p(x,y)) SELECT q.| FROM q",
+            "SELECT p.| FROM ($query UNION ALL $query) AS p(x,y)",
+        ] {
+            let request = completion_test_request(sql)
+            request.schema = .Some(rel_alias_schema())
+            request.dialect = dialect.clone()
+            assert completion_items(request).items.map { item => item.label.clone() } == ["x", "y"]
+        }
+        let partial = completion_test_request("SELECT p.| FROM ($query) p(x)")
+        partial.dialect = dialect.clone()
+        assert completion_items(partial).items.map { item => item.label.clone() } == ["a", "x"]
+        let quoted = completion_test_request("SELECT p.| FROM ($query) p(\"左\",\"右\")")
+        quoted.dialect = dialect.clone()
+        let names = completion_items(quoted).items.map { item => item.label.clone() }
+        assert names.len() == 2 && names.contains("左") && names.contains("右")
+        let bare = completion_test_request("SELECT p.| FROM ($query) p")
+        bare.dialect = dialect.clone()
+        let items = completion_items(bare).items
+        if dialect == "postgres" { assert items.is_empty() }
+        else { assert items.map { item => item.label.clone() } == ["a","a_1"] }
+        let same = completion_test_request("SELECT p.| FROM ($query) p(x,x)")
+        same.dialect = dialect.clone()
+        let duplicate = completion_items(same).items
+        if dialect == "postgres" { assert duplicate.is_empty() }
+        else { assert duplicate.map { item => item.label.clone() } == ["x","x_1"] }
+    }
+}
+
+test "DuckDB completions use each query binding's generated names" {
+    let utf = completion_test_request("SELECT d.| FROM (SELECT 1 AS \"Ä\",2 AS \"ä\",3 AS \"Ä\") d")
+    utf.dialect = "duckdb"
+    let names = completion_items(utf).items.map { item => item.label.clone() }
+    assert names.len() == 3 && names.contains("Ä") && names.contains("ä") && names.contains("Ä_1")
+    for (sql, expected) in [
+        ("SELECT d.| FROM (SELECT a,b AS a FROM src) d", "a a_1"),
+        ("SELECT d.| FROM (SELECT a,b AS a FROM src) d(x)", "a x"),
+        ("SELECT d.| FROM (SELECT a,b AS a FROM src) d(x,x)", "x x_1"),
+        ("SELECT d.| FROM (SELECT a,a AS a_1,b AS a FROM src) d", "a a_1 a_2"),
+        ("WITH d(x) AS (SELECT a,b AS a FROM src) SELECT d.| FROM d", "a x"),
+        ("WITH d AS (SELECT a,b AS a FROM src) SELECT r.| FROM d r(x)", "a_1 x"),
+        ("WITH d AS (SELECT a,b AS a FROM src) SELECT r.| FROM d r(a_1)", "a_1 a_1_1"),
+        ("WITH d AS (SELECT a,b AS a FROM src), e(y) AS (SELECT x.* FROM d x(a_1)) SELECT e.| FROM e", "a_1_1 y"),
+        ("WITH e(y) AS (SELECT x.* FROM src x(b)) SELECT e.| FROM e", "b_1 y"),
+        ("WITH e AS (SELECT x.* EXCLUDE(i) FROM src x(i,i)) SELECT e.| FROM e", "i_1"),
+        ("SELECT d.| FROM (SELECT * FROM src x JOIN other y USING(b)) d", "a a_1 b"),
+        ("SELECT d.| FROM (SELECT * FROM src x NATURAL JOIN other y) d", "a b"),
+        ("SELECT d.| FROM (SELECT x.*,y.* FROM src x JOIN other y USING(b)) d", "a a_1 b b_1"),
+        ("WITH d AS (SELECT x.*,y.* FROM src x CROSS JOIN other y) SELECT r.| FROM d r", "a a_1 b b_1"),
+        ("SELECT d.| FROM (SELECT x.* REPLACE(y.a AS b), y.* REPLACE(x.a AS b) FROM src x CROSS JOIN other y) d", "a a_1 b b_1"),
+        ("SELECT d.| FROM (SELECT * RENAME(a AS c,y.a AS k) FROM src x CROSS JOIN other y) d", "b b_1 k k_1"),
+    ] {
+        let request = completion_test_request(sql)
+        request.schema = .Some(rel_spark_slot_schema())
+        request.dialect = "duckdb"
+        assert completion_items(request).items.map { item => item.label.clone() } == expected.split(" ")
+    }
+}
+
+test "DuckDB completions keep repeated stars wider than the query text" {
+    let table = SchemaTable { name: "wide", columns: [] }
+    for i in 0..40 { table.columns.push(ColumnSchema { name: "c$i" }) }
+    let r = completion_test_request("SELECT d.| FROM (SELECT * FROM wide x CROSS JOIN wide y) d")
+    r.dialect = "duckdb"
+    r.schema = .Some(SchemaMetadata { tables: [table] })
+    let names = completion_items(r).items.map { item => item.label.clone() }
+    assert names.len() == 80 && names.contains("c39") && names.contains("c39_1")
+}
+
+test "completion handles partial alias lists according to the dialect" {
+    for dialect in ["postgres", "duckdb", "trino", "sparksql", "databricks"] {
+        for sql in [
+            "SELECT p.| FROM src AS p(x)",
+            "SELECT p.| FROM (SELECT a,b FROM src) AS p(x)",
+            "WITH q(x) AS (SELECT a,b FROM src) SELECT q.| FROM q",
+            "WITH q AS (SELECT p.* FROM src AS p(x)) SELECT q.| FROM q",
+        ] {
+            let r = completion_test_request(sql)
+            r.schema = .Some(rel_alias_schema())
+            r.dialect = dialect.clone()
+            let result = completion_items(r)
+            if dialect is "postgres" | "duckdb" {
+                assert result.items.map { item => item.label.clone() } == ["b", "x"]
+            } else { assert result.items.is_empty() }
+        }
+        let bad = completion_test_request("SELECT p.| FROM src AS p(x,y,z)")
+        bad.schema = .Some(rel_alias_schema())
+        bad.dialect = dialect.clone()
+        assert completion_context(bad).columns_in_scope.is_empty()
+        assert completion_items(bad).items.is_empty()
+    }
+}
+
+test "ClickHouse completion renames query projections only and keeps distinct case and spans" {
+    for sql in [
+        "SELECT p.| FROM (SELECT id,email FROM users) AS p(x,y)",
+        "WITH p(x,y) AS (SELECT id,email FROM users) SELECT p.| FROM p",
+        "WITH p(x,y) AS (SELECT id,email FROM users) SELECT q.| FROM p AS q(a,b)",
+        "WITH p AS (SELECT q.* FROM (SELECT id,email FROM users) AS q(x,y)) SELECT p.| FROM p",
+        "SELECT p.| FROM (SELECT id,email FROM users UNION ALL SELECT id,name FROM t) AS p(x,y)",
+    ] { assert items_scoped_names("clickhouse", sql) == ["x", "y"] }
+    assert items_scoped_names("clickhouse", "SELECT p.| FROM users AS p(x,y)") == ["email", "id"]
+    for sql in ["SELECT p.| FROM (SELECT id,email FROM users) AS p(x)",
+        "SELECT p.| FROM (SELECT id,email FROM users) AS p(x,x)",
+        "WITH p(x,x) AS (SELECT id,email FROM users) SELECT p.| FROM p",
+        "WITH p(x) AS (SELECT id,email FROM users) SELECT p.| FROM p"] {
+        assert items_scoped_names("clickhouse", sql).is_empty()
+    }
+    let distinct = items_scoped_names("clickhouse", "SELECT p.| FROM (SELECT id,email FROM users) p(x,X)")
+    assert distinct.len() == 2 && distinct.contains("x") && distinct.contains("X")
+    let sql = "SELECT 'λ', p.caf| FROM (SELECT id,email FROM users) p(“café”,a)"
+    let result = items_scoped("clickhouse", sql)
+    assert result.items.map { item => item.label.clone() } == ["café", "a"]
+    assert result.items[0].score > result.items[1].score
+    let at = sql.find("caf|")?
+    assert result.token is .Some(t) && t.value == "caf" && t.span == Span { start: at, end: at + 3 }
+}
+
+test "Spark completion expands static qualified stars, including explicit exclusions" {
+    for (item, expected) in [("IDENTIFIER('p').*", "x y"), ("p.* EXCEPT (x)", "y")] {
+        let r = completion_test_request("WITH q AS (SELECT $item FROM src AS IDENTIFIER('p')(x,y)) SELECT q.| FROM q")
+        r.schema = .Some(rel_alias_schema())
+        r.dialect = "sparksql"
+        assert completion_items(r).items.map { item => item.label.clone() } == expected.split(" ")
+    }
+}

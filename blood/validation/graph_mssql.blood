@@ -1,0 +1,63 @@
+namespace flowscope
+
+priv fn val_mssql_graph_node(mut p: ValParser, outer: bool) -> bool fails { ValError } {
+    let last = outer && val_pair(mut p, "LAST_NODE", "(")
+    val_mssql_source_ident(mut p)?
+    if last { val_need(mut p, ")")? }
+    last
+}
+
+// The arrows are punctuation, so both -(e)-> and - (e) - > work.
+priv fn val_mssql_graph_edge(mut p: ValParser) fails { ValError } {
+    let left = val_take(mut p, "<")
+    val_need(mut p, "-")?
+    val_need(mut p, "(")?
+    val_mssql_source_ident(mut p)?
+    val_need(mut p, ")")?
+    if !left && val_take(mut p, "->") { return }
+    val_need(mut p, "-")?
+    if !left { val_need(mut p, ">")? }
+}
+
+// An anchored path repeats either (edge node) or (node edge). LAST_NODE
+// may reference another path at the anchor, never inside a repetition.
+priv fn val_mssql_shortest_path(mut p: ValParser) fails { ValError } {
+    let right = val_matches(p, "(")
+    if !right { let _ = val_mssql_graph_node(mut p, true)? }
+    val_need(mut p, "(")?
+    while !val_take(mut p, ")") {
+        if right { let _ = val_mssql_graph_node(mut p, false)? }
+        val_mssql_graph_edge(mut p)?
+        if !right { let _ = val_mssql_graph_node(mut p, false)? }
+    }
+    if !val_take(mut p, "+") {
+        val_need(mut p, "{")?
+        val_mssql_integer(mut p)?
+        val_need(mut p, ",")?
+        val_mssql_integer(mut p)?
+        val_need(mut p, "}")?
+    }
+    if right { let _ = val_mssql_graph_node(mut p, true)? }
+    val_need(mut p, ")")?
+}
+
+// The caller has consumed MATCH and the opening parenthesis.
+priv fn val_mssql_graph_pattern(mut p: ValParser) fails { ValError } {
+    loop {
+        if val_pair(mut p, "SHORTEST_PATH", "(") { val_mssql_shortest_path(mut p)? }
+        else {
+            let last = val_mssql_graph_node(mut p, true)?
+            if last && val_take(mut p, "=") {
+                if !val_mssql_graph_node(mut p, true)? { fail val_expected(p, "LAST_NODE") }
+            } else {
+                loop {
+                    val_mssql_graph_edge(mut p)?
+                    let _ = val_mssql_graph_node(mut p, true)?
+                    if !(val_key(p) is "-" | "<") { break }
+                }
+            }
+        }
+        if !val_take(mut p, "AND") { break }
+    }
+    val_need(mut p, ")")?
+}

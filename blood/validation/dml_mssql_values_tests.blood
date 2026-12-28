@@ -1,0 +1,20 @@
+namespace flowscope
+
+test "SQL Server INSERT and MERGE rows accept standalone DEFAULT fields" {
+    for dialect in ["mssql", "fabric"] {
+        let action = "MERGE t USING u ON t.i=u.i WHEN NOT MATCHED THEN INSERT"
+        for suffix in ["DEFAULT VALUES", "VALUES (NULL, DEFAULT)", "VALUES (DEFAULT, (SELECT k FROM src))",
+            "VALUES (@v, CASE WHEN 1=1 THEN 2 ELSE 3 END)", "VALUES (1) OPTION (RECOMPILE)"] {
+            check_val_accept("INSERT INTO t $suffix", dialect)
+            check_val_accept("$action $suffix;", dialect)
+        }
+        check_val_accept("INSERT INTO t VALUES (1, DEFAULT), (DEFAULT,2)", dialect)
+        assert (try parse_sql_with_dialect("$action VALUES (1),(2);", dialect)).is_err()
+        for suffix in ["VALUES ROW(1)", "VALUES (DEFAULT+1)", "VALUES (1=1)", "VALUES (@a=1)",
+            "VALUES (1) WHERE x=1", "VALUES (1) UNION ALL SELECT 2", "VALUES (1) RETURNING x",
+            "VALUES (1) ON CONFLICT DO NOTHING", "VALUES (1) ORDER BY 1"] {
+            assert (try parse_sql_with_dialect("INSERT INTO t $suffix", dialect)).is_err()
+            assert (try parse_sql_with_dialect("$action $suffix;", dialect)).is_err()
+        }
+    }
+}

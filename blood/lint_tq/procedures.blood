@@ -1,164 +1,69 @@
 namespace flowscope
 
-/// The procedure rules examine the start of the source even when the parser
-/// could only recover statements from the middle of the procedure body.
+// A procedure can span several recovered statements, but never another
+// batch. Keep the cursor bounded by GO even when no statement parsed.
 pub fn lint_tq(doc: LintInput, mut issues: Vec<Issue>) {
-    if doc.dialect != "mssql" { return }
-    if tq_header(doc.sql) is .Some(header_end) {
-        if tq_sp_prefix(doc.sql, header_end) {
+    if doc.dialect != "mssql" || doc.tokenizer_fallback { return }
+    let start: u64 = 0
+    for i in 0..doc.tokens.len() {
+        if doc.tokens[i].kind != "batch" { continue }
+        if i == start { tq_empty_batch(doc, i, mut issues) }
+        else { tq_procedure(doc, start, i, mut issues) }
+        start = i + 1
+    }
+    if start < doc.tokens.len() { tq_procedure(doc, start, doc.tokens.len(), mut issues) }
+}
+
+priv fn tq_procedure(doc: LintInput, start: u64, end: u64, mut issues: Vec<Issue>) {
+    let t = doc.tokens
+    for i in start..end {
+        if t[i].depth != 0 || !(t[i].upper is "CREATE" | "ALTER") { continue }
+        let p = ValParser { t: t.view_of()[..end], sql: doc.sql, dialect: doc.dialect, i: i + 1, lint_extensions: true }
+        if t[i].word("CREATE") { let _ = val_pair(mut p, "OR", "ALTER") }
+        if !val_take(mut p, "PROC") && !val_take(mut p, "PROCEDURE") { continue }
+        let first = p.i
+        if (try val_mssql_module_name(mut p, true)).is_err() { continue }
+        let name = t[p.i - 1]
+        p.i = first
+        if (try val_mssql_procedure_header(mut p)).is_err() || p.i == end { continue }
+        let s = name.upper
+        let prefix: u64 = 0
+        while prefix < s.len() && (s.byte(prefix) == '[' || s.byte(prefix) == '"') { prefix += 1 }
+        if s[prefix..].starts_with("SP_") && !lint_ignored_anchor(doc, name.span()) {
             issues.push(Issue {
-                severity: "warning", code: "LINT_TQ_001", statement_index: .Some(0),
-                message: "Avoid stored procedure names with sp_ prefix."
+                severity: "warning", code: "LINT_TQ_001", span: .Some(name.span()),
+                message: "'SP_' prefix should not be used for user-defined stored procedures.",
             })
         }
-        if tq_body_fix(doc.sql, header_end) is .Some(fix) {
-            issues.push(Issue {
-                severity: "warning", code: "LINT_TQ_002", statement_index: .Some(0),
-                message: "Stored procedures with multiple statements should include BEGIN/END block.",
-                autofix: .Some(fix)
-            })
-        }
+        tq_procedure_body(doc, mut p, mut issues)
+        return
     }
-    if !doc.spans.is_empty() { tq_batches(doc, mut issues) }
 }
 
-priv fn tq_ident_byte(b: u8) -> bool {
-    b == '_' || std.text.is_ascii_alnum(b)
-}
+priv fn tq_procedure_body(doc: LintInput, mut p: ValParser, mut issues: Vec<Issue>) {
+    let start = p.i
+    if lint_ignored_anchor(doc, p.t[start].span()) { return }
+    val_mssql_separators(mut p)
+    if val_key(p) == "EXTERNAL" || (val_key(p) == "BEGIN" &&
+        !(val_next(p) is "TRAN" | "TRANSACTION" | "DISTRIBUTED" | "TRY")) { return }
+    // Read a complete direct child before looking for a second. Semicolons
+    // inside IF ... ELSE or TRY ... CATCH belong to that child.
+    if (try val_statement(mut p)).is_err() { return }
+    if val_key(p) != ";" && !val_mssql_statement_start(p) { return }
+    val_mssql_separators(mut p)
+    if p.i == p.t.len() || (try val_mssql_statements(mut p, false)).is_err() || p.i != p.t.len() { return }
 
-priv fn tq_keyword(sql: str, at: u64, word: str) -> bool {
-    let end = at + word.len()
-    end <= sql.len() && (at == 0 || !tq_ident_byte(sql.byte(at - 1))) &&
-        (end == sql.len() || !tq_ident_byte(sql.byte(end))) &&
-        std.bytes.eq_ignore_ascii_case(sql, at, end, word)
-}
-
-priv fn tq_space(b: u8) -> bool {
-    b == ' ' || (b >= 9 && b <= 13)
-}
-
-priv fn tq_skip_space(sql: str, from: u64) -> u64 {
-    let i = from
-    while i < sql.len() && tq_space(sql.byte(i)) { i += 1 }
-    i
-}
-
-priv fn tq_skip_trivia(sql: str, from: u64) -> u64 {
-    let i = tq_skip_space(sql, from)
-    while i + 1 < sql.len() {
-        if sql.byte(i) == '-' && sql.byte(i + 1) == '-' {
-            i = lex_line_end(sql, i + 2)
-        } else if sql.byte(i) == '/' && sql.byte(i + 1) == '*' {
-            i = lex_block(sql, i, false).end
-        } else {
-            break
-        }
-        i = tq_skip_space(sql, i)
+    let span = st_span(doc.tokens, start, p.i)
+    let issue = Issue {
+        severity: "warning", code: "LINT_TQ_002", span: .Some(p.t[start].span()),
+        message: "Procedure body with multiple statements should be wrapped in BEGIN/END block.",
     }
-    i
-}
-
-priv fn tq_header(sql: str) -> Option<u64> {
-    let i = tq_skip_trivia(sql, 0)
-    if tq_keyword(sql, i, "CREATE") {
-        i = tq_skip_trivia(sql, i + 6)
-        if tq_keyword(sql, i, "OR") {
-            i = tq_skip_trivia(sql, i + 2)
-            if !tq_keyword(sql, i, "ALTER") { return .None }
-            i = tq_skip_trivia(sql, i + 5)
-        }
-    } else if tq_keyword(sql, i, "ALTER") {
-        i = tq_skip_trivia(sql, i + 5)
-    } else {
-        return .None
+    let body = doc.sql[span.start..span.end]
+    if lint_is_literal(doc, span) && !fix_has_templates(body) {
+        let eol = if doc.sql.contains("\r\n") { "\r\n" } else { "\n" }
+        issue.autofix = .Some(IssueAutofix {
+            applicability: "safe", edits: [st_edit(span, "BEGIN$eol$body${eol}END")],
+        })
     }
-    if tq_keyword(sql, i, "PROCEDURE") { return .Some(tq_skip_trivia(sql, i + 9)) }
-    if tq_keyword(sql, i, "PROC") { return .Some(tq_skip_trivia(sql, i + 4)) }
-    .None
-}
-
-priv fn tq_sp_prefix(sql: str, from: u64) -> bool {
-    let i = from
-    while i < sql.len() {
-        let b = sql.byte(i)
-        let start = i
-        if b == '[' || b == '"' {
-            start += 1
-            let name = lex_quoted(sql, i, false)
-            if !name.closed { return false }
-            i = name.end
-        } else if b == '_' || std.text.is_ascii_alpha(b) {
-            while i < sql.len() && tq_ident_byte(sql.byte(i)) { i += 1 }
-        } else {
-            return false
-        }
-        let next = tq_skip_trivia(sql, i)
-        if next == sql.len() || sql.byte(next) != '.' {
-            return i >= start + 3 && std.bytes.eq_ignore_ascii_case(sql, start, start + 3, "sp_")
-        }
-        i = tq_skip_trivia(sql, next + 1)
-    }
-    false
-}
-
-priv fn tq_as_end(sql: str, from: u64) -> Option<u64> {
-    let i = from
-    while i < sql.len() {
-        if tq_keyword(sql, i, "AS") { return .Some(i + 2) }
-        match sql.byte(i) {
-            '\'' | '"' | '[' => i = lex_quoted(sql, i, false).end,
-            _ => i += 1,
-        }
-        i = tq_skip_trivia(sql, i)
-    }
-    .None
-}
-
-priv fn tq_multiple_statements(sql: str, from: u64) -> bool {
-    let i = tq_skip_trivia(sql, from)
-    let depth: u64 = 0
-    let has_code = false
-    let finished = false
-    while i < sql.len() {
-        let b = sql.byte(i)
-        if b == ';' && depth == 0 {
-            if has_code { finished = true }
-            i += 1
-        } else {
-            if finished { return true }
-            has_code = true
-            if b == '(' { depth += 1 }
-            if b == ')' && depth > 0 { depth -= 1 }
-            match b {
-                '\'' | '"' | '[' => i = lex_quoted(sql, i, false).end,
-                _ => i += 1,
-            }
-        }
-        i = tq_skip_trivia(sql, i)
-    }
-    false
-}
-
-priv fn tq_body_fix(sql: str, from: u64) -> Option<IssueAutofix> {
-    let as_end = tq_as_end(sql, from)?
-    // Preserve leading comments inside the inserted block, but leave the
-    // whitespace after AS and any trailing whitespace outside the edits.
-    let start = tq_skip_space(sql, as_end)
-    if tq_keyword(sql, start, "BEGIN") || !tq_multiple_statements(sql, start) { return .None }
-    let end = sql.len()
-    while end > start && tq_space(sql.byte(end - 1)) { end -= 1 }
-    let multiline = std.bytes.find_byte2(sql, as_end, start, '\r', '\n') < start
-    .Some(IssueAutofix {
-        applicability: "safe",
-        edits: [
-            IssuePatchEdit {
-                span: Span { start, end: start },
-                replacement: if multiline { "BEGIN\n" } else { "BEGIN " }
-            },
-            IssuePatchEdit {
-                span: Span { start: end, end },
-                replacement: if multiline { "\nEND" } else { " END" }
-            }
-        ]
-    })
+    issues.push(move issue)
 }

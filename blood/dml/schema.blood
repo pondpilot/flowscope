@@ -13,9 +13,10 @@ priv fn dml_drop(mut ctx: Context, t: Vec<Token>) {
     if dml_at(t, i) != "TABLE" && dml_at(t, i) != "VIEW" { return }
     i = dml_after_exists(t, i + 1)
     while i < t.len() {
-        let end = ddl_name_end(t, i, ctx.reg.dialect)
+        let end = ddl_object_end(t, i, ctx.reg.dialect)
         if i == end { break }
-        let canonical = normalize_table(ctx.reg, ddl_name(t, i, end, ctx.reg.dialect))
+        let .Some(name) = ddl_object_name(t, i, end, ctx.reg.dialect) else { return }
+        let canonical = normalize_table(ctx.reg, name)
         // Imported metadata survives a DROP. The local producer does not.
         schema_remove(mut ctx.reg, canonical)
         let _ = ctx.tracker.kinds.remove(canonical)
@@ -25,24 +26,40 @@ priv fn dml_drop(mut ctx: Context, t: Vec<Token>) {
     }
 }
 
+// A column or index rename changes no relation. MySQL and MariaDB
+// also allow a bare destination or an equals sign after RENAME.
+priv fn dml_rename_target(t: Vec<Token>, a: u64, b: u64, dialect: str) -> Option<Span> {
+    if a + 1 >= b || !t[a].word("RENAME") { return .None }
+    if dialect is "mysql" | "mariadb" {
+        let p = ValParser { t: t.view_of()[..b], i: a + 1, sql: "", dialect }
+        return val_mysql_alter_rename(mut p) ?? .None
+    }
+    if a + 2 >= b || !(t[a + 1].word("TO") || t[a + 1].word("AS")) { return .None }
+    let start = a + 2
+    let end = std.num.min(b, ddl_object_end(t, start, dialect))
+    if start == end { .None } else { .Some(Span { start, end }) }
+}
+
 priv fn dml_alter(mut ctx: Context, t: Vec<Token>) {
     let table = dml_find(t, 1, t.len(), "TABLE")
     if table == t.len() { return }
     let start = dml_after_exists(t, table + 1)
-    if dml_at(t, start) == "ONLY" { start += 1 }
+    if dml_at(t, start) == "ONLY" && !(ctx.reg.dialect is "mysql" | "mariadb") { start += 1 }
     if start >= t.len() { return }
-    let end = ddl_name_end(t, start, ctx.reg.dialect)
+    let end = ddl_object_end(t, start, ctx.reg.dialect)
     if start == end { return }
     let ops = if dml_at(t, end) == "ON" && dml_at(t, end + 1) == "CLUSTER" { end + 3 } else { end }
+    if ctx.reg.dialect == "mariadb" {
+        let p = ValParser { t: t.view_of(), i: end, sql: "", dialect: ctx.reg.dialect }
+        if (try val_mariadb_lock_wait(mut p)).is_err() { return }
+        ops = p.i
+    }
     for (a, b) in dml_list(t, ops, t.len()) {
-        if a + 2 >= b || !t[a].word("RENAME") || !(t[a + 1].word("TO") || t[a + 1].word("AS")) {
-            continue
-        }
-        let dest = a + 2
-        let limit = std.num.min(b, ddl_name_end(t, dest, ctx.reg.dialect))
-        if dest == limit { continue }
-        let old_name = ddl_name(t, start, end, ctx.reg.dialect)
-        let raw = ddl_name(t, dest, limit, ctx.reg.dialect)
+        let .Some(span) = dml_rename_target(t, a, b, ctx.reg.dialect) else { continue }
+        let dest = span.start
+        let limit = span.end
+        let .Some(old_name) = ddl_object_name(t, start, end, ctx.reg.dialect) else { continue }
+        let .Some(raw) = ddl_object_name(t, dest, limit, ctx.reg.dialect) else { continue }
         let new_name = raw.clone()
         // An unqualified new name inherits the source's complete namespace.
         let parts = split_qualified_identifiers(old_name)
@@ -53,10 +70,8 @@ priv fn dml_alter(mut ctx: Context, t: Vec<Token>) {
         }
         let old_key = normalize_table(ctx.reg, old_name)
         let new_key = normalize_table(ctx.reg, new_name)
-        let source = dml_table(mut ctx, t, old_name, old_key, false)
-        let target = dml_table(mut ctx, t, raw, new_key, true)
-        dml_extended_span(mut ctx, t, start, end, old_name, source)
-        dml_extended_span(mut ctx, t, dest, limit, raw, target)
+        let source = dml_table(mut ctx, t, start, end, old_name, old_key, false)
+        let target = dml_table(mut ctx, t, dest, limit, raw, new_key, true)
         add_edge(mut ctx, Edge {
             source
             target

@@ -1,0 +1,782 @@
+namespace flowscope
+
+test "BigQuery chained completion retains method names, parentheses and the SAFE namespace" {
+    for (sql, label, insert) in [
+        ("SELECT (x).cou|nt(DISTINCT) FROM t", "COUNT", "COUNT"),
+        ("SELECT (x).(cou|nt)(DISTINCT) FROM t", "COUNT", "COUNT"),
+        ("SELECT (ts).(SAFE.date_dif|)(d, WEEK) FROM t", "DATE_DIFF", "DATE_DIFF"),
+        ("SELECT (ts).(SAFE.lef|", "LEFT", "LEFT)("),
+        ("SELECT (s).(NET.ho|)()", "HOST", "HOST"),
+        ("SELECT (s).net.ho|()", "HOST", "HOST"),
+        ("SELECT (s).net|", "NET.HOST", "(NET.HOST)("),
+        ("SELECT arr[OFFSET(1)].upp| FROM t", "UPPER", "UPPER("),
+        ("SELECT 'text'.sub|str(2)", "SUBSTR", "SUBSTR"),
+        ("SELECT SAFE.LEF|T(x, 2)", "LEFT", "LEFT"),
+    ] {
+        let result = items_test_request("bigquery", sql)
+        assert items_find(result, label)?.insert_text == insert
+    }
+    for sql in ["SELECT SAFE.|", "SELECT (s).(SAFE.|)()"] {
+        let result = items_test_request("bigquery", sql)
+        assert !result.items.is_empty()
+        for item in result.items {
+            assert item.kind == "function" && item.category != "aggregate"
+            assert !(item.label is "ROW_NUMBER" | "CAST" | "EXTRACT" | "IF" | "COALESCE")
+        }
+    }
+    assert items_scoped_names("bigquery", "SELECT safe.| FROM users safe") == ["email", "id"]
+    assert !items_test_request("bigquery", "SELECT safe.| FROM unknown safe").should_show
+    assert !items_test_request("bigquery", "SELECT * FROM SAFE.|").should_show
+    assert !items_test_request("bigquery", "SELECT (s).(pkg.lef|)(n)").should_show
+}
+
+test "BigQuery completes date parts and weekday names only in their own arguments" {
+    for (sql, expected) in [
+        ("SELECT DATE_DIFF(d, IFNULL(ts, x), we|ek(MONDAY)) FROM t", "WEEK"),
+        ("SELECT EXTRACT(WEEK(th|) FROM d) FROM t", "THURSDAY"),
+        ("SELECT DATE_TRUNC(ts, WEEK(mo|", "MONDAY"),
+        ("SELECT SAFE.DATETIME_TRUNC(t.ts, isow|)", "ISOWEEK"),
+        ("SELECT LAST_DAY(x, qua|)", "QUARTER"),
+        ("SELECT (ts).DATE_DIFF(x, ye|)", "YEAR"),
+        ("SELECT (ts).(SAFE.DATE_TRUNC)(we|(FRIDAY))", "WEEK"),
+        ("SELECT TIME_DIFF(t1, t2, mic|)", "MICROSECOND"),
+        ("SELECT EXTRACT(dayofw| FROM t.ts) FROM t", "DAYOFWEEK"),
+        ("SELECT DATE_TRUNC([a, b][OFFSET(0)], mo|)", "MONTH"),
+        ("SELECT DATE_TRUNC(STRUCT<a INT64, b DATE>(1, dt).b, qu|)", "QUARTER"),
+    ] {
+        let result = items_test_request("bigquery", sql)
+        assert items_test_top(result, expected)
+        assert result.items[0].kind == "keyword" && result.items[0].insert_text == expected
+    }
+    let days = items_test_request("bigquery", "SELECT DATE_TRUNC(d, WEEK(|))")
+    assert days.items.len() == 7
+    for (sql, hidden) in [
+        ("SELECT WEEK(mo|)", "MONDAY"), ("SELECT my.DATE_TRUNC(d, we|)", "WEEK"),
+        ("SELECT DATE_DIFF(x, we|, DAY)", "WEEK"), ("SELECT DATE_TRUNC(x, DAY, we|)", "WEEK"),
+        ("SELECT TIME_TRUNC(t, we|)", "WEEK"), ("SELECT LAST_DAY(x, ho|)", "HOUR"),
+        ("SELECT (x).(udf.DATE_TRUNC)(we|)", "WEEK"),
+        ("SELECT DATE_TRUNC(d, f(we|))", "WEEK"),
+    ] {
+        let result = items_test_request("bigquery", sql)
+        assert !(result.items.any { item => item.label == hidden })
+    }
+}
+
+test "clause words after a percent limit and a projection alias stay keywords" {
+    for (dialect, sql, label) in [
+        ("duckdb", "SELECT * FROM t LIMIT 10% off|set 1", "OFFSET"),
+        ("duckdb", "SELECT * FROM t LIMIT 10% off|", "OFFSET"),
+        ("sparksql", "SELECT timestamp AS of fr|om t", "FROM"),
+    ] {
+        let result = items_test_request(dialect, sql)
+        assert items_test_top(result, label)
+        assert result.items[0].kind == "keyword"
+    }
+}
+
+priv fn items_test_request(dialect: str, marked: str) -> CompletionItemsResult {
+    let request = completion_test_request(marked)
+    request.dialect = dialect.clone()
+    completion_items(request)
+}
+
+priv fn items_test_top(result: CompletionItemsResult, label: str) -> bool {
+    for i in 0..std.num.min(5, result.items.len()) {
+        if result.items[i].label == label { return true }
+    }
+    false
+}
+
+// Use a partial, case-insensitive prefix as the editor would. Each control
+// name is available in another dialect, so leaking a generic entry fails.
+priv fn items_test_catalog(dialect: str, names: str, unavailable: str) {
+    for name in names.split(" ") {
+        let prefix = lower(name[..std.num.max(3, name.len().saturating_sub(3))].clone())
+        let clause = if name is "READ_PARQUET" | "GENERATE_SERIES" { "SELECT * FROM" } else { "SELECT" }
+        let result = items_test_request(dialect, "$clause $prefix|")
+        assert items_test_top(result, name)
+    }
+    let result = items_test_request(dialect, "SELECT |")
+    let excluded = unavailable.split(" ")
+    for item in result.items {
+        if item.kind == "function" { assert !excluded.contains(upper(item.label)) }
+    }
+}
+
+test "completion ranks native functions for analytic engines" {
+    items_test_catalog(
+        "bigquery", "SAFE_CAST SAFE_DIVIDE COUNTIF APPROX_TOP_COUNT GENERATE_ARRAY FORMAT_TIMESTAMP JSON_VALUE REGEXP_CONTAINS",
+        "JSONB_OBJECT_AGG ARRAY_CONSTRUCT IFF GETDATE LIST_TRANSFORM",
+    )
+    items_test_catalog(
+        "clickhouse", "toStartOfMonth arrayMap arrayJoin countIf uniqExact JSONExtractString sumIf formatDateTime",
+        "SAFE_DIVIDE JSONB_OBJECT_AGG STRFTIME STRUCT_PACK IFF",
+    )
+    items_test_catalog(
+        "duckdb", "READ_PARQUET LIST_TRANSFORM STRUCT_PACK ARG_MAX STRPTIME MAKE_DATE JSON_EXTRACT_STRING TIME_BUCKET",
+        "JSONB_OBJECT_AGG SAFE_DIVIDE CONVERT_TZ GETDATE SYSDATETIME",
+    )
+    items_test_catalog(
+        "snowflake", "IFF DATEADD TRY_TO_DATE TRY_PARSE_JSON ARRAY_CONSTRUCT OBJECT_CONSTRUCT ZEROIFNULL DIV0",
+        "JSONB_OBJECT_AGG SAFE_DIVIDE STRFTIME STRUCT_PACK SYSDATETIME",
+    )
+}
+
+test "completion ranks native functions for Spark, Hive and PostgreSQL families" {
+    items_test_catalog(
+        "databricks", "TRY_DIVIDE COLLECT_SET TRY_ELEMENT_AT EXPLODE FROM_UNIXTIME GET_JSON_OBJECT DATE_FORMAT NAMED_STRUCT",
+        "JSONB_OBJECT_AGG SAFE_DIVIDE STRFTIME STRUCT_PACK DIV0",
+    )
+    items_test_catalog(
+        "hive", "COLLECT_SET COLLECT_LIST EXPLODE POSEXPLODE FROM_UNIXTIME DATE_FORMAT TO_DATE GET_JSON_OBJECT",
+        "JSONB_OBJECT_AGG SAFE_DIVIDE IFF GETDATE SYSDATETIME",
+    )
+    items_test_catalog(
+        "postgres", "NOW DATE_TRUNC JSONB_AGG JSONB_BUILD_OBJECT GENERATE_SERIES STRING_AGG TO_TIMESTAMP MAKE_INTERVAL",
+        "SAFE_DIVIDE IFF GETDATE STRUCT_PACK COUNT_IF",
+    )
+    items_test_catalog(
+        "redshift", "GETDATE LISTAGG DATEDIFF DATEADD SPLIT_TO_ARRAY JSON_EXTRACT_PATH_TEXT TO_DATE MEDIAN",
+        "SAFE_DIVIDE IFF STRUCT_PACK ARRAY_CONSTRUCT TO_VARIANT",
+    )
+}
+
+test "completion ranks native functions for SQL Server, MySQL, Oracle and SQLite" {
+    items_test_catalog(
+        "mssql", "GETDATE DATEADD EOMONTH ISNULL COUNT_BIG JSON_VALUE NEWID SYSDATETIME",
+        "ARRAY_AGG BOOL_AND ILIKE JSONB_OBJECT_AGG SAFE_DIVIDE",
+    )
+    items_test_catalog(
+        "mysql", "IFNULL GROUP_CONCAT DATE_FORMAT FROM_UNIXTIME CURDATE JSON_EXTRACT CONVERT_TZ DATABASE",
+        "ARRAY_AGG BOOL_AND ILIKE JSONB_OBJECT_AGG SAFE_DIVIDE",
+    )
+    items_test_catalog(
+        "oracle", "NVL NVL2 DECODE TO_DATE TO_CHAR LISTAGG ADD_MONTHS SYS_GUID",
+        "ARRAY_AGG IFF SAFE_DIVIDE GETDATE JSONB_OBJECT_AGG",
+    )
+    items_test_catalog(
+        "sqlite", "STRFTIME JULIANDAY IFNULL GROUP_CONCAT JSON_GROUP_ARRAY JSON_EXTRACT RANDOMBLOB SQLITE_VERSION",
+        "ARRAY_AGG BOOL_AND ILIKE JSONB_OBJECT_AGG SAFE_DIVIDE",
+    )
+}
+
+test "completion distinguishes extension calls from inherited parser names" {
+    let sqlite = items_test_request("sqlite", "SELECT editd|")
+    let edit = items_find(sqlite, "EDITDIST3")?
+    assert edit.insert_text == "EDITDIST3(" && edit.detail is .Some(s) && s.contains("spellfix1 extension")
+    let pg = items_test_request("postgres", "SELECT levenshtein_l|")
+    let distance = items_find(pg, "LEVENSHTEIN_LESS_EQUAL")?
+    assert distance.detail is .Some(s) && s.contains("fuzzystrmatch extension")
+    for dialect in ["redshift", "materialize", "risingwave"] {
+        assert !items_test_request(dialect, "SELECT levenshtein_l|").should_show
+    }
+    items_test_catalog(
+        "redshift", "SHA2 FNV_HASH CAN_JSON_PARSE JSON_SERIALIZE_TO_VARBYTE OBJECT_TRANSFORM DATE_PART_YEAR",
+        "BIT_XOR DIV JSONB_OBJECT_AGG JSON_OBJECT_AGG MAKE_DATE MAKE_TIME MAKE_TIMESTAMP SHA256 SHA384 SHA512",
+    )
+}
+
+test "completion uses native insertion spelling, argument order and table-function slots" {
+    let bigquery = items_test_request("bigquery", "SELECT safe_c|")
+    assert items_find(bigquery, "SAFE_CAST")?.detail == .Some("SAFE_CAST(value AS type)")
+    let ch = items_test_request("clickhouse", "SELECT TOSTARTOFM|")
+    assert items_find(ch, "toStartOfMonth")?.insert_text == "toStartOfMonth("
+    let pg = items_test_request("postgres", "SELECT date_tr|")
+    assert items_find(pg, "DATE_TRUNC")?.detail == .Some("DATE_TRUNC(unit, value) → T")
+    let google = items_test_request("bigquery", "SELECT date_tr|")
+    assert items_find(google, "DATE_TRUNC")?.detail == .Some("DATE_TRUNC(value, part) → DATE")
+    let doris = items_test_request("doris", "SELECT date_tr|")
+    assert items_find(doris, "DATE_TRUNC")?.detail == .Some("DATE_TRUNC(value, unit) → T")
+    let star = items_test_request("starrocks", "SELECT * FROM TABLE(gen|)")
+    assert items_find(star, "GENERATE_SERIES")?.insert_text == "GENERATE_SERIES("
+    let duck = items_test_request("duckdb", "SELECT read_par|")
+    assert !duck.should_show && duck.items.is_empty()
+    let table = items_test_request("duckdb", "SELECT * FROM read_par|")
+    assert table.items.len() == 1 && table.items[0].insert_text == "READ_PARQUET("
+    let bare = items_test_request("oracle", "SELECT sysd|")
+    assert items_find(bare, "SYSDATE")?.insert_text == "SYSDATE"
+    let middle = items_test_request("mysql", "SELECT '東京', DATE_F|OO")
+    assert middle.items[0].insert_text == "DATE_FORMAT("
+    assert middle.token is .Some(t) && t.value == "DATE_FOO" &&
+        t.span == Span { start: "SELECT '東京', ".len(), end: "SELECT '東京', DATE_FOO".len() }
+    for sql in ["SELECT DATE_F|OO(ts, '%Y')", "SELECT DATE_F| /* form */ (ts, '%Y')"] {
+        assert items_test_request("mysql", sql).items[0].insert_text == "DATE_FORMAT"
+    }
+}
+
+test "Hive collection, variant and aggregate completions use the native call shape" {
+    for (sql, name, detail) in [
+        ("SELECT typ|eof(x)", "TYPEOF", "TYPEOF(value)"),
+        ("SELECT parse_js|on(doc)", "PARSE_JSON", "PARSE_JSON(json)"),
+        ("SELECT sort_arr|ay(xs)", "SORT_ARRAY", "SORT_ARRAY(array)"),
+        ("SELECT array_inters|ect(a, b)", "ARRAY_INTERSECT", "ARRAY_INTERSECT(left, right)"),
+        ("SELECT dayofwe|ek(ts)", "DAYOFWEEK", "DAYOFWEEK(date)"),
+        ("SELECT try_variant_g|et(v, 'path')", "TRY_VARIANT_GET", "TRY_VARIANT_GET(variant, path, [type])"),
+    ] {
+        let result = items_test_request("hive", sql)
+        let item = items_find(result, name)?
+        assert item.kind == "function" && item.insert_text == name && item.detail == .Some(detail.clone())
+        assert items_test_top(result, name)
+    }
+    let aggregate = items_find(items_test_request("hive", "SELECT percentile_di|sc(x, 0.8)"), "PERCENTILE_DISC")?
+    assert aggregate.category == "aggregate" && aggregate.insert_text == "PERCENTILE_DISC"
+    let generator = items_test_request("hive", "SELECT * FROM t LATERAL VIEW parse_url_|")
+    assert items_test_top(generator, "PARSE_URL_TUPLE")
+    assert !generator.items.any { item => item.label == "PARSE_URL" }
+    assert !items_test_request("impala", "SELECT array_inters|").items.any { item => item.label == "ARRAY_INTERSECT" }
+}
+
+test "observed calls retain native order, insertion form and existing arguments" {
+    for (dialect, expected) in [
+        ("snowflake", "ARRAY_POSITION(value, array)"),
+        ("hive", "ARRAY_POSITION(array, value)"),
+        ("sparksql", "ARRAY_POSITION(array, value)"),
+        ("trino", "ARRAY_POSITION(array, value)"),
+    ] {
+        let result = items_test_request(dialect, "SELECT array_posi|tion(a, b)")
+        let item = items_find(result, "ARRAY_POSITION")?
+        assert item.detail == .Some(expected.clone()) && item.insert_text == "ARRAY_POSITION"
+        assert item.kind == "function" && items_test_top(result, "ARRAY_POSITION")
+    }
+    for (dialect, sql, name, edit) in [
+        ("snowflake", "SELECT time_sli|", "TIME_SLICE", "TIME_SLICE("),
+        ("snowflake", "SELECT current_schem|", "CURRENT_SCHEMA", "CURRENT_SCHEMA("),
+        ("postgres", "SELECT current_schem|", "CURRENT_SCHEMA", "CURRENT_SCHEMA"),
+        ("hive", "SELECT current_schem|", "CURRENT_SCHEMA", "CURRENT_SCHEMA("),
+        ("hive", "SELECT current_catal|", "CURRENT_CATALOG", "CURRENT_CATALOG("),
+        ("bigquery", "SELECT session_us|", "SESSION_USER", "SESSION_USER("),
+        ("mssql", "SELECT session_us|", "SESSION_USER", "SESSION_USER"),
+        ("mssql", "SELECT object_i|", "OBJECT_ID", "OBJECT_ID("),
+        ("mysql", "SELECT json_array_app|", "JSON_ARRAY_APPEND", "JSON_ARRAY_APPEND("),
+        ("duckdb", "SELECT try_strp|", "TRY_STRPTIME", "TRY_STRPTIME("),
+        ("clickhouse", "SELECT toyyy|", "toYYYYMM", "toYYYYMM("),
+        ("databricks", "SELECT * FROM read_fi|", "READ_FILES", "READ_FILES("),
+    ] {
+        let result = items_test_request(dialect, sql)
+        assert items_test_top(result, name)
+        assert items_find(result, name)?.insert_text == edit
+    }
+    let sql = "SELECT '東京', time_sli|ce /* leave me */ (ts, 5, 'MINUTE')"
+    let result = items_test_request("snowflake", sql)
+    assert items_find(result, "TIME_SLICE")?.insert_text == "TIME_SLICE"
+    assert result.token is .Some(t) && t.span == Span {
+        start: "SELECT '東京', ".len(), end: "SELECT '東京', time_slice".len(),
+    }
+}
+
+test "table functions and aggregations have distinct insertion sites" {
+    for (dialect, source, name) in [
+        ("snowflake", "TABLE(generat|)", "GENERATOR"),
+        ("snowflake", "TABLE(result_sc|)", "RESULT_SCAN"),
+        ("duckdb", "duckdb_func|", "DUCKDB_FUNCTIONS"),
+        ("databricks", "read_fi|", "READ_FILES"),
+        ("mssql", "openque|", "OPENQUERY"),
+        ("clickhouse", "generate_ser|", "generate_series"),
+    ] {
+        let result = items_test_request(dialect, "SELECT * FROM $source")
+        assert items_test_top(result, name)
+        assert items_find(result, name)?.insert_text == "$name("
+        assert !items_test_top(items_test_request(dialect, "SELECT $name|"), name)
+    }
+    let aggregate = items_test_request("snowflake", "SELECT city, minhash| FROM t GROUP BY city")
+    assert items_find(aggregate, "MINHASH")?.category == "aggregate"
+    assert !items_test_top(items_test_request("sparksql", "SELECT * FROM read_fi|"), "READ_FILES")
+    assert !items_test_top(items_test_request("fabric", "SELECT * FROM openque|"), "OPENQUERY")
+}
+
+test "query expressions resume after pipes, DDL bodies and table transforms" {
+    // Use a different caret marker to leave the pipe operator intact.
+    for (dialect, sql, name) in [
+        ("bigquery", "FROM x |> AGGREGATE su^(x1) AS x_s", "SUM"),
+        ("bigquery", "FROM x |> EXTEND format_d^(x, ts)", "FORMAT_DATE"),
+        ("sparksql", "FROM x | AGGREGATE su^(x)", "SUM"),
+        ("postgres", "CREATE VIEW metrics AS SELECT format^('test')", "FORMAT"),
+        ("mysql", "VALUES ro^(1,2)", "ROW"),
+        ("sparksql", "SELECT * FROM (VALUES 1, lea^(x, 2))", "LEAST"),
+        ("duckdb", "PIVOT duckdb_func^() ON name", "DUCKDB_FUNCTIONS"),
+        ("duckdb", "WITH p AS (PIVOT cities ON year USING su^(v)) SELECT * FROM p", "SUM"),
+        ("duckdb", "SELECT * FROM (UNPIVOT src ON colu^(* EXCLUDE k) INTO NAME n VALUE v)", "COLUMNS"),
+        ("duckdb", "SELECT * FROM a JOIN b NEAREST 2 BY DISTANCE array_dist^(a.x,b.x)", "ARRAY_DISTANCE"),
+        ("duckdb", "FROM a JOIN b NEAREST BY SIMILARITY array_cos^(a.x,b.x)", "ARRAY_COSINE_SIMILARITY"),
+        ("clickhouse", "SELECT x FROM t ARRAY JOIN splitByCh^(',', arr) AS x", "splitByChar"),
+        ("clickhouse", "SELECT x FROM t ORDER BY x WITH FILL FROM toDateTime6^(0, 3)", "toDateTime64"),
+    ] {
+        let request = CompletionRequest {
+            sql: sql.replace("^", ""), dialect: dialect.clone(), cursor_offset: sql.find("^")?,
+        }
+        let result = completion_items(request)
+        assert items_test_top(result, name)
+        let item = items_find(result, name)?
+        assert item.kind == "function" && item.insert_text == name
+    }
+    let query = items_test_request("duckdb", "SELECT * FROM (PIVOT t ON k USING SUM(v)) p JOIN read_par|")
+    assert items_test_top(query, "READ_PARQUET")
+}
+
+test "completion recovers Redshift projection names across a grouped TOP without accepting it in analysis" {
+    let source = "SELECT TOP (5) PERCENT WITH TIES DISTINCT t.id FROM t"
+    assert (try parse_sql_with_dialect(source, "redshift")).is_err()
+    assert items_scoped_names("redshift", "WITH q AS ($source) SELECT q.| FROM q") == ["id"]
+    assert items_scoped_names("redshift", "WITH q AS (SELECT TOP 5 DISTINCT t.id FROM t) SELECT q.| FROM q") == ["id"]
+    assert items_test_top(items_test_request("duckdb", "CREATE TABLE t AS FROM read_cs|"), "READ_CSV")
+}
+
+test "completion recognizes calculated columns, defaults, option values and partition keys" {
+    for (dialect, sql, name) in [
+        ("postgres", "CREATE TABLE t (k uuid DEFAULT gen_random_u|())", "GEN_RANDOM_UUID"),
+        ("postgres", "ALTER TABLE users ALTER COLUMN mtime SET DEFAULT no|()", "NOW"),
+        ("mysql", "ALTER TABLE t ADD d INT GENERATED ALWAYS AS (a*ab|(b)) VIRTUAL", "ABS"),
+        ("sqlite", "CREATE TABLE t(x TEXT CHECK (x IS da|(x)))", "DATE"),
+        ("sqlite", "CREATE TABLE t(x TEXT CHECK (x IS NOT da|(x)))", "DATE"),
+        ("postgres", "ALTER VIEW v ALTER COLUMN start_time SET DEFAULT no|()", "NOW"),
+        ("duckdb", "CREATE MACRO my_avg(x) AS sum(x) / cou|(x)", "COUNT"),
+        ("snowflake", "CREATE MATERIALIZED VIEW mv CLUSTER BY (to_d|(d)) AS SELECT d FROM t", "TO_DATE"),
+        ("mssql", "CREATE TABLE t (x AS yea|(d))", "YEAR"),
+        ("snowflake", "CREATE EXTERNAL TABLE t(x DATE AS (CAST(parse_j|(y) AS DATE)))", "PARSE_JSON"),
+        ("snowflake", "CREATE TABLE a CLONE t BEFORE (TIMESTAMP => to_timestam|('2020-01-01'))", "TO_TIMESTAMP"),
+        ("clickhouse", "ALTER TABLE t DROP PARTITION tuple(toYYYYM|(d))", "toYYYYMM"),
+        ("starrocks", "CREATE TABLE t (k DATE) PARTITION BY date_tru|('month', k)", "DATE_TRUNC"),
+        ("bigquery", "ALTER TABLE t SET OPTIONS (description='x', expiration_timestamp=timestamp_ad|(d, n))", "TIMESTAMP_ADD"),
+        ("sparksql", "CREATE FUNCTION f(a INT) RETURNS STRING RETURN conc|('x', a)", "CONCAT"),
+    ] {
+        let result = items_test_request(dialect, sql)
+        assert items_test_top(result, name)
+        assert items_find(result, name)?.insert_text == name
+    }
+    let check = items_scoped("postgres", "ALTER TABLE users ADD CONSTRAINT has_email CHECK (em|)")
+    assert items_test_top(check, "email")
+    for dialect in ["clickhouse", "sparksql"] {
+        let request = completion_test_request("ALTER TABLE default.us|ers ADD COLUMN v INT")
+        request.dialect = dialect.clone()
+        request.schema = .Some(SchemaMetadata { tables: [SchemaTable { schema: .Some("default"), name: "users" }] })
+        let users = items_find(completion_items(request), "default.users")?
+        assert users.kind == "schemaTable" && users.insert_text == "users"
+    }
+    for sql in [
+        "ALTER TABLE users ALTER COLUMN email SET DEFAULT em|",
+        "ALTER TABLE users ADD x TEXT DEFAULT concat('a','b'), ADD COLUMN lo|",
+        "CREATE TABLE t (x TEXT DEFAULT lower('A'), lo|)",
+        "CREATE TABLE t (k INT CHECK (k > 0), x lo|)",
+        "ALTER TABLE users RENAME COLUMN id TO lo|",
+    ] {
+        let result = items_scoped("postgres", sql)
+        assert !items_test_top(result, "email") && !items_test_top(result, "LOWER")
+    }
+}
+
+test "completion finds scalar calls in variables and script expressions" {
+    for (dialect, sql, name) in [
+        ("mssql", "DECLARE @a INT = 1, @b datetime2 = CONVERT(datetime2, getda|(), 104)", "GETDATE"),
+        ("mssql", "BEGIN IF objec|('tempdb.dbo.#t') IS NOT NULL DROP TABLE #t END", "OBJECT_ID"),
+        ("mssql", "SET @msg = @msg + N' ' + error_m|()", "ERROR_MESSAGE"),
+        ("fabric", "DECLARE @n INT = 0; SET @n += isn|(@m, 1)", "ISNULL"),
+        ("bigquery", "DECLARE s STRUCT<n INT64> DEFAULT stru|(1)", "STRUCT"),
+        ("bigquery", "BEGIN DECLARE id STRING; SET id = generate_u|(); END", "GENERATE_UUID"),
+        ("bigquery", "SET (a, b) = ((SELECT 1), date_tru|(CURRENT_DATE, MONTH))", "DATE_TRUNC"),
+        ("databricks", "SET VAR tz = current_timez|()", "CURRENT_TIMEZONE"),
+        ("duckdb", "SET VARIABLE greeting TO upp|('hello')", "UPPER"),
+        ("mysql", "SET @name := upp|('test')", "UPPER"),
+        ("snowflake", "SET my_role = current_ro|()", "CURRENT_ROLE"),
+        ("sqlite", "ATTACH DATABASE ii|(a, b, c) AS attached", "IIF"),
+        ("teradata", "EXECUTE example_macro(1, coale|(NULL, 3))", "COALESCE"),
+        ("trino", "WITH FUNCTION hello(n VARCHAR) RETURNS VARCHAR RETURN forma|('%s', n) SELECT 1", "FORMAT"),
+        ("postgres", "CREATE TABLE t (k int, EXCLUDE USING btree (int4r|(k, k) WITH =))", "INT4RANGE"),
+    ] {
+        let result = items_test_request(dialect, sql)
+        assert items_test_top(result, name) && items_find(result, name)?.insert_text == name
+    }
+    for (dialect, sql, name) in [
+        ("mssql", "SET QUOTED_IDENTIFIER obj|", "OBJECT_ID"),
+        ("mssql", "DECLARE @d int = 1, @e getd|", "GETDATE"),
+        ("bigquery", "DECLARE generate_u| STRING", "GENERATE_UUID"),
+        ("bigquery", "SET (date_tru|, b) = (1, 2)", "DATE_TRUNC"),
+        ("duckdb", "SET VARIABLE upp| TO 'hello'", "UPPER"),
+        ("duckdb", "SET VARIABLE n = su|", "SUM"),
+        ("sqlite", "ATTACH 'x' AS ii|", "IIF"),
+        ("sparksql", "SET cfg = upp|", "UPPER"),
+        ("postgres", "WITH coale| AS (SELECT 1) SELECT 1", "COALESCE"),
+    ] {
+        assert (try items_find(items_test_request(dialect, sql), name)).is_err()
+    }
+}
+
+test "completion distinguishes temporal values and row counts from relation names" {
+    for (dialect, sql, name) in [
+        ("oracle", "SELECT * FROM sales SAMPLE (10) AS OF TIMESTAMP to_tim|('2025-01-01')", "TO_TIMESTAMP"),
+        ("bigquery", "SELECT * FROM t AS a FOR SYSTEM_TIME AS OF parse_tim|('%F', @s)", "PARSE_TIMESTAMP"),
+        ("mariadb", "SELECT * FROM a JOIN b FOR SYSTEM_TIME AS OF no|() AS b ON a.id=b.id", "NOW"),
+        ("mariadb", "SELECT * FROM t FOR SYSTEM_TIME BETWEEN (NOW() - INTERVAL 1 DAY) AND no|()", "NOW"),
+        ("sparksql", "SELECT * FROM t TIMESTAMP AS OF date_su|(current_date(), 1)", "DATE_SUB"),
+        ("hive", "SELECT * FROM t TIMESTAMP AS OF date_ad|(current_date, -1)", "DATE_ADD"),
+        ("hive", "SELECT * FROM t VERSION AS OF date_ad|(current_date, -1)", "DATE_ADD"),
+        ("hive", "SELECT * FROM t FOR SYSTEM_TIME AS OF date_su|(current_date, 1)", "DATE_SUB"),
+        ("hive", "SELECT * FROM a JOIN t FOR SYSTEM_VERSION AS OF ab|(-1) b ON a.i=b.i", "ABS"),
+        ("oracle", "SELECT * FROM t OFFSET 1 ROWS FETCH NEXT nv|(:x, 1) ROWS ONLY", "NVL"),
+        ("oracle", "SELECT * FROM t OFFSET nv|(:x, 1) ROWS", "NVL"),
+        ("sparksql", "SELECT * FROM t LIMIT leng|('SPARK')", "LENGTH"),
+        ("sqlite", "SELECT * FROM t LIMIT 10, ab|(-1)", "ABS"),
+        ("clickhouse", "SELECT * FROM t LIMIT 1 BY conc|(a, b)", "concat"),
+        ("clickhouse", "ALTER TABLE t DELETE WHERE d < tod|()", "today"),
+        ("clickhouse", "WITH sum|(bytes) AS total SELECT total FROM logs", "SUM"),
+    ] {
+        let result = items_test_request(dialect, sql)
+        assert items_test_top(result, name) && items_find(result, name)?.insert_text == name
+    }
+    for (dialect, sql, name) in [
+        ("mssql", "SELECT * FROM t FOR SYSTEM_TIME AS OF getd|", "GETDATE"),
+        ("hive", "SELECT * FROM t SYSTEM_TIME AS OF date_su|", "DATE_SUB"),
+        ("impala", "SELECT * FROM t FOR SYSTEM_VERSION AS OF ab|", "ABS"),
+        ("databricks", "SELECT * FROM t VERSION AS OF ab|", "ABS"),
+        ("oracle", "SELECT * FROM t AS OF SCN 15 to_tim|", "TO_TIMESTAMP"),
+        ("oracle", "SELECT * FROM t OFFSET 10 ROWS nv|", "NVL"),
+        ("trino", "SELECT * FROM t LIMIT ab|", "ABS"),
+        ("bigquery", "SELECT * FROM t LIMIT ab|", "ABS"),
+        ("duckdb", "SELECT * FROM t LIMIT su|", "SUM"),
+        ("clickhouse", "WITH su| AS (SELECT 1) SELECT 1", "SUM"),
+    ] {
+        assert (try items_find(items_test_request(dialect, sql), name)).is_err()
+    }
+}
+
+test "completion recognizes writable functions and implicit Teradata rows" {
+    for (dialect, sql, name) in [
+        ("mssql", "UPDATE openque|(s,'SELECT i FROM t') SET i = 1", "OPENQUERY"),
+        ("mssql", "DELETE openrow|(provider,'a','b') WHERE k=1", "OPENROWSET"),
+        ("mssql", "DELETE FROM openda|('p','s').db.dbo.t WHERE k=1", "OPENDATASOURCE"),
+        ("mssql", "INSERT INTO openque|(s,'q')(i) VALUES(1)", "OPENQUERY"),
+        ("clickhouse", "INSERT INTO FUNCTION rem|('host', db, t) SELECT 1", "remote"),
+        ("clickhouse", "INSERT INTO TABLE FUNCTION hdf|('hdfs://host/file', 'CSV') SELECT 1", "hdfs"),
+        ("clickhouse", "INSERT INTO FUNCTION s3|('s3://bucket/a', 'CSV') SELECT 1", "s3"),
+        ("clickhouse", "INSERT INTO FUNCTION s3('url', 'CSV') PARTITION BY conc|(a,b) SELECT 1", "concat"),
+        ("teradata", "INSERT INTO t (1, current_times|(0), 'v')", "CURRENT_TIMESTAMP"),
+        ("teradata", "INS db.t (coale|(NULL, 1), 2)", "COALESCE"),
+    ] {
+        let result = items_test_request(dialect, sql)
+        assert items_test_top(result, name) && items_find(result, name)?.insert_text == name
+    }
+    for (dialect, sql, name) in [
+        ("mssql", "UPDATE openj|", "OPENJSON"),
+        ("mssql", "DELETE FROM dbo.openque|", "OPENQUERY"),
+        ("mssql", "BULK INSERT openrow|", "OPENROWSET"),
+        ("mssql", "UPDATE t SET k = 2 OUTPUT inserted.k INTO openque|", "OPENQUERY"),
+        ("mssql", "INSERT INTO t OUTPUT inserted.k INTO openque|", "OPENQUERY"),
+        ("fabric", "UPDATE openrow|", "OPENROWSET"),
+        ("clickhouse", "INSERT INTO FUNCTION num|", "numbers"),
+        ("clickhouse", "INSERT INTO rem|", "remote"),
+        ("teradata", "INSERT INTO t (coale|, b) VALUES (1, 2)", "COALESCE"),
+        ("teradata", "INSERT INTO t (a, current_times|) SELECT x, y FROM src", "CURRENT_TIMESTAMP"),
+    ] {
+        assert (try items_find(items_test_request(dialect, sql), name)).is_err()
+    }
+    assert items_test_top(items_scoped("teradata", "INSERT INTO users (em|) VALUES ('a')"), "email")
+}
+
+test "completion offers lateral generators and dynamic object names only in their own slots" {
+    assert items_test_top(items_test_request("sparksql", "SELECT * FROM t LATERAL VIEW ou|"), "OUTER")
+    for (dialect, sql, name) in [
+        ("sparksql", "SELECT * FROM t LATERAL VIEW inl|(t.arr) i", "INLINE"),
+        ("databricks", "SELECT * FROM t LATERAL VIEW OUTER expl|(t.arr) e AS v", "EXPLODE"),
+        ("hive", "SELECT * FROM t LATERAL VIEW posex|(t.arr) e AS k, v", "POSEXPLODE"),
+        ("hive", "SELECT * FROM t LATERAL VIEW parse_url_tup|(t.url, 'HOST') u AS host", "PARSE_URL_TUPLE"),
+        ("databricks", "USE CATALOG identif|(:n)", "IDENTIFIER"),
+        ("databricks", "USE identif|('db')", "IDENTIFIER"),
+        ("snowflake", "USE SCHEMA identif|('s')", "IDENTIFIER"),
+        ("snowflake", "SHOW TABLES IN SCHEMA identif|('s')", "IDENTIFIER"),
+        ("snowflake", "UNDROP SNAPSHOT identif|('my_snap')", "IDENTIFIER"),
+        ("snowflake", "CREATE OR REPLACE TABLE identif|('t') (c1 number)", "IDENTIFIER"),
+        ("snowflake", "INSERT INTO identif|('t') VALUES (1)", "IDENTIFIER"),
+    ] {
+        let result = items_test_request(dialect, sql)
+        assert items_test_top(result, name) && items_find(result, name)?.insert_text == name
+    }
+    for (dialect, sql, name) in [
+        ("sparksql", "SELECT * FROM t LATERAL VIEW ran|", "RANGE"),
+        ("databricks", "SELECT * FROM t LATERAL VIEW OUTER read_f|", "READ_FILES"),
+        ("sparksql", "USE SCHEMA identif|", "IDENTIFIER"),
+        ("snowflake", "USE SCHEMA gene|", "GENERATOR"),
+        ("databricks", "USE CATALOG exp|", "EXPLODE"),
+    ] {
+        assert (try items_find(items_test_request(dialect, sql), name)).is_err()
+    }
+}
+
+test "completion keeps expression index functions out of name-only lists" {
+    for (dialect, sql, name) in [
+        ("postgres", "CREATE INDEX ix ON users USING btree (low|(email))", "LOWER"),
+        ("sqlite", "CREATE INDEX ix ON users(id, length|(email))", "LENGTH"),
+        ("db2", "CREATE INDEX ix ON users (upp|(email), id)", "UPPER"),
+        ("postgres", "INSERT INTO t VALUES (1) ON CONFLICT (id, low|(name)) DO NOTHING", "LOWER"),
+        ("sqlite", "INSERT INTO t VALUES (1) ON CONFLICT (low|(name)) DO NOTHING", "LOWER"),
+    ] {
+        let result = items_scoped(dialect, sql)
+        assert items_test_top(result, name) && items_find(result, name)?.insert_text == name
+    }
+    for (dialect, sql) in [
+        ("postgres", "CREATE INDEX ix ON users (id) INCLUDE (low|)"),
+        ("postgres", "INSERT INTO users (low|)"),
+        ("postgres", "ALTER TABLE users ADD PRIMARY KEY (low|)"),
+        ("mssql", "CREATE INDEX ix ON users (low|)"),
+        ("mysql", "CREATE INDEX ix ON users (low|)"),
+    ] {
+        assert !items_test_top(items_scoped(dialect, sql), "LOWER")
+    }
+}
+
+test "completion dialect keywords reflect clause and grammar" {
+    assert items_find(items_test_request("sqlite", "SELECT glo|"), "GLOB")?.insert_text == "GLOB("
+    let infix = items_test_request("sqlite", "SELECT * FROM users WHERE email glo|")
+    assert items_find(infix, "GLOB")?.insert_text == "GLOB"
+    for (dialect, marked, expected) in [
+        ("bigquery", "SELECT * FROM users QUA|", "QUALIFY"),
+        ("clickhouse", "SELECT * FROM users PRE|", "PREWHERE"),
+        ("databricks", "SELECT * FROM users PIV|", "PIVOT"),
+        ("duckdb", "SELECT * FROM users QUA|", "QUALIFY"),
+        ("hive", "SELECT * FROM users DIS|", "DISTRIBUTE"),
+        ("mssql", "SELECT * FROM users CROSS APP|", "APPLY"),
+        ("mysql", "SELECT * FROM users STR|", "STRAIGHT_JOIN"),
+        ("oracle", "SELECT * FROM users CON|", "CONNECT"),
+        ("postgres", "SELECT * FROM users WHERE email ILI|", "ILIKE"),
+        ("redshift", "SELECT TOP|", "TOP"),
+        ("snowflake", "SELECT * FROM users UNP|", "UNPIVOT"),
+        ("sqlite", "SELECT * FROM users WHERE email GLO|", "GLOB"),
+        ("starrocks", "SELECT * FROM users LEFT SEM|", "SEMI"),
+        ("doris", "SELECT * FROM users LEFT ANT|", "ANTI"),
+    ] {
+        assert items_test_top(items_test_request(dialect, marked), expected)
+    }
+    for (dialect, marked, unsupported) in [
+        ("postgres", "SELECT * FROM users QUA|", "QUALIFY"),
+        ("mssql", "SELECT * FROM users LIM|", "LIMIT"),
+        ("mysql", "SELECT * FROM users WHERE email ILI|", "ILIKE"),
+        ("bigquery", "SELECT TOP|", "TOP"),
+        ("redshift", "SELECT * FROM users PRE|", "PREWHERE"),
+        ("sqlite", "SELECT * FROM users PIV|", "PIVOT"),
+    ] {
+        let result = items_test_request(dialect, marked)
+        for item in result.items { assert item.label != unsupported }
+    }
+}
+
+test "completion ranks multiword continuations ahead of unrelated SQL" {
+    for (dialect, marked, expected) in [
+        ("postgres", "SELECT id FROM users GROUP |", "BY"),
+        ("postgres", "SELECT id FROM users ORDER |", "BY"),
+        ("postgres", "SELECT id FROM users ORDER BY id NULLS |", "FIRST"),
+        ("postgres", "SELECT ROW_NUMBER() OVER (PAR|) FROM users", "PARTITION"),
+        ("postgres", "SELECT SUM(id) OVER (PARTITION |) FROM users", "BY"),
+        ("postgres", "SELECT * FROM users u LEFT |", "JOIN"),
+        ("postgres", "SELECT * FROM users UNION ALL |", "SELECT"),
+        ("oracle", "SELECT * FROM users CONNECT |", "BY"),
+        ("hive", "SELECT * FROM users LATERAL |", "VIEW"),
+        ("sqlite", "SELECT * FROM users INDEXED |", "BY"),
+        ("bigquery", "SELECT AS |", "STRUCT"),
+        ("fabric", "SELECT * FROM users OUTER |", "APPLY"),
+    ] {
+        assert items_test_top(items_test_request(dialect, marked), expected)
+    }
+    let fetch = items_test_request("postgres", "SELECT id FROM users FETCH FIRST 10 |")
+    assert items_test_top(fetch, "ROWS")
+    for item in fetch.items { assert !(item.label is "DROP" | "SELECT" | "ALTER") }
+    assert items_test_top(items_test_request("postgres", "SELECT id FROM users LIMIT |"), "ALL")
+    assert items_test_top(items_test_request("mysql", "SELECT id FROM users LIMIT 10 |"), "OFFSET")
+    assert !items_test_request("mysql", "SELECT id FROM users LIMIT 10 OFFSET |").should_show
+}
+
+test "completion edits a clause keyword against its preceding clause" {
+    for (dialect, sql, word) in [
+        ("postgres", "SELECT id FR|OM users", "FROM"),
+        ("postgres", "SELECT DISTINCT ON (id) id FR|OM users", "FROM"),
+        ("postgres", "SELECT TIMESTAMP WITH TIME ZONE '2020-01-01' FR|OM users", "FROM"),
+        ("generic", "SELECT id window FR|OM users", "FROM"),
+        ("redshift", "SELECT qualify FR|OM users", "FROM"),
+        ("snowflake", "SELECT limit AS renamed FR|OM users", "FROM"),
+        ("sparksql", "SELECT id insert FR|OM users", "FROM"),
+        ("clickhouse", r#"SEL|ECT 1 AS "x\"""#, "SELECT"),
+        ("duckdb", "WITH t AS (SELECT 1) FR|OM t", "FROM"),
+        ("bigquery", "FROM UNNEST([1, 2]) AS n WITH OFFSET AS pos WHE|RE pos = 0", "WHERE"),
+        ("clickhouse", "SELECT id FROM users PREWHERE active = 1 WHE|RE id > 0", "WHERE"),
+        ("postgres", "INS|ERT INTO users", "INSERT"),
+        ("postgres", "SELECT id FROM users WHE|RE id=1", "WHERE"),
+        ("bigquery", "SELECT id FROM users QUALIFY rn = 1 WIN|DOW w AS (ORDER BY id)", "WINDOW"),
+        ("clickhouse", "SELECT id FROM users PRE|WHERE active", "PREWHERE"),
+        ("clickhouse", "SELECT x FROM t LEFT ARRAY JOIN arr AS x PRE|WHERE x > 0", "PREWHERE"),
+        ("clickhouse", "SELECT x FROM t ARRAY JOIN arr AS x PRE|", "PREWHERE"),
+        ("duckdb", "SELECT * FROM t WINDOW w AS (ORDER BY id) QUA|LIFY rn=1", "QUALIFY"),
+        ("mysql", "SELECT id FROM t GROUP BY id WITH ROLLUP ORD|ER BY id", "ORDER"),
+        ("mssql", "SELECT * FROM t ORDER BY id OFFSET 2 ROWS FET|CH NEXT 1 ROW ONLY", "FETCH"),
+        ("oracle", "SELECT * FROM t START WITH id=1 CON|NECT BY PRIOR id=parent", "CONNECT"),
+        ("snowflake", "SELECT * FROM t START WITH id=1 CON|", "CONNECT"),
+        ("trino", "SELECT * FROM t OFFSET 5 LIM|", "LIMIT"),
+    ] {
+        assert items_test_top(items_test_request(dialect, sql), word)
+    }
+    let pipe = "FROM users |> DIS"
+    let result = completion_items(CompletionRequest { sql: pipe.clone(), dialect: "bigquery", cursor_offset: pipe.len() })
+    assert items_test_top(result, "DISTINCT")
+    let join = "FROM users |> SELECT id |> LEFT OUTER JO"
+    let joined = completion_items(CompletionRequest { sql: join.clone(), dialect: "bigquery", cursor_offset: join.len() })
+    assert items_test_top(joined, "JOIN")
+}
+
+test "completion offers native cast targets without suggesting types for aliases" {
+    for (dialect, marked, expected) in [
+        ("bigquery", "SELECT SAFE_CAST(x AS STR|)", "STRING"),
+        ("postgres", "SELECT x::JS|", "JSONB"),
+        ("snowflake", "SELECT TRY_CAST(x AS VA|)", "VARIANT"),
+        ("oracle", "SELECT CAST(x AS VAR|)", "VARCHAR2"),
+        ("mssql", "SELECT CONVERT(NV|, x)", "NVARCHAR"),
+        ("clickhouse", "SELECT CAST(x AS UIN|)", "UInt64"),
+    ] {
+        let result = items_test_request(dialect, marked)
+        assert items_test_top(result, expected)
+        for item in result.items { assert item.kind == "keyword" }
+    }
+    let alias = items_test_request("postgres", "SELECT (SELECT id AS JS| FROM users)")
+    for item in alias.items { assert item.label != "JSONB" }
+}
+
+test "ClickHouse GROUPING completion keeps ROLLUP arguments" {
+    let result = items_test_request("clickhouse", "SELECT groupi|ng(n) FROM nums GROUP BY ROLLUP(n)")
+    assert items_find(result, "GROUPING")?.insert_text == "GROUPING"
+}
+
+test "ClickHouse compression clauses distinguish columns, transform chains and TTLs" {
+    let layout = "CREATE TABLE t (d DateTime, id UInt64) ENGINE = MergeTree ORDER BY id TTL d + INTERVAL 1 MONTH"
+    for (sql, label, insert) in [
+        ("CREATE TABLE t (x UInt32 cod|", "CODEC", "CODEC("),
+        ("CREATE TABLE t (x String cod|ec(ZSTD))", "CODEC", "CODEC"),
+        ("CREATE TABLE t (d DateTime64(3, 'UTC') CODEC(del|ta(8), LZ4))", "Delta", "Delta"),
+        ("CREATE OR REPLACE TABLE db.t (d DateTime CODEC(dou|)", "DoubleDelta", "DoubleDelta"),
+        ("CREATE TABLE t (a Int32, x Nullable(Float64) CODEC(gor|", "Gorilla", "Gorilla"),
+        ("ALTER TABLE t ADD COLUMN IF NOT EXISTS x UInt64 DEFAULT f(1, 2) CO|DEC(ZSTD)", "CODEC", "CODEC"),
+        ("ALTER TABLE t ON CLUSTER c MODIFY COLUMN IF EXISTS x Float32 CODEC(al|", "ALP", "ALP"),
+        ("ALTER TABLE t MODIFY COLUMN x CODEC(zs|td(2))", "ZSTD", "ZSTD"),
+        ("ALTER TABLE t ALTER COLUMN x TYPE Int64 CODEC(t6|", "T64", "T64"),
+        ("CREATE TABLE t (x UInt32 CODEC(Delta(4), lz4h|c(9)))", "LZ4HC", "LZ4HC"),
+        ("$layout RECOMPRESS co|", "CODEC", "CODEC("),
+        ("$layout RECOMPRESS CODEC(zst|d(17)), d + INTERVAL 1 YEAR RECOMPRESS CODEC(LZ4HC(10))", "ZSTD", "ZSTD"),
+        ("$layout RECOMPRESS CODEC(ZSTD(17)), d + INTERVAL 1 YEAR RECOMPRESS CODEC(lz4|hc(10))", "LZ4HC", "LZ4HC"),
+        ("ALTER TABLE t MODIFY TTL d + INTERVAL 5 DAY RECOMPRESS CODEC(zs|", "ZSTD", "ZSTD"),
+    ] {
+        let result = items_test_request("clickhouse", sql)
+        assert items_test_top(result, label) && items_find(result, label)?.insert_text == insert
+    }
+}
+
+test "ClickHouse codec suggestions stay out of value expressions and incompatible types" {
+    for (sql, name) in [
+        ("SELECT codec(zs|)", "ZSTD"),
+        ("CREATE TABLE t AS SELECT codec(zs|) FROM src", "ZSTD"),
+        ("CREATE TABLE t (id Int32 DEFAULT codec(zs|))", "ZSTD"),
+        ("CREATE TABLE t (id Int32 DEFAULT f(codec(zs|)))", "ZSTD"),
+        ("CREATE TABLE t (id Int32 DEFAULT f(1, cod|))", "CODEC"),
+        ("CREATE TABLE t (id Int32 CODEC(LZ4) cod|", "CODEC"),
+        ("CREATE TABLE t (id Int32 CODEC(Delta(zs|", "ZSTD"),
+        ("CREATE TABLE t (id UInt32 CODEC(go|", "Gorilla"),
+        ("CREATE TABLE t (id String CODEC(del|", "Delta"),
+        ("CREATE TABLE t (id Nullable(String) CODEC(t6|", "T64"),
+        ("CREATE TABLE t (id UInt64 CODEC(Delta, gc|", "GCD"),
+        ("ALTER TABLE t MODIFY COLUMN id CODEC(del|", "Delta"),
+        ("ALTER TABLE t UPDATE id = codec(zs|) WHERE 1", "ZSTD"),
+        ("CREATE TABLE t (id Int32) ENGINE = MergeTree ORDER BY codec(zs|)", "ZSTD"),
+        ("CREATE TABLE t (id Int32) ENGINE = MergeTree SETTINGS codec = zs|", "ZSTD"),
+        ("CREATE DATABASE d ENGINE = codec(zs|)", "ZSTD"),
+    ] {
+        assert !items_test_request("clickhouse", sql).items.any { x => x.label == name }
+    }
+    assert !items_test_request("postgres", "CREATE TABLE t (id int CODEC(zs|").items.any { x => x.label == "ZSTD" }
+}
+
+test "ClickHouse engine arguments depend on the DDL object and preserve parentheses" {
+    let dictionary = "CREATE DICTIONARY d (id UInt64) PRIMARY KEY id"
+    for (sql, label, insert) in [
+        ("CREATE TABLE t (x Int32) ENGINE = MergeTr|ee() ORDER BY x", "MergeTree", "MergeTree"),
+        ("CREATE OR REPLACE TABLE t AS u ENGINE Merge|(currentDatabase(), '^x')", "Merge", "Merge"),
+        ("CREATE TABLE t AS u ENGINE = Merge(currentDa|tabase(), '^x')", "currentDatabase", "currentDatabase"),
+        ("CREATE TABLE t ENGINE = Distributed(c,d,t,cityHa|sh64(x))", "cityHash64", "cityHash64"),
+        ("CREATE TABLE t ENGINE = Jo|in(ANY, LEFT, id)", "Join", "Join"),
+        ("CREATE TABLE t ENGINE = Me|", "Memory", "Memory"),
+        ("CREATE TABLE engine ENGINE = QueryRu|", "QueryRunner", "QueryRunner"),
+        ("CREATE TABLE ts ENGINE=TimeSeries SAMPLES INNER ENGINE=MergeTr|", "MergeTree", "MergeTree"),
+        ("CREATE TABLE ts ENGINE=TimeSeries SAMPLES ENGINE=MergeTree ORDER BY id TAGS INNER ENGINE=Me|", "Memory", "Memory"),
+        ("CREATE DATABASE d ENGINE=Overla|", "Overlay", "Overlay("),
+        ("ATTACH DATABASE d ENGINE Ato|", "Atomic", "Atomic"),
+        ("CREATE DATABASE IF NOT EXISTS d ON CLUSTER c ENGINE = Po|", "PostgreSQL", "PostgreSQL("),
+        ("CREATE MATERIALIZED VIEW v ENGINE = ReplicatedRepl|acingMergeTree() AS SELECT 1",
+            "ReplicatedReplacingMergeTree", "ReplicatedReplacingMergeTree"),
+        ("$dictionary SOURCE(ClickHo|use(HOST 'localhost'))", "CLICKHOUSE", "CLICKHOUSE"),
+        ("$dictionary SOURCE(CLICKHOUSE(HOST 'localhost' PORT tcpPor|t()))", "tcpPort", "tcpPort"),
+        ("$dictionary SOURCE(CLICKHOUSE(DB current_datab|ase() TABLE 't'))", "current_database", "current_database"),
+        ("$dictionary SOURCE(MYSQL(REPLICA(HOST 'localhost' PORT tcpPo|)))", "tcpPort", "tcpPort("),
+        ("$dictionary LAYOUT(complex_key_hash|)", "COMPLEX_KEY_HASHED", "COMPLEX_KEY_HASHED("),
+    ] {
+        let result = items_test_request("clickhouse", sql)
+        assert items_test_top(result, label) && items_find(result, label)?.insert_text == insert
+    }
+    for (kind, signature) in [("TABLE", "SQLite(path, table)"), ("DATABASE", "SQLite(path)")] {
+        let item = items_find(items_test_request("clickhouse", "CREATE $kind t ENGINE = sqlit|"), "SQLite")?
+        assert item.detail == .Some(signature.clone())
+    }
+    for (sql, name) in [
+        ("CREATE TABLE t ENGINE = Ato|", "Atomic"),
+        ("CREATE DATABASE t ENGINE = MergeTr|", "MergeTree"),
+        ("CREATE TABLE t AS SELECT engine = MergeTr| FROM src", "MergeTree"),
+        ("CREATE TABLE t ENGINE = Memory SETTINGS engine = MergeTr|", "MergeTree"),
+        ("CREATE TABLE ts ENGINE=TimeSeries SETTINGS engine=MergeTr|", "MergeTree"),
+        ("CREATE TABLE ts ENGINE=TimeSeries SAMPLES t DATA INNER ENGINE=MergeTr|", "MergeTree"),
+        ("CREATE TABLE ts ENGINE=TimeSeries TAGS ENGINE=Memory TAGS INNER ENGINE=MergeTr|", "MergeTree"),
+        ("CREATE MATERIALIZED VIEW v TO t ENGINE = Mergetr|", "MergeTree"),
+        ("CREATE FUNCTION f AS engine -> engine = MergeTr|", "MergeTree"),
+        ("$dictionary SOURCE(CLICKHOUSE(HOST 'localhost' tcpPor|))", "tcpPort"),
+        ("$dictionary LAYOUT(CLICKHOU|)", "CLICKHOUSE"),
+        ("$dictionary SOURCE(HASH|)", "HASHED"),
+    ] {
+        assert (try items_find(items_test_request("clickhouse", sql), name)).is_err()
+    }
+    assert (try items_find(items_test_request("mysql", "CREATE TABLE t ENGINE = MergeTr|"), "MergeTree")).is_err()
+}
+
+test "BigQuery models separate transformation expressions from model table functions" {
+    let suffix = "OPTIONS(model_type='linear_reg') AS SELECT * FROM data"
+    for (sql, name) in [
+        ("CREATE OR REPLACE MODEL ds.m TRANSFORM(loWe|(name) AS n) $suffix", "LOWER"),
+        ("CREATE MODEL m TRANSFORM(x, abs|(-y) AS y) $suffix", "ABS"),
+        ("CREATE MODEL m TRANSFORM(ml.feature_cr|(STRUCT(x,y)) AS c) $suffix", "FEATURE_CROSS"),
+        ("CREATE MODEL m TRANSFORM(ml.feature_cross(stru|(x,y)) AS c) $suffix", "STRUCT"),
+        ("SELECT * FROM ML.pre|(MODEL ds.m, TABLE data)", "PREDICT"),
+    ] {
+        let result = items_test_request("bigquery", sql)
+        assert items_test_top(result, name) && items_find(result, name)?.insert_text == name
+    }
+    let scaler = items_test_request("bigquery", "CREATE MODEL m TRANSFORM(ML.standard_sc|")
+    assert items_find(scaler, "STANDARD_SCALER")?.detail == .Some("ML.STANDARD_SCALER(value) OVER()")
+    for (sql, name) in [
+        ("CREATE MODEL m TRANSFORM(x AS abs|) $suffix", "ABS"),
+        ("CREATE MODEL m OPTIONS(abs|='v') AS SELECT * FROM t", "ABS"),
+        ("CREATE TABLE transform (abs| INT64)", "ABS"),
+        ("SELECT ML.pre|", "PREDICT"),
+        ("SELECT * FROM ML.feature_cr|", "FEATURE_CROSS"),
+    ] {
+        assert (try items_find(items_test_request("bigquery", sql), name)).is_err()
+    }
+    assert items_scoped_names("bigquery", "SELECT ml.| FROM users ml") == ["email", "id"]
+}
+
+test "completion inserts only the missing part of a qualified BigQuery function" {
+    let plain = items_test_request("bigquery", "SELECT AI.EM|")
+    assert plain.items.len() == 1 && plain.items[0].label == "EMBED"
+    assert plain.items[0].insert_text == "EMBED("
+    assert plain.items[0].detail == .Some("AI.EMBED(content, [options])")
+    assert items_test_request("bigquery", "SELECT AI.EM|BED(x)").items[0].insert_text == "EMBED"
+    let group = items_test_request("bigquery", "SELECT ai.|")
+    assert items_test_top(group, "SIMILARITY") && items_test_top(group, "GENERATE")
+    let net = items_test_request("bigquery", "SELECT NeT.HO|")
+    assert net.items[0].insert_text == "HOST("
+    let relation = items_test_request("bigquery", "SELECT * FROM ML.GENERATE_T|")
+    assert relation.items[0].insert_text == "GENERATE_TEXT("
+    assert items_scoped_names("bigquery", "SELECT ai.| FROM users AS ai") == ["email", "id"]
+    assert !items_test_request("bigquery", "SELECT ai.| FROM unknown ai").should_show
+    for item in items_test_request("bigquery", "SELECT |").items {
+        assert !(item.label is "EMBED" | "GENERATE" | "SIMILARITY")
+    }
+}

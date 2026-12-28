@@ -1,0 +1,183 @@
+namespace flowscope
+
+priv fn val_db2_distribute(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "BY") { val_need(mut p, "ON")? }
+    if val_take(mut p, "RANDOM") || val_take(mut p, "REPLICATION") { return }
+    let _ = val_take(mut p, "HASH")
+    val_names(mut p)?
+}
+
+priv fn val_db2_organization(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "BY")?
+    if !val_take(mut p, "ROW") { val_need(mut p, "COLUMN")? }
+}
+
+priv fn val_db2_copy_options(mut p: ValParser) fails { ValError } {
+    let identity = false
+    let defaults = false
+    while val_take(mut p, "INCLUDING") || val_take(mut p, "EXCLUDING") {
+        if !identity && val_take(mut p, "IDENTITY") {
+            identity = true
+            if val_take(mut p, "COLUMN") { val_need(mut p, "ATTRIBUTES")? }
+        } else if !defaults {
+            defaults = true
+            let _ = val_take(mut p, "COLUMN")
+            val_need(mut p, "DEFAULTS")?
+        } else { fail val_expected(p, "distinct copy option") }
+    }
+}
+
+priv fn val_db2_temp_rows(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "DELETE") { val_need(mut p, "PRESERVE")? }
+    val_need(mut p, "ROWS")?
+}
+
+// Global temporary tables use the regular column and query grammars,
+// but require WITH [NO] DATA after AS and have a separate option set.
+priv fn val_db2_temporary_table(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "DECLARE")?
+    val_need(mut p, "GLOBAL")?
+    val_need(mut p, "TEMPORARY")?
+    val_need(mut p, "TABLE")?
+    val_table_name(mut p)?
+    if val_take(mut p, "LIKE") {
+        val_table_name(mut p)?
+        val_db2_copy_options(mut p)?
+    } else if val_take(mut p, "AS") {
+        val_query(mut p)?
+        val_need(mut p, "WITH")?
+        let _ = val_take(mut p, "NO")
+        val_need(mut p, "DATA")?
+        val_db2_copy_options(mut p)?
+    } else {
+        if val_has_pair(p, "(", ")") { fail val_expected(p, "column definition") }
+        val_columns(mut p)?
+    }
+    let seen: Set<str> = []
+    loop {
+        let key = if val_matches(p, "NOT") { "LOGGED" } else { val_key(p).to_owned() }
+        if val_pair(mut p, "ON", "COMMIT") { val_db2_temp_rows(mut p)? }
+        else if val_pair(mut p, "NOT", "LOGGED") {
+            if val_pair(mut p, "ON", "ROLLBACK") { val_db2_temp_rows(mut p)? }
+        } else if val_take(mut p, "ORGANIZE") { val_db2_organization(mut p)? }
+        else if val_take(mut p, "DISTRIBUTE") { val_db2_distribute(mut p)? }
+        else if val_take(mut p, "IN") { val_name(mut p)? }
+        else if !val_take(mut p, "LOGGED") && !val_pair(mut p, "WITH", "REPLACE") { break }
+        if !seen.insert(move key) { fail val_expected(p, "distinct temporary table option") }
+    }
+}
+
+priv fn val_db2_tablespace(mut p: ValParser) fails { ValError } {
+    val_name(mut p)?
+    if val_pair(mut p, "INDEX", "IN") { val_name(mut p)? }
+    if val_pair(mut p, "LONG", "IN") { val_name(mut p)? }
+}
+
+priv fn val_db2_compress(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "NO") { return }
+    val_need(mut p, "YES")?
+    if !val_take(mut p, "ADAPTIVE") { let _ = val_take(mut p, "STATIC") }
+}
+
+priv fn val_db2_capture(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "NONE") { val_need(mut p, "CHANGES")? }
+}
+
+// A trailing IN names a tablespace. Bind the expression more tightly
+// than an IN predicate so arithmetic and signed literals still work.
+priv fn val_db2_partition_bounds(mut p: ValParser, required: bool, creating: bool = false) fails { ValError } {
+    let start = false
+    let end = false
+    let tablespace = false
+    loop {
+        if creating && !tablespace && val_take(mut p, "IN") {
+            val_db2_tablespace(mut p)?
+            tablespace = true
+            continue
+        }
+        if !start && val_take(mut p, "STARTING") {
+            start = true
+            let _ = val_take(mut p, "FROM")
+        } else if !end && val_take(mut p, "ENDING") {
+            end = true
+            let _ = val_take(mut p, "AT")
+        } else { break }
+        if val_key(p) is "STARTING" | "ENDING" | "EVERY" | "INCLUSIVE" | "EXCLUSIVE" | "IN" | "FROM" {
+            fail val_expected(p, "partition boundary")
+        }
+        if val_matches(p, "(") { val_bound_values(mut p, true)? }
+        else if !val_take(mut p, "MINVALUE") && !val_take(mut p, "MAXVALUE") { val_subexpr(mut p, 20)? }
+        if !val_take(mut p, "INCLUSIVE") { let _ = val_take(mut p, "EXCLUSIVE") }
+    }
+    if required && !start && !end && !tablespace { fail val_expected(p, "STARTING or ENDING") }
+}
+
+priv fn val_db2_partitions(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "RANGE")?
+    val_need(mut p, "(")?
+    loop {
+        val_name(mut p)?
+        if val_take(mut p, "NULLS") && !val_take(mut p, "FIRST") { val_need(mut p, "LAST")? }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+    val_need(mut p, "(")?
+    loop {
+        if val_take(mut p, "PARTITION") { val_ident(mut p)? }
+        val_db2_partition_bounds(mut p, true, true)?
+        if val_take(mut p, "EVERY") { val_expr(mut p)? }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_db2_table_options(mut p: ValParser) fails { ValError } {
+    let seen: Set<str> = []
+    loop {
+        let key = val_key(p).to_owned()
+        if val_take(mut p, "ORGANIZE") { val_db2_organization(mut p)? }
+        else if val_take(mut p, "DISTRIBUTE") { val_db2_distribute(mut p)? }
+        else if val_take(mut p, "IN") { val_db2_tablespace(mut p)? }
+        else if val_pair(mut p, "PARTITION", "BY") { val_db2_partitions(mut p)? }
+        else if val_pair(mut p, "WITH", "RESTRICT") {
+            val_need(mut p, "ON")?
+            val_need(mut p, "DROP")?
+        } else if val_take(mut p, "COMPRESS") { val_db2_compress(mut p)? }
+        else if val_pair(mut p, "DATA", "CAPTURE") { val_db2_capture(mut p)? }
+        else if val_take(mut p, "CCSID") {
+            if !(val_key(p) is "ASCII" | "EBCDIC" | "UNICODE") { val_uint(mut p)? }
+            else { p.i += 1 }
+        } else if val_pair(mut p, "SECURITY", "POLICY") { val_name(mut p)? }
+        else if val_take(mut p, "OPTIONS") {
+            val_need(mut p, "(")?
+            loop {
+                val_ident(mut p)?
+                val_comment_value(mut p)?
+                if !val_take(mut p, ",") { break }
+            }
+            val_need(mut p, ")")?
+        } else if !val_pair(mut p, "VALUE", "COMPRESSION") && !val_triple(mut p, "NOT", "LOGGED", "INITIALLY") {
+            break
+        }
+        if !seen.insert(move key) { fail val_expected(p, "distinct table option") }
+    }
+}
+
+priv fn val_db2_table(mut p: ValParser) -> bool fails { ValError } {
+    if val_take(mut p, "AS") { return true }
+    if val_ctas_columns(p) {
+        val_names(mut p)?
+        val_need(mut p, "AS")?
+        return true
+    }
+    if val_take(mut p, "LIKE") {
+        val_table_name(mut p)?
+        val_db2_copy_options(mut p)?
+    } else {
+        if !val_matches(p, "(") || val_next_is(p, ")") { fail val_expected(p, "column definitions, LIKE or AS") }
+        val_columns(mut p)?
+        if val_take(mut p, "COMMENT") { val_comment_value(mut p)? }
+    }
+    val_db2_table_options(mut p)?
+    false
+}

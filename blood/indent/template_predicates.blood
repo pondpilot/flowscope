@@ -1,0 +1,309 @@
+namespace flowscope
+
+// A control around an entire predicate or its final AND/OR can
+// supply the indent that would otherwise open at the clause keyword.
+// Keep the matched source bounds until the SQL visitor knows the
+// clause. Only a block ending at its operand boundary participates.
+priv struct IndentTemplateCondition {
+    first: u64
+    open: Span
+    close: Span
+    limit: u64
+    leading: bool
+    inline: bool
+    trailing: bool
+    final_break: bool
+    multiline: bool
+    alternate_line: bool
+    distinct_close: bool
+    finish: Option<(u64, Option<IndentSource>)> = .None
+    bracket: Option<u64> = .None
+    layout: Option<IndentTemplateMargin> = .None
+    anchor: Option<u64> = .None
+}
+
+// Bound the first arm separately from the whole SQL clause. Other
+// visited alternatives can add their own tokens, but an unvisited
+// arm, an empty arm or a nested control contributes no new indent.
+priv fn indent_condition_frame(mut plan: IndentLayout, tags: [IndentTag], first: u64, end: u64) {
+    let open = tags[0]
+    let close = tags[tags.len() - 1]
+    if first == 0 || first >= end || open.multiline || open.trim_left || close.multiline || close.trim_left { return }
+    // Only collect clause operands and boolean continuations. In
+    // particular, a control around a final projection must not
+    // affect the opening and closing brackets of a nested SELECT.
+    if !(plan.t[first - 1].upper is "WHERE" | "PREWHERE" | "HAVING" | "QUALIFY" | "ON") &&
+        !(plan.t[first].upper is "AND" | "OR") { return }
+    if !lt_whitespace(plan.sql[plan.t[first - 1].end..open.range.start]) { return }
+    let boundary = close.range.start
+    let inside = open.range.end
+    let last = close.range.start
+    let final_open = open.range.end
+    for tag in tags[1..tags.len() - 1] {
+        if tag.kind == .Expression { continue }
+        if tag.kind != .Branch || tag.multiline || tag.trim_left { return }
+        if tag.range.start >= plan.t[end - 1].end { last = std.num.min(last, tag.range.start) }
+        else { final_open = tag.range.end }
+        if tag.range.end <= plan.t[first].start { inside = tag.range.end }
+        else { boundary = std.num.min(boundary, tag.range.start) }
+    }
+    if !lt_whitespace(plan.sql[inside..plan.t[first].start]) { return }
+    let limit = if boundary == close.range.start { end } else {
+        first + plan.t[first..end].partition_point { token => token.start < boundary }
+    }
+    if limit <= first || plan.t[limit - 1].end > boundary ||
+        !lt_whitespace(plan.sql[plan.t[limit - 1].end..boundary]) { return }
+    // Count only source gaps next to visible SQL. A hidden arm can
+    // occupy many physical lines without opening a SQL indentation.
+    let leading = lt_newline(plan.sql[plan.t[first - 1].end..open.range.start])
+    let inline = !lt_newline(plan.sql[inside..plan.t[first].start])
+    let trailing = lt_newline(plan.sql[plan.t[limit - 1].end..boundary])
+    let final_break = lt_newline(plan.sql[plan.t[end - 1].end..last])
+    let multiline = leading || !inline || trailing || plan.points[first].row != plan.points[end - 1].row
+    let alternate_line = limit < end && plan.points[limit].row == plan.points[end - 1].row &&
+        plan.points[limit].row <= boundary
+    // A single-line arm releases the clause before the closing
+    // bracket. Another arm can still carry an active indent there.
+    let distinct_close = false
+    if limit < end && !leading {
+        let final = limit + plan.t[limit..end].partition_point { token => token.start < final_open }
+        if final < end {
+            let current = inline && !trailing && plan.points[first].row != plan.points[limit - 1].row
+            let alternate = !final_break && plan.points[final].row != plan.points[end - 1].row &&
+                !lt_newline(plan.sql[final_open..plan.t[final].start])
+            distinct_close = current != alternate
+        }
+    }
+    plan.conditions.insert(end, IndentTemplateCondition { first, open: open.range, close: close.range,
+        limit, leading, inline, trailing, final_break, multiline, alternate_line, distinct_close })
+}
+
+// Distinguish the SQL level before the clause, its body margin and
+// the final predicate margin when the control occupies its own line.
+priv struct IndentConditionLine {
+    part: IndentPart
+    level: u64
+    clause: u64
+    base: u64
+    implicit: bool
+    child: bool
+    on_break: bool
+    attached: bool
+    free: bool
+}
+
+priv fn indent_condition_tags(mut plan: IndentLayout, mut block: IndentTemplateCondition,
+                              line: IndentConditionLine, split: bool, join: bool,
+                              same: bool, later: bool, alternate_close: bool) -> IndentTemplateMargin {
+    let part = line.part
+    let first = block.first
+    let body = part.body
+    let tail = first > body
+    let leading = block.leading
+    let inline = block.inline
+    let enabled = plan.opts.template_blocks_indent
+    let detached = leading && !join
+    let explicit = tail && indent_broken(plan, body) && plan.points[body].mode != .Join
+    let level = line.level
+    let opening = if line.free && line.child { level } else if line.free && !tail { line.clause } else { line.base }
+    let closing = if !same && (detached || (!line.implicit && !tail && (part.kind != .On || !indent_broken(plan, part.first)))) &&
+        !line.attached && (enabled || !inline) {
+        if line.free && line.child { level } else if enabled || (tail && !line.child) { opening } else { line.clause }
+    } else { level }
+    let source: Option<IndentSource> = .None
+    if closing > level && (plan.points[first].mode == .Split || plan.points[body].mode == .Split || split || line.on_break) {
+        let trigger = if plan.points[body].mode == .Split { body } else if line.on_break { part.first } else { first }
+        let initial = if (!enabled && !line.implicit) || plan.points[first].mode == .Split ||
+            plan.points[body].mode == .Split || split { level } else { line.clause }
+        source = .Some(IndentSource { level: initial, trigger })
+    }
+    if join && !inline && enabled && !same {
+        plan.control_anchors.insert(first, block.open.start)
+        source = .Some(IndentSource { level: level + 1, trigger: first })
+    }
+    // The ELSE separator and the final ENDIF may close different
+    // lines. A one-line alternative has no block margin to release.
+    if alternate_close {
+        if block.alternate_line || same { block.finish = .Some((level, .None)) }
+        else if tail && plan.points[body].mode == .Split {
+            block.finish = .Some((line.base, .Some(IndentSource { level, trigger: body })))
+        } else if later && (!line.implicit || detached) && !line.free {
+            let source: Option<IndentSource> = if split { .Some(IndentSource { level, trigger: first }) } else { .None }
+            block.finish = .Some((line.base, source))
+        } else if explicit && leading { block.finish = .Some((line.base, .None)) }
+        else if line.on_break {
+            let initial = if enabled { line.clause } else { level }
+            block.finish = .Some((closing, .Some(IndentSource { level: initial, trigger: part.first })))
+        } else { block.finish = .Some((closing, if split { source } else { .None })) }
+    }
+    IndentTemplateMargin { active: enabled && !line.attached, split, join, opening, closing, source }
+}
+
+priv fn indent_template_condition(mut plan: IndentLayout, parts: [IndentPart], j: u64, end: u64,
+                                  level: u64, depth: u64) -> bool {
+    let part = parts[j]
+    let .Some(block) = plan.conditions.lookup(end) else { return false }
+    let first = block.first
+    let limit = block.limit
+    let body = part.body
+    let single = plan.points[first].row == plan.points[limit - 1].row
+    if first < body || first >= end || plan.points[first].mode == .Skip ||
+        plan.t[first].depth != plan.t[part.first].depth {
+        return false
+    }
+    let tail = first > body
+    if tail && !(plan.t[first].upper is "AND" | "OR") { return false }
+    let gap = plan.sql[plan.t[first - 1].end..block.open.start]
+    let enabled = plan.opts.template_blocks_indent
+    let leading = block.leading
+    let inline = block.inline
+    let bare = single && inline
+    let trailing = (!bare || leading) && block.trailing
+    let other = limit < end
+    let alternate_line = block.alternate_line
+    let alternate_close = other && block.final_break
+    let same = end < plan.t.len() && plan.points[end].mode != .Split && lt_skip_inline(plan.sql, block.close.end) == plan.t[end].start
+    // When only an alternative spans both tag lines it owns
+    // the outer split. The first arm retains its original margin.
+    let later = single && alternate_close && !alternate_line
+    let closed = trailing || later
+    let on = part.kind == .On
+    let (allowed, skip) = indent_condition_implicit(plan, part.first)
+    let implicit = allowed && !(plan.opts.implicit is .Forbid)
+    let required = implicit && plan.opts.implicit is .Require && !skip
+    let lf = gap.find("\n") ?? gap.len()
+    let join = required && !tail && lf < gap.len() && !lt_newline(gap[lf + 1..])
+    let detached = leading && !join
+    let next = indent_after(plan, first, limit)
+    while next < limit && !indent_broken(plan, next) { next = indent_after(plan, next, limit) }
+    let child = next == limit
+    let interrupted = !child && indent_comment_break(plan, next)
+    let projection = j >= 2 && parts[j - 1].kind == .From && parts[j - 2].kind == .Select &&
+        parts[j - 2].body < parts[j - 1].first && indent_broken(plan, parts[j - 2].body) &&
+        !indent_broken(plan, parts[j - 1].first) && plan.points[parts[j - 1].first].row == plan.points[part.first].row
+    let explicit_from = j > 0 && parts[j - 1].kind == .From && indent_broken(plan, parts[j - 1].first)
+    let lead: Option<IndentConditionLead> = if !on && !single && inline && !leading &&
+        (!trailing || ((projection || explicit_from) && implicit)) && !interrupted && (enabled || child) &&
+        (!other || alternate_line) {
+        indent_condition_lead(plan, parts, j, first, implicit, enabled && child)
+    } else { .None }
+    if tail && plan.points[body].row != plan.points[first - 1].row && lead.is_none() { return false }
+    if required && tail && indent_broken(plan, body) { indent_line_break(mut plan, body, .Join) }
+    let joined = tail && plan.points[body].mode == .Join
+    let explicit = tail && indent_broken(plan, body) && plan.points[body].mode != .Join
+    let attached = bare || lead.is_some() || (inline && (child || interrupted) &&
+        (!trailing || (!tail && detached) || explicit || plan.t[first].text == "(" ||
+            (implicit && (on || indent_broken(plan, part.first)))))
+    let parallel = tail && leading && !implicit && !explicit &&
+        ((alternate_line && !alternate_close && trailing) || (later && !trailing))
+    if projection && !other && !trailing && !leading && !tail && !single && !child &&
+        plan.points[parts[j - 1].first].mode == .Split {
+        plan.points[parts[j - 1].first].mode = .Keep
+        let _ = plan.source.remove(parts[j - 1].first)
+    }
+    if projection && other && implicit && !leading && !trailing && !tail && !single && !child &&
+        alternate_line && !alternate_close && lead.is_none() {
+        indent_line_break(mut plan, parts[j - 1].first, .Split)
+        indent_line_break(mut plan, part.first, .Split)
+    }
+    let transfer = if implicit { lead.is_none() && (trailing || (alternate_close && (!alternate_line || leading))) } else {
+        parallel || (!closed && ((!enabled && !attached) || (tail && leading)))
+    }
+    let prior = if !on && transfer && !explicit && (tail || !detached) {
+        indent_condition_anchor(plan, parts, j, implicit)
+    } else { j }
+    if implicit && prior < j && ((parts[prior].kind == .Select && plan.t[parts[prior].body].text == "(") ||
+        (parts[prior].kind == .From && indent_broken(plan, parts[prior].first))) {
+        prior = j
+    }
+    let preceding_on = implicit && !on && !leading && trailing && j > 0 &&
+        parts[j - 1].kind == .On && !indent_broken(plan, part.first) &&
+        plan.points[parts[j - 1].first].row == plan.points[part.first].row
+    if preceding_on { prior = j - 1 }
+    let carried = prior < j
+    let anchor = if preceding_on { parts[prior].first } else if carried { parts[prior].body } else { end }
+    let following = on && implicit && same && end < plan.t.len() && plan.t[end].word("WHERE") &&
+        plan.points[parts[0].first].mode == .Split
+    let on_break = on && (closed || following) && !indent_broken(plan, part.first)
+    if on_break {
+        indent_line_break(mut plan, part.first, .Split)
+        if plan.points[part.first].mode != .Split { return false }
+        plan.source.insert(part.first, IndentSource { level, trigger: part.first })
+    }
+    let clause = if on && (on_break || indent_broken(plan, part.first)) { level + 1 } else { level }
+    let separate = !on || !enabled || !indent_broken(plan, part.first)
+    let outer = implicit || explicit || parallel || (!carried && (leading || (separate && closed) ||
+        (!enabled && !attached)))
+    if carried { block.anchor = .Some(anchor) }
+    if carried && !indent_broken(plan, anchor) && plan.points[anchor].mode != .Split {
+        indent_line_break(mut plan, anchor, .Split)
+        if plan.points[anchor].mode != .Split { return false }
+        plan.points[anchor].level += 1
+        if preceding_on { plan.source.insert(anchor, IndentSource { level, trigger: anchor }) }
+    } else if carried && plan.points[parts[prior + 1].first].mode == .Split {
+        plan.points[parts[prior + 1].first].mode = .Keep
+    }
+    let split = !implicit && outer && !tail && !leading
+    if !implicit && outer && tail && !explicit { indent_line_break(mut plan, body, .Split) }
+    let base = if outer { clause + 1 } else { clause }
+    let free = !enabled && !inline && trailing && !same && (!tail || leading) && (!implicit || detached)
+    let provisional = later && !leading && !trailing && !implicit && !explicit
+    let margin = if provisional { level } else if free && child && !single { clause } else { base }
+    indent_expr(mut plan, part.first, body, clause, depth)
+    if tail { indent_expr(mut plan, body, first, base, depth) }
+    indent_expr(mut plan, first, limit, margin, depth)
+    if other {
+        // An inline child can hang from the opening tag. A later
+        // alternative starting on a separate line has its own margin.
+        let alternate = if enabled && attached && !alternate_line { base + 1 } else { base }
+        indent_expr(mut plan, limit, end, alternate, depth)
+    }
+    if enabled && inline && !attached { plan.points[first].mode = .Split }
+    let late = implicit && other && !trailing
+    if carried && !parallel && plan.points[anchor].mode == .Split {
+        if join || joined {
+            if join { plan.control_anchors.insert(first, block.open.start) }
+            plan.source.insert(anchor, IndentSource { level, trigger: if join { first } else { body }, visible: false })
+        } else { indent_source_margin(mut plan, if late { limit } else { first }, end, anchor, true) }
+    }
+    let line = IndentConditionLine { part, level, clause, base, implicit, child, on_break, attached, free }
+    let tags = indent_condition_tags(mut plan, mut block, line, split, join, same, later, alternate_close)
+    let distinct = implicit && tail && carried && detached && other && trailing != alternate_close &&
+        plan.points[anchor].mode == .Split
+    let origin: Option<IndentSource> = if carried && !parallel && detached && !joined && !late &&
+        plan.points[anchor].mode == .Split {
+        .Some(IndentSource { level: base + 1, trigger: anchor })
+    } else { .None }
+    if (provisional || (single && free)) && split { origin = .Some(IndentSource { level: base, trigger: first }) }
+    tags.origin = origin
+    let transfer_owner: Option<u64> = if carried && !join && !joined && !late && plan.points[anchor].mode == .Split {
+        .Some(anchor)
+    } else { .None }
+    indent_condition_source(mut plan, block, line, mut tags, interrupted, transfer_owner)
+    if lead is .Some(owner) {
+        indent_apply_lead(mut plan, owner, first, limit, level, child)
+        block.anchor = .Some(owner.at)
+    }
+    // On the source line a hanging operand has not released its
+    // margin at the SQL bracket yet. A tag on its own line already
+    // closes that operand, even when the bracket must move too.
+    if end < plan.t.len() && plan.t[end].text == ")" && plan.points[end].mode == .Split {
+        let offset: u64 = 0
+        if !block.final_break && !interrupted && !(bare && (block.trailing || !leading)) &&
+            !(other && block.trailing && alternate_line) {
+            if child || (leading && enabled) || (!leading && (inline || !enabled)) { offset += 1 }
+            if (leading && carried) || (child && !leading && !inline && !enabled && !implicit) {
+                offset += 1
+            }
+        }
+        block.bracket = .Some(plan.points[end].level + offset)
+    }
+    let alternate: Option<u64> = if distinct { .Some(if trailing { base } else { base + 1 }) }
+    else if on_break && leading && ((alternate_line && !alternate_close) || (bare && later && !block.trailing)) { .Some(level + 1) }
+    else { .None }
+    tags.control = alternate
+    block.layout = .Some(tags)
+    for i in first..end { plan.points[i].predicate = true }
+    plan.conditions.insert(end, move block)
+    true
+}

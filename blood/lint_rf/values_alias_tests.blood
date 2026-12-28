@@ -1,0 +1,54 @@
+namespace flowscope
+
+test "A VALUES row label and table alias occupy separate namespaces" {
+    for d in ["postgres", "greenplum", "materialize", "redshift", "duckdb", "databricks", "sparksql"] {
+        let sql = "SELECT 1 FROM (VALUES (1) x y) WHERE y.x=1"
+        let labels = al_test(sql, d, "LINT_AL_001")
+        assert labels.len() == 1 && al_test_fix(sql, labels[0]) == "SELECT 1 FROM (VALUES (1) x AS y) WHERE y.x=1"
+        rf_write_names(sql, d, "x y y x")?
+    }
+    for d in ["postgres", "greenplum", "materialize", "redshift"] {
+        rf_write_names("SELECT 1 FROM VALUES (1) x(id INT) y(k ns.typ)", d, "x y ns")?
+        rf_write_names("SELECT 1 FROM (VALUES (1) x) y(id INT)", d, "x y")?
+        rf_write_names("SELECT 1 FROM VALUES (1) x(id) y(k)", d, "x id y k")?
+    }
+}
+
+test "JOIN modifiers survive VALUES alias diagnostics" {
+    for kind in ["LEFT", "RIGHT", "SEMI", "ANTI", "LEFT OUTER", "LEFT SEMI"] {
+        let sql = "SELECT 1 FROM VALUES (1) AS $kind JOIN b USING(k)"
+        rf_write_names(sql, "databricks", "AS b k")?
+        assert al_test(sql, "databricks", "LINT_AL_005").is_empty()
+        assert al_test(sql, "databricks", "LINT_AL_001").is_empty()
+    }
+    for kind in ["LEFT", "RIGHT", "INNER", "LEFT OUTER", "SEMI", "ANTI"] {
+        let sql = "SELECT 1 FROM VALUES (1) r ASOF $kind JOIN b"
+        rf_write_names(sql, "duckdb", "r b")?
+        assert al_test(sql, "duckdb", "LINT_AL_005").is_empty()
+    }
+    let grouped = "SELECT 1 FROM (VALUES(1) x y) LEFT OUTER JOIN q ON q.k=x.k"
+    for issue in al_test(grouped, "duckdb", "LINT_AL_005") { assert issue.autofix.is_none() }
+    let label = "SELECT 1 FROM tbl AS LEFT JOIN b USING(k)"
+    for code in ["LINT_AL_001", "LINT_AL_005"] {
+        let issues = al_test(label, "databricks", code)
+        assert issues.len() == 1 && issues[0].autofix.is_none()
+    }
+}
+
+test "DuckDB clause words are names at the end of the table list" {
+    for label in ["global", "partition", "before", "start", "match_recognize", "sample"] {
+        rf_write_names("SELECT x FROM c $label", "duckdb", "x c $label")?
+        assert al_test("SELECT x FROM c $label", "duckdb", "LINT_AL_001").len() == 1
+    }
+    assert al_test("SELECT x FROM c TABLESAMPLE 10%", "duckdb", "LINT_AL_001").is_empty()
+}
+
+test "Aliased rows count as a table before a joined function" {
+    for d in ["sparksql", "databricks"] {
+        let sql = "SELECT 1 FROM (VALUES(1) x) JOIN USING(k)"
+        assert lint_test_findings(sql, d, "LINT_RF_002")?.len() == 1
+    }
+    for sql in ["SELECT 1 FROM t ASOF INNER JOIN b", "SELECT 1 FROM t SEMI LEFT OUTER JOIN b"] {
+        for issue in al_test(sql, "clickhouse", "LINT_AL_005") { assert issue.autofix.is_none() }
+    }
+}

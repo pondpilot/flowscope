@@ -5,18 +5,28 @@ test "lint schedule honors master toggle, disabled aliases, dialects and stateme
     assert lint_schedule(off, "generic", true).rules.is_empty()
     let config = std.json.Value.parse(r#"{"disabledRules":[" al01 ","AL_002","aliasing.expression","lint_am_001","missing"]}"#)?
     let generic = lint_schedule(config, "generic", true)
-    assert generic.rules.len() == 65
+    assert generic.rules.len() == 68
     for code in ["LINT_AL_001", "LINT_AL_002", "LINT_AL_003", "LINT_AM_001"] {
         assert !generic.rules.contains(code)
     }
     assert generic.rules.contains("LINT_AM_007")
     assert !generic.groups.contains("TQ")
-    assert !lint_schedule(config, "postgres", true).rules.contains("LINT_AM_007")
+    assert !generic.groups.contains("OR") && !generic.groups.contains("PG") && !generic.groups.contains("BQ")
+    assert lint_schedule(config, "oracle", true).groups.contains("OR")
+    assert lint_schedule(config, "postgres", true).groups.contains("PG")
+    assert lint_schedule(config, "bigquery", true).groups.contains("BQ")
+    assert !lint_schedule(config, "bigquery", true).rules.contains("LINT_AL_010")
+    for dialect in ["postgres", "oracle", "duckdb", "sqlite", "mssql"] {
+        assert lint_schedule(config, dialect, true).rules.contains("LINT_AM_007")
+    }
     let fallback = lint_schedule(.Null, "mssql", false)
-    for code in ["LINT_TQ_001", "LINT_LT_001", "LINT_JJ_001", "LINT_CP_003", "LINT_ST_002"] {
+    for code in ["LINT_TQ_001", "LINT_TQ_003", "LINT_LT_001", "LINT_LT_015", "LINT_JJ_001", "LINT_CP_003",
+        "LINT_CV_006", "LINT_ST_002"] {
         assert fallback.rules.contains(code)
     }
-    for code in ["LINT_AM_002", "LINT_ST_012", "LINT_TQ_003", "LINT_LT_013"] {
+    assert fallback.rules.contains("LINT_LT_013")
+    assert !lint_schedule(.Null, "generic", false).rules.contains("LINT_LT_013")
+    for code in ["LINT_AM_002", "LINT_ST_012"] {
         assert !fallback.rules.contains(code)
     }
 }
@@ -30,7 +40,7 @@ test "lint quality follows parser, then tokenizer, then rule provenance" {
         lint_test_issue("LINT_AM_002", 0, .None),
         lint_test_issue("LINT_AL_001", 0, .None),
     ]
-    let normal = lint_finish(doc, plan, LintProvenance {}, [], 0, .None, findings.clone())
+    let normal = lint_finish(doc, plan, LintProvenance {}, LintNoqa {}, 0, .None, findings.clone())
     assert normal.len() == 4
     assert normal[0].lint_engine == .Some("semantic")
     assert normal[0].lint_confidence == .Some("low")
@@ -41,12 +51,12 @@ test "lint quality follows parser, then tokenizer, then rule provenance" {
     assert normal[2].lint_engine == .Some("lexical")
     assert normal[3].lint_engine == .Some("document")
     let token = LintProvenance { tokenizer_fallback: true }
-    let recovered = lint_finish(doc, plan, token, [], 0, .None, findings.clone())
+    let recovered = lint_finish(doc, plan, token, LintNoqa {}, 0, .None, findings.clone())
     assert recovered[0] == normal[0] && recovered[1] == normal[1]
     assert recovered[2].lint_confidence == .Some("medium")
     assert recovered[3].lint_fallback_source == .Some("tokenizer_fallback")
     let both = LintProvenance { parser_fallback: true, tokenizer_fallback: true }
-    for issue in lint_finish(doc, plan, both, [], 0, .None, move findings) {
+    for issue in lint_finish(doc, plan, both, LintNoqa {}, 0, .None, move findings) {
         assert issue.lint_confidence == .Some("medium")
         assert issue.lint_fallback_source == .Some("parser_fallback")
     }

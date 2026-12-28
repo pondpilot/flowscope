@@ -1,0 +1,100 @@
+namespace flowscope
+
+priv fn val_mssql_diagnostics_log(mut p: ValParser) fails { ValError } {
+    if val_key(p) is "ON" | "OFF" { val_mssql_ddl_switch(mut p)?; return }
+    if !(val_key(p) is "MAX_SIZE" | "MAX_FILES" | "PATH") { fail val_expected(p, "a diagnostics log setting") }
+    let key = val_mssql_option_key(mut p)?
+    if val_take(mut p, "DEFAULT") { return }
+    if p.t[key].word("PATH") { val_mssql_text(mut p)?; return }
+    val_mssql_integer(mut p)?
+    if p.t[key].word("MAX_SIZE") { val_need(mut p, "MB")? }
+}
+
+priv fn val_mssql_cluster_property(mut p: ValParser) fails { ValError } {
+    let key = val_mssql_option_key(mut p)?
+    match p.t[key].upper {
+        "CLUSTERCONNECTIONOPTIONS" if p.dialect == "mssql" => { val_mssql_text(mut p)?; return },
+        "SQLDUMPERDUMPPATH" if val_kind(p, "string") => { val_mssql_text(mut p)?; return },
+        "SQLDUMPERDUMPFLAGS" if val_key(p).starts_with("0X") => { val_mssql_binary(mut p, true)?; return },
+        "VERBOSELOGGING" | "SQLDUMPERDUMPFLAGS" | "SQLDUMPERDUMPPATH" | "SQLDUMPERDUMPTIMEOUT" |
+        "FAILURECONDITIONLEVEL" | "HEALTHCHECKTIMEOUT" => (),
+        _ => fail val_expected(p, "a failover cluster property"),
+    }
+    if !val_take(mut p, "DEFAULT") { val_mssql_integer(mut p)? }
+}
+
+priv fn val_mssql_server_extension(mut p: ValParser, buffer: bool) fails { ValError } {
+    if val_take(mut p, "OFF") { return }
+    val_need(mut p, "ON")?
+    val_need(mut p, "(")?
+    if buffer {
+        val_need(mut p, "FILENAME")?
+        val_need(mut p, "=")?
+        val_mssql_text(mut p)?
+        val_need(mut p, ",")?
+        val_need(mut p, "SIZE")?
+        val_need(mut p, "=")?
+        val_mssql_integer(mut p)?
+        // SQL Server defaults to KB. ScriptDom requires an explicit unit.
+        if val_key(p) is "KB" | "MB" | "GB" { p.i += 1 }
+        else if p.dialect != "mssql" { fail val_expected(p, "KB, MB or GB") }
+    } else if !val_take(mut p, "USE_IDENTITY") {
+        val_need(mut p, "CREDENTIAL_NAME")?
+        val_need(mut p, "=")?
+        val_mssql_text(mut p)?
+    }
+    val_need(mut p, ")")?
+}
+
+// These server switches are documented in SQL Server 2025 and are
+// outside the ScriptDom 170 and FabricDW configuration productions.
+priv fn val_mssql_server_switch(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "HARDWARE_OFFLOAD") { val_mssql_ddl_switch(mut p)?; return }
+    if val_take(mut p, "MEMORY_OPTIMIZED") {
+        if val_take(mut p, "TEMPDB_METADATA") {
+            val_need(mut p, "=")?
+            if val_take(mut p, "OFF") { return }
+            val_need(mut p, "ON")?
+            if val_take(mut p, "(") {
+                val_need(mut p, "RESOURCE_POOL")?
+                val_need(mut p, "=")?
+                val_mssql_text(mut p)?
+                val_need(mut p, ")")?
+            }
+            return
+        }
+        if val_take(mut p, "HYBRID_BUFFER_POOL") { val_need(mut p, "=")? }
+        val_mssql_ddl_switch(mut p)?
+        return
+    }
+    val_need(mut p, "SUSPEND_FOR_SNAPSHOT_BACKUP")?
+    val_need(mut p, "=")?
+    val_mssql_ddl_switch(mut p)?
+    if val_take(mut p, "(") {
+        val_need(mut p, "GROUP")?
+        val_need(mut p, "=")?
+        val_mssql_name_list(mut p)?
+        if val_take(mut p, ",") {
+            val_need(mut p, "MODE")?
+            val_need(mut p, "=")?
+            val_need(mut p, "COPY_ONLY")?
+        }
+        val_need(mut p, ")")?
+    }
+}
+
+priv fn val_mssql_server_configuration(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "SET")?
+    if val_pair(mut p, "PROCESS", "AFFINITY") { val_mssql_affinity(mut p, "CPU", false)? }
+    else if val_take(mut p, "SOFTNUMA") { val_mssql_ddl_switch(mut p)? }
+    else if val_pair(mut p, "DIAGNOSTICS", "LOG") { val_mssql_diagnostics_log(mut p)? }
+    else if val_triple(mut p, "FAILOVER", "CLUSTER", "PROPERTY") { val_mssql_cluster_property(mut p)? }
+    else if val_triple(mut p, "HADR", "CLUSTER", "CONTEXT") {
+        val_need(mut p, "=")?
+        if !val_take(mut p, "LOCAL") { val_mssql_text(mut p)? }
+    } else if val_triple(mut p, "BUFFER", "POOL", "EXTENSION") { val_mssql_server_extension(mut p, true)? }
+    else if val_pair(mut p, "EXTERNAL", "AUTHENTICATION") { val_mssql_server_extension(mut p, false)? }
+    else if p.dialect == "mssql" && (val_key(p) is "HARDWARE_OFFLOAD" | "MEMORY_OPTIMIZED" | "SUSPEND_FOR_SNAPSHOT_BACKUP") {
+        val_mssql_server_switch(mut p)?
+    } else { fail val_expected(p, "a server configuration setting") }
+}

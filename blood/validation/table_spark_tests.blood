@@ -1,0 +1,332 @@
+namespace flowscope
+
+test "Spark literal name components expand dotted paths and preserve backticks" {
+    for sql in [
+        "SELECT * FROM IDENTIFIER('cat.db').t",
+        "SELECT * FROM d.IDENTIFIER('s.t')",
+        "SELECT * FROM IDENTIFIER('cat').db.t",
+        "SELECT * FROM IDENTIFIER('db.' 'tab') AS q",
+        "SELECT * FROM IDENTIFIER('d').IDENTIFIER('s.t')",
+        "SELECT * FROM IDENTIFIER('001x')",
+        "SELECT * FROM IDENTIFIER('d /* comment */ . t')",
+        "SELECT * FROM d.IDENTIFIER('s.f')(x)",
+        "SELECT * FROM IDENTIFIER('a', 'b')",
+        "SELECT * FROM d.IDENTIFIER('x' || '.y')",
+        "SELECT * FROM IDENTIFIER('x-y')(x)",
+        "SELECT * FROM IDENTIFIER(:name)",
+        "SELECT * FROM IDENTIFIER('a' || '.b')",
+        "SELECT * FROM IDENTIFIER(concat(:cat, '.t'))",
+        "TABLE IDENTIFIER('d').t"
+    ] { check_val_accept(sql, "sparksql") }
+    for name in ["''", "'a-b'", "'ü'", "'x.y$'", "'x..y'", "'a.'", "'1'", "'x y'", "'a.`t'"] {
+        check_val_error("SELECT * FROM IDENTIFIER($name)", "sparksql", "a valid identifier literal")
+    }
+    check_val_error("SELECT * FROM 't'", "sparksql", "Expected: identifier")
+    check_val_error("SELECT * FROM IDENTIFIER('d.f')()(x)", "sparksql", "end of statement, found: (")
+    check_val_error("SELECT * FROM schema.f(x)(y)", "sparksql", "end of statement, found: (")
+    check_val_error("SELECT * FROM (SELECT x FROM t) (x)", "sparksql", "end of statement, found: (")
+    check_val_error("SELECT * FROM IDENTIFIER('db' || '.s').t", "sparksql", "end of statement, found: .")
+}
+
+test "Spark extraction decodes only unambiguous literal components" {
+    let t = lex("IDENTIFIER('d.' '`a.b`')", "sparksql")
+    let parts = val_spark_literal_parts(t.view_of(), 1, t.len() - 1, "sparksql")
+    assert parts.len() == 3
+    assert parts[0].text == "d" && parts[1].text == "." && parts[2].text == "`a.b`"
+    let raw = lex("IDENTIFIER(r'd.' r'`a.b`')", "sparksql")
+    let path = val_spark_literal_parts(raw.view_of(), 1, raw.len() - 1, "sparksql")
+    assert path.len() == 3 && path[0].text == "d" && path[2].text == "`a.b`"
+    for arg in ["'a-b'", "''", "'ü'", "'x /* c */ . y'", "'x$'", "'``'", "'d.' || :t",
+        "'x\\n'", "r'a-b'", "\"x\"", "concat('d.', 't')", ":name"] {
+        let tokens = lex("IDENTIFIER($arg)", "sparksql")
+        assert val_spark_literal_parts(tokens.view_of(), 1, tokens.len() - 1, "sparksql").is_empty()
+    }
+}
+
+test "Spark aliases and column lists require a single static identifier" {
+    for sql in [
+        "SELECT 1 AS IDENTIFIER('new' '_name')",
+        "SELECT x IDENTIFIER('`new.name`') FROM t",
+        "SELECT 1 AS IDENTIFIER(\"name\")",
+        "SELECT 1 AS `name`",
+        "SELECT * FROM t AS IDENTIFIER('alias')(a,IDENTIFIER('b'))",
+        "WITH IDENTIFIER('v')(IDENTIFIER('c1')) AS (VALUES(1)) SELECT c1 FROM v",
+        "SELECT * FROM t JOIN u USING (IDENTIFIER('k'))",
+        "SELECT * EXCEPT (a.IDENTIFIER('b')) FROM t",
+        "SELECT * FROM t WINDOW IDENTIFIER('w') AS (ORDER BY ts)",
+        "SELECT * FROM t LATERAL VIEW OUTER explode(arr) IDENTIFIER('v') AS IDENTIFIER('c')",
+        "SELECT * FROM t UNPIVOT (v FOR k IN (a AS IDENTIFIER('la'), b AS IDENTIFIER('lb')))",
+        "SELECT * FROM (SELECT a,b FROM t) AS (x,y)"
+    ] { check_val_accept(sql, "sparksql") }
+    for sql in [
+        "SELECT 1 AS IDENTIFIER('x.y')",
+        "SELECT * FROM t AS IDENTIFIER('s.t')",
+        "SELECT * FROM t AS a(IDENTIFIER('x.y'))",
+        "SELECT * FROM t JOIN u USING (IDENTIFIER('a.b'))",
+        "WITH IDENTIFIER('s.t') AS (SELECT 1) SELECT * FROM t"
+    ] { check_val_error(sql, "sparksql", "a single identifier") }
+    check_val_error("SELECT 1 AS 'name'", "sparksql", "an identifier after AS")
+    check_val_error("SELECT * FROM t AS 'alias'", "sparksql", "an identifier after AS")
+    check_val_error("SELECT * FROM t AS q('x')", "sparksql", "Expected: identifier")
+    check_val_error("SELECT * FROM t AS q(x INT)", "sparksql", "), found: INT")
+    check_val_error("SELECT 1 AS IDENTIFIER(:name)", "sparksql", "a literal identifier")
+    check_val_error("SELECT 1 AS IDENTIFIER('name' || :suffix)", "sparksql", "a literal identifier")
+    check_val_error("SELECT * FROM t AS IDENTIFIER('x-y')", "sparksql", "a valid identifier literal")
+}
+
+test "Spark FROM can name a column before the real source" {
+    check_val_accept("SELECT FROM t GROUP BY key HAVING length(data)>0", "sparksql")
+    check_val_accept("SELECT DISTINCT FROM t FROM actual_table", "sparksql")
+    check_val_accept("SELECT TOP FROM t", "sparksql")
+    check_val_accept("SELECT 1, FROM t", "sparksql")
+    check_val_error("SELECT FROM t JOIN u ON t.x = u.x", "sparksql", "end of statement, found: JOIN")
+    check_val_error("SELECT FROM t FROM actual_table", "databricks", "an expression, found: FROM")
+}
+
+test "Spark anonymous column lists stay scoped to VALUES during strict validation" {
+    check_val_accept("VALUES (1,2), (3,4) (a,b)", "sparksql")
+    check_val_accept("SELECT * FROM VALUES (1,2) (a,b)", "sparksql")
+    check_val_accept("SELECT * FROM (VALUES (1,2), (3,4)) (a,b)", "sparksql")
+    check_val_error("SELECT * FROM (SELECT x FROM t) (x)", "sparksql", "end of statement, found: (")
+    check_val_error("SELECT * FROM (t) (x)", "sparksql", "end of statement, found: (")
+    check_val_error("SELECT * FROM (VALUES (1,2)) (a,)", "sparksql", "identifier, found: )")
+    check_val_error("SELECT * FROM (SELECT 1) AS 'foo'", "sparksql", "an identifier after AS")
+    check_val_error("SELECT * FROM f(x) (y)", "sparksql", "end of statement, found: (")
+}
+
+test "Spark lint alias extensions still require a complete statement" {
+    let ranges: Vec<Span> = []
+    for sql in ["SELECT * FROM t AS 'foo'", "SELECT 1 AS 'foo'", "SELECT * FROM (SELECT 1) (x)"] {
+        let t = lex(sql, "sparksql")
+        assert (try val_parse_attempt(sql, t.view_of(), "sparksql", mut ranges)).is_err()
+        val_parse_attempt(sql, t.view_of(), "sparksql", mut ranges, true)?
+        assert ranges == [Span { start: 0, end: t.len() }]
+    }
+    for sql in ["SELECT 1 AS 'foo' +", "SELECT * FROM (SELECT 1) (x,)", "SELECT * FROM t AS 'x' WHERE"] {
+        let t = lex(sql, "sparksql")
+        assert (try val_parse_attempt(sql, t.view_of(), "sparksql", mut ranges, true)).is_err()
+    }
+}
+
+test "Spark table-valued arguments carry partitioning and local ordering" {
+    for dialect in ["sparksql", "databricks"] {
+        check_val_accept("SELECT * FROM f(TABLE(src) WITH SINGLE PARTITION ORDER BY ts DESC)", dialect)
+        check_val_accept("SELECT * FROM f(arg => TABLE(SELECT k, ts FROM t) PARTITION BY (k, ts) ORDER BY (ts DESC, k))", dialect)
+        check_val_accept("SELECT * FROM f(TABLE(VALUES (1), (2)) DISTRIBUTE BY k SORT BY ts NULLS FIRST)", dialect)
+        check_val_accept("SELECT * FROM f(TABLE(t) PARTITION BY (k)+1 ORDER BY (ts)+1, limit_arg => 2)", dialect)
+        check_val_accept("SELECT * FROM f(TABLE(t) PARTITION BY (k), x, TABLE(u) WITH SINGLE PARTITION)", dialect)
+        check_val_accept("SELECT * FROM t, LATERAL f(t.x, inp => TABLE(src) PARTITION BY k ORDER BY ts)", dialect)
+        check_val_accept("SELECT * FROM f(TABLE(x+1), TABLE(x,y), TABLE(), (SELECT y FROM q))", dialect)
+        check_val_error("SELECT * FROM f(TABLE src)", dialect, "Expected: ), found: src")
+        check_val_error("SELECT * FROM f(TABLE(src) ORDER BY k)", dialect, "Expected: ), found: ORDER")
+        check_val_error("SELECT * FROM f(TABLE(src) WITH SINGLE)", dialect, "Expected: PARTITION")
+        check_val_error("SELECT * FROM f(TABLE(src) PARTITION BY ())", dialect, "Expected: an expression")
+        check_val_error("SELECT * FROM f(TABLE(src) PARTITION BY a,b)", dialect, "parentheses around multiple keys")
+        check_val_error("SELECT * FROM f(TABLE(src) PARTITION BY a ORDER BY a DESC,b)", dialect, "parentheses around multiple keys")
+        check_val_error("SELECT * FROM f(TABLE(src) DISTRIBUTE BY a SORT BY (x,))", dialect, "Expected: an expression")
+        check_val_error("SELECT * FROM f(TABLE(src AS t))", dialect, "Expected: ), found: AS")
+        check_val_error("SELECT * FROM f(TABLE(SELECT x FROM t) AS t)", dialect, "Expected: ), found: AS")
+    }
+    check_val_error("SELECT * FROM f(TABLE(src) PARTITION BY k)", "postgres", "found: TABLE")
+}
+
+test "Spark table input visitor excludes scalar calls and partition clauses" {
+    let sql = "f(TABLE(x+1), TABLE(s.t) WITH SINGLE PARTITION, (SELECT 1 FROM u), inp => TABLE(SELECT * FROM v) PARTITION BY k, a => (SELECT 1 FROM w)) AS q"
+    let tokens = lex(sql, "sparksql")
+    let p = ValParser { t: tokens.view_of(), i: 2, sql, dialect: "sparksql" }
+    let inputs: Vec<str> = []
+    let kinds: Vec<bool> = []
+    let scalars: Vec<str> = []
+    val_spark_table_args(mut p, { source, query =>
+        inputs.push(sql[tokens[source.start].start..tokens[source.end - 1].end].clone())
+        kinds.push(query)
+    }, { expression =>
+        scalars.push(sql[tokens[expression.start].start..tokens[expression.end - 1].end].clone())
+    })?
+    assert val_key(p) == "AS"
+    assert inputs == ["s.t", "SELECT * FROM v"]
+    assert kinds == [false, true]
+    assert scalars == ["TABLE(x+1)", "(SELECT 1 FROM u)", "(SELECT 1 FROM w)"]
+}
+
+test "Spark read-only query inputs exclude writes without disabling top-level multi-insert" {
+    for dialect in ["sparksql", "databricks"] {
+        for sql in ["INSERT INTO out SELECT * FROM src", "FROM src INSERT INTO out SELECT x",
+            "WITH c AS (SELECT * FROM src) INSERT INTO out SELECT * FROM c"] {
+            let tokens = lex(sql, dialect)
+            let p = ValParser { t: tokens.view_of(), sql, dialect }
+            assert (try val_query(mut p, .ReadOnly)).is_err()
+        }
+        check_val_accept("FROM src INSERT INTO dest SELECT x INSERT INTO dest2 SELECT y", dialect)
+        check_val_accept("WITH q AS (SELECT x FROM src) INSERT INTO dest SELECT x FROM q", dialect)
+        check_val_accept("WITH q AS (FROM src SELECT x) SELECT * FROM q", dialect)
+        check_val_error("WITH q AS (FROM src INSERT INTO dest SELECT x) SELECT * FROM q", dialect, "a SELECT query")
+        check_val_error("SELECT 1 UNION ALL FROM src INSERT INTO dest SELECT x", dialect, "a SELECT query")
+    }
+}
+
+test "Spark CROSS and LATERAL have distinct constraint rules" {
+    check_val_accept("SELECT * FROM a CROSS JOIN b ON a.k=b.k", "sparksql")
+    check_val_accept("SELECT * FROM a CROSS JOIN b USING (k)", "databricks")
+    check_val_accept("SELECT * FROM t CROSS JOIN LATERAL UNNEST(t.xs, t.ys) WITH ORDINALITY AS u(x,y,n) ON true", "sparksql")
+    check_val_accept("SELECT * FROM t LEFT OUTER JOIN LATERAL (SELECT t.n) q ON true", "sparksql")
+    check_val_accept("SELECT * FROM t, UNNEST()", "sparksql")
+    for head in ["RIGHT", "FULL", "LEFT ANTI", "SEMI", "NATURAL"] {
+        check_val_error("SELECT * FROM t $head JOIN LATERAL (SELECT t.x) q", "sparksql", "with LATERAL")
+    }
+    check_val_error("SELECT * FROM t JOIN LATERAL (SELECT t.x) u USING(x)", "sparksql", "ON with LATERAL")
+    check_val_error("SELECT * FROM a CROSS JOIN b ON", "sparksql", "an expression")
+    check_val_error("SELECT * FROM a RIGHT SEMI JOIN b", "sparksql", "OUTER or JOIN")
+    // Spark parses these forms before its logical-plan checks the join type.
+    for head in ["SEMI", "ANTI", "LEFT SEMI", "LEFT ANTI"] {
+        check_val_accept("SELECT * FROM a NATURAL $head JOIN b", "sparksql")
+        check_val_error("SELECT * FROM a NATURAL $head JOIN b ON true", "sparksql", "found: ON")
+    }
+    check_val_error("SELECT * FROM t, explode(xs) WITH ORDINALITY", "sparksql", "found: WITH")
+    check_val_error("SELECT * FROM t, UNNEST() WITH ORDINALITY", "sparksql", "found: WITH")
+    check_val_error("SELECT * FROM t WITH ORDINALITY", "sparksql", "found: WITH")
+}
+
+test "Spark ASOF validates the root inequality and keeps ordinary ASOF aliases" {
+    for head in ["ASOF", "LEFT ASOF", "LEFT OUTER ASOF", "INNER ASOF"] {
+        check_val_accept("SELECT * FROM a $head JOIN b MATCH_CONDITION ((a.ts+1 >= b.ts)) USING (k)", "sparksql")
+        check_val_accept("SELECT * FROM a x $head JOIN (SELECT * FROM b) y MATCH_CONDITION (x.ts < y.ts) ON x.k=y.k", "sparksql")
+    }
+    check_val_accept("SELECT * FROM a ASOF JOIN b ON a.k=b.k", "sparksql")
+    check_val_accept("SELECT * FROM a ASOF JOIN VALUES (1),(2) AS u(k) MATCH_CONDITION (a.ts > u.k)", "sparksql")
+    check_val_accept("SELECT * FROM a ASOF JOIN b, c ASOF JOIN d MATCH_CONDITION (c.ts > d.ts)", "sparksql")
+    check_val_accept("SELECT * FROM a ASOF", "sparksql")
+    check_val_accept("FROM a |> LEFT ASOF JOIN b MATCH_CONDITION (a.ts > b.ts)", "sparksql")
+    for expr in ["a.x=b.x", "a.x!=b.x", "a.x IS DISTINCT FROM b.x", "a.x<=b.x AND a.y=b.y",
+        "a.x BETWEEN 1 AND 2", "NOT a.x<=b.x", "a.x>=b.x IS TRUE"] {
+        check_val_error("SELECT * FROM a ASOF JOIN b MATCH_CONDITION ($expr)", "sparksql", "ASOF inequality")
+    }
+    check_val_error("SELECT * FROM a x ASOF JOIN b ON x.id=b.id", "sparksql", "MATCH_CONDITION")
+    check_val_error("SELECT * FROM a LEFT ASOF JOIN b", "sparksql", "MATCH_CONDITION")
+    check_val_error("SELECT * FROM a RIGHT ASOF JOIN b MATCH_CONDITION (a.x>b.x)", "sparksql", "after RIGHT")
+    check_val_error("SELECT * FROM a INNER ASOF JOIN b MATCH_CONDITION (a.x>b.x)", "postgres", "JOIN, found: ASOF")
+}
+
+test "Spark nearest joins require a mode and use a bounded integer count" {
+    check_val_accept("SELECT * FROM a JOIN b APPROX NEAREST BY SIMILARITY -abs(a.x-b.x)", "sparksql")
+    check_val_accept("SELECT * FROM a LEFT OUTER JOIN b p EXACT NEAREST 100000 BY DISTANCE abs(a.x-p.x)", "sparksql")
+    check_val_accept("FROM a |> JOIN b APPROX NEAREST 2 BY DISTANCE abs(a.x-b.x) |> SELECT a.x", "sparksql")
+    check_val_accept("SELECT * FROM a JOIN b EXACT ON a.id=exact.id", "sparksql")
+    for count in ["0", "1.5", "100001", "2147483648", "3L"] {
+        check_val_error("SELECT * FROM a JOIN b EXACT NEAREST $count BY DISTANCE 1", "sparksql", "NEAREST count")
+    }
+    for head in ["LEFT ANTI", "NATURAL", "CROSS", "FULL", "RIGHT", "SEMI"] {
+        check_val_error("SELECT * FROM a $head JOIN b EXACT NEAREST BY DISTANCE 1", "sparksql", "INNER or LEFT JOIN")
+    }
+    check_val_error("SELECT * FROM a JOIN LATERAL (SELECT x) b APPROX NEAREST BY DISTANCE x", "sparksql", "INNER or LEFT JOIN")
+    check_val_error("SELECT * FROM a JOIN b NEAREST 2 BY DISTANCE 1", "sparksql", "end of statement")
+    check_val_error("SELECT * FROM a JOIN b APPROX NEAREST BY DISTANCE", "sparksql", "an expression")
+    check_val_error("SELECT * FROM a JOIN b APPROX NEAREST BY x", "sparksql", "DISTANCE or SIMILARITY")
+}
+
+test "Spark lint accepts the SQLFluff NATURAL CROSS JOIN form without a condition" {
+    let sql = "SELECT * FROM employee NATURAL CROSS JOIN department"
+    let config = fix_config(["LINT_LT_001"])
+    for dialect in ["sparksql", "databricks"] {
+        check_val_error(sql, dialect, "a join type after NATURAL")
+        assert !fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+        for suffix in [" ON true", " USING (id)"] {
+            assert fix_errors(lint_source("$sql$suffix", dialect, config, .None), "PARSE_ERROR")
+        }
+        for incomplete in ["NATURAL CROSS", "NATURAL CROSS JOIN", "NATURAL CROSS APPLY f(x)", "CROSS NATURAL JOIN t"] {
+            assert fix_errors(lint_source("SELECT * FROM t $incomplete", dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+    check_val_error(sql, "generic", "a join type after NATURAL")
+}
+
+test "Spark raw string identifiers and named table arguments share the scalar lookahead" {
+    for sql in ["SELECT x AS IDENTIFIER(r'x') FROM t", "SELECT 1 (IDENTIFIER(R'col'), b)",
+        "SELECT * FROM db.IDENTIFIER(r'd.t')", "WITH IDENTIFIER(r'x') AS (SELECT 1) SELECT * FROM x",
+        "SELECT x AS IDENTIFIER('a' r'b') FROM t", "SELECT STRUCT(x AS IDENTIFIER(r'x')) FROM src",
+        "SELECT * FROM f(IDENTIFIER('a') => TABLE(t))",
+        "SELECT * FROM f(IDENTIFIER('a.b') => TABLE(t), IDENTIFIER(:name) => TABLE(u))",
+        "SELECT * FROM f(IDENTIFIER('a') => TABLE(t) PARTITION BY x, IDENTIFIER('b') => 1)",
+        "SELECT * FROM f(TABLE(t) PARTITION BY x, IDENTIFIER('b') => TABLE(u))"] {
+        check_val_accept(sql, "sparksql")
+    }
+    check_val_error("SELECT x AS IDENTIFIER(r'a.b') FROM t", "sparksql", "a single identifier")
+    check_val_error("SELECT x AS IDENTIFIER(r'x-y') FROM t", "sparksql", "a valid identifier literal")
+    check_val_error("SELECT * FROM f(1 => TABLE(t))", "sparksql", "identifier")
+}
+
+test "Spark grouped tables introduce a separate alias scope" {
+    for sql in ["SELECT * FROM (t a) b", "SELECT * FROM (t AS a(x,y)) AS b(id)",
+        "SELECT * FROM ((t a) b) c", "SELECT * FROM (map() x) y", "SELECT * FROM ((SELECT 1) a) b"] {
+        check_val_accept(sql, "sparksql")
+    }
+    check_val_error("SELECT * FROM t a b", "sparksql", "found: b")
+    check_val_error("SELECT * FROM (t a) AS b AS c", "sparksql", "found: AS")
+}
+
+test "Spark distinguishes an inline table from a physical relation named VALUES" {
+    for name in ["VALUES", "VALUES x", "VALUES AS x", "VALUES v(a)", "VALUES AS v(a,b)",
+        "VALUES WHERE x=1", "VALUES a, b", "VALUES x LEFT JOIN t ON x.k=t.k", "VALUES()"] {
+        let sql = "SELECT * FROM $name"
+        check_val_accept(sql, "sparksql")
+        assert !val_spark_values_source(lex(sql, "sparksql").view_of(), 3)
+    }
+    for rows in ["VALUES 1", "VALUES x.y", "VALUES x AS v", "VALUES a, b, 3", "VALUES (1)",
+        "VALUES (SELECT value FROM t)", "VALUES (x,y) AS t(a,b)", "VALUES f(1,2)", "VALUES 1, VALUES 2"] {
+        let sql = "SELECT * FROM $rows"
+        check_val_accept(sql, "sparksql")
+        assert val_spark_values_source(lex(sql, "sparksql").view_of(), 3)
+    }
+    check_val_error("SELECT * FROM VALUES AS", "sparksql", "an identifier after AS")
+    check_val_error("SELECT * FROM VALUES WHERE", "sparksql", "an expression")
+}
+
+test "Databricks permits direct scalar VALUES and DB2 accepts the SQLFluff form only in lint" {
+    let sql = "SELECT * FROM VALUES 1, 2 AS v(a)"
+    check_val_accept(sql, "databricks")
+    check_val_accept("SELECT * FROM VALUES 1, VALUES 2", "databricks")
+    check_val_accept("SELECT * FROM (VALUES 1, 2) AS v(a)", "db2")
+    check_val_error(sql, "db2", "end of statement, found: 1")
+    check_val_error(sql, "generic", "end of statement, found: 1")
+    let config = fix_config(["LINT_LT_001"])
+    assert !fix_errors(lint_source(sql, "db2", config, .None), "PARSE_ERROR")
+    for dialect in ["db2", "databricks"] {
+        assert fix_errors(lint_source("SELECT * FROM VALUES 1,", dialect, config, .None), "PARSE_ERROR")
+    }
+}
+
+test "Databricks distinguishes a table named VALUES and supports anonymous columns for lint" {
+    for sql in ["SELECT a FROM values AS v", "SELECT * FROM values", "SELECT * FROM values.x",
+        "SELECT * FROM values WHERE a=1", "SELECT * FROM values JOIN t ON t.k=values.k",
+        "SELECT * FROM values, changes", "SELECT * FROM VALUES (1),(2) AS v(a)"] {
+        check_val_accept(sql, "databricks")
+    }
+    check_val_accept("SELECT a FROM VALUES (1),(2) AS (a)", "sparksql")
+    let config = fix_config(["LINT_LT_001"])
+    for sql in ["SELECT a FROM VALUES (1),(2) AS (a)", "SELECT a FROM VALUES (1),(2) (a)",
+        "SELECT a FROM (VALUES (1),(2)) AS (a)", "VALUES (1),(2) AS (a)", "SELECT a FROM t AS (a)"] {
+        assert (try parse_sql_with_dialect(sql, "databricks")).is_err()
+        assert !fix_errors(lint_source(sql, "databricks", config, .None), "PARSE_ERROR")
+    }
+    for sql in ["SELECT * FROM values AS", "SELECT * FROM values WHERE",
+        "SELECT * FROM VALUES (1) AS ()", "SELECT * FROM VALUES (1) AS (a,)",
+        "SELECT * FROM VALUES (1) AS (a) WHERE"] {
+        assert fix_errors(lint_source(sql, "databricks", config, .None), "PARSE_ERROR")
+    }
+}
+
+test "Spark SQLFluff projection labels and numeric literals stay on the lint path" {
+    let config = fix_config(["LINT_LT_001"])
+    for sql in ["SELECT f(x) 'lit', y FROM t", "SELECT 1 'name' FROM t", "SELECT a.* 'lit' FROM t a",
+        "SELECT CAST(x AS DECIMAL(5,2)) 'lit', y FROM t",
+        "SELECT NUMERIC(5,2) 'lit', y FROM t", "SELECT DECIMAL(5,2) '1.23' AS amount, y FROM t"] {
+        assert (try parse_sql_with_dialect(sql, "sparksql")).is_err()
+        assert !fix_errors(lint_source(sql, "sparksql", config, .None), "PARSE_ERROR")
+    }
+    for sql in ["SELECT f(x) 'lit' AS other FROM t", "SELECT f(x) 'lit' 'other' FROM t",
+        "SELECT * 'lit' FROM t", "SELECT a.* 'lit' AS y FROM t a", "SELECT f(x) 'lit', y FROM t WHERE",
+        "SELECT DECIMAL(5,2) '1.23' AS amount AS extra", "SELECT DATE '2024-02-31'"] {
+        assert fix_errors(lint_source(sql, "sparksql", config, .None), "PARSE_ERROR")
+    }
+    check_val_accept("SELECT DATE '2024-02-29' AS d, INTERVAL '2' DAY AS duration", "sparksql")
+}

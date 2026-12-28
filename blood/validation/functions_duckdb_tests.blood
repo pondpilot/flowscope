@@ -1,0 +1,139 @@
+namespace flowscope
+
+test "DuckDB keyword expressions consume their complete syntax before routine suffixes" {
+    for (sql, kind) in [
+        ("SELECT SUBSTRING(a FROM b FOR c), SUBSTRING(x FOR n), SUBSTRING(a, b, c, d,) FROM t", "SELECT"),
+        ("SELECT OVERLAY(x PLACING y FROM b FOR c), OVERLAY(x,y,z,), TRIM(a,b,) FROM t", "SELECT"),
+        ("SELECT TRIM(BOTH 'x' FROM a, b), TRIM(FROM a,b,), TRIM(LEADING a), TRIM(TRAILING FROM a) FROM t", "SELECT"),
+        ("SELECT TRY_CAST(x AS INT[]), TRY_CAST(x, y), TRY_CAST(arg := x), s.cast(x), s.array(x) FROM t", "SELECT"),
+        ("SELECT s.trim(), s.substring(x) OVER (), s.position(x IN y), s.extract(x) FROM t", "SELECT"),
+        ("SELECT CURRENT_DATE() OVER (), CURRENT_TIME(x) OVER (), localtimestamp() OVER () FROM t", "SELECT"),
+        ("SELECT COLUMNS(), COLUMNS(x,y), COLUMNS(x,) OVER (), TRY() OVER (), TRY(x,y) OVER () FROM t", "SELECT"),
+        ("SELECT TRY(a => b), UNPACK(*), TRY(*), TRY(a,) OVER (), COLUMNS(a,b) OVER () FROM t", "SELECT"),
+        ("SELECT count(*COLUMNS(* EXCLUDE (n))), COALESCE(*COLUMNS(*)) FROM t", "SELECT"),
+        ("SELECT f(DISTINCT x ORDER BY y), f(ORDER BY x IGNORE NULLS) OVER () FROM t", "SELECT"),
+        ("CREATE TABLE t(a VARCHAR, b AS (SUBSTRING(a FROM 1 FOR 2)), c AS (TRY_CAST(a AS INT)))", "CREATE_TABLE"),
+        ("SELECT TRY_CAST([1, 2] AS INTEGER[]), TRY_CAST({'a': 1, 'b': 2} AS STRUCT(a INT, b INT))", "SELECT"),
+        ("SELECT TRY_CAST([[1], [2]]::VARIANT AS INTEGER[][]), TRY_CAST([MAP {'a': 1}, MAP {'b': 2}] AS MAP(VARCHAR, INT)[])", "SELECT"),
+    ] {
+        let rows = parse_sql_with_dialect(sql, "duckdb")?
+        assert rows.len() == 1 && rows[0].kind == kind
+        assert rows[0].span == Span { start: 0, end: sql.len() }
+    }
+    for sql in [
+        "SELECT SUBSTRING()",
+        "SELECT OVERLAY()",
+        "SELECT TRIM()",
+        "SELECT TRIM(BOTH)",
+        "SELECT SUBSTRING(x FROM y,)",
+        "SELECT SUBSTRING(x FOR y FROM z)",
+        "SELECT OVERLAY(x PLACING y)",
+        "SELECT OVERLAY(x PLACING y FROM z,)",
+        "SELECT TRIM(DISTINCT x)",
+        "SELECT OVERLAY(x) OVER ()",
+        "SELECT SUBSTRING(x,y) FILTER (WHERE true)",
+        "SELECT s.ARRAY(SELECT 1)",
+        "SELECT s.CAST(x AS VARCHAR)",
+        "SELECT SAFE_CAST(x AS INT)",
+        "SELECT TRY_CAST(x AS)",
+        "SELECT TRY(x) OVER ()",
+        "SELECT UNPACK(x) OVER ()",
+        "SELECT COLUMNS(x) OVER ()",
+        "SELECT *COLUMNS(a,b)",
+        "SELECT f(a IGNORE NULLS)",
+        "SELECT f(a IGNORE NULLS ORDER BY x) OVER ()",
+        "SELECT f(a) IGNORE NULLS OVER ()",
+        "SELECT f(a LIMIT 2)",
+        "SELECT f(a RETURNING VARCHAR)",
+        "SELECT f(a ON OVERFLOW ERROR)",
+        "CREATE TABLE t(a VARCHAR, b AS (OVERLAY(a PLACING 'x')))",
+        "SELECT TRY_CAST([a,b] AS)",
+        "SELECT TRY_CAST({'x':1,'y':2} AS INT, 3)",
+    ] { assert (try parse_sql_with_dialect(sql, "duckdb")).is_err() }
+}
+
+test "DuckDB scalar rewrites distinguish expression receivers from schema names" {
+    for (sql, kind) in [
+        ("SELECT DATE(a), DATE(a := b), main.date(a), \"date\"(x), \"ifnull\"(a,b) FROM t", "SELECT"),
+        ("SELECT (x).date(), (x).date(*), (NULL).ifnull(x), NULL.ifnull(x), s.ifnull(x,y) FROM t", "SELECT"),
+        ("SELECT IFNULL(*) OVER (), DATE() OVER (), main.try(x,y) OVER (), (x).f(DISTINCT) FROM t", "SELECT"),
+        ("SELECT DATE(t.*), DATE(*COLUMNS(*)), try(x), s.try(x), try(f(a=>1)), ifnull(x=1,y) FROM t", "SELECT"),
+        ("SELECT IFNULL(*,b), construct_array(a,b), (x).coalesce(a, b), (x).f(a ORDER BY b) FROM t", "SELECT"),
+        ("SELECT IFNULL(a, b ORDER BY x), IFNULL(DISTINCT a, b), DATE(DISTINCT *), (x).ifnull(ALL y) FROM t", "SELECT"),
+        ("CREATE TABLE t(a VARCHAR, b AS (DATE(a)), CHECK (TRY(a > 0)))", "CREATE_TABLE"),
+        ("SELECT DATE(*) WITHIN GROUP (ORDER BY x), IFNULL(x, y IGNORE NULLS) EXPORT_STATE FROM t", "SELECT"),
+        ("SELECT s.true.ifnull(a,b), s.null.ifnull(x,y), (a).x.ifnull(b), s.f().x.ifnull(b) FROM t", "SELECT"),
+        ("SELECT try_cast(left => x), columns(join => y), try(at => x) OVER () FROM t", "SELECT"),
+        ("SELECT ifnull([a, b => c], z), s.try(NULL => 1), construct_array(TRUE => x) FROM t", "SELECT"),
+        ("SELECT s.try(NOT => x), construct_array(NOT => x), (x).ifnull(NOT => x) FROM t", "SELECT"),
+    ] {
+        let rows = parse_sql_with_dialect(sql, "duckdb")?
+        assert rows.len() == 1 && rows[0].kind == kind
+        assert rows[0].span == Span { start: 0, end: sql.len() }
+    }
+    for sql in [
+        "SELECT DATE()",
+        "SELECT DATE(*)",
+        "SELECT DATE(a,b)",
+        "SELECT main.date(a,b)",
+        "SELECT \"date\"(a,b)",
+        "SELECT TRY()",
+        "SELECT TRY(x,y)",
+        "SELECT UNPACK()",
+        "SELECT UNPACK(a,b)",
+        "SELECT s.try(a => b)",
+        "SELECT IFNULL(x)",
+        "SELECT IFNULL(x, y := z)",
+        "SELECT \"ifnull\"(x)",
+        "SELECT main.ifnull(a)",
+        "SELECT (x).ifnull(*)",
+        "SELECT (x).f() OVER ()",
+        "SELECT (x).f(x) FILTER (WHERE a)",
+        "SELECT (x).f() EXPORT_STATE",
+        "SELECT (x).date(a)",
+        "SELECT (x).coalesce(a := 1)",
+        "SELECT s.true.ifnull(a)",
+        "SELECT (a).x.ifnull(b, c)",
+        "SELECT s.f().x.ifnull(b) OVER ()",
+        "SELECT (a).x.f() EXPORT_STATE",
+        "SELECT ifnull([a,b], z => c)",
+        "SELECT try(left => 1)",
+        "SELECT (x).construct_array(x ORDER BY x)",
+        "SELECT construct_array(x := 1)",
+        "CREATE TABLE t(a VARCHAR, b AS (DATE(a,a)))",
+    ] { assert (try parse_sql_with_dialect(sql, "duckdb")).is_err() }
+}
+
+test "DuckDB separates native scalar syntax from SQLFluff routine calls" {
+    for sql in [
+        "SELECT TRY()", "SELECT IFNULL(x)", "SELECT IFNULL(x, y := z)", "SELECT COALESCE()",
+        "SELECT TRIM()", "SELECT TRIM(x) OVER ()", "SELECT SUBSTRING(x FROM 1 FOR 2) OVER ()",
+        "SELECT DATE('2020-01-31', '+1 month')", "SELECT SUM(x IGNORE NULLS) AS x",
+        "SELECT FIRST_VALUE(sample_col IGNORE NULLS)", "SELECT f(a) IGNORE NULLS OVER ()",
+        "SELECT SAFE_CAST(x AS INT)", "SELECT f(a LIMIT 2)", "SELECT f(a RETURNING INT)",
+    ] { check_query_lint_only(sql, "duckdb") }
+    check_val_accept("SELECT DATE('2020-01-31', '+1 month')", "sqlite")
+    check_val_accept("SELECT SAFE_CAST(x AS INT64)", "bigquery")
+    check_val_accept("SELECT SUBSTRING('abc' FOR 2 FROM 1)", "postgres")
+}
+
+test "DuckDB window ordering requires a scalar sort key" {
+    for key in [
+        "COUNT(*)", "* + 1", "(t.*)::INT", "(* + 1) DESC", "(* EXCLUDE a) + 1",
+        "COLUMNS('p.*')", "COLUMNS(* + 1)", "COLUMNS(*)::INT", "COLUMNS(t.*,)",
+        "COLUMNS(COLUMNS(*))", "s.columns(*)", "* ILIKE 'x%'", "(*, b)", "(*) + (x)",
+    ] { check_val_accept("SELECT SUM(x) OVER (ORDER BY $key) FROM t", "duckdb") }
+    for key in [
+        "*", "t.*", "((t.*))", "(*) DESC NULLS LAST", "a, *", "*, a", "COLUMNS(*)",
+        "COLUMNS(t.* EXCLUDE a)", "COLUMNS((* EXCLUDE (x)))", "* EXCLUDE (a) RENAME b AS a",
+        "* REPLACE (1 AS a)", "* REPLACE (x+1) AS a", "* REPLACE s.f(x) AS a RENAME (b AS c)",
+    ] {
+        assert (try parse_sql_with_dialect("SELECT SUM(x) OVER (ORDER BY $key) FROM t", "duckdb")).is_err()
+        assert (try parse_sql_with_dialect("SELECT SUM(x) OVER w FROM t WINDOW w AS (ORDER BY $key)", "duckdb")).is_err()
+        check_val_accept("SELECT * FROM t ORDER BY $key", "duckdb")
+        check_val_accept("SELECT SUM(x ORDER BY $key) FROM t", "duckdb")
+    }
+    check_val_accept("SELECT SUM(x) OVER (PARTITION BY t.* ORDER BY x) FROM t", "duckdb")
+    check_query_lint_only("SELECT SUM(x) OVER (ORDER BY t.*) FROM t", "duckdb")
+    check_query_lint_only("SELECT SUM(x) OVER (ORDER BY COLUMNS(*)) FROM t", "duckdb")
+}

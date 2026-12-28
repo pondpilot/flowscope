@@ -1,0 +1,91 @@
+namespace flowscope
+
+test "BigQuery FROM and JOIN preserve UNNEST element names, zip mode and offset" {
+    for source in ["UNNEST(a AS x, b AS y, mode=>'PAD')", "UNNEST(a AS item) AS s WITH OFFSET AS n",
+        "UNNEST([1, 2], [3, 4], mode=>@zip) u WITH OFFSET off",
+        "UNNEST(ARRAY(SELECT k FROM src) AS k, b AS v) s"] {
+        check_val_accept("SELECT * FROM $source", "bigquery")
+        check_val_accept("SELECT * FROM t CROSS JOIN $source", "bigquery")
+    }
+    for args in ["", "a x", "a AS", "a AS select", "a,", "a, mode=>1, b", "a, mode=>", "mode=>'PAD'"] {
+        assert (try parse_sql_with_dialect("SELECT * FROM UNNEST($args)", "bigquery")).is_err()
+    }
+    check_val_accept("SELECT * FROM UNNEST(a, b) WITH ORDINALITY AS s(k,v,n)", "trino")
+}
+
+test "GoogleSQL sampling visits each expression and selects the generated weight name" {
+    let sql = "FROM t TABLESAMPLE r (CAST(@n AS INT64) ROWS PARTITION BY k, (SELECT y FROM s)) WITH WEIGHT AS w REPEATABLE(CAST(1 AS STRING FORMAT (SELECT fmt FROM cfg))) TABLESAMPLE b(0.5 PERCENT) WITH WEIGHT REPEATABLE(7) WHERE TRUE"
+    let t = lex(sql, "bigquery")
+    let p = ValParser { t: t.view_of(), i: 2, sql: "", dialect: "bigquery" }
+    let parts: Vec<Span> = []
+    let .Some(first) = val_bigquery_sample(mut p, { span => parts.push(span) })? else { assert false; return }
+    assert t[first].word("W") && val_key(p) == "TABLESAMPLE"
+    let .Some(second) = val_bigquery_sample(mut p, { span => parts.push(span) })? else { assert false; return }
+    assert t[second].word("WEIGHT") && val_key(p) == "WHERE" && p.level == 0
+    let values: Vec<str> = []
+    for span in parts { values.push(sql[t[span.start].start..t[span.end - 1].end].clone()) }
+    assert values == ["CAST(@n AS INT64)", "k", "(SELECT y FROM s)",
+        "CAST(1 AS STRING FORMAT (SELECT fmt FROM cfg))", "0.5", "7"]
+}
+
+test "GoogleSQL samples delimit partitioning, weight aliases and integer seeds" {
+    for prefix in ["SELECT * FROM t", "FROM t |>"] {
+        for sample in ["SYSTEM (1 PERCENT)", "SYSTEM (10 ROWS PARTITION BY a, b) WITH WEIGHT AS w",
+            "r (@n ROWS) REPEATABLE(CAST(@x AS INT64))", "r (0x10 ROWS) WITH WEIGHT REPEATABLE",
+            "random (.1 PERCENT) WITH WEIGHT offset", "r (1e-3 PERCENT) REPEATABLE(@@sys.seed)",
+            "r (? ROWS) WITH WEIGHT REPEATABLE(3)", "r (CAST(1 AS STRING FORMAT @f) ROWS)"] {
+            check_val_accept("$prefix TABLESAMPLE $sample", "bigquery")
+        }
+        for sample in ["(1 ROWS)", "SYSTEM 1 ROWS", "SYSTEM (1)", "SYSTEM (-1 PERCENT)",
+            "SYSTEM (1+2 PERCENT)", "SYSTEM (x ROWS)", "SYSTEM (CAST(1.2 AS INT64) ROWS)",
+            "r (1 ROWS PARTITION @1 BY x)", "r (1 ROWS PARTITION BY x,)", "r (1 ROWS) WITH WEIGHT AS",
+            "r (1 ROWS) WITH WEIGHT AS w(x)", "r (1 ROWS) REPEATABLE(1.5)", "r (1 ROWS) REPEATABLE(x)",
+            "r (1 ROWS) REPEATABLE(3) WITH WEIGHT", "r (1 ROWS) REPEATABLE(@n.x)", "r (1 ROWS) SEED(1)"] {
+            assert (try parse_sql_with_dialect("$prefix TABLESAMPLE $sample", "bigquery")).is_err()
+        }
+    }
+}
+
+test "GoogleSQL source transforms precede sampling" {
+    for source in ["UNNEST(a) AS u WITH OFFSET AS n FOR VERSION AS OF @v",
+        "f(TABLE src) @1 AS x", "LATERAL f(TABLE src) @1 AS x", "LATERAL (SELECT 1) q",
+        "(a JOIN b ON TRUE)", "t AS x FOR SYSTEM_TIME AS OF 1", "IF(flag, a, b) AS f",
+        "UNNEST(a) PIVOT(sum(v) FOR k IN (1,2)) q", "GROUP ROWS AS g"] {
+        check_val_accept("SELECT * FROM $source TABLESAMPLE r (1 ROWS) TABLESAMPLE s (2 PERCENT)", "bigquery")
+    }
+    for source in ["LATERAL UNNEST(a)", "LATERAL t", "GROUP ROWS @1", "GROUP ROWS WITH OFFSET",
+        "f(x) AS x FOR VERSION AS OF 1", "UNNEST(a) AS x WITH ORDINALITY", "(a JOIN b ON TRUE) AS a",
+        "t TABLESAMPLE r(1 ROWS) PIVOT(sum(x) FOR k IN (1))", "t FOR SYSTEM_TIME AS OF 1 PIVOT(sum(x) FOR k IN (1))"] {
+        assert (try parse_sql_with_dialect("SELECT * FROM $source", "bigquery")).is_err()
+    }
+    let repeated = "SELECT * FROM t PIVOT(sum(x) FOR k IN (1)) PIVOT(max(x) FOR k IN (2))"
+    assert (try parse_sql_with_dialect(repeated, "bigquery")).is_err()
+    assert !fix_errors(lint_source(repeated, "bigquery", fix_config(["LINT_LT_001"]), .None), "PARSE_ERROR")
+    assert (try parse_sql_with_dialect("FROM t |> TABLESAMPLE r (1 ROWS) TABLESAMPLE s (1 ROWS)", "bigquery")).is_err()
+}
+
+test "BigQuery lint permits an offset label after a table function alias" {
+    let config = fix_config(["LINT_LT_001"])
+    for call in ["fn(o.id)", "ds.fn(o.id)"] {
+        for alias in ["", " u", " AS u"] {
+            for offset in ["", " pos", " AS pos"] {
+                let sql = "SELECT * FROM t o LEFT JOIN $call$alias WITH OFFSET$offset ON pos=o.id"
+                assert (try parse_sql_with_dialect(sql, "bigquery")).is_err()
+                assert !fix_errors(lint_source(sql, "bigquery", config, .None), "PARSE_ERROR")
+            }
+        }
+    }
+    let sql = "fn(o.id) AS u WITH OFFSET AS pos ON pos=o.id"
+    let tokens = lex(sql, "bigquery")
+    let p = ValParser { t: tokens.view_of(), sql, dialect: "bigquery", lint_extensions: true }
+    let info = val_factor(mut p, true)?
+    let .Some(alias) = info.alias else { assert false; return }
+    assert tokens[alias.start].word("AS") && tokens[alias.end - 1].word("U") && tokens[alias.end].word("WITH")
+    assert val_key(p) == "ON" && tokens[p.i - 1].word("POS")
+    for suffix in ["WITH OFFSET AS", "WITH OFFSET AS pos AS q", "WITH OFFSET AS pos WITH OFFSET",
+        "WITH OFFSET 2", "WITH OFFSET AS pos FOR VERSION AS OF 1"] {
+        let query = "SELECT * FROM t o, fn(o.id) u $suffix"
+        assert fix_errors(lint_source(query, "bigquery", config, .None), "PARSE_ERROR")
+    }
+    check_val_accept("SELECT u.k, pos FROM t o, UNNEST(o.items) AS u WITH OFFSET AS pos", "bigquery")
+}

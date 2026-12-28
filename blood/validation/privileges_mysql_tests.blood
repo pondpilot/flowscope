@@ -1,0 +1,60 @@
+namespace flowscope
+
+test "MySQL account hosts follow the adjacent at token and leave the user in its own identifier class" {
+    for dialect in ["mysql", "mariadb"] {
+        check_utility("GRANT SELECT ON *.* TO app@localhost, 123abc@127.0.0.1, 'name@x'@'foo.bar'", dialect)?
+        check_utility("REVOKE UPDATE ON db.t FROM u@db.example.com, u@'%', u@`localhost`", dialect)?
+        check_utility("CREATE USER u@127.0.0.1; DROP USER u@127.0.0.1", dialect)?
+        for user in ["123@localhost", "0xab@localhost", "_utf8@localhost", "select@localhost", "@user", "u@@host", "u@x@y"] {
+            assert (try parse_sql_with_dialect("GRANT SELECT ON *.* TO $user", dialect)).is_err()
+        }
+    }
+    check_utility("GRANT reader@localhost TO app@127.0.0.1", "mysql")?
+    check_val_error("GRANT dynamic_priv@host ON *.* TO u", "mysql", "A privilege cannot have an account host")
+}
+
+test "MySQL privilege grants retain roles, proxies and dynamic names as distinct forms" {
+    check_utility("GRANT SYSTEM_VARIABLES_ADMIN, SYSTEM_USER ON *.* TO 'writer'@'%' WITH GRANT OPTION AS CURRENT_USER() WITH ROLE ALL EXCEPT limited", "mysql")?
+    check_utility("GRANT CREATE ROLE, DROP ROLE ON *.* TO u AS a WITH ROLE DEFAULT", "mysql")?
+    check_utility("GRANT 'reader'@'%', 'editor'@'%' TO a WITH ADMIN OPTION", "mysql")?
+    check_utility("REVOKE IF EXISTS PROXY ON a FROM b, c IGNORE UNKNOWN USER", "mysql")?
+    check_utility("REVOKE IF EXISTS ALL, GRANT OPTION FROM a, b IGNORE UNKNOWN USER", "mysql")?
+    for sql in ["GRANT a@h ON d.t TO u", "GRANT SELECT ON db.t TO u AS a WITH ROLE ALL EXCEPT",
+        "GRANT SELECT ON db.t TO u IDENTIFIED BY 'p'", "GRANT SELECT ON t TO u REQUIRE SSL",
+        "REVOKE PROXY ON a FROM b IGNORE UNKNOWN USERS", "REVOKE ADMIN OPTION FOR r FROM u"] {
+        assert (try parse_sql_with_dialect(sql, "mysql")).is_err()
+    }
+}
+
+test "MariaDB grants share account authentication and limit clauses with user DDL" {
+    check_utility("GRANT SELECT ON t TO u IDENTIFIED BY 'p',v IDENTIFIED VIA unix_socket REQUIRE X509 WITH GRANT OPTION MAX_USER_CONNECTIONS 3", "mariadb")?
+    check_utility("GRANT SELECT ON db.* TO u REQUIRE CIPHER 'a' AND ISSUER 'b' WITH MAX_STATEMENT_TIME 1.25 GRANT OPTION", "mariadb")?
+    check_utility("GRANT PROXY ON a TO u IDENTIFIED BY 'p' WITH GRANT OPTION", "mariadb")?
+    check_utility("GRANT PROXY ON CURRENT_USER() TO CURRENT_ROLE(); REVOKE r FROM CURRENT_ROLE()", "mariadb")?
+    check_val_error("GRANT PROXY ON CURRENT_ROLE TO u", "mariadb", "user account")
+    check_val_error("REVOKE PROXY ON a FROM CURRENT_ROLE()", "mariadb", "user account")
+    check_utility("GRANT r TO u IDENTIFIED BY 'p' WITH ADMIN OPTION; REVOKE ADMIN OPTION FOR r FROM u,v", "mariadb")?
+    check_utility("GRANT BINLOG MONITOR, REPLICATION MASTER ADMIN, REPLICA MONITOR, DELETE HISTORY, SET USER ON *.* TO u", "mariadb")?
+    check_utility("GRANT SHOW CREATE ROUTINE, EXECUTE ON PACKAGE BODY db.pkg TO r", "mariadb")?
+    for sql in ["GRANT r,s TO u", "GRANT SYSTEM_VARIABLES_ADMIN ON *.* TO u", "GRANT SELECT ON t TO u WITH",
+        "GRANT SELECT ON db.t TO u REQUIRE CIPHER 'a' AND", "GRANT SELECT ON t TO u REQUIRE SSL AND X509",
+        "GRANT r TO u IDENTIFIED BY 'p' REQUIRE SSL", "REVOKE IF EXISTS r FROM u"] {
+        assert (try parse_sql_with_dialect(sql, "mariadb")).is_err()
+    }
+}
+
+test "Grant column lists, object scopes and account options cannot be interchanged" {
+    for dialect in ["mysql", "mariadb"] {
+        check_utility("GRANT UPDATE (a,b), SELECT (id) ON TABLE db.t TO u@host", dialect)?
+        check_utility("GRANT CREATE TEMPORARY TABLES, LOCK TABLES, ALTER ON d.* TO u", dialect)?
+        check_utility("GRANT ALTER ROUTINE ON FUNCTION db.f TO u; REVOKE GRANT OPTION ON *.* FROM a", dialect)?
+        check_utility("REVOKE ALL PRIVILEGES, GRANT OPTION FROM a, b@localhost", dialect)?
+        for sql in ["GRANT r TO u WITH GRANT OPTION", "GRANT SELECT ON db.t TO u WITH ADMIN OPTION",
+            "GRANT CREATE TEMP TABLES ON db.t TO u", "GRANT SELECT (x) ON FUNCTION *.* TO u",
+            "GRANT REFERENCES (a) ON PROCEDURE p TO u", "GRANT SELECT ON d.t, d.u TO u",
+            "GRANT DELETE(x) ON d.t TO u", "GRANT SELECT () ON d.t TO u", "GRANT SELECT ON d.t",
+            "GRANT SELECT TO u", "REVOKE ALL PRIVILEGES, GRANT FROM a", "DENY SELECT ON t TO u"] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        }
+    }
+}

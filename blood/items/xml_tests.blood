@@ -1,0 +1,87 @@
+namespace flowscope
+
+test "SQL/XML calls preserve existing arguments and distinguish table functions" {
+    for (dialect, sql, label, insert) in [
+        ("postgres", "SELECT xmlel|ement(NAME entry, t.id) FROM t", "XMLELEMENT", "XMLELEMENT"),
+        ("postgres", "SELECT xmlfo|", "XMLFOREST", "XMLFOREST("),
+        ("postgres", "SELECT xpAth_e|xists('/r', doc)", "XPATH_EXISTS", "XPATH_EXISTS"),
+        ("oracle", "SELECT xmlco|ncat(a, b)", "XMLCONCAT", "XMLCONCAT"),
+        ("oracle", "SELECT xmlag|g(x ORDER BY id)", "XMLAGG", "XMLAGG"),
+        ("oracle", "SELECT xmlpi|", "XMLPI", "XMLPI("),
+        ("postgres", "SELECT * FROM xmlta|ble('/r' PASSING doc COLUMNS id int)", "XMLTABLE", "XMLTABLE"),
+        ("oracle", "SELECT * FROM xmlta|", "XMLTABLE", "XMLTABLE("),
+    ] {
+        let result = items_test_request(dialect, sql)
+        let item = items_find(result, label)?
+        assert items_test_top(result, label) && item.kind == "function"
+        assert item.insert_text == insert && item.detail.is_some()
+    }
+    for (dialect, sql, hidden) in [
+        ("oracle", "SELECT xmlro|", "XMLROOT"),
+        ("oracle", "SELECT xpath_|", "XPATH_EXISTS"),
+        ("postgres", "SELECT xmlta|", "XMLTABLE"),
+        ("postgres", "SELECT * FROM xmlag|", "XMLAGG"),
+        ("mysql", "SELECT xmlel|", "XMLELEMENT"),
+    ] {
+        assert !items_test_request(dialect, sql).items.any { x => x.label == hidden }
+    }
+}
+
+test "SQL/XML suggests required modes and optional Oracle names at the start of a call" {
+    for (dialect, sql, label) in [
+        ("postgres", "SELECT xmlelement(na|me item)", "NAME"),
+        ("postgres", "SELECT xmlpi(na|", "NAME"),
+        ("oracle", "SELECT XMLPI(eva|", "EVALNAME"),
+        ("oracle", "SELECT XMLELEMENT(Na|me item, val)", "NAME"),
+        ("postgres", "SELECT xmlparse(doc|ument x)", "DOCUMENT"),
+        ("oracle", "SELECT XMLSERIALIZE(con|tent doc AS CLOB)", "CONTENT"),
+    ] {
+        let result = items_test_request(dialect, sql)
+        assert items_test_top(result, label) && items_find(result, label)?.kind == "keyword"
+    }
+    assert items_test_request("postgres", "SELECT XMLELEMENT(|").items.len() == 1
+    assert items_test_request("postgres", "SELECT XMLSERIALIZE(|").items.len() == 2
+    for (dialect, sql, hidden) in [
+        ("postgres", "SELECT XMLELEMENT(eva|", "EVALNAME"),
+        ("oracle", "SELECT app.xmlelement(ev|", "EVALNAME"),
+        ("oracle", "SELECT \"XMLELEMENT\"(ev|", "EVALNAME"),
+        ("oracle", "SELECT XMLPI(x, eva|", "EVALNAME"),
+        ("mysql", "SELECT XMLSERIALIZE(doc|", "DOCUMENT"),
+    ] {
+        assert !items_test_request(dialect, sql).items.any { x => x.kind == "keyword" && x.label == hidden }
+    }
+}
+
+test "SQL/XML nested clauses use only the matching constructor and argument" {
+    for (dialect, sql, label, insert) in [
+        ("postgres", "SELECT XMLELEMENT(NAME a, xmlat|tributes(id AS i), val)", "XMLATTRIBUTES", "XMLATTRIBUTES"),
+        ("postgres", "SELECT XMLELEMENT(NAME \"a,b\", /* attrs */ xmlat|", "XMLATTRIBUTES", "XMLATTRIBUTES("),
+        ("oracle", "SELECT XMLELEMENT(\"row\", xmlatt|", "XMLATTRIBUTES", "XMLATTRIBUTES("),
+        ("oracle", "SELECT XMLELEMENT(EVALNAME COALESCE(k, 'a'), xmlatt|ributes(id))", "XMLATTRIBUTES", "XMLATTRIBUTES"),
+        ("postgres", "SELECT * FROM XMLTABLE(xmlna|mespaces('uri' AS ns), '/a' PASSING doc COLUMNS id int)", "XMLNAMESPACES", "XMLNAMESPACES"),
+        ("oracle", "SELECT * FROM XMLTABLE(xmlna|", "XMLNAMESPACES", "XMLNAMESPACES("),
+    ] {
+        let result = items_test_request(dialect, sql)
+        let item = items_find(result, label)?
+        assert items_test_top(result, label) && item.kind == "function" && item.insert_text == insert
+    }
+    for (dialect, sql) in [
+        ("postgres", "SELECT xmlatt|"), ("oracle", "SELECT xmlna|"),
+        ("postgres", "SELECT XMLELEMENT(NAME a, val, xmlatt|"),
+        ("postgres", "SELECT XMLELEMENT(NAME a, f(x, xmlatt|"),
+        ("postgres", "SELECT XMLELEMENT(a, xmlatt|"),
+        ("postgres", "SELECT app.XMLELEMENT(NAME a, xmlatt|"),
+        ("oracle", "SELECT XMLELEMENT(EVALNAME f(a, xmlatt|"),
+        ("oracle", "SELECT XMLELEMENT(\"x\", t.xmlatt|"),
+        ("oracle", "SELECT XMLFOREST(a, xmlatt|"),
+        ("oracle", "SELECT * FROM XMLTABLE('x', xmlna|"),
+        ("mysql", "SELECT XMLELEMENT(NAME a, xmlatt|"),
+    ] {
+        let result = items_test_request(dialect, sql)
+        assert !result.items.any { x => x.label is "XMLATTRIBUTES" | "XMLNAMESPACES" }
+    }
+    let req = completion_test_request("SELECT XMLELEMENT(NAME item, i|) FROM users")
+    req.dialect = "postgres"
+    req.schema = .Some(completion_test_schema())
+    assert items_test_top(completion_items(req), "id")
+}

@@ -1,0 +1,119 @@
+namespace flowscope
+
+// Delimited lists of object paths also occur in simultaneous renames and
+// in privilege statements. A dot inside a delimited name is part of it.
+priv fn rf_object_list(tokens: Vec<Token>, start: u64, end: u64, rules: RfOptions, mut out: RfFindings) -> u64 {
+    let i = start
+    while i < end {
+        let next = rf_relation_path(tokens, i, end, rules, mut out)
+        if next == i || next >= end || tokens[next].text != "," { return next }
+        i = next + 1
+    }
+    i
+}
+
+priv fn rf_mz_cluster(tokens: Vec<Token>, at: u64, end: u64, rules: RfOptions, mut out: RfFindings) -> u64 {
+    if at + 1 < end && tokens[at].word("IN") && tokens[at + 1].word("CLUSTER") {
+        return rf_relation_path(tokens, at + 2, end, rules, mut out)
+    }
+    at
+}
+
+// Materialize's source/sink options, secret values, index expressions and
+// materialized view bodies are opaque in the SQLFluff grammar. Only the
+// named objects and exposed column lists participate in identifier rules.
+priv fn rf_materialize_object(
+    tokens: Vec<Token>, start: u64, kind: u64, end: u64, rules: RfOptions, mut out: RfFindings
+) -> bool {
+    let alter = tokens[start].word("ALTER")
+    let object = tokens[kind].upper
+    if alter && object == "DEFAULT" && kind + 1 < end && tokens[kind + 1].word("PRIVILEGES") {
+        for i in kind + 2..end {
+            if tokens[i].depth != tokens[start].depth { continue }
+            if (tokens[i].upper is "ROLE" | "USER" | "SCHEMA" | "DATABASE" | "TO" | "FROM") &&
+                i + 1 < end && !tokens[i + 1].word("PUBLIC") {
+                let _ = rf_object_list(tokens, i + 1, end, rules, mut out)
+            }
+        }
+        return true
+    }
+    if !(object is "CLUSTER" | "CONNECTION" | "SECRET" | "SOURCE" | "SINK" | "INDEX" | "TYPE") &&
+        !(object == "VIEW" && (alter || tokens[kind - 1].word("MATERIALIZED"))) { return false }
+    let first = kind + 1
+    // The CREATE CLUSTER grammar takes its first name and treats
+    // the rest as opaque options. ALTER uses the compound object kind.
+    if alter && object == "CLUSTER" && first < end && tokens[first].word("REPLICA") { first += 1 }
+    first = rf_exists_name(tokens, first, end)
+    let i = first
+    if object != "INDEX" || !tokens[kind - 1].word("DEFAULT") {
+        i = rf_relation_path(tokens, first, end, rules, mut out)
+    }
+    if alter {
+        if i + 1 < end && (tokens[i].upper is "OWNER" | "RENAME") && tokens[i + 1].word("TO") {
+            let _ = rf_relation_path(tokens, i + 2, end, rules, mut out)
+        } else { let _ = rf_mz_cluster(tokens, i, end, rules, mut out) }
+        return true
+    }
+    if object == "TYPE" && i < end && tokens[i].word("AS") {
+        i += 1
+        if i < end && (tokens[i].upper is "LIST" | "MAP") { i += 1 }
+        let _ = rf_name_list(tokens, i, end, rules, mut out)
+    } else if object is "INDEX" | "VIEW" | "SOURCE" | "SINK" {
+        if object is "VIEW" | "SOURCE" { i = rf_name_list(tokens, i, end, rules, mut out) }
+        i = rf_mz_cluster(tokens, i, end, rules, mut out)
+        if object == "SOURCE" { i = rf_name_list(tokens, i, end, rules, mut out) }
+        if i < end && ((object == "INDEX" && tokens[i].word("ON")) ||
+            (object == "SINK" && tokens[i].word("FROM"))) {
+            let _ = rf_relation_path(tokens, i + 1, end, rules, mut out)
+        } else if object == "SOURCE" && i + 2 < end && tokens[i].word("FROM") &&
+            tokens[i + 2].word("CONNECTION") {
+            let _ = rf_relation_path(tokens, i + 3, end, rules, mut out)
+        }
+    }
+    true
+}
+
+priv fn rf_vertica_alter(doc: LintInput, kind: u64, end: u64, rules: RfOptions, mut out: RfFindings) {
+    let tokens = doc.tokens
+    let first = rf_exists_name(tokens, kind + 1, end)
+    let i = rf_object_list(tokens, first, end, rules, mut out)
+    if i + 1 >= end { return }
+    if tokens[i].word("RENAME") && tokens[i + 1].word("TO") {
+        if !tokens[kind].word("VIEW") { let _ = rf_object_list(tokens, i + 2, end, rules, mut out) }
+    } else if tokens[kind].word("TABLE") { rf_alter_table(doc, i, end, rules, mut out) }
+    else if tokens[i].word("SET") && tokens[i + 1].word("SCHEMA") ||
+        tokens[kind].word("SCHEMA") && tokens[i].word("OWNER") && tokens[i + 1].word("TO") {
+        let _ = rf_relation_path(tokens, i + 2, end, rules, mut out)
+    }
+}
+
+priv fn rf_db2_alias(tokens: Vec<Token>, kind: u64, end: u64, rules: RfOptions, mut out: RfFindings) {
+    let i = rf_relation_path(tokens, kind + 1, end, rules, mut out)
+    if i + 1 >= end || !tokens[i].word("FOR") { return }
+    i += 1
+    if tokens[i].upper is "SEQUENCE" | "TABLE" | "MODULE" { i += 1 }
+    let _ = rf_relation_path(tokens, i, end, rules, mut out)
+}
+
+// The last object path precedes IS, an optional routine signature, or a
+// package VERSION. Quoted versions are identifiers, string values are not.
+priv fn rf_db2_comment(tokens: Vec<Token>, start: u64, end: u64, rules: RfOptions, mut out: RfFindings) {
+    if start + 3 >= end || !tokens[start + 1].word("ON") { return }
+    let kind = start + 2
+    let depth = tokens[start].depth
+    let at = kind
+    while at < end && tokens[at].depth == depth {
+        if tokens[at].text == "(" || (tokens[at].upper is "FOR" | "IS" | "UNDER" | "VERSION") { break }
+        at += 1
+    }
+    if at == kind { return }
+    let first = at - 1
+    while first >= kind + 2 && tokens[first - 1].text == "." { first -= 2 }
+    let _ = rf_relation_path(tokens, first, at, rules, mut out)
+    if at + 1 >= end { return }
+    if tokens[at].word("VERSION") && tokens[kind].word("PACKAGE") || tokens[at].word("UNDER") {
+        let _ = rf_relation_path(tokens, at + 1, end, rules, mut out)
+    } else if tokens[at].text == "(" && first == kind {
+        let _ = rf_name_list(tokens, at, end, rules, mut out)
+    }
+}

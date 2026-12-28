@@ -1,0 +1,93 @@
+namespace flowscope
+
+test "Spark generator defaults and explicit fields use the collection while positions stay generated" {
+    for (dialect, sql, field) in [
+        ("sparksql", "SELECT col FROM src, explode(src.tags)", "col"),
+        ("sparksql", "SELECT g.col FROM src LATERAL VIEW explode(tags) g", "col"),
+        ("hive", "SELECT g.col FROM src LATERAL VIEW explode(tags) g", "col"),
+        ("databricks", "SELECT p.pos, p.item FROM src, LATERAL posexplode(src.tags) AS p(pos,item)", "item"),
+        ("sparksql", "SELECT pos, col FROM src LATERAL VIEW posexplode(tags) p", "col"),
+        ("sparksql", "SELECT p.pos, p.col FROM src, LATERAL posexplode(src.tags) p", "col"),
+    ] {
+        let ctx = query_test_context(dialect)
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["src"]
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.issues.is_empty() && query_source_flow(ctx, "src", "tags", field)
+        assert !query_source_flow(ctx, "src", field, field) && !query_source_flow(ctx, "src", "pos", "pos")
+        assert !query_source_flow(ctx, "src", "tags", "pos")
+    }
+    let sql = "SELECT g.key, g.value FROM src LATERAL VIEW explode(attrs) g"
+    let schema = SchemaMetadata { tables: [SchemaTable { name: "src", columns: [
+        ColumnSchema { name: "attrs", data_type: .Some("MAP<STRING, INT>") }
+    ] }] }
+    let result = analyze_at(AnalyzeRequest { dialect: "sparksql", sql, schema: .Some(schema) }, 0)
+    assert !result.summary.has_errors && result.summary.table_count == 1
+    for name in ["key", "value"] {
+        assert result.edges.any { e => e.source == node_id("column", "src.attrs") &&
+            e.target == column_id(.Some(output_id(0)), name) }
+    }
+}
+
+test "constructed maps keep key and value dependencies separate across generator aliases" {
+    for (dialect, sql) in [
+        ("hive", "SELECT k, v FROM src s LATERAL VIEW explode(map(s.id, s.price, s.sku, s.cost)) g AS k, v"),
+        ("sparksql", "SELECT g.k,g.v FROM src s, LATERAL EXPLODE(MAP(s.id,s.price,s.sku,s.cost)) AS g(k,v)"),
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["src"]
+        let ctx = query_test_context(dialect)
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.issues.is_empty()
+        for column in ["id", "sku", "price", "cost"] {
+            let key = column is "id" | "sku"
+            assert query_source_flow(ctx, "src", column, "k") == key
+            assert query_source_flow(ctx, "src", column, "v") != key
+        }
+    }
+    let sql = "SELECT kv.pos,kv.key,kv.value FROM src s, LATERAL posexplode(map_from_arrays(s.keys,s.vals)) kv"
+    assert extract_tables(parse_sql_with_dialect(sql, "databricks")?) == ["src"]
+    let ctx = query_test_context("databricks")
+    let _ = query_test_sql(mut ctx, sql)
+    assert ctx.issues.is_empty() && query_source_flow(ctx, "src", "keys", "key")
+    assert query_source_flow(ctx, "src", "vals", "value") && !query_source_flow(ctx, "src", "keys", "value")
+    assert !query_source_flow(ctx, "src", "keys", "pos") && !query_source_flow(ctx, "src", "vals", "pos")
+    let literal = query_test_context("sparksql")
+    let _ = query_test_sql(mut literal, "SELECT key,value FROM src LATERAL VIEW explode(map('price', price)) kv")
+    assert !query_source_flow(literal, "src", "price", "key") && query_source_flow(literal, "src", "price", "value")
+}
+
+test "Trino UNNEST aligns multiple map and row fields before the next array and ordinality" {
+    for (input, key, value) in [
+        ("MAP(s.keys,s.vals)", "keys", "vals"),
+        ("ARRAY[ROW(s.id,s.price),ROW(s.sku,s.cost)]", "id", "price"),
+    ] {
+        let sql = "SELECT m.k,m.v,m.i,m.n FROM src s CROSS JOIN UNNEST($input, s.ids) WITH ORDINALITY AS m(k,v,i,n)"
+        assert extract_tables(parse_sql_with_dialect(sql, "trino")?) == ["src"]
+        let ctx = query_test_context("trino")
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.issues.is_empty()
+        for (col, name) in [(key.clone(), "k"), (value.clone(), "v"), ("ids", "i")] {
+            for field in ["k", "v", "i", "n"] {
+                assert query_source_flow(ctx, "src", col, field) == (name == field)
+            }
+        }
+        if key == "id" {
+            assert query_source_flow(ctx, "src", "sku", "k") && !query_source_flow(ctx, "src", "sku", "v")
+            assert query_source_flow(ctx, "src", "cost", "v") && !query_source_flow(ctx, "src", "cost", "k")
+        }
+    }
+}
+
+test "PostgreSQL JSON record definitions assign named and anonymous fields to the document" {
+    for sql in [
+        "SELECT x,y FROM src, jsonb_to_record(src.doc) AS (x int, y text)",
+        "SELECT r.x,r.y FROM src CROSS JOIN json_to_recordset(src.doc) AS r(x int, y text)",
+    ] {
+        let ctx = query_test_context("postgres")
+        assert extract_tables(parse_sql_with_dialect(sql, "postgres")?) == ["src"]
+        let cols = query_test_sql(mut ctx, sql)
+        assert cols.len() == 2 && ctx.issues.is_empty()
+        for field in ["x", "y"] {
+            assert query_source_flow(ctx, "src", "doc", field) && !query_source_flow(ctx, "src", field, field)
+        }
+    }
+}

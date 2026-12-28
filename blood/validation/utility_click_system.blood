@@ -1,0 +1,164 @@
+namespace flowscope
+
+@derive(Copy, Eq)
+priv enum ValClickSystemTarget { Name, Table, Dictionary, OptionalTable }
+
+// Only some operations allow the cluster on either side of the target.
+// Function and disk names may be strings, as can the entire dictionary name.
+priv fn val_click_system_target(mut p: ValParser, kind: ValClickSystemTarget) fails { ValError } {
+    let clustered = val_matches(p, "ON")
+    if clustered { val_click_cluster(mut p, true)? }
+    if (kind == .Name || kind == .Dictionary) && val_kind(p, "string") { val_query_string(mut p)? }
+    else if kind == .Name { val_clickhouse_ident(mut p)? }
+    else if kind != .OptionalTable || val_ident_at(p) || val_matches(p, "{") { val_click_table(mut p)? }
+    if !clustered { val_click_cluster(mut p)? }
+}
+
+priv fn val_click_system_logs(mut p: ValParser) fails { ValError } {
+    val_click_cluster(mut p, true)?
+    if !val_ident_at(p) && !val_matches(p, "{") { return }
+    loop {
+        val_click_identifier(mut p)?
+        if val_take(mut p, ".") { val_click_identifier(mut p)? }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_click_system_flush(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "LOGS") || val_triple(mut p, "ASYNC", "INSERT", "QUEUE") {
+        val_click_system_logs(mut p)?
+    } else if val_take(mut p, "DISTRIBUTED") {
+        val_click_system_target(mut p, .Table)?
+        let _ = val_settings(mut p)?
+    } else if val_triple(mut p, "OBJECT", "STORAGE", "QUEUE") {
+        val_click_system_target(mut p, .Table)?
+        val_need(mut p, "PATH")?
+        val_query_string(mut p)?
+    } else { fail val_expected(p, "SYSTEM FLUSH target") }
+}
+
+priv fn val_click_system_reload(mut p: ValParser, reload: bool) fails { ValError } {
+    if val_take(mut p, "DICTIONARY") { val_click_system_target(mut p, .Dictionary)?; return }
+    if val_take(mut p, "DICTIONARIES") { val_click_cluster(mut p)?; return }
+    if !reload { fail val_expected(p, "DICTIONARY, DICTIONARIES or PRIMARY KEY") }
+    if val_take(mut p, "FUNCTION") { val_click_system_target(mut p, .Name)?; return }
+    if val_triple(mut p, "DELTA", "KERNEL", "TRACING") { val_clickhouse_ident(mut p)?; return }
+    // Older SQLFluff fixtures refer to models by an unquoted resource path.
+    if p.lint_extensions && (val_key(p) is "MODEL" | "MODELS") {
+        let single = val_matches(p, "MODEL")
+        p.i += 1
+        val_click_cluster(mut p)?
+        if single { val_resource_path(mut p)? }
+        return
+    }
+    if val_key(p) is "CONFIG" | "USERS" | "FUNCTIONS" { p.i += 1 }
+    else if val_take(mut p, "ASYNCHRONOUS") { val_need(mut p, "METRICS")? }
+    else if val_take(mut p, "EMBEDDED") { val_need(mut p, "DICTIONARIES")? }
+    else { fail val_expected(p, "SYSTEM RELOAD target") }
+    val_click_cluster(mut p)?
+}
+
+priv fn val_click_system_sync(mut p: ValParser) fails { ValError } {
+    if val_pair(mut p, "TRANSACTION", "LOG") || val_pair(mut p, "FILE", "CACHE") {
+        val_click_cluster(mut p)?
+    } else if val_pair(mut p, "FILESYSTEM", "CACHE") {
+        if val_kind(p, "string") { p.i += 1 }
+        val_click_cluster(mut p)?
+    } else if val_take(mut p, "MERGES") {
+        val_click_cluster(mut p, true)?
+        if val_ident_at(p) || val_matches(p, "{") { val_click_table(mut p)? }
+    } else if val_pair(mut p, "DATABASE", "REPLICA") {
+        val_click_cluster(mut p, true)?
+        val_click_identifier(mut p)?
+        let _ = val_take(mut p, "STRICT")
+    } else {
+        val_need(mut p, "REPLICA")?
+        val_click_cluster(mut p, true)?
+        val_click_table(mut p)?
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        if val_take(mut p, "LIGHTWEIGHT") {
+            if val_take(mut p, "FROM") {
+                val_query_string(mut p)?
+                while val_take(mut p, ",") { val_query_string(mut p)? }
+            }
+        } else if val_key(p) is "STRICT" | "PULL" { p.i += 1 }
+    }
+}
+
+priv fn val_click_system_reset(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "COVERAGE") || val_pair(mut p, "DDL", "WORKER") { val_click_cluster(mut p)?; return }
+    val_need(mut p, "FILELOG")?
+    val_click_system_target(mut p, .Table)?
+    if val_take(mut p, "FILE") {
+        val_query_string(mut p)?
+        if val_take(mut p, "OFFSET") { val_uint(mut p)? }
+        else if val_take(mut p, "TO") { val_need(mut p, "END")? }
+    }
+}
+
+priv fn val_click_system(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    if val_key(p) is "DROP" | "CLEAR" { val_click_system_drop(mut p)?; return }
+    if val_key(p) is "STOP" | "START" | "REFRESH" | "PAUSE" | "CANCEL" { val_click_system_activity(mut p)?; return }
+    if val_take(mut p, "SYNC") { val_click_system_sync(mut p)?; return }
+    if val_take(mut p, "FLUSH") { val_click_system_flush(mut p)?; return }
+    if val_take(mut p, "RESET") { val_click_system_reset(mut p)?; return }
+    if val_take(mut p, "RELOAD") || val_take(mut p, "UNLOAD") {
+        let reload = p.t[p.i - 1].word("RELOAD")
+        if !reload && val_pair(mut p, "PRIMARY", "KEY") { val_click_system_target(mut p, .OptionalTable)? }
+        else { val_click_system_reload(mut p, reload)? }
+        return
+    }
+    if val_triple(mut p, "LOAD", "PRIMARY", "KEY") { val_click_system_target(mut p, .OptionalTable)?; return }
+    if val_pair(mut p, "UNLOCK", "SNAPSHOT") {
+        val_query_string(mut p)?
+        if val_take(mut p, "FROM") { val_click_backup_name(mut p)? }
+        return
+    }
+    if val_triple(mut p, "UNFREEZE", "WITH", "NAME") {
+        if p.lint_extensions { val_ident(mut p)? }
+        else { val_query_string(mut p)? }
+        return
+    }
+    if val_pair(mut p, "RESTORE", "REPLICA") { val_click_system_target(mut p, .Table)?; return }
+    if val_triple(mut p, "RESTORE", "DATABASE", "REPLICA") {
+        val_click_cluster(mut p, true)?
+        val_click_identifier(mut p)?
+        return
+    }
+    if val_pair(mut p, "RESTART", "DISK") || val_triple(mut p, "WAIT", "BLOBS", "CLEANUP") {
+        val_click_system_target(mut p, .Name)?
+        return
+    }
+    if val_pair(mut p, "RESTART", "REPLICA") || val_triple(mut p, "WAIT", "LOADING", "PARTS") ||
+        val_triple(mut p, "WAIT", "QUERY", "RUNNER") {
+        val_click_cluster(mut p, true)?
+        val_click_table(mut p)?
+        return
+    }
+    if val_take(mut p, "PREWARM") {
+        if !val_pair(mut p, "PRIMARY", "INDEX") { val_need(mut p, "MARK")? }
+        val_need(mut p, "CACHE")?
+        val_click_cluster(mut p, true)?
+        val_click_table(mut p)?
+        return
+    }
+    if val_pair(mut p, "SCHEDULE", "MERGE") {
+        val_click_cluster(mut p, true)?
+        val_click_table(mut p)?
+        val_need(mut p, "PARTS")?
+        val_query_string(mut p)?
+        while val_take(mut p, ",") { val_query_string(mut p)? }
+        return
+    }
+    if val_pair(mut p, "TEST", "VIEW") {
+        val_click_table(mut p)?
+        if !val_triple(mut p, "UNSET", "FAKE", "TIME") {
+            if !val_triple(mut p, "SET", "FAKE", "TIME") { fail val_expected(p, "SET or UNSET FAKE TIME") }
+            val_query_string(mut p)?
+        }
+        return
+    }
+    if val_pair(mut p, "WAIT", "VIEW") { val_click_table(mut p)?; return }
+    val_click_system_control(mut p)?
+}

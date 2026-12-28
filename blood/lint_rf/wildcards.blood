@@ -1,0 +1,134 @@
+namespace flowscope
+
+priv fn rf_projection_star(t: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
+    if start >= end || t[start].text == "*" { return start }
+    let path = qualified_end(t, start)
+    if path + 1 < end && t[path].text == "." && t[path + 1].text == "*" &&
+        (dialect == "generic" || lint_wildcard_target(t, start, end, dialect)) { return path + 1 }
+    // GoogleSQL can expand a computed struct or array element. Visit
+    // the base expression as usual, separating only the wildcard tail.
+    if dialect == "bigquery" {
+        for i in start + 2..end {
+            if t[i].text == "*" && t[i].depth == t[start].depth && t[i - 1].text == "." &&
+                i + 1 < end && (t[i + 1].upper is "EXCEPT" | "REPLACE") { return i }
+        }
+    }
+    end
+}
+
+@derive(Copy, Eq)
+priv enum RfStarKind { Input, Names, Apply }
+
+@derive(Copy)
+priv struct RfStarField {
+    priv start: u64
+    priv end: u64
+    priv kind: RfStarKind
+    priv label: Option<u64> = .None
+}
+
+// REPLACE always takes expressions. DuckDB also accepts column
+// references in EXCLUDE and RENAME. The other dialects use ordinary
+// names there, outside the qualification rules.
+priv fn rf_star_fields(t: Vec<Token>, start: u64, end: u64, dialect: str) -> Vec<RfStarField> {
+    let fields: Vec<RfStarField> = []
+    let i = start
+    while i + 1 < end {
+        let clause = t[i].upper
+        if clause == "ILIKE" { i += 2; continue }
+        if clause == "APPLY" && dialect == "clickhouse" && t[i + 1].text == "(" {
+            let close = rf_close(t, i + 1, end)
+            fields.push(RfStarField { start: i + 2, end: close, kind: .Apply })
+            i = close + 1
+            continue
+        }
+        if !(clause is "EXCEPT" | "EXCLUDE" | "RENAME" | "REPLACE") { break }
+        let grouped = t[i + 1].text == "("
+        let stop = if grouped { rf_close(t, i + 1, end) } else { end }
+        // REPLACE (a + 1) AS b groups the expression itself.
+        if grouped && clause == "REPLACE" && stop + 1 < end && t[stop + 1].word("AS") { grouped = false }
+        let first = if grouped { i + 2 } else { i + 1 }
+        if !grouped {
+            if clause is "EXCLUDE" | "EXCEPT" {
+                stop = std.num.min(end, std.num.max(first + 1, qualified_end(t, first)))
+            } else {
+                let at = rf_next_keyword(t, first, end, t[first].depth, "AS")
+                stop = std.num.min(end, at + 2)
+            }
+        }
+        if first >= stop { break }
+        let kind: RfStarKind = if clause == "REPLACE" || dialect == "duckdb" && clause != "EXCEPT" {
+            .Input
+        } else { .Names }
+        let item = first
+        let delimiters = RfDelimiters {}
+        for k in first..=stop {
+            if k != stop && (t[k].depth != t[first].depth || rf_delimited(t, k, stop, dialect, mut delimiters) ||
+                t[k].text != ",") { continue }
+            if item < k {
+                let labeled = item + 2 < k && t[k - 2].word("AS") && t[k - 2].depth == t[item].depth &&
+                    rf_alias_token(t[k - 1])
+                fields.push(RfStarField { start: item, end: if labeled { k - 2 } else { k }, kind,
+                    label: if labeled { .Some(k - 1) } else { .None } })
+            }
+            item = k + 1
+        }
+        i = if grouped { stop + 1 } else { stop }
+    }
+    move fields
+}
+
+priv fn rf_star_modifiers(
+    doc: LintInput, item: u64, start: u64, end: u64, rules: RfOptions, mut block: RfBlock, mut out: RfFindings
+) {
+    let t = doc.tokens
+    let bound = false
+    for field in rf_star_fields(t, start, end, rules.dialect) {
+        if !bound && field.kind == .Input && rules.dialect == "bigquery" &&
+            rf_nested_label(t, field.start, field.end, rules, mut block) is .Some(inner) {
+            rf_bind_alias(t[inner], Span { start: item, end }, rules, mut block)
+            bound = true
+        }
+        if field.label is .Some(at) {
+            // Only DuckDB parses a replacement target as an alias
+            // expression. Its first alias belongs to the entire item.
+            let alias = rules.dialect == "duckdb"
+            if alias && !bound {
+                rf_bind_alias(t[at], Span { start: item, end }, rules, mut block)
+                bound = true
+            }
+            rf_projection_label(t[at], Span { start: field.start, end: at + 1 }, alias, rules, mut block, mut out)
+        }
+        match field.kind {
+            .Input => rf_add(mut block, field.start, field.end, .Projection),
+            .Apply => rf_add(mut block, field.start, field.end, .TableInput),
+            .Names => {
+                if block.scope.names is .All | .Select | .Declarations {
+                    for j in field.start..field.end {
+                        if t[j].ident() { rf_candidate(t[j], .Other, rules, mut out) }
+                    }
+                }
+            },
+        }
+    }
+}
+
+// DuckDB COLUMNS(*) may be nested in an aggregate or arithmetic
+// expression. It owns a real wildcard, unlike the star in COUNT(*).
+priv fn rf_columns_star(
+    doc: LintInput, first: u64, close: u64, parent: RfPiece, rules: RfOptions,
+    mut pending: Vec<RfPiece>, mut out: RfFindings
+) -> bool {
+    let t = doc.tokens
+    let star = rf_projection_star(t, first, close, rules.dialect)
+    if star >= close { return false }
+    pending.push(RfPiece { start: first, end: star + 1, walk: parent.walk,
+        params: parent.params.clone(), columns_star: true })
+    for field in rf_star_fields(t, star + 1, close, rules.dialect) {
+        if field.label is .Some(at) && parent.walk.identifiers {
+            rf_candidate(t[at], .ColumnAlias, rules, mut out, parent.walk.aliased)
+        }
+        rf_piece(mut pending, field.start, field.end, parent.walk, parent.params)
+    }
+    true
+}

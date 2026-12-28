@@ -1,0 +1,8 @@
+namespace flowscope
+
+test "RF06 visits SQLite constraints after the entire declared type" {
+    let sql = "CREATE TABLE child (ref NATIVE CHARACTER(4) REFERENCES parent(id), x ANY CHECK (ref>0))"
+    assert rf_ddl_names(sql, "sqlite")? == ["child", "ref", "parent", "id", "x", "ref"]
+    let typeless = "CREATE TABLE t (id PRIMARY KEY, n GENERATED ALWAYS AS (id+1))"
+    assert rf_ddl_names(typeless, "sqlite")? == ["t", "id", "n", "id"]
+}

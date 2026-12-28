@@ -3,8 +3,23 @@ namespace flowscope
 priv fn val_arguments(mut p: ValParser) fails { ValError } {
     val_need(mut p, "(")?
     let array = p.i >= 2 && p.t[p.i - 2].word("ARRAY") &&
-        p.dialect != "clickhouse" && p.dialect != "databricks"
-    if p.dialect == "snowflake" && (val_key(p) is "SELECT" | "WITH") {
+        p.dialect != "clickhouse" && !val_in_family(p, "databricks") &&
+        (p.dialect != "duckdb" || p.lint_extensions)
+    let bigquery = p.dialect == "bigquery" && (p.i == 2 || p.t[p.i - 3].text != ".") && !p.lint_extensions
+    if array && (bigquery || (p.dialect is "mysql" | "mariadb" | "mssql" | "fabric")) {
+        // The API also admits an ordinary ARRAY call with an isolated
+        // query keyword as its first argument. A query body cannot
+        // start with a comma or a closing parenthesis.
+        if val_kind(p, "word") && val_query_start(p) && (val_next(p) is "," | ")") {
+            p.i += 1
+            val_arguments_tail(mut p)?
+            return
+        }
+        if bigquery { val_derived(mut p)?; return }
+    }
+    if (p.dialect == "snowflake" && (val_key(p) is "SELECT" | "WITH") &&
+        (!p.lint_extensions || val_matches(p, "WITH") || (val_next(p) is ")" | ","))) ||
+        (p.dialect == "generic" && val_matches(p, "(") && val_scalar_relation(p.t, p.i, p.dialect)) {
         val_derived(mut p)?
         return
     }
@@ -28,55 +43,283 @@ priv fn val_arguments(mut p: ValParser) fails { ValError } {
     }
 }
 
+priv fn val_binary_builtin(name: str, dialect: str) -> bool {
+    match name {
+        "DATE_ADD" | "DATE_SUB" => dialect is "bigquery" | "mysql" | "doris" | "starrocks",
+        "DATETIME_ADD" | "DATETIME_SUB" | "TIME_ADD" | "TIME_SUB" |
+        "TIMESTAMP_ADD" | "TIMESTAMP_SUB" => dialect == "bigquery",
+        "ADDDATE" | "SUBDATE" => dialect is "doris" | "starrocks",
+        "GET_JSON_STRING" => dialect == "doris",
+        "NULLIF" => dialect == "postgres",
+        _ => false,
+    }
+}
+
+// Snowflake's wildcard replaces the entire sequence of key/value pairs.
+priv fn val_pair_arguments(mut p: ValParser, wildcard: bool) fails { ValError } {
+    p.i += 1
+    if val_take(mut p, ")") { return }
+    if wildcard {
+        if val_argument_expr(mut p)? {
+            if val_key(p) is "ILIKE" | "EXCLUDE" { val_wildcard(mut p)? }
+            val_need(mut p, ")")?
+            return
+        }
+    } else { val_expr(mut p)? }
+    loop {
+        val_need(mut p, ",")?
+        val_expr(mut p)?
+        if !val_take(mut p, ",") { break }
+        val_expr(mut p)?
+    }
+    val_need(mut p, ")")?
+}
+
 priv fn val_normal_arguments(mut p: ValParser) fails { ValError } {
-    let nulls = val_argument_list(mut p)?
-    val_call_suffix(mut p, nulls)?
+    let first = p.i
+    let (nulls, count) = val_argument_list(mut p)?
+    if p.dialect == "sparksql" && count == 3 && val_spark_datetime_call(p.t, first) &&
+        !(val_key(p) is "WITHIN" | "OVER" | "FILTER" | "IGNORE" | "RESPECT") {
+        // Spark reserves a quoted unit in the three-argument production.
+        // Two arguments or a calculated first argument form a regular call.
+        let stop = first
+        while stop < p.i && val_spark_string(p.t[stop]) { stop += 1 }
+        if val_at(p.t, stop) == "?" { stop += 1 }
+        else if val_at(p.t, stop) == ":" { stop += 2 }
+        if stop > first && val_at(p.t, stop) == "," {
+            p.i = first
+            fail val_expected(p, "an unquoted datetime unit")
+        }
+    }
+    if p.dialect == "sparksql" && nulls { return }
+    val_call_suffix(mut p, nulls, first, count)?
+}
+
+priv fn val_spark_datetime_call(t: [Token], first: u64) -> bool {
+    first >= 2 && (first == 2 || t[first - 3].text != ".") && t[first - 2].kind == "word" &&
+        (t[first - 2].upper is "DATEADD" | "DATE_ADD" | "DATEDIFF" | "DATE_DIFF" | "TIMEDIFF" | "TIMESTAMPADD" | "TIMESTAMPDIFF")
+}
+
+priv fn val_spark_datetime_unit(t: [Token], first: u64, end: u64) -> bool {
+    if first + 4 >= end || !val_spark_datetime_call(t, first) || t[first + 1].text != "," ||
+        !(t[first].upper is "YEAR" | "QUARTER" | "MONTH" | "WEEK" | "DAY" | "DAYOFYEAR" |
+            "HOUR" | "MINUTE" | "SECOND" | "MILLISECOND" | "MICROSECOND") { return false }
+    let commas: u64 = 0
+    for i in first + 1..end {
+        if t[i].depth < t[first].depth { break }
+        if t[i].depth == t[first].depth && t[i].text == "," { commas += 1 }
+    }
+    commas == 2
+}
+
+// ALL also names a column or lambda argument. The closing parenthesis
+// may be outside the slice used by a type or lineage visitor.
+priv fn val_call_quantifier(t: [Token], at: u64, dialect: str) -> bool {
+    if (dialect is "mysql" | "mariadb") && mysql_qualifier_at(t, at) { return false }
+    if dialect == "bigquery" { return val_at(t, at) == "DISTINCT" }
+    if dialect == "clickhouse" {
+        return (val_at(t, at) is "ALL" | "DISTINCT") && !(val_at(t, at + 1) is "" | ")" | ",")
+    }
+    if val_at(t, at) != "ALL" && !(dialect == "sparksql" && val_at(t, at) == "DISTINCT") {
+        return val_at(t, at) == "DISTINCT"
+    }
+    let next = val_at(t, at + 1)
+    if dialect == "trino" { return !(next is "" | ")" | "," | "." | "=>" | "ORDER") }
+    if dialect_family(dialect) == "databricks" {
+        if next == "*" { return val_at(t, at + 2) is "" | ")" | "," | "EXCEPT" }
+        return !(next is "" | ")" | "," | "." | "=>" | "->" | "->>" | "||" | "/" | "%")
+    }
+    true
 }
 
 // The optional parameter list of a ClickHouse aggregate has exactly
-// the same grammar as its arguments. Report null treatment to the caller.
-priv fn val_argument_list(mut p: ValParser) -> bool fails { ValError } {
-    val_json_clauses(mut p)?
-    if val_take(mut p, ")") { return false }
-    if val_key(p) == "ALL" && val_next(p) == "DISTINCT" {
+// the same grammar as its arguments. Keep null treatment and arity so
+// a suffix can validate the call without re-parsing its expressions.
+priv fn val_argument_list(mut p: ValParser) -> (bool, u64) fails { ValError } {
+    if p.dialect == "sparksql" { return val_spark_arguments(mut p)? }
+    if p.dialect == "bigquery" { return val_bigquery_scalar_args(mut p)? }
+    if (p.dialect is "mssql" | "fabric") && !p.lint_extensions {
+        return (false, val_mssql_arguments(mut p)?)
+    }
+    // RETURNING can itself be the first column in a SQLFluff
+    // expression. No result type follows the identifier here.
+    let returning_column = p.lint_extensions && val_matches(p, "RETURNING") &&
+        (p.dialect == "doris" && (val_next(p) is "," | ")") ||
+        p.dialect == "mysql" && val_next_is(p, ")") && p.i >= 2 && p.t[p.i - 2].word("JSON_OBJECTAGG"))
+    if p.dialect != "trino" && !returning_column && (p.dialect != "duckdb" || p.lint_extensions) {
+        val_json_clauses(mut p)?
+    }
+    if val_take(mut p, ")") { return (false, 0) }
+    // SQLite and Trino accept a star in place of the entire argument
+    // list. In Trino it may also be qualified by a pattern label.
+    if p.dialect is "sqlite" | "trino" {
+        if p.dialect == "trino" && val_next_is(p, ".") && val_at(p.t, p.i + 2) == "*" &&
+            (!p.lint_extensions || val_at(p.t, p.i + 3) == ")") {
+            val_trino_ident(mut p)?
+            p.i += 1
+        }
+        if (!p.lint_extensions || val_next_is(p, ")")) && val_take(mut p, "*") {
+            val_need(mut p, ")")?
+            return (false, 1)
+        }
+    }
+    if (p.dialect is "duckdb" | "trino") && val_has_pair(p, "ORDER", "BY") {
+        if p.dialect == "duckdb" { return val_argument_clauses(mut p)? }
+        p.i += 2
+        val_order_list(mut p)?
+        val_need(mut p, ")")?
+        return (false, 0)
+    }
+    if val_has_pair(p, "ALL", "DISTINCT") ||
+        p.dialect == "clickhouse" && val_has_pair(p, "DISTINCT", "ALL") {
         fail val_error(p, "Cannot specify both ALL and DISTINCT")
     }
-    if !val_take(mut p, "ALL") { let _ = val_take(mut p, "DISTINCT") }
+    let distinct = val_matches(p, "DISTINCT")
+    if val_call_quantifier(p.t, p.i, p.dialect) {
+        p.i += 1
+        // A method receiver already supplies an argument for ALL or DISTINCT.
+        if p.dialect == "duckdb" && !p.lint_extensions && p.i >= 3 && val_matches(p, ")") &&
+            val_duck_method(p.t, p.i - 3) {
+            p.i += 1
+            return (false, 0)
+        }
+    }
+    if p.dialect == "clickhouse" {
+        let count = val_click_arguments(mut p, false)?
+        val_need(mut p, ")")?
+        return (false, count)
+    }
+    if p.dialect is "sqlite" | "trino" {
+        let count: u64 = 0
+        // SQLite permits an empty list after a set quantifier.
+        if p.dialect == "trino" || (!val_matches(p, ")") && !(val_has_pair(p, "ORDER", "BY"))) {
+            loop {
+                let start = p.i
+                if !p.lint_extensions || !val_lint_call_argument(mut p)? {
+                    if p.dialect == "trino" { val_trino_argument(mut p)? }
+                    else { val_expr(mut p)? }
+                }
+                if val_lint_argument_cast(mut p, start)? { return (false, 1) }
+                count += 1
+                if !val_take(mut p, ",") { break }
+            }
+        }
+        if val_pair(mut p, "ORDER", "BY") { val_order_list(mut p)? }
+        val_need(mut p, ")")?
+        return (false, count)
+    }
+    let variadic = val_matches(p, "VARIADIC")
+    let start = p.i
     val_function_arg(mut p)?
-    val_argument_clauses(mut p)?
+    if val_lint_argument_cast(mut p, start)? { return (false, 1) }
+    if p.dialect == "starrocks" && (val_key(p) is "IGNORE" | "RESPECT") {
+        let _ = val_null_treatment(mut p)?
+    }
+    let (nulls, additional) = val_argument_clauses(mut p, distinct || variadic)?
+    (nulls, additional + 1)
+}
+
+priv fn val_trino_argument(mut p: ValParser) fails { ValError } {
+    if val_next_is(p, "=>") {
+        val_trino_ident(mut p)?
+        p.i += 1
+    }
+    val_expr(mut p)?
 }
 
 // Continue a normal call after its first argument. Several keyword
 // expressions also accept this syntax if the specialized grammar fails.
 priv fn val_arguments_tail(mut p: ValParser) fails { ValError } {
-    let nulls = val_argument_clauses(mut p)?
+    if p.dialect == "bigquery" {
+        let (nulls, _) = val_bigquery_scalar_args(mut p, true)?
+        val_call_suffix(mut p, nulls)?
+        return
+    }
+    let (nulls, _) = val_argument_clauses(mut p)?
     val_call_suffix(mut p, nulls)?
 }
 
-priv fn val_argument_clauses(mut p: ValParser) -> bool fails { ValError } {
-    while val_take(mut p, ",") {
-        if p.dialect == "duckdb" && val_list_end(p) { break }
+// Snowflake inherits SQLFluff's repeated FunctionContentsGrammar. In a
+// lint retry, adjacent complete expressions can start a new argument
+// group. Keep aggregate modifiers and clause keywords with the caller.
+priv fn val_snow_lint_argument(p: ValParser) -> bool {
+    if p.i == 0 || p.i >= p.t.len() || p.t[p.i - 1].end >= p.t[p.i].start { return false }
+    if p.t[p.i].kind is "string" | "number" | "quoted" { return true }
+    val_kind(p, "word") && !val_snow_reserved(p, false) &&
+        !(val_key(p) is "AS" | "IGNORE" | "RESPECT" | "LIMIT" | "ON" | "RETURNING" |
+            "OVER" | "WITHIN" | "BY" | "END" | "THEN" | "ELSE" | "WHEN")
+}
+
+priv fn val_argument_clauses(mut p: ValParser, within_conflict: bool = false) -> (bool, u64) fails { ValError } {
+    let conflict = within_conflict
+    let additional: u64 = 0
+    // An initial expression followed by FROM uses the same syntax as
+    // EXTRACT. After a comma a new FROM can begin a DuckDB query.
+    if p.lint_extensions && p.dialect == "duckdb" && val_matches(p, "FROM") && p.i > 0 &&
+        p.t[p.i - 1].text != "*" {
+        p.i += 1
+        val_expr(mut p)?
+        if val_matches(p, "SELECT") { val_lint_call_query(mut p)? }
+        if val_matches(p, ",") { fail val_expected(p, "end of the FROM expression") }
+    }
+    while val_take(mut p, ",") || p.lint_extensions &&
+        (p.dialect == "snowflake" && val_snow_lint_argument(p) ||
+        p.dialect == "duckdb" && val_matches(p, "FROM") && !val_next_is(p, ")") &&
+        p.i > 0 && p.t[p.i - 1].text != "*") {
+        if p.dialect == "duckdb" && val_matches(p, ")") { break }
+        if val_matches(p, "VARIADIC") { conflict = true }
         val_function_arg(mut p)?
+        additional += 1
+    }
+    if p.dialect is "clickhouse" | "sparksql" {
+        val_need(mut p, ")")?
+        return (false, additional)
+    }
+    if p.dialect == "vertica" && val_pair(mut p, "USING", "PARAMETERS") {
+        loop {
+            val_ident(mut p)?
+            val_need(mut p, "=")?
+            val_expr(mut p)?
+            if !val_take(mut p, ",") { break }
+        }
     }
     let nulls = false
-    if p.dialect is "generic" | "bigquery" | "snowflake" | "oracle" {
+    if (dialect_family(p.dialect) is "generic" | "bigquery" | "snowflake" | "oracle" | "duckdb" |
+        "redshift" | "databricks" | "hive") || p.dialect == "postgres" && p.lint_extensions {
         nulls = val_null_treatment(mut p)?
     }
-    if val_pair(mut p, "ORDER", "BY") { val_order_list(mut p)? }
-    if val_take(mut p, "LIMIT") { val_expr(mut p)? }
-    if (p.dialect == "generic" || p.dialect == "bigquery") && val_take(mut p, "HAVING") {
-        if !val_take(mut p, "MIN") && !val_take(mut p, "MAX") {
-            fail val_expected(p, "one of MIN or MAX")
-        }
-        val_expr(mut p)?
+    if !(p.dialect == "duckdb" && !p.lint_extensions && nulls) && val_pair(mut p, "ORDER", "BY") {
+        conflict = true
+        if p.dialect == "duckdb" { val_query_order(mut p)? }
+        else { val_order_list(mut p)? }
+        if p.dialect == "duckdb" && !nulls { nulls = val_null_treatment(mut p)? }
     }
-    if (p.dialect == "generic" || p.dialect == "mysql") && val_take(mut p, "SEPARATOR") {
+    if p.dialect == "mariadb" && val_take(mut p, "SEPARATOR") { val_value(mut p)? }
+    if (p.dialect != "duckdb" || p.lint_extensions) && val_take(mut p, "LIMIT") {
+        val_expr(mut p)?
+        if p.dialect == "mariadb" && (val_take(mut p, ",") || val_take(mut p, "OFFSET")) { val_expr(mut p)? }
+    }
+    if p.dialect == "generic" && val_take(mut p, "HAVING") { val_arg_having(mut p)? }
+    if p.dialect != "mariadb" && ((p.dialect is "generic" | "exasol") || val_in_family(p, "mysql")) &&
+        val_take(mut p, "SEPARATOR") {
         val_value(mut p)?
     }
-    if val_pair(mut p, "ON", "OVERFLOW") { val_overflow(mut p)? }
-    val_json_clauses(mut p)?
+    if p.dialect != "duckdb" || p.lint_extensions {
+        if val_pair(mut p, "ON", "OVERFLOW") { val_overflow(mut p)? }
+        val_json_clauses(mut p)?
+    }
     val_need(mut p, ")")?
-    nulls
+    if conflict && (p.dialect is "postgres" | "duckdb") && val_has_pair(p, "WITHIN", "GROUP") {
+        fail val_error(p, "WITHIN GROUP cannot be combined with DISTINCT, VARIADIC or ORDER BY in the argument list")
+    }
+    (nulls, additional)
+}
+
+priv fn val_arg_having(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "MIN") && !val_take(mut p, "MAX") {
+        fail val_expected(p, "one of MIN or MAX")
+    }
+    val_expr(mut p)?
 }
 
 priv fn val_null_treatment(mut p: ValParser) -> bool fails { ValError } {
@@ -85,31 +328,183 @@ priv fn val_null_treatment(mut p: ValParser) -> bool fails { ValError } {
     true
 }
 
-priv fn val_call_suffix(mut p: ValParser, nulls: bool) fails { ValError } {
+// DuckDB rewrites non-window ordered aggregates to these three built-ins.
+// A window can apply WITHIN GROUP to an ordinary aggregate instead.
+priv fn val_duck_ordered_aggregate(p: ValParser, first: u64, count: u64) fails { ValError } {
+    let name = if first >= 2 { upper(unquote(p.t[first - 2].text)) } else { "" }
+    match name {
+        "MODE" => if count != 0 { fail val_error(p, "MODE WITHIN GROUP takes no arguments") },
+        "PERCENTILE_CONT" | "PERCENTILE_DISC" => {
+            if count != 1 { fail val_error(p, "$name WITHIN GROUP takes one argument") }
+        },
+        _ => fail val_error(p, "Unknown ordered aggregate for WITHIN GROUP"),
+    }
+}
+
+// Trino builds dedicated syntax nodes for these unqualified calls,
+// including quoted names. A schema-qualified name is an ordinary routine.
+priv fn val_trino_scalar(p: ValParser, first: u64, count: u64, after: u64) fails { ValError } {
+    if first < 2 || (first >= 3 && p.t[first - 3].text == ".") { return }
+    let name = upper(unquote(p.t[first - 2].text))
+    let valid = match name {
+        "IF" => count == 2 || count == 3,
+        "NULLIF" => count == 2,
+        "COALESCE" | "FORMAT" => count >= 2,
+        "TRY" => count == 1 && p.t[first].text != "*",
+        _ => return,
+    }
+    if !valid { fail val_error(p, "Invalid number of arguments for $name") }
+    if first >= 3 && (p.t[first - 3].upper is "FINAL" | "RUNNING") {
+        fail val_error(p, "FINAL or RUNNING is not valid for $name")
+    }
+    if p.t[first].word("DISTINCT") { fail val_error(p, "DISTINCT is not valid for $name") }
+    for i in first..after {
+        if p.t[i].text == "=>" && p.t[i].depth == p.t[first].depth {
+            fail val_error(p, "Named arguments are not supported for $name")
+        }
+    }
+    if p.i > after && !p.lint_extensions { fail val_error(p, "FILTER or OVER is not valid for $name") }
+}
+
+priv fn val_call_suffix(mut p: ValParser, nulls: bool, first: u64 = 0, count: u64 = 0) fails { ValError } {
+    if p.dialect == "bigquery" { let _ = val_bigquery_hint(mut p)? }
     let inside = nulls
     if (p.dialect == "generic" || p.dialect == "clickhouse") && val_take(mut p, "(") {
-        inside = val_argument_list(mut p)?
+        let (second, _) = val_argument_list(mut p)?
+        inside = second
     }
-    if val_pair(mut p, "WITHIN", "GROUP") {
-        val_need(mut p, "(")?
+    // Each subscript on a PL/SQL function's collection result takes one
+    // expression. Leave the legacy outer-join marker to val_access.
+    if p.dialect == "oracle" {
+        while val_matches(p, "(") && !(val_next_is(p, "+") && val_at(p.t, p.i + 2) == ")") {
+            p.i += 1
+            val_expr(mut p)?
+            val_need(mut p, ")")?
+        }
+    }
+    if p.dialect == "oracle" && val_has_pair(p, "KEEP", "(") {
+        p.i += 2
+        val_need(mut p, "DENSE_RANK")?
+        if !val_take(mut p, "FIRST") { val_need(mut p, "LAST")? }
         val_need(mut p, "ORDER")?
         val_need(mut p, "BY")?
         val_order_list(mut p)?
         val_need(mut p, ")")?
     }
-    if val_filter_dialect(p.dialect) && val_take(mut p, "FILTER") {
-        let filter = p.i - 1
-        if val_take(mut p, "(") && val_take(mut p, "WHERE") {
+    let mssql = val_in_family(p, "mssql") && !p.lint_extensions
+    let routine = mssql && val_mssql_user_routine(p.t, first)
+    let quantified = mssql && first >= 2 && (val_at(p.t, first) is "ALL" | "DISTINCT")
+    if mssql && !routine && !quantified && first >= 2 && val_next_is(p, "NULLS") &&
+        (p.t[first - 2].upper is "FIRST_VALUE" | "LAST_VALUE" | "LAG" | "LEAD") {
+        let _ = val_null_treatment(mut p)?
+    }
+    let after = p.i
+    let within = (p.dialect != "bigquery" || p.lint_extensions) && val_pair(mut p, "WITHIN", "GROUP")
+    let warehouse = (p.dialect is "snowflake" | "redshift") && !p.lint_extensions && !p.editing
+    let percentile = warehouse && val_warehouse_ordered(p, first, count, after, within)?
+    if within {
+        if p.dialect == "clickhouse" { fail val_error(p, "WITHIN GROUP is not supported") }
+        if p.dialect == "trino" && first >= 2 { fail val_error(p, "WITHIN GROUP requires LISTAGG") }
+        if routine || quantified { fail val_error(p, "WITHIN GROUP requires an unqualified aggregate without ALL or DISTINCT") }
+        val_need(mut p, "(")?
+        let path = (p.dialect is "mssql" | "fabric") && val_pair(mut p, "GRAPH", "PATH")
+        if !path {
+            val_need(mut p, "ORDER")?
+            val_need(mut p, "BY")?
+        }
+        if percentile {
             val_expr(mut p)?
+            val_order_options(mut p)
+        } else if p.dialect == "duckdb" {
+            let all = val_take(mut p, "ALL")
+            if !all { val_expr(mut p)? }
+            val_order_options(mut p)
+            if !all && val_take(mut p, ",") && !val_matches(p, ")") {
+                fail val_error(p, "WITHIN GROUP requires a single sort key")
+            }
+        } else if !path { val_order_list(mut p)? }
+        val_need(mut p, ")")?
+    }
+    if val_filter_dialect(p.dialect) && (!(p.dialect is "sqlite" | "trino" | "sparksql") || val_next_is(p, "(")) &&
+        val_take(mut p, "FILTER") {
+        let filter = p.i - 1
+        let open = val_take(mut p, "(")
+        if open && (val_take(mut p, "WHERE") ||
+            (p.dialect == "duckdb" && !val_list_end(p) && !val_matches(p, ","))) {
+            if p.dialect == "clickhouse" { let _ = val_click_aliased(mut p)? }
+            else { val_expr(mut p)? }
             val_need(mut p, ")")?
+            // SQLFluff treats these as alternative function suffixes.
+            if p.lint_extensions && (dialect_family(p.dialect) is "databricks" | "trino") &&
+                val_matches(p, "OVER") && (val_next_is(p, "(") || p.i + 1 < p.t.len() && p.t[p.i + 1].ident()) {
+                fail val_expected(p, "end of the filtered call")
+            }
         } else {
-            // sqlparser consumes the prefix even if WHERE never arrives.
+            if p.dialect is "clickhouse" | "sparksql" { fail val_expected(p, if open { "WHERE" } else { "(" }) }
+            // Semantic lint recovers the prefix, and classification sees
+            // normalized tokens without the discarded opening delimiter.
+            if !p.recover_filters && !p.sql.is_empty() && p.dialect == "trino" && open { fail val_expected(p, "WHERE") }
+            if !p.recover_filters && !p.sql.is_empty() && (p.dialect is "duckdb" | "postgres") {
+                if !open { fail val_expected(p, "(") }
+                if p.dialect == "duckdb" { fail val_expected(p, "a filter expression") }
+                // PostgreSQL recovery keeps the source of an unfinished
+                // SELECT available to lineage even inside a CTE.
+                if !val_matches(p, "FROM") { fail val_expected(p, "WHERE") }
+            }
             for i in filter..p.i { p.partial_filters.push(i) }
         }
     }
-    if !inside { let _ = val_null_treatment(mut p)? }
+    let scalar = p.dialect == "duckdb" && !p.lint_extensions && val_duck_scalar_call(p, first, count, after, inside)?
+    if within && p.dialect == "duckdb" && !scalar && !val_matches(p, "OVER") {
+        val_duck_ordered_aggregate(p, first, count)?
+    }
+    if p.dialect == "duckdb" && val_take(mut p, "EXPORT_STATE") {
+        if inside && !scalar || (val_key(p) is "OVER" | "FILTER" | "EXPORT_STATE") {
+            fail val_error(p, "EXPORT_STATE must end a non-window aggregate call")
+        }
+        return
+    }
+    if (p.dialect is "oracle" | "snowflake") && val_matches(p, "FROM") && (val_next(p) is "FIRST" | "LAST") &&
+        (val_at(p.t, p.i + 2) is "IGNORE" | "RESPECT" | "OVER") { p.i += 2 }
+    if p.dialect == "sqlite" {
+        let _ = val_contextual_over(mut p)?
+        return
+    }
+    if p.dialect == "trino" {
+        let treatment = val_next_is(p, "NULLS") && val_null_treatment(mut p)?
+        if treatment && (within || (after >= 2 && p.t[after - 2].text == "*")) {
+            fail val_error(p, "Unexpected null treatment")
+        }
+        if !val_contextual_over(mut p)? && treatment { fail val_expected(p, "OVER") }
+        val_trino_scalar(p, first, count, after)?
+        return
+    }
+    if !mssql && !inside && (!(p.dialect is "bigquery" | "duckdb") || p.lint_extensions) &&
+        (!(p.dialect is "clickhouse" | "sparksql") || val_next_is(p, "NULLS")) {
+        let _ = val_null_treatment(mut p)?
+    }
+    if p.dialect == "sparksql" && (val_next(p) is ")" | "," | "" | ";") { return }
     if val_take(mut p, "OVER") {
-        if val_key(p) == "(" { val_window(mut p)? } else { val_ident(mut p)? }
+        if warehouse {
+            val_warehouse_window(mut p, first, count, within, after)?
+            return
+        }
+        // T-SQL ordered aggregates, user routines and explicit ALL
+        // have a partition-only OVER. DISTINCT cannot use OVER.
+        if mssql && (within || routine || quantified) {
+            if quantified && p.t[first].word("DISTINCT") { fail val_error(p, "DISTINCT is not allowed with OVER") }
+            val_window(mut p, .PartitionOnly)?
+            return
+        }
+        if p.dialect == "duckdb" { p.duck_windows.push(p.i) }
+        if val_matches(p, "(") { val_window(mut p)? }
+        else if val_lint_window_name(p) { p.i += 1 }
+        else if p.dialect == "duckdb" { val_duck_ident(mut p)? }
+        else if p.dialect == "bigquery" && !p.lint_extensions { val_bigquery_identifier(mut p)? }
+        else if p.dialect == "postgres" { val_pg_ident(mut p)? }
+        else if val_in_family(p, "mssql") { val_mssql_window_name(mut p)? }
+        else if val_in_family(p, "databricks") { val_spark_name_part(mut p)? }
+        else { val_ident(mut p)? }
     }
 }
 
@@ -117,9 +512,11 @@ priv fn val_overflow(mut p: ValParser) fails { ValError } {
     if val_take(mut p, "ERROR") { return }
     val_need(mut p, "TRUNCATE")?
     if val_kind(p, "string") { val_expr(mut p)? }
-    else if val_key(p) != "WITH" && val_key(p) != "WITHOUT" {
+    else if !val_matches(p, "WITH") && !val_matches(p, "WITHOUT") &&
+        !(p.dialect == "oracle" && val_matches(p, ")")) {
         fail val_expected(p, "either filler, WITH, or WITHOUT in LISTAGG")
     }
+    if p.dialect == "oracle" && val_matches(p, ")") { return }
     if !val_take(mut p, "WITH") && !val_take(mut p, "WITHOUT") {
         fail val_expected(p, "either WITH or WITHOUT in LISTAGG")
     }
@@ -127,6 +524,10 @@ priv fn val_overflow(mut p: ValParser) fails { ValError } {
 }
 
 priv fn val_date_field(mut p: ValParser) fails { ValError } {
+    if p.dialect == "vertica" && val_pair(mut p, "TIME", "ZONE") { return }
+    if val_in_family(p, "databricks") && val_take(mut p, "DOW_ISO") { return }
+    if p.dialect == "duckdb" && (val_take(mut p, "WEEKOFYEAR") || val_take(mut p, "YEARWEEK") ||
+        val_take(mut p, "ERA")) { return }
     if val_take(mut p, "WEEK") {
         if (p.dialect == "generic" || p.dialect == "bigquery") && val_take(mut p, "(") {
             val_ident(mut p)?
@@ -134,19 +535,27 @@ priv fn val_date_field(mut p: ValParser) fails { ValError } {
         }
         return
     }
-    let custom = (p.dialect is "generic" | "postgres" | "snowflake") &&
+    let custom = (dialect_family(p.dialect) is "generic" | "postgres" | "snowflake") &&
         (val_kind(p, "word") || val_kind(p, "quoted"))
-    let quoted = (p.dialect is "generic" | "postgres" | "snowflake" | "redshift" | "duckdb") &&
+    let quoted = (dialect_family(p.dialect) is "generic" | "postgres" | "snowflake" | "redshift" | "duckdb" | "dremio") &&
         val_plain_literal(p) && p.t[p.i].text.starts_with("'")
-    if !custom && !quoted && !val_interval_unit(p) &&
+    let abbreviation = p.dialect == "redshift" && (val_key(p) is
+        "MILLENNIA" | "MIL" | "MILS" | "CENTURIES" | "C" | "CENT" | "CENTS" |
+        "DECADES" | "DEC" | "DECS" | "Y" | "YR" | "YRS" | "QTR" | "QTRS" | "MON" | "MONS" |
+        "W" | "DW" | "WEEKDAY" | "DY" | "YEARDAY" | "D" | "H" | "HR" | "HRS" | "M" | "MIN" |
+        "MINS" | "S" | "SEC" | "SECS" | "MS" | "MSEC" | "MSECS" | "MSECOND" | "MSECONDS" |
+        "MILLISEC" | "MILLISECS" | "MILLISECON" | "MICROSEC" | "MICROSECS" | "USECOND" |
+        "USECONDS" | "US" | "USEC" | "USECS")
+    if !custom && !quoted && !abbreviation && !val_interval_unit(p) &&
         !(val_key(p) is "DAYOFWEEK" | "DAYOFYEAR" | "DATE" | "DATETIME" | "ISOWEEK" |
           "TIME" | "TIMEZONE_ABBR" | "TIMEZONE_REGION") { fail val_expected(p, "date/time field") }
     p.i += 1
 }
 
 priv fn val_json_clauses(mut p: ValParser) fails { ValError } {
-    if (val_key(p) == "ABSENT" || val_key(p) == "NULL") &&
-        val_next(p) == "ON" && val_at(p.t, p.i + 2) == "NULL" { p.i += 3 }
+    if (p.dialect is "mysql" | "mariadb") && val_mysql_qualifier(p) { return }
+    if (val_matches(p, "ABSENT") || val_matches(p, "NULL")) &&
+        val_next_is(p, "ON") && val_at(p.t, p.i + 2) == "NULL" { p.i += 3 }
     if val_take(mut p, "RETURNING") { val_type(mut p)? }
 }
 
@@ -170,70 +579,184 @@ priv fn val_retry_argument(p: ValParser, start: u64, op: u64, level: u64) -> boo
 }
 
 priv fn val_function_arg(mut p: ValParser) fails { ValError } {
+    if p.lint_extensions && val_lint_call_argument(mut p)? { return }
+    if p.dialect == "sparksql" {
+        let _ = val_spark_argument(mut p)?
+        return
+    }
+    if p.dialect == "snowflake" && val_snow_lambda_arrow(p.t, p.i) < p.t.len() {
+        let group = val_take(mut p, "(")
+        loop {
+            val_ident(mut p)?
+            if !(val_key(p) is "," | ")" | "->") { val_type(mut p)? }
+            if !group || !val_take(mut p, ",") { break }
+        }
+        if group { val_need(mut p, ")")? }
+        val_need(mut p, "->")?
+        val_expr(mut p)?
+        return
+    }
+    if p.dialect == "flink" {
+        let named = val_ident_at(p) && val_next_is(p, "=>")
+        let object = if named { p.i + 2 } else { p.i }
+        if (val_at(p.t, object) is "TABLE" | "MODEL") && object + 1 < p.t.len() &&
+            (p.t[object + 1].ident() || (p.t[object].word("TABLE") && p.t[object + 1].text == "(" &&
+                (val_at(p.t, object + 2) is "SELECT" | "WITH"))) {
+            p.i = object
+            val_flink_object_argument(mut p)?
+            return
+        }
+    }
+    if val_in_family(p, "databricks") && val_matches(p, "TABLE") &&
+        val_next_is(p, "(") && (val_at(p.t, p.i + 2) is "SELECT" | "WITH") {
+        p.i += 2
+        val_derived(mut p)?
+        return
+    }
+    if (dialect_family(p.dialect) is "postgres" | "redshift") && val_take(mut p, "VARIADIC") {
+        if val_key(p) is ")" | "," | "" { fail val_expected(p, "an expression after VARIADIC") }
+    }
     let start = p.i
-    let expr_name = p.dialect == "mssql" || p.dialect == "postgres"
-    if !expr_name && val_ident_at(p) && ((val_next(p) is "=>" | "VALUE") ||
+    let expr_name = p.dialect == "mssql" || val_in_family(p, "postgres")
+    // DuckDB's named labels allow type and function keywords. Equality
+    // still requires an expression on the left, including literal values.
+    if p.dialect == "duckdb" && !p.lint_extensions && (val_matches(p, "LAMBDA") ||
+        (val_next(p) is ":=" | "=>" | "=") &&
+        (val_duck_reserved(p) || val_next_is(p, "=") && val_duck_colid_reserved(p))) {
+        val_expr(mut p)?
+        return
+    }
+    let named = if p.dialect == "duckdb" && val_next_is(p, ":=") { p.t[p.i].ident() } else { val_ident_at(p) }
+    if !expr_name && named && ((val_next(p) is "=>" | "VALUE") ||
         val_argument_assignment(val_next(p), p.dialect)) {
         p.i += 1
+        // DuckDB's label = value is an equality. Its left side is
+        // already consumed, so resume without nesting the argument again.
+        if p.dialect == "duckdb" && val_matches(p, "=") {
+            let _ = val_infix(mut p, 0)?
+            return
+        }
+    } else if p.dialect == "duckdb" {
+        // DuckDB wildcards are expressions, including modifiers and
+        // subsequent operators such as count(t.* EXCLUDE (id)).
+        val_expr(mut p)?
+        return
     } else {
         let wildcard = val_argument_expr(mut p)?
+        if wildcard && p.dialect == "snowflake" && (val_key(p) is "ILIKE" | "EXCLUDE") {
+            val_wildcard(mut p)?
+        }
+        if !wildcard && p.dialect == "clickhouse" { val_click_value_alias(mut p)? }
+        if !wildcard && val_in_family(p, "databricks") && val_take(mut p, "AS") { val_ident(mut p)? }
+        // PER applies to the complete argument, including any window or
+        // arithmetic expression. Elsewhere PER remains an ordinary name.
+        if !wildcard && p.dialect == "generic" && val_pair(mut p, "PER", "(") {
+            val_order_list(mut p)?
+            val_need(mut p, ")")?
+        }
         if !expr_name { return }
         // PostgreSQL also treats a qualified star as a scalar expression.
-        if wildcard && (p.dialect != "postgres" || val_at(p.t, start + 1) != "." ||
+        if wildcard && (!val_in_family(p, "postgres") || val_at(p.t, start + 1) != "." ||
             !val_identifier_expr(p.t[start], p.dialect)) { return }
-        if val_key(p) != ":" && val_key(p) != "VALUE" &&
-            (val_key(p) != "=>" || p.dialect == "mssql") { return }
+        if !val_matches(p, ":") && !val_matches(p, "VALUE") &&
+            (!val_matches(p, "=>") || p.dialect == "mssql") { return }
     }
     let op = p.i
     let level = p.level
-    let filters = p.partial_filters.len()
     p.i += 1
+    if p.dialect == "snowflake" && (val_key(p) is "SELECT" | "WITH") {
+        val_query(mut p)?
+        return
+    }
     if (try val_argument_expr(mut p)) is .Err(e) {
         if e.text == "recursion limit exceeded" { fail e }
         let retry = !expr_name && val_retry_argument(p, start, op, level)
         if !retry && (p.t[op].text is "=" | ":=") { fail e }
-        p.i = if retry { start } else { op }
+        val_rewind_expr(mut p, if retry { start } else { op })
         p.level = level
-        p.partial_filters.truncate(filters)
-        if retry { val_expr(mut p)? }
+        if retry && p.dialect == "duckdb" && p.t[start].word("INTERVAL") && p.t[op].word("VALUE") {
+            // The shared VALUE argument fallback treats the separator
+            // itself as the value when the label is an interval prefix.
+            p.i = op
+            val_interval_value(mut p)?
+        } else if retry { val_expr(mut p)? }
     }
 }
 
-priv fn val_window(mut p: ValParser) fails { ValError } {
+// A lambda declaration can look like a tuple or a single name, with an
+// optional type per parameter. Commit only if an arrow follows the group.
+priv fn val_snow_lambda_arrow(t: [Token], start: u64) -> u64 {
+    if start + 1 >= t.len() || (!t[start].ident() && t[start].text != "(") { return t.len() }
+    let i = start
+    if t[i].ident() {
+        i += 1
+        if t[i].text == "->" { return i }
+        if !t[i].ident() { return t.len() }
+        i += 1
+    }
+    if val_at(t, i) == "(" {
+        let depth = t[i].depth
+        i += 1
+        while i < t.len() && t[i].depth > depth { i += 1 }
+        if val_at(t, i) != ")" { return t.len() }
+        i += 1
+    }
+    if val_at(t, i) == "->" { i } else { t.len() }
+}
+
+// Flink table-valued parameters can include per-input window keys. A
+// single key needs no parentheses and ends before the next argument.
+priv fn val_flink_object_argument(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "MODEL") {
+        val_name(mut p)?
+        return
+    }
+    val_need(mut p, "TABLE")?
+    if val_take(mut p, "(") { val_derived(mut p)? }
+    else { val_table_name(mut p)? }
+    if val_pair(mut p, "PARTITION", "BY") {
+        if val_take(mut p, "(") {
+            val_expr_list(mut p)?
+            val_need(mut p, ")")?
+        } else { val_expr(mut p)? }
+    }
+    if val_pair(mut p, "ORDER", "BY") {
+        if val_take(mut p, "(") {
+            val_order_list(mut p)?
+            val_need(mut p, ")")?
+        } else {
+            val_expr(mut p)?
+            val_order_options(mut p)
+        }
+    }
+}
+
+priv fn val_unpack_columns(p: ValParser) -> bool {
+    p.dialect == "duckdb" && val_has_pair(p, "*", "COLUMNS") &&
+        val_at(p.t, p.i + 2) == "("
+}
+
+priv fn val_columns_call(mut p: ValParser) fails { ValError } {
     val_need(mut p, "(")?
-    if val_kind(p, "quoted") || (val_kind(p, "word") && !completion_keyword(val_key(p))) {
-        p.i += 1
-    }
-    if val_pair(mut p, "PARTITION", "BY") { val_expr_list(mut p)? }
-    if val_pair(mut p, "ORDER", "BY") { val_order_list(mut p)? }
-    if val_take(mut p, ")") { return }
-    match val_key(p) {
-        "ROWS" | "RANGE" | "GROUPS" => p.i += 1,
-        _ => fail val_read_expected(mut p, "ROWS, RANGE, GROUPS"),
-    }
-    let between = val_take(mut p, "BETWEEN")
-    val_window_bound(mut p)?
-    if between {
-        val_need(mut p, "AND")?
-        val_window_bound(mut p)?
-    }
+    val_expr(mut p)?
     val_need(mut p, ")")?
 }
 
-priv fn val_window_bound(mut p: ValParser) fails { ValError } {
-    if val_pair(mut p, "CURRENT", "ROW") { return }
-    if !val_take(mut p, "UNBOUNDED") {
-        // Single-quoted frame bounds use interval grammar without the keyword.
-        if val_plain_literal(p) && p.t[p.i].text.starts_with("'") { val_interval_value(mut p)? }
-        else { val_expr(mut p)? }
+priv fn val_aliased_arguments(mut p: ValParser, tuple: bool = false) fails { ValError } {
+    if p.dialect == "clickhouse" {
+        let _ = val_click_arguments(mut p, tuple)?
+        return
     }
-    if !val_take(mut p, "PRECEDING") && !val_take(mut p, "FOLLOWING") {
-        fail val_expected(p, "PRECEDING or FOLLOWING")
+    loop {
+        val_expr(mut p)?
+        if val_take(mut p, "AS") { val_ident(mut p)? }
+        if !val_take(mut p, ",") || (p.dialect == "generic" && val_matches(p, ")")) { break }
     }
 }
 
 priv fn val_filter_dialect(dialect: str) -> bool {
-    dialect is "generic" | "postgres" | "duckdb" | "sqlite" | "hive" | "databricks"
+    dialect_family(dialect) is "generic" | "postgres" | "duckdb" | "sqlite" | "hive" | "databricks" |
+        "trino" | "ansi" | "flink" | "vertica" | "clickhouse"
 }
 
 // Consult the grammar only for possible partial calls. A derived table
@@ -242,7 +765,7 @@ priv fn val_partial_filter_tokens(sql: str, t: [Token], dialect: str) -> Vec<u64
     for i in 1..t.len() {
         if !t[i].word("FILTER") || t[i - 1].text != ")" ||
             (val_at(t, i + 1) == "(" && val_at(t, i + 2) == "WHERE") { continue }
-        let p = ValParser { t, sql, dialect }
+        let p = ValParser { t, sql, dialect, recover_filters: true }
         if (try val_statement(mut p)).is_err() { return [] }
         return move p.partial_filters
     }

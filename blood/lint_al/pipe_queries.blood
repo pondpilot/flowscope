@@ -1,0 +1,45 @@
+namespace flowscope
+
+// Later pipe stages and storage clauses can use an input alias outside
+// its SELECT's diagnostic scope. Do not edit a potentially live binding.
+priv fn al_binding_after_query(doc: LintInput, query: AlQuery, name: str, mode: str) -> bool {
+    if query.binding_end <= query.end { return false }
+    for i in query.end + 1..query.binding_end {
+        let t = doc.tokens[i]
+        if t.ident() && al_prefix(t, mode, doc.dialect) == name { return true }
+    }
+    false
+}
+
+// A SELECT stage has its own output labels. EXTEND and AGGREGATE do
+// not form SELECT lists for alias checks. A pipe JOIN still declares
+// a table, and subqueries in any of these stages are ordinary queries.
+priv fn al_pipe_queries(
+    doc: LintInput, options: AlOptions, stmt: AlStatement, start: u64, end: u64,
+    mut pending: Vec<AlQuery>, mut found: AlFindings
+) {
+    let t = doc.tokens
+    for stage in query_pipe_stages(t, start, end, doc.dialect) {
+        if stage.start >= stage.end { continue }
+        let query = AlQuery { start: stage.start, end: stage.end, allow_scalar: options.allow_scalar }
+        if t[stage.start].upper is "WITH" | "SELECT" {
+            pending.push(move query)
+            continue
+        }
+        if query_pipe_set(t, stage, doc.dialect) is .Some(op) {
+            for operand in query_pipe_operands(t, op.end, stage.end) {
+                pending.push(AlQuery { start: operand.start, end: operand.end, allow_scalar: options.allow_scalar })
+            }
+            continue
+        }
+        let factors: Vec<AlFactor> = []
+        if query_pipe_join(t, stage, doc.dialect) is .Some(item) &&
+            al_factor(t, item.start, item.end, doc.dialect) is .Some(factor) {
+            factors.push(move factor)
+            query.unique_tables = false
+            let _ = al_tables(doc, options, stmt, query, factors, mut found)
+        }
+        let skip: Map<u64, u64> = Map.new()
+        al_children(doc, query, factors, mut skip, mut pending)
+    }
+}

@@ -1,22 +1,77 @@
 namespace flowscope
 
+test "T-SQL scope resolution takes expressions as method arguments" {
+    for dialect in ["mssql", "fabric"] {
+        check_val_accept("SELECT ::FOO(a, b), GEOGRAPHY::Point(t.lat, t.lon + 1, 4326).STDistance(t.dst) FROM t", dialect)
+        check_val_accept("SELECT geography::STGeomFromText('POINT(1 2)', 4326), x::DECIMAL(10, 2) FROM t", dialect)
+        check_val_error("SELECT ::FOO(x, )", dialect, "an expression, found: )")
+        check_val_error("SELECT GEOGRAPHY::Point(t.x, t.y + ) FROM t", dialect, "an expression, found: )")
+    }
+    check_val_error("SELECT ::FOO(a, b)", "postgres", "an expression, found: ::")
+}
+
+test "T-SQL full-text predicates and embedding calls require their clause markers" {
+    for dialect in ["mssql", "fabric"] {
+        check_val_accept("SELECT AI_GENERATE_EMBEDDINGS(d.body USE MODEL [model_name] PARAMETERS @options) FROM docs d", dialect)
+        check_val_accept("SELECT * FROM docs WHERE FREETEXT((body, title), @term, LANGUAGE 1033) OR CONTAINS(*, N'text', LANGUAGE N'English')", dialect)
+        check_val_error("SELECT AI_GENERATE_EMBEDDINGS(v USE other)", dialect, "Expected: MODEL, found: other")
+        check_val_error("SELECT CONTAINS(body, 'term', LANGUAGE)", dialect, "a value, found: )")
+    }
+}
+
+test "WEIGHT_STRING keeps a conversion target separate from positional arguments" {
+    for dialect in ["mysql", "mariadb"] {
+        check_val_accept("SELECT WEIGHT_STRING('1' AS CHAR(1)), WEIGHT_STRING(value AS BINARY(4)), WEIGHT_STRING(value), WEIGHT_STRING(value, 0, 3, 0) FROM t", dialect)
+        check_val_error("SELECT WEIGHT_STRING('1' AS INT)", dialect, "CHAR or BINARY")
+        check_val_error("SELECT WEIGHT_STRING('1' AS CHAR(x))", dialect, "literal int, found: x")
+        check_val_error("SELECT WEIGHT_STRING('1' AS BINARY(4), 2)", dialect, "Expected: ), found: ,")
+    }
+}
+
+test "Oracle conversion defaults and character set selectors have dedicated syntax" {
+    check_val_accept("SELECT CASE WHEN DBMS_LOB.GETLENGTH(info) < 32000 THEN DBMS_LOB.SUBSTR(info) END AS txt FROM t", "oracle")
+    check_val_accept("SELECT PRIOR t.name AS parent_name, name FROM tree t CONNECT BY NOCYCLE PRIOR id = parent_id", "oracle")
+    check_val_accept("SELECT t.prior, t.name FROM tree t", "oracle")
+    check_val_error("SELECT PRIOR AS foo", "oracle", "an expression after PRIOR")
+    check_val_error("SELECT PRIOR FROM tree", "oracle", "an expression after PRIOR")
+    check_val_error("SELECT DBMS_LOB.SUBSTR(info, ) FROM t", "oracle", "end of statement, found: (")
+    check_val_accept("SELECT TO_NUMBER(t.v DEFAULT t.fallback ON CONVERSION ERROR, '9999'), CHR(t.code USING NCHAR_CS) FROM t", "oracle")
+    check_val_accept("SELECT TO_DATE(v DEFAULT NULL ON CONVERSION ERROR, fmt) FROM t", "oracle")
+    check_val_accept("SELECT XMLTABLE('x' PASSING doc RETURNING SEQUENCE BY REF COLUMNS a VARCHAR2, b FLOAT) FROM t", "oracle")
+    check_val_error("SELECT TO_NUMBER(v DEFAULT 0 ON ERROR)", "oracle", "Expected: CONVERSION, found: ERROR")
+    check_val_error("SELECT CHR(x USING invalid)", "oracle", "Expected: NCHAR_CS, found: invalid")
+}
+
 test "quantified comparisons distinguish a subquery from a parenthesized value" {
     check_val_accept("SELECT x = ANY(SELECT y FROM t).value AS yes", "generic")
     check_val_accept("SELECT x = ALL(SELECT 1)[2] AS yes", "postgres")
     check_val_accept("SELECT x = SOME(SELECT 1) COLLATE x.y = t.z AS yes FROM t", "mysql")
     check_val_accept("SELECT x = ANY(vals) AS result FROM tbl t", "mssql")
     check_val_accept("SELECT NULL = ANY(a ILIKE ANY (flag, t.zz)) AS result FROM tbl t", "postgres")
+    check_val_accept("SELECT 'foo' LIKE ALL (ARRAY['f%', '%o']), t.name NOT ILIKE SOME (SELECT pattern FROM p) FROM t", "postgres")
+    check_val_error("SELECT x LIKE SOME FROM t", "postgres", "an expression, found: SOME")
     check_val_accept("SELECT COALESCE(a = all((select b)) collate x.y = t.z,t.a) AS r FROM tbl t", "duckdb")
     check_val_error("SELECT x = ANY((SELECT 1))[2] AS f", "generic", "No infix parser for token LBracket")
-    check_val_error("SELECT x = ALL((SELECT 1)) COLLATE x AS f", "postgres", "keyword: COLLATE")
+    check_val_accept("SELECT x = ALL((SELECT 1)) COLLATE x AS f", "postgres")
+    check_val_error("SELECT x = ALL((SELECT 1)) COLLATE", "postgres", "Expected: identifier, found: EOF")
 }
 
 test "function names can also be reserved expression names" {
     for dialect in ["generic", "postgres", "mysql", "mssql", "duckdb", "bigquery"] {
-        check_val_accept("SELECT ARRAY(with), ARRAY(select, y), CAST(), TRY_CAST(x,y) FROM t", dialect)
-        check_val_accept("SELECT case(x) + case(z), CASE WHEN x THEN case(y) ELSE 0 END FROM t", dialect)
+        if dialect == "duckdb" {
+            check_val_accept(r#"SELECT "array"("with"), "array"("select", y), "cast"(), TRY_CAST(x,y) FROM t"#, dialect)
+            check_val_accept(r#"SELECT "case"(x) + "case"(z), CASE WHEN x THEN "case"(y) ELSE 0 END FROM t"#, dialect)
+            check_query_lint_only("SELECT ARRAY(with), ARRAY(select, y), CAST(), TRY_CAST(x,y) FROM t", dialect)
+            check_query_lint_only("SELECT case(x) + case(z), CASE WHEN x THEN case(y) ELSE 0 END FROM t", dialect)
+        } else if dialect != "postgres" {
+            check_val_accept("SELECT ARRAY(with), ARRAY(select, y), CAST(), TRY_CAST(x,y) FROM t", dialect)
+            check_val_accept("SELECT case(x) + case(z), CASE WHEN x THEN case(y) ELSE 0 END FROM t", dialect)
+        }
         check_val_accept("SELECT {fn SUM(x)}, {d '2025-01-01'} FROM t", dialect)
     }
+    check_val_accept(r#"SELECT r.case(x), "case"(y), "cast"(), CASE WHEN x THEN y END FROM t"#, "postgres")
+    check_val_error("SELECT case(x) + case(z) FROM t", "postgres", "Expected: WHEN, found: FROM")
+    check_val_error("SELECT CAST()", "postgres", "an expression, found: )")
     check_val_error("SELECT CAST(x", "generic", "Expected: AS, found: EOF")
     check_val_error("SELECT CAST(x AS DATE FORMAT fmt)", "generic", "Expected: a concrete value, found: fmt")
     check_val_error("SELECT ARRAY(with)", "snowflake", "Expected: identifier, found: )")
@@ -24,12 +79,14 @@ test "function names can also be reserved expression names" {
     check_val_accept("SELECT MAP {t.x:t.y, t.a:t.b} FROM t", "duckdb")
 }
 
-test "the collation suffix attaches to a prefix, before field access" {
+test "the collation suffix can follow compound fields in supporting dialects" {
     check_val_accept("SELECT (t.x) COLLATE c AS b FROM t", "generic")
     check_val_accept("SELECT x COLLATE schema.name AS label FROM t", "postgres")
     check_val_error("SELECT t.x COLLATE c AS b FROM t", "generic", "end of statement, found: c")
-    check_val_error("SELECT t.x COLLATE c AS b FROM t", "postgres", "keyword: COLLATE")
-    check_val_error("SELECT BINARY t.x COLLATE abc AS result FROM tbl t", "mysql", "end of statement, found: abc")
+    check_val_accept("SELECT t.x COLLATE c AS b FROM t", "postgres")
+    check_val_accept("SELECT BINARY t.x COLLATE abc AS result FROM tbl t", "mysql")
+    check_val_error("SELECT t.x COLLATE", "postgres", "Expected: identifier, found: EOF")
+    check_val_error("SELECT t.x COLLATE abc.", "mysql", "Expected: identifier, found: EOF")
     check_val_error("SELECT DATE '2025-01-01' COLLATE n FROM t", "generic", "end of statement, found: n")
 }
 
@@ -44,23 +101,55 @@ test "BINARY precision is a literal unsigned integer" {
 test "argument modifiers, operators and hex literals preserve diagnostics" {
     check_val_accept("SELECT FIRST_VALUE(x IGNORE NULLS) OVER () FROM t", "oracle")
     check_val_error("SELECT FIRST_VALUE(x IGNORE NULLS) OVER () FROM t", "postgres", "Expected: ), found: IGNORE")
-    check_val_error("SELECT LISTAGG(x, ',' ON OVERFLOW TRUNCATE '...') FROM t", "oracle", "either WITH or WITHOUT in LISTAGG")
+    check_val_accept("SELECT LISTAGG(x, ',' ON OVERFLOW TRUNCATE '...') FROM t", "oracle")
+    check_val_error("SELECT LISTAGG(x, ',' ON OVERFLOW TRUNCATE '...' WITH) FROM t", "oracle", "Expected: COUNT, found: )")
     check_val_error("SELECT x NOT MEMBER OF (a)", "mysql", "Expected: IN or BETWEEN after NOT, found: MEMBER")
-    check_val_error("SELECT x IS NOT y FROM t", "sqlite", "NORMALIZED FROM after IS, found: y")
+    check_val_accept("SELECT x IS NOT y FROM t", "sqlite")
+    check_val_error("SELECT x IS NOT y FROM t", "postgres", "NORMALIZED FROM after IS, found: y")
+    check_val_error("SELECT x IS NOT", "sqlite", "Expected: an expression, found: EOF")
     check_val_error("SELECT x OPERATOR(pg_catalog.+) y", "mysql", "keyword: OPERATOR")
     check_val_error("SELECT 1 AS 0x01abCD", "generic", "an identifier after AS, found: X'01abCD'")
     check_val_error("SET CONTEXT_INFO 0x01010101", "generic", "found: X'01010101'")
 }
 
 test "date fields and trim characters have dialect-specific syntax" {
+    check_val_accept("SELECT EXTRACT('YEAR' FROM CAST('2021-04-01' AS DATE))", "dremio")
+    check_val_error("SELECT EXTRACT('YEAR' FROM )", "dremio", "an expression, found: )")
     check_val_accept("SELECT EXTRACT(WEEK(MONDAY) FROM d), TRIM(name, 'x') FROM t", "bigquery")
     check_val_accept("SELECT EXTRACT('day' FROM t.ts), TRIM('x' FROM name) FROM t", "redshift")
-    check_val_accept("SELECT EXTRACT(custom_field FROM ts), EXTRACT(year, d) FROM t", "postgres")
-    check_val_error("SELECT EXTRACT(yr FROM ts)", "redshift", "Expected: date/time field, found: yr")
-    check_val_error("SELECT EXTRACT(WEEK(MONDAY) FROM d)", "postgres", "Expected 'FROM' or ','")
-    check_val_error("SELECT TRIM(BOTH FROM ' x ')", "ansi", "Expected: ), found: ' x '")
-    check_val_error("SELECT TRIM(x, y)", "postgres", "Expected: ), found: y")
+    check_val_accept("SELECT EXTRACT(custom_field FROM ts), EXTRACT(year FROM d) FROM t", "postgres")
+    check_val_error("SELECT EXTRACT(year, d)", "postgres", "Expected: FROM, found: ,")
+    check_val_accept("SELECT EXTRACT(yr FROM ts)", "redshift")
+    check_val_error("SELECT EXTRACT(bad_unit FROM ts)", "redshift", "Expected: date/time field, found: bad_unit")
+    check_val_error("SELECT EXTRACT(WEEK(MONDAY) FROM d)", "postgres", "Expected: FROM, found: (")
+    check_val_accept("SELECT TRIM(BOTH FROM ' x ')", "ansi")
+    check_val_error("SELECT TRIM(BOTH FROM )", "ansi", "Expected: an expression, found: )")
+    check_val_accept("SELECT TRIM(x, y), TRIM(FROM z), TRIM(BOTH x FROM y) FROM t", "postgres")
     check_val_error("SELECT TRIM()", "generic", "Expected: an expression, found: )")
+}
+
+test "PostgreSQL special calls enforce their argument syntax" {
+    check_val_accept("SELECT TREAT(x AS text), TREAT(y AS public.widget), CAST(x AS int), NULLIF(x, y) FROM t", "postgres")
+    check_val_accept("SELECT ROW(), ROW(1), GROUPING(x), MERGE_ACTION(), NORMALIZE(x, NFC), COALESCE(x), GREATEST(y), LEAST(z) FROM t", "postgres")
+    check_val_accept("SELECT CURRENT_TIME(3), CURRENT_TIMESTAMP(0), LOCALTIME(1), LOCALTIMESTAMP(6)", "postgres")
+    check_val_error("SELECT CAST(1)", "postgres", "Expected: AS, found: )")
+    check_val_error("SELECT TREAT(x, text)", "postgres", "Expected: AS, found: ,")
+    check_val_error("SELECT NULLIF(1)", "postgres", "Expected: ,, found: )")
+    check_val_error("SELECT GROUPING()", "postgres", "an expression, found: )")
+    check_val_error("SELECT MERGE_ACTION(1)", "postgres", "Expected: ), found: 1")
+    check_val_error("SELECT NORMALIZE(x, XYZ)", "postgres", "a Unicode normal form, found: XYZ")
+    check_val_error("SELECT CURRENT_TIME()", "postgres", "literal int, found: )")
+    check_val_error("SELECT CURRENT_TIMESTAMP(x)", "postgres", "literal int, found: x")
+}
+
+test "DuckDB distinguishes keyword expressions from ordinary routine names" {
+    check_val_accept("SELECT COALESCE(x, 1,), main.coalesce(), \"coalesce\"(), (x).coalesce() FROM t", "duckdb")
+    check_val_error("SELECT COALESCE()", "duckdb", "an expression, found: )")
+    check_val_accept("SELECT SUBSTR('abc', 2) OVER (), CEIL(x, 2) FILTER (WHERE ok), FLOOR(x) OVER () FROM t", "duckdb")
+    check_val_error("SELECT SUBSTR('abc' FROM 2)", "duckdb", "Expected: ), found: FROM")
+    check_val_error("SELECT FLOOR(x TO DAY)", "duckdb", "Expected: ), found: TO")
+    check_val_accept("SELECT SUBSTRING('abc' FROM 2)", "duckdb")
+    check_val_error("SELECT SUBSTRING('abc' FROM 2) OVER ()", "duckdb", "end of statement, found: OVER")
 }
 
 test "SQL string expressions validate their operands and reuse normal call syntax" {
@@ -72,6 +161,19 @@ test "SQL string expressions validate their operands and reuse normal call synta
     check_val_error("SELECT SUBSTR(SUM(x) FILTER (WHERE y) FROM 2)", "mysql", "Expected: ), found: FILTER")
 }
 
+test "VALUE in a keyword argument remains a parameter or operand after a prefix" {
+    for dialect in ["generic", "sparksql", "snowflake", "oracle"] {
+        check_val_accept("SELECT CAST(:value AS INT), CAST(-value AS INT), CAST((value) AS INT) FROM t", dialect)
+        check_val_accept("SELECT CAST(CASE value WHEN 1 THEN 2 END AS INT) FROM t", dialect)
+    }
+    check_val_accept("SELECT TRY_CAST(: /* gap */ value AS STRING), CAST(NOT value AS BOOLEAN) FROM t", "sparksql")
+    check_val_accept("SELECT SUBSTRING(:value FROM 2 FOR 3), OVERLAY(:value PLACING 'x' FROM 1)", "sparksql")
+    check_val_accept("SELECT CAST(label VALUE col), CAST(key => 1)", "generic")
+    for args in ["a VALUE b AS STRING", ":(value) AS INT", ":value AS", ": AS STRING"] {
+        assert (try parse_sql_with_dialect("SELECT CAST($args)", "sparksql")).is_err()
+    }
+}
+
 test "conversion distinguishes type-first syntax from character set conversion" {
     check_val_accept("SELECT CONVERT(x USING utf8), CONVERT(x, CHAR CHARACTER SET utf8)", "mysql")
     check_val_accept("SELECT TRY_CONVERT(DECIMAL(12, 3), x), CONVERT(VARCHAR(12), ts, 120)", "mssql")
@@ -81,12 +183,26 @@ test "conversion distinguishes type-first syntax from character set conversion" 
     check_val_error("SELECT CONVERT(x USING utf8)", "redshift", "Expected: ,, found: USING")
 }
 
+test "PostgreSQL substring accepts both start positions and SQL regular expressions" {
+    check_val_accept("SELECT substring('Thomas' SIMILAR 'foo' ESCAPE '#')", "postgres")
+    check_val_accept("SELECT substring('abc' FOR 2 FROM 1)", "postgres")
+    check_val_accept("SELECT substring(x SIMILAR TO 'foo', 1) FROM t", "postgres")
+    check_val_accept("SELECT * FROM substring('abc' FOR 2 FROM 1)", "postgres")
+    check_val_accept("SELECT * FROM substring('Thomas' SIMILAR 'foo' ESCAPE '#')", "postgres")
+    check_val_error("SELECT substring('abc' SIMILAR 'foo')", "postgres", "Expected: ESCAPE")
+    check_val_error("SELECT substring('abc' FOR 2 FROM )", "postgres", "an expression, found: )")
+    check_val_error("SELECT substring('abc' FOR 2 FROM 1)", "generic", "Expected: )")
+}
+
 test "a qualified call requires a function and not a keyword expression" {
     check_val_accept("SELECT t.SUBSTR(), t.CEIL(x, y), t.fn(y), t.CAST(x), t.OVERLAY(a, b) FROM t", "generic")
     check_val_accept("SELECT t.USER(), t.TRUE() FROM t", "mssql")
     check_val_accept("SELECT t.CEIL(y).x FROM t", "generic")
-    check_val_error("SELECT SAFE.SUBSTR('foo', 0, -2)", "bigquery", "end of statement, found: (")
-    check_val_error("SELECT t.USER() FROM t", "postgres", "end of statement, found: (")
+    check_val_accept("SELECT SAFE.SUBSTR('foo', 0, -2)", "bigquery")
+    check_val_error("SELECT SAFE.SUBSTR('foo', 0, )", "bigquery", "Expected: an expression, found: ) at Line: 1, Column: 30")
+    check_val_error("SELECT (x).(SAFE.SUBSTR)(0, )", "bigquery", "Expected: an expression, found: ) at Line: 1, Column: 29")
+    check_val_accept("SELECT t.USER(), t.CAST(x), t.NULLIF(x), t.TRIM(x) FROM t", "postgres")
+    check_val_error("SELECT t.CAST(x AS int) FROM t", "postgres", "end of statement, found: (")
     check_val_error("SELECT t.TRUE() FROM t", "generic", "end of statement, found: (")
     check_val_error("SELECT t.'fn'() FROM t", "generic", "end of statement, found: (")
 }
@@ -115,7 +231,10 @@ test "placeholder names are adjacent words or ordinary numeric tokens" {
 
 test "keyword calls retain their ordinary argument alternatives" {
     check_val_accept("SELECT POSITION(t.x > 1 IN (t.y)), POSITION(t.and IN t.c) FROM tbl t", "generic")
-    check_val_accept("SELECT POSITION(and IN t.c), EXTRACT(NOT FROM) FROM tbl t", "postgres")
+    check_val_accept("SELECT POSITION(and IN t.c), EXTRACT(NOT FROM) FROM tbl t", "generic")
+    check_val_accept(r#"SELECT POSITION("and" IN t.c), EXTRACT("NOT" FROM ts) FROM tbl t"#, "postgres")
+    check_val_error("SELECT POSITION(and IN t.c)", "postgres", "an expression, found: and")
+    check_val_error("SELECT EXTRACT(NOT FROM)", "postgres", "date/time field, found: NOT")
     check_val_accept("SELECT CONVERT(t.x, 1 ORDER BY t.y), TRY_CONVERT(t.x, 1 ORDER BY t.y) FROM tbl t", "mssql")
     check_val_error("SELECT CASE (s.*) WHEN s.y THEN 1 END FROM sales s", "generic", "end of statement, found: s")
     check_val_error("SELECT CASE (s).* WHEN s.y THEN 1 END FROM sales s", "generic", "end of statement, found: .")
@@ -128,4 +247,14 @@ test "NOT can introduce a call when a parenthesized operand is not valid" {
     check_val_error("SELECT NOT(x ORDER BY )", "generic", "Expected: ), found: ORDER")
     check_val_error("SELECT NOT((x).*)", "generic", "Expected: ), found: .")
     check_val_error("SELECT NOT(t.* + 1)", "generic", "Expected: ), found: .")
+}
+
+test "Trino LISTAGG and GROUPING parse their dedicated argument lists" {
+    check_val_accept("SELECT LISTAGG(DISTINCT v, ',' ON OVERFLOW TRUNCATE '...' WITH COUNT) WITHIN GROUP (ORDER BY v) FILTER (WHERE ok) FROM t", "trino")
+    check_val_accept("SELECT GROUPING(t.x,y), LISTAGG(v) WITHIN GROUP (ORDER BY v) OVER w FROM t", "trino")
+    check_val_error("SELECT listagg(v, 1) WITHIN GROUP (ORDER BY v)", "trino", "a string literal, found: 1")
+    check_val_error("SELECT listagg(v, ',') FROM t", "trino", "WITHIN GROUP, found: FROM")
+    check_val_error("SELECT listagg(v) WITHIN", "trino", "WITHIN GROUP, found: WITHIN")
+    check_val_error("SELECT grouping(a+2)", "trino", "Expected: ), found: +")
+    check_val_error("SELECT grouping()", "trino", "identifier, found: )")
 }

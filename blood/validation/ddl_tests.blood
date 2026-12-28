@@ -11,12 +11,34 @@ test "table constraints distinguish operator classes, index options and column c
 }
 
 test "schema and data type syntax is dialect aware" {
-    check_val_accept("CREATE TABLE t (v CHARACTER LARGE OBJECT, n DECIMAL(12, 2) UNSIGNED, d INTERVAL DAY TO SECOND)", "postgres")
+    check_val_accept("CREATE TABLE t (v CHARACTER LARGE OBJECT, n DECIMAL(12, 2) UNSIGNED, d INTERVAL DAY TO SECOND)", "generic")
+    check_val_accept("CREATE TABLE t (v CHARACTER VARYING, n DECIMAL(12, 2), d INTERVAL DAY TO SECOND)", "postgres")
+    check_val_error("CREATE TABLE t (v CHARACTER LARGE OBJECT)", "postgres", "found: LARGE")
+    check_val_error("CREATE TABLE t (n DECIMAL(12, 2) UNSIGNED)", "postgres", "found: UNSIGNED")
     check_val_accept("CREATE TABLE t (LIKE source INCLUDING DEFAULTS) (id INT)", "redshift")
     check_val_accept("CREATE TABLE proj-123.ds.my-table (id INT64, vals ARRAY<STRUCT<name STRING, n INT64>>)", "bigquery")
     check_val_accept("CREATE TABLE t DATA_RETENTION_TIME_IN_DAYS = 1 (id INT) CLONE db..IDENTIFIER('source') AT (OFFSET => -60)", "snowflake")
     check_val_accept("CREATE DYNAMIC TABLE t TARGET_LAG = '5 minutes' WAREHOUSE = w AS SELECT 1 AS x COPY GRANTS", "snowflake")
-    check_val_error("CREATE ICEBERG TABLE t (id INT)", "snowflake", "BASE_LOCATION is required")
+    check_val_accept("CREATE ICEBERG TABLE t (id INT)", "snowflake")
+    check_val_error("CREATE ICEBERG TABLE t", "snowflake", "Iceberg table columns, query or source")
+    check_val_error("CREATE ICEBERG TABLE t (id INT) BASE_LOCATION =", "snowflake", "literal string")
+}
+
+test "Snowflake Iceberg properties keep their names and value grammar separate from table columns" {
+    check_val_accept("CREATE ICEBERG TABLE t (id INT) ICEBERG_VERSION=3 ALLOW_V3_EXPRESSION_DEFAULTS=TRUE ENABLE_DATA_COMPACTION=FALSE", "snowflake")
+    check_val_accept("CREATE ICEBERG TABLE t TABLE_PROPERTIES = ('owner'='one', 'tag'='a,b') AS SELECT id FROM src", "snowflake")
+    check_val_accept("CREATE ICEBERG TABLE t LIKE other ICEBERG_MERGE_ON_READ_BEHAVIOR='auto'", "snowflake")
+    check_val_accept("CREATE ICEBERG TABLE t CATALOG_TABLE_NAME='external_name'", "snowflake")
+    check_val_accept("ALTER ICEBERG TABLE t UPGRADE TO ICEBERG VERSION 3", "snowflake")
+    check_val_accept("ALTER ICEBERG TABLE t SET ENABLE_ICEBERG_MERGE_ON_READ=TRUE TABLE_PROPERTIES=('a'='b')", "snowflake")
+    check_val_accept("ALTER ICEBERG TABLE t UNSET TABLE_PROPERTIES ('a','b')", "snowflake")
+    check_val_error("CREATE ICEBERG TABLE t ()", "snowflake", "Iceberg table columns")
+    check_val_error("CREATE ICEBERG TABLE t (id INT) TABLE_PROPERTIES = ('a'=)", "snowflake", "string literal")
+    check_val_error("CREATE ICEBERG TABLE t (id INT) ICEBERG_MERGE_ON_READ_BEHAVIOR='yes'", "snowflake", "'AUTO'")
+    check_val_error("CREATE TABLE t (id INT) TABLE_PROPERTIES=('a'='b')", "snowflake", "TABLE_PROPERTIES")
+    check_val_error("ALTER ICEBERG TABLE t SET ALLOW_V3_EXPRESSION_DEFAULTS=1", "snowflake", "TRUE or FALSE")
+    check_val_error("ALTER ICEBERG TABLE t UNSET TABLE_PROPERTIES ()", "snowflake", "string literal")
+    check_val_error("ALTER ICEBERG TABLE t UPGRADE TO ICEBERG VERSION 2", "snowflake", "Expected: 3")
 }
 
 test "DDL classification skips table names, storage formats and definers" {
@@ -57,9 +79,10 @@ test "SQL Server table options validate partition bounds and clustered index col
     check_val_error("CREATE TABLE t WITH (CLUSTERED COLUMNSTORE INDEX ORDER i)", "mssql", "a list of columns in parentheses, found: i")
 }
 
-test "ClickHouse view columns require types" {
+test "ClickHouse view columns use a typed list or a list of aliases" {
     check_val_accept("CREATE VIEW dst (x INT) AS SELECT x FROM t", "clickhouse")
-    check_val_error("CREATE VIEW dst (x) AS SELECT x FROM t", "clickhouse", "a data type name, found: )")
+    check_val_accept("CREATE VIEW dst (x) AS SELECT x FROM t", "clickhouse")
+    check_val_error("CREATE VIEW dst (x Int32, y) AS SELECT x, y FROM t", "clickhouse", "a data type name, found: )")
     check_val_accept("CREATE VIEW dst (x) AS SELECT x FROM t", "generic")
     check_val_error("CREATE VIEW dst (x INT) AS SELECT x FROM t", "generic", "Expected: ), found: INT")
 }
@@ -76,7 +99,8 @@ test "SQL Server trigger sequences consume the body through its last delimiter" 
     let sql = "CREATE TRIGGER p ON t AFTER INSERT AS SELECT 1; SELECT * FROM names;"
     assert (try val_parse_ranges(sql, lex(sql, "mssql"), "mssql", mut ranges)).is_ok()
     assert ranges.len() == 1
-    check_val_error("CREATE TRIGGER p ON t AFTER INSERT AS SELECT 1; SELECT * FROM names", "mssql", "Expected: ;, found: EOF")
+    check_val_accept("CREATE TRIGGER p ON t AFTER INSERT AS SELECT 1; SELECT * FROM names", "mssql")
+    check_val_error("CREATE TRIGGER p ON t AFTER INSERT AS SELECT 1; SELECT * FROM", "mssql", "found: EOF")
 }
 
 test "SQLite trigger bodies own their internal statement separators" {
@@ -99,8 +123,10 @@ test "partition bounds and table configuration leave CTAS at the query" {
     check_val_error("CREATE TABLE t (x INT) ENGINE=", "mysql", "Token::Word, found: EOF")
     check_val_accept("CREATE TABLE t PARTITION OF p FOR VALUES IN (MINVALUE + 1)", "postgres")
     check_val_error("CREATE TABLE t PARTITION OF p FOR VALUES FROM (MINVALUE + 1) TO (10)", "postgres", "Expected: ), found: +")
-    check_val_accept("CREATE TABLE t CLONE 1 (id INT)", "generic")
-    check_val_error("CREATE TABLE t CLONE (id INT)", "generic", "end of statement, found: id")
+    check_val_accept("CREATE TABLE t CLONE app.src", "generic")
+    check_val_error("CREATE TABLE t CLONE 1 (id INT)", "generic", "identifier, found: 1")
+    check_val_error("CREATE TABLE t CLONE (id INT)", "generic", "identifier, found: (")
+    check_val_error("CREATE TABLE t CLONE", "generic", "identifier, found: EOF")
 }
 
 test "plain table options distinguish values, identifiers and storage modes" {
@@ -109,9 +135,13 @@ test "plain table options distinguish values, identifiers and storage modes" {
     check_val_accept("CREATE TABLE t INHERITS (base,) ENGINE=foo(,) UNION=(,)", "duckdb")
     check_val_error("CREATE TABLE t TABLESPACE ts STORAGE='memory'", "mysql", "Expected: Token::Word, found: 'memory'")
     check_val_error("CREATE TABLE t TABLESPACE ts STORAGE=other", "generic", "Storage type (DISK or MEMORY), found: other")
-    check_val_error("CREATE TABLE t AUTO_INCREMENT=?", "postgres", "Expected: identifier, found: ?")
+    check_val_error("CREATE TABLE t AUTO_INCREMENT= ?", "postgres", "a table definition or AS, found: AUTO_INCREMENT")
+    check_val_error("CREATE TABLE t AUTO_INCREMENT=?", "postgres", "a table definition or AS, found: AUTO_INCREMENT")
+    check_val_accept("CREATE TABLE t (id int) WITH (opt= ?)", "postgres")
+    check_val_error("CREATE TABLE t (id int) WITH (opt=?)", "postgres", "Expected: ), found: =?")
     check_val_accept(r#"CREATE TABLE t COMMENT=$$text$$"#, "snowflake")
-    check_val_error(r#"CREATE OR ALTER TABLE t COMMENT=$$text$$"#, "snowflake", "Expected: Token::SingleQuotedString")
+    check_val_accept(r#"CREATE OR ALTER TABLE t COMMENT=$$text$$"#, "snowflake")
+    check_val_error("CREATE OR ALTER TABLE t COMMENT=bad", "snowflake", "string literal, found: bad")
 }
 
 test "PostgreSQL transition records can be compared in trigger predicates" {
@@ -119,11 +149,11 @@ test "PostgreSQL transition records can be compared in trigger predicates" {
     check_val_error("CREATE TRIGGER audit AFTER UPDATE ON t WHEN (OLD.* = ) EXECUTE FUNCTION f()", "postgres", "an expression, found: )")
     check_val_accept("CREATE CONSTRAINT TRIGGER check_t AFTER INSERT ON t INITIALLY DEFERRED DEFERRABLE FOR EACH ROW EXECUTE PROCEDURE check_t()", "postgres")
     check_val_accept("CREATE TRIGGER audit AFTER UPDATE ON t REFERENCING OLD TABLE AS prev NEW TABLE AS curr FOR EACH STATEMENT EXECUTE FUNCTION f()", "postgres")
-    check_val_accept("CREATE TRIGGER tr BEFORE UPDATE ON t REFERENCING OLD FOR EACH ROW EXECUTE FUNCTION f()", "postgres")
-    check_val_accept("CREATE TRIGGER tr BEFORE UPDATE ON t FROM 3 EXECUTE FUNCTION f()", "postgres")
+    check_val_error("CREATE TRIGGER tr BEFORE UPDATE ON t REFERENCING OLD FOR EACH ROW EXECUTE FUNCTION f()", "postgres", "TABLE, found: FOR")
+    check_val_error("CREATE TRIGGER tr BEFORE UPDATE ON t FROM 3 EXECUTE FUNCTION f()", "postgres", "identifier, found: 3")
     check_val_error("CREATE TRIGGER tr INSTEAD DELETE ON t EXECUTE FUNCTION f()", "postgres", "one of INSERT or UPDATE or DELETE or TRUNCATE, found: INSTEAD")
     check_val_error("CREATE TRIGGER tr ON t INSTEAD DELETE AS BEGIN END", "mssql", "Expected: OF, found: DELETE")
-    check_val_error("CREATE TRIGGER tr AFTER DELETE ON t EXECUTE PROCEDURE f(varchar(2) int)", "postgres", "a name or type, found: )")
+    check_val_error("CREATE TRIGGER tr AFTER DELETE ON t EXECUTE PROCEDURE f(varchar(2) int)", "postgres", "Expected: ), found: (")
 }
 
 test "DuckDB macro arguments and drop signatures accept a trailing comma" {
@@ -140,8 +170,9 @@ test "spatial SRIDs and conflict actions are column options" {
     check_val_error("CREATE TABLE geom (p POINT SRID)", "mysql", "an expression, found: )")
     check_val_accept("CREATE TABLE users (id INTEGER PRIMARY KEY ON CONFLICT ROLLBACK, name TEXT NOT NULL ON CONFLICT ABORT)", "sqlite")
     check_val_accept("CREATE TABLE t (a INT UNIQUE ON CONFLICT IGNORE, b INT ON CONFLICT FAIL, c INT ON CONFLICT REPLACE)", "generic")
-    check_val_error("CREATE TABLE t (a INTEGER ON CONFLICT UPDATE)", "sqlite", "one of ROLLBACK or ABORT or FAIL or IGNORE or REPLACE, found: UPDATE")
-    check_val_error("CREATE TABLE t (id INTEGER, PRIMARY KEY (id) ON CONFLICT ABORT)", "sqlite", "after column definition, found: ON")
+    check_val_error("CREATE TABLE t (a INTEGER ON CONFLICT UPDATE)", "sqlite", "after column definition, found: ON")
+    check_val_accept("CREATE TABLE t (id INTEGER, PRIMARY KEY (id) ON CONFLICT ABORT)", "sqlite")
+    check_val_error("CREATE TABLE t (id INTEGER, PRIMARY KEY (id) ON CONFLICT UPDATE)", "sqlite", "one of ROLLBACK or ABORT or FAIL or IGNORE or REPLACE, found: UPDATE")
     check_val_error("CREATE TABLE t (a INT ON CONFLICT FAIL)", "mysql", "after column definition, found: ON")
 }
 
@@ -151,29 +182,37 @@ test "Snowflake column policies, tags and identity clauses also apply to views a
     check_val_accept("CREATE VIEW v (x WITH TAG (db.tags.p='private'), y PROJECTION POLICY s.mask) AS SELECT x, y FROM t", "snowflake")
     check_val_accept("CREATE TABLE t (i INT AUTOINCREMENT START 1 INCREMENT 2 NOORDER, j INT IDENTITY(-1, +1) ORDER)", "snowflake")
     check_val_accept("ALTER TABLE t ADD COLUMN i INTEGER IDENTITY START 10000 INCREMENT 1", "snowflake")
-    check_val_error("ALTER TABLE t ADD COLUMN x INT WITH MASKING POLICY p USING(x, x > 0)", "snowflake", "Expected: ), found: >")
+    check_val_accept("ALTER TABLE t ADD COLUMN x INT WITH MASKING POLICY p USING(x, x > 0)", "snowflake")
+    check_val_error("ALTER TABLE t ADD COLUMN x INT WITH MASKING POLICY p USING(x, x > )", "snowflake", "an expression, found: )")
     check_val_error("CREATE TABLE t (x INT TAG (a = 42))", "snowflake", "literal string, found: 42")
-    check_val_error("CREATE TABLE t (x INT IDENTITY START 1 ORDER)", "snowflake", "INCREMENT, found: ORDER")
+    check_val_accept("CREATE TABLE t (x INT IDENTITY START 1 ORDER)", "snowflake")
+    check_val_error("CREATE TABLE t (x INT IDENTITY START 1 INCREMENT ORDER)", "snowflake", "found: ORDER")
     check_val_error("CREATE TABLE t (x INT IDENTITY(1))", "mssql", "Expected: ,, found: )")
     check_val_error("ALTER TABLE t ADD x INT WITH MASKING POLICY p", "postgres", "end of statement, found: WITH")
 }
 
-test "Snowflake table properties validate their value and preserve the generic OR ALTER path" {
+test "Snowflake table properties validate their values also for OR ALTER and OR REPLACE" {
     check_val_accept("CREATE DYNAMIC TABLE dt TARGET_LAG='5 minutes' WAREHOUSE=wh REFRESH_MODE=INCREMENTAL INITIALIZE=ON_CREATE AS SELECT n FROM src", "snowflake")
     check_val_accept("CREATE TABLE t CHANGE_TRACKING=TRUE (n INT) DEFAULT_DDL_COLLATION='fr' WITH TAG (meta.color='red')", "snowflake")
-    check_val_error("CREATE OR REPLACE DYNAMIC TABLE t TARGET_LAG = DOWNSTREAM WAREHOUSE = mywh AS SELECT * FROM my_table", "snowflake", "literal string, found: DOWNSTREAM")
-    check_val_error("CREATE OR ALTER TABLE t (n INT) DEFAULT_DDL_COLLATION = 'fr'", "snowflake", "end of statement, found: DEFAULT_DDL_COLLATION")
-    check_val_error("CREATE DYNAMIC TABLE t REFRESH_MODE = FAST", "snowflake", "AUTO, FULL or INCREMENTAL, found: REFRESH_MODE")
+    check_val_accept("CREATE OR REPLACE DYNAMIC TABLE t TARGET_LAG = DOWNSTREAM WAREHOUSE = mywh AS SELECT * FROM my_table", "snowflake")
+    check_val_accept("CREATE OR ALTER TABLE t (n INT) DEFAULT_DDL_COLLATION = 'fr'", "snowflake")
+    check_val_error("CREATE DYNAMIC TABLE t TARGET_LAG = UPSTREAM", "snowflake", "string literal, found: UPSTREAM")
+    check_val_error("CREATE OR ALTER TABLE t (n INT) DEFAULT_DDL_COLLATION =", "snowflake", "found: EOF")
+    check_val_error("CREATE DYNAMIC TABLE t REFRESH_MODE = FAST", "snowflake", "AUTO, FULL, INCREMENTAL, CUSTOM_INCREMENTAL or ADAPTIVE, found: REFRESH_MODE")
     check_val_error("CREATE TABLE t CHANGE_TRACKING = 1", "snowflake", "TRUE or FALSE, found: 1")
     check_val_error("CREATE TABLE t DATA_RETENTION_TIME_IN_DAYS = -1", "snowflake", "literal int, found: -")
     check_val_error("CREATE TABLE t WITH TAG (k = 42)", "snowflake", "literal string, found: 42")
-    check_val_error("CREATE TRANSIENT SCHEMA s", "snowflake", "an SQL statement, found: TRANSIENT")
-    check_val_error("CREATE OR REPLACE SECURE RECURSIVE VIEW v AS SELECT 1", "snowflake", "after CREATE OR REPLACE, found: SECURE")
+    assert (try parse_sql_with_dialect("CREATE TRANSIENT SCHEMA s", "snowflake")).is_ok()
+    check_val_error("CREATE TRANSIENT SCHEMA", "snowflake", "identifier, found: EOF")
+    check_val_accept("CREATE OR REPLACE SECURE RECURSIVE VIEW v (n) AS SELECT 1", "snowflake")
+    check_val_accept("CREATE OR REPLACE SECURE RECURSIVE VIEW v AS SELECT 1", "snowflake")
+    check_val_error("CREATE OR REPLACE SECURE RECURSIVE VIEW v AS", "snowflake", "found: EOF")
 }
 
-test "Snowflake file names and patterns require quoted strings" {
+test "Snowflake COPY accepts a session parameter for PATTERN but requires literal file names" {
     check_val_accept("COPY INTO t FROM @stage FILE_FORMAT=(TYPE=CSV) PATTERN='.*csv'", "snowflake")
-    check_val_error(r#"COPY INTO t FROM @stage FILE_FORMAT=(TYPE=CSV) PATTERN=$my_var"#, "snowflake", r#"Expected: pattern, found: $my_var"#)
+    check_val_accept(r#"COPY INTO t FROM @stage FILE_FORMAT=(TYPE=CSV) PATTERN=$my_var"#, "snowflake")
+    check_val_error("COPY INTO t FROM @stage FILE_FORMAT=(TYPE=CSV) PATTERN=not_quoted", "snowflake", "Expected: pattern, found: not_quoted")
     check_val_error(r#"COPY INTO t FROM @stage FILES=('good.csv', $file)"#, "snowflake", r#"Expected: file token, found: $file"#)
 }
 
@@ -203,10 +242,14 @@ test "Snowflake stage components permit whitespace only before the separating do
 
 test "extension options, virtual table arguments and foreign servers have distinct grammars" {
     check_val_accept("CREATE EXTENSION IF NOT EXISTS e WITH SCHEMA s VERSION '1.2' CASCADE", "postgres")
-    check_val_error("CREATE EXTENSION e CASCADE", "postgres", "end of statement, found: CASCADE")
-    check_val_error("CREATE EXTENSION e WITH VERSION '2' FROM '1'", "postgres", "end of statement, found: FROM")
-    check_val_error("CREATE VIRTUAL TABLE mail USING fts5('body', id, 100)", "sqlite", "identifier, found: 100")
-    check_val_error("CREATE SERVER ROLE admins AUTHORIZATION sa", "mssql", "FOREIGN, found: admins")
+    check_val_accept("CREATE EXTENSION e CASCADE", "postgres")
+    check_val_accept("CREATE EXTENSION e WITH VERSION '2' FROM '1'", "postgres")
+    check_val_error("CREATE EXTENSION e CASCADE CASCADE", "postgres", "end of statement, found: CASCADE")
+    check_val_error("CREATE EXTENSION e WITH VERSION '2' FROM", "postgres", "identifier, found: EOF")
+    check_utility("CREATE VIRTUAL TABLE mail USING fts5('body', id, 100)", "sqlite")?
+    check_val_error("CREATE VIRTUAL TABLE mail USING fts5('body', id, 100,)", "sqlite", "identifier, found: )")
+    assert (try parse_sql_with_dialect("CREATE SERVER ROLE admins AUTHORIZATION sa", "mssql")).is_ok()
+    check_val_error("CREATE SERVER ROLE admins AUTHORIZATION", "mssql", "identifier, found: EOF")
     let sql = "CREATE SERVER link FOREIGN DATA WRAPPER postgres_fdw OPTIONS(host 'localhost', dbname 'test')"
     assert parse_completion_statement(sql, lex(sql, "postgres"), "postgres")
 }
@@ -215,7 +258,8 @@ test "CREATE and ALTER SCHEMA parse collations and options in clause order" {
     check_val_accept("CREATE SCHEMA IF NOT EXISTS proj.ds DEFAULT COLLATE 'und:ci' OPTIONS(description=\"example\")", "bigquery")
     check_val_accept("CREATE SCHEMA s AUTHORIZATION owner WITH (opt = 1) OPTIONS(x = 2) CLONE other", "generic")
     check_val_accept("ALTER SCHEMA IF EXISTS s ADD REPLICA replica OPTIONS(location = 'us')", "bigquery")
-    check_val_error("ALTER SCHEMA s SET OWNER TO u", "databricks", "ALTER SCHEMA operation, found: SET")
+    check_val_accept("ALTER SCHEMA s SET OWNER TO u", "databricks")
+    check_val_error("ALTER SCHEMA s SET OWNER u", "databricks", "TO, found: u")
     check_val_error("CREATE SCHEMA dataset OPTIONS(description 'bad')", "bigquery", "Expected: =, found: 'bad'")
 }
 
@@ -228,19 +272,26 @@ test "ALTER TABLE consumes exactly the columns and partitions of each operation"
     check_val_accept("ALTER TABLE t DROP INDEX idx, ADD COLUMN p INT FIRST", "mysql")
     check_val_accept("ALTER TABLE t DROP COLUMN IF EXISTS a, DROP COLUMN b, ADD COLUMN IF NOT EXISTS c INT", "postgres")
     check_val_error("ALTER TABLE t DROP COLUMN a, b", "postgres", "after ALTER TABLE, found: b")
-    check_val_error("ALTER TABLE t ADD COLUMN IF NOT EXISTS x INT", "snowflake", "end of statement, found: EXISTS")
-    check_val_error("ALTER TABLE t ADD COLUMN a Int32 AFTER old", "clickhouse", "end of statement, found: AFTER")
-    check_val_error("ALTER TABLE t SET COMMENT = 'hello'", "snowflake", "Expected: (, found: COMMENT")
-    check_val_error("ALTER TABLE t DROP PARTITION FIELD p", "databricks", "Expected: (, found: FIELD")
+    check_val_accept("ALTER TABLE t ADD COLUMN IF NOT EXISTS x INT", "snowflake")
+    check_val_error("ALTER TABLE t ADD COLUMN IF NOT EXISTS x", "snowflake", "a data type name, found: EOF")
+    check_val_accept("ALTER TABLE t ADD COLUMN a Int32 AFTER old", "clickhouse")
+    check_val_error("ALTER TABLE t ADD COLUMN a Int32 AFTER", "clickhouse", "identifier, found: EOF")
+    check_val_accept("ALTER TABLE t SET COMMENT = 'hello'", "snowflake")
+    check_val_error("ALTER TABLE t SET COMMENT = 1", "snowflake", "string literal, found: 1")
+    check_val_accept("ALTER TABLE t DROP PARTITION FIELD p", "databricks")
+    check_val_error("ALTER TABLE t DROP PARTITION FIELD", "databricks", "an expression, found: EOF")
 }
 
 test "ALTER TYPE enum values and Snowflake stages retain the unsupported lineage warning" {
     let inputs = [
         ("postgres", "ALTER TYPE s.status RENAME VALUE 'partially' TO 'partially-reported'"),
         ("postgres", "ALTER TYPE s.status ADD VALUE IF NOT EXISTS 'done' AFTER 'pending'"),
+        ("postgres", "ALTER TYPE s.status OWNER TO user1"),
         ("snowflake", "LS @db .stage"),
         ("snowflake", "LIST @db .stage/path PATTERN='.*csv'"),
         ("snowflake", "CREATE OR REPLACE STAGE db.s URL = 's3://bucket/' STORAGE_INTEGRATION = ext FILE_FORMAT = (TYPE = CSV PARSE_HEADER = TRUE NULL_IF = ('NULL', '-'))"),
+        ("snowflake", "CREATE STAGE s FILE_FORMAT = my_format"),
+        ("snowflake", "CREATE STAGE s STORAGE_INTEGRATION = ext URL = 's3://bucket/'"),
         ("snowflake", "CREATE OR REPLACE USER alice PASSWORD='temp' WITH TAG (department='sales')"),
     ]
     for (dialect, sql) in inputs {
@@ -248,10 +299,11 @@ test "ALTER TYPE enum values and Snowflake stages retain the unsupported lineage
         assert validate_statement(sql, lex(sql, dialect), dialect, mut issues)
         assert issues.len() == 1 && issues[0].code == "UNSUPPORTED_SYNTAX"
     }
-    check_val_error("ALTER TYPE s.status OWNER TO user1", "postgres", "RENAME TO | { RENAME | ADD } VALUE")
-    check_val_error("CREATE STAGE s FILE_FORMAT = my_format", "snowflake", "Expected: (, found: my_format")
-    check_val_error("CREATE STAGE s STORAGE_INTEGRATION = ext URL = 's3://bucket/'", "snowflake", "end of statement, found: URL")
-    check_val_error("CREATE USER 'u'@'localhost' IDENTIFIED BY 'password'", "mysql", "another option, EOF, SemiColon, Comma or ')', found: 'localhost'")
+    check_val_error("ALTER TYPE s.status OWNER TO", "postgres", "identifier, found: EOF")
+    check_val_error("CREATE STAGE s FILE_FORMAT = (FORMAT_NAME = )", "snowflake", "identifier, found: )")
+    check_val_error("CREATE STAGE s STORAGE_INTEGRATION = ext URL =", "snowflake", "string literal, found: EOF")
+    assert (try parse_sql_with_dialect("CREATE USER 'u'@'localhost' IDENTIFIED BY 'password'", "mysql")).is_ok()
+    check_val_error("CREATE USER 'u'@'localhost' IDENTIFIED BY", "mysql", "string literal, found: EOF")
 }
 
 test "sequence, database and index clauses stop before unsupported options" {
@@ -260,17 +312,24 @@ test "sequence, database and index clauses stop before unsupported options" {
     check_val_accept("CREATE DATABASE d DEFAULT CHARACTER SET utf8 COLLATE = utf8_bin", "mysql")
     check_val_accept("CREATE OR REPLACE DATABASE d CLONE src DATA_RETENTION_TIME_IN_DAYS = 7 WITH TAG (k = 'v')", "snowflake")
     check_val_accept("CREATE INDEX idx USING BTREE ON t (x) COMMENT 'key' ALGORITHM=INPLACE LOCK=NONE", "mysql")
-    check_val_error("CREATE INDEX idx ON t (x) WITH (FILLFACTOR=80)", "mssql", "end of statement, found: WITH")
-    check_val_error("CREATE TABLE t (id UInt64 CODEC(ZSTD))", "clickhouse", "after column definition, found: CODEC")
-    check_val_error("CREATE DATABASE d WITH OWNER = postgres", "postgres", "end of statement, found: WITH")
-    check_val_error("CREATE SEQUENCE s NOCACHE", "ansi", "end of statement, found: NOCACHE")
+    check_val_accept("CREATE INDEX idx ON t (x) WITH (FILLFACTOR=80)", "mssql")
+    check_val_error("CREATE INDEX idx ON t (x) WITH (FILLFACTOR=)", "mssql", "literal int, found: )")
+    check_val_accept("CREATE TABLE t (id UInt64 CODEC(ZSTD))", "clickhouse")
+    check_val_error("CREATE TABLE t (id UInt64 CODEC(ZSTD,))", "clickhouse", "function name, found: )")
+    check_val_accept("CREATE DATABASE d WITH OWNER = postgres", "postgres")
+    check_val_error("CREATE DATABASE d WITH OWNER =", "postgres", "identifier, found: EOF")
+    check_val_accept("CREATE SEQUENCE s NOCACHE", "ansi")
+    check_val_error("CREATE SEQUENCE s NOCACHE 5", "ansi", "end of statement, found: 5")
 }
 
 test "numeric DDL options distinguish bind parameters from dollar-quoted literals" {
     check_val_accept(r#"CREATE SEQUENCE s INCREMENT BY -$size START WITH $1"#, "postgres")
     check_val_accept(r#"CREATE TABLE t(id INT GENERATED ALWAYS AS IDENTITY (START WITH $start))"#, "postgres")
     check_val_error(r#"CREATE SEQUENCE s INCREMENT BY $$2$$"#, "postgres", r#"literal number, found: $$2$$"#)
-    check_val_error("CREATE SEQUENCE s CACHE 0xFE", "postgres", "literal number, found: X'FE'")
+    check_val_accept("CREATE SEQUENCE s CACHE 0xFE", "postgres")
+    check_val_error("CREATE SEQUENCE s CACHE X'FE'", "postgres", "literal number, found: X'FE'")
+    check_val_error("CREATE SEQUENCE s CACHE 0xGG", "postgres", "a value, found: 0x")
+    check_val_error("CREATE SEQUENCE s CACHE 0xFE", "generic", "literal number, found: X'FE'")
     check_val_error("CREATE SEQUENCE s CACHE :3L", "generic", "placeholder, found: 3L")
     check_val_accept("CREATE SCHEMA s WITH (x=1,)", "duckdb")
     check_val_accept("CREATE SCHEMA s WITH (,)", "duckdb")
@@ -285,12 +344,16 @@ test "PostgreSQL function signatures and attributes stop at unsupported clauses"
     check_val_accept("CREATE FUNCTION f(IN i INT, j TEXT DEFAULT 'x') RETURNS INT LANGUAGE sql STABLE STRICT PARALLEL SAFE SECURITY INVOKER SET search_path TO app, public RETURN i", "postgres")
     check_val_accept("CREATE FUNCTION f(INT) RETURNS INT AS 'lib', 'fn' LANGUAGE C", "generic")
     check_val_accept("DROP FUNCTION IF EXISTS f(INT), s.g(OUT n TEXT) CASCADE", "postgres")
-    check_val_error("CREATE FUNCTION f() RETURNS SETOF text LANGUAGE sql", "postgres", "end of statement, found: text")
-    check_val_error("CREATE FUNCTION f() LANGUAGE SQL AS 'SELECT 1' WINDOW", "postgres", "end of statement, found: WINDOW")
+    check_val_accept("CREATE FUNCTION f() RETURNS SETOF text LANGUAGE sql AS 'SELECT name FROM t'", "postgres")
+    check_val_accept("CREATE FUNCTION f() LANGUAGE SQL AS 'SELECT 1' WINDOW", "postgres")
+    check_val_error("CREATE FUNCTION f() RETURNS SETOF", "postgres", "a data type name, found: EOF")
+    check_val_error("CREATE FUNCTION f() LANGUAGE SQL AS 'SELECT 1' WINDOW INVALID", "postgres", "end of statement, found: INVALID")
     check_val_error("CREATE FUNCTION f() IMMUTABLE STABLE", "postgres", "IMMUTABLE | STABLE | VOLATILE specified more than once")
     check_val_error("CREATE FUNCTION f() RETURNS INT PARALLEL YES", "postgres", "one of UNSAFE | RESTRICTED | SAFE, found: YES")
-    check_val_error("DROP FUNCTION f(IN i INT, VARIADIC args TEXT)", "postgres", "Expected: ), found: TEXT")
-    check_val_error("CREATE TRIGGER tr AFTER INSERT ON t EXECUTE FUNCTION log('arg')", "postgres", "a data type name, found: 'arg'")
+    check_val_accept("DROP FUNCTION f(IN i INT, VARIADIC args TEXT[])", "postgres")
+    check_val_error("DROP FUNCTION f(IN i INT, VARIADIC)", "postgres", "a data type name, found: )")
+    check_val_accept("CREATE TRIGGER tr AFTER INSERT ON t EXECUTE FUNCTION log('arg')", "postgres")
+    check_val_error("CREATE TRIGGER tr AFTER INSERT ON t EXECUTE FUNCTION log('arg',)", "postgres", "identifier, found: )")
 }
 
 test "function bodies follow their dialect's parameter and return grammar" {
@@ -299,11 +362,14 @@ test "function bodies follow their dialect's parameter and return grammar" {
     check_val_accept("CREATE TEMP FUNCTION fn AS 'app.Function' USING JAR 's3://bucket/fn.jar'", "hive")
     check_val_accept("CREATE FUNCTION dbo.f(@x INT) RETURNS TABLE AS RETURN (SELECT @x AS id)", "mssql")
     check_val_accept("CREATE FUNCTION dbo.f(@x INT) RETURNS INT AS BEGIN RETURN @x; END", "mssql")
-    check_val_error("CREATE FUNCTION dbo.f(@x INT) RETURNS INT WITH EXECUTE AS CALLER AS BEGIN RETURN 1; END", "mssql", "Unparsable function body")
+    check_val_accept("CREATE FUNCTION dbo.f(@x INT) RETURNS INT WITH EXECUTE AS CALLER AS BEGIN RETURN 1; END", "mssql")
+    check_val_error("CREATE FUNCTION dbo.f(@x INT) RETURNS INT WITH EXECUTE AS OTHER AS BEGIN RETURN 1; END", "mssql", "principal name, found: OTHER")
     check_val_error("CREATE FUNCTION dbo.f(@x INT) RETURNS INT AS BEGIN RETURN 1", "mssql", "Expected: ;, found: EOF")
-    check_val_error("CREATE FUNCTION f(@x AS INT) RETURNS INT AS RETURN (@x)", "mssql", "Expected: ), found: INT")
+    check_val_accept("CREATE FUNCTION f(@x AS INT) RETURNS INT AS RETURN (@x)", "mssql")
+    check_val_error("CREATE FUNCTION f(@x AS) RETURNS INT AS RETURN (@x)", "mssql", "a data type name, found: )")
     check_val_error("CREATE FUNCTION f(x STRING) RETURNS STRING", "bigquery", "Expected: AS, found: EOF")
-    check_val_error("CREATE MACRO f(x INT) AS x", "duckdb", "Expected: ), found: INT")
+    check_utility("CREATE MACRO f(x INT) AS x", "duckdb")?
+    check_val_error("CREATE MACRO f(x INT y) AS x", "duckdb", "Expected: ), found: y")
     check_val_error("CREATE MACRO f(x) AS x", "postgres", "an object type after CREATE, found: MACRO")
 }
 
@@ -314,12 +380,14 @@ test "PostgreSQL and SQL Server roles recognize separate option grammars" {
     check_val_accept("ALTER ROLE admin DROP MEMBER alice", "mssql")
     check_val_accept("ALTER ROLE readers WITH NAME = writers", "mssql")
     check_val_error("CREATE ROLE r LOGIN NOLOGIN", "postgres", "Found multiple LOGIN or NOLOGIN")
-    check_val_error("ALTER ROLE r IN DATABASE app SET x = on, off, auto", "postgres", "end of statement, found: ,")
-    check_val_error("ALTER ROLE r CONNECTION LIMIT -1", "postgres", "option, found: CONNECTION")
+    check_val_accept("ALTER ROLE r IN DATABASE app SET x = on, off, auto", "postgres")
+    check_val_error("ALTER ROLE r IN DATABASE app SET x = on, off,", "postgres", "configuration value, found: EOF")
+    check_val_accept("ALTER ROLE r CONNECTION LIMIT -1", "postgres")
+    check_val_error("ALTER ROLE r CONNECTION LIMIT -", "postgres", "literal int, found: EOF")
     check_val_error("ALTER ROLE r WITH NAME x", "mssql", "= after WITH NAME , found: x")
 }
 
-test "ALTER USER accepts ordered policy clauses and rejects trailing role options" {
+test "ALTER USER accepts ordered policy clauses and PostgreSQL role options" {
     let statements = [
         "ALTER USER IF EXISTS u ADD DELEGATED AUTHORIZATION OF ROLE r TO SECURITY INTEGRATION s",
         "ALTER USER u MODIFY MFA METHOD TOTP SET COMMENT 'phone'",
@@ -327,10 +395,14 @@ test "ALTER USER accepts ordered policy clauses and rejects trailing role option
         "ALTER USER u SET TAG department='sales', priority=3",
     ]
     for sql in statements { assert parse_completion_statement(sql, lex(sql, "snowflake"), "snowflake") }
-    check_val_error("ALTER USER u WITH PASSWORD DISABLE", "redshift", "literal string, found: DISABLE")
-    check_val_error("ALTER USER u SET v TO 100", "redshift", "Expected: =, found: TO")
-    check_val_error("ALTER USER u WITH CREATEDB", "redshift", "end of statement, found: CREATEDB")
-    check_val_error("ALTER USER u PASSWORD 'secret' VALID UNTIL 'infinity'", "postgres", "end of statement, found: VALID")
+    check_utility("ALTER USER u WITH PASSWORD DISABLE", "redshift")?
+    check_utility("ALTER USER u SET v TO 100", "redshift")?
+    check_utility("ALTER USER u WITH CREATEDB", "redshift")?
+    check_val_error("ALTER USER u WITH PASSWORD ENABLE", "redshift", "string literal, found: ENABLE")
+    check_val_error("ALTER USER u SET v TO", "redshift", "an expression, found: EOF")
+    check_val_error("ALTER USER u WITH CREATEDB INVALID", "redshift", "end of statement, found: INVALID")
+    check_utility("ALTER USER u PASSWORD 'secret' VALID UNTIL 'infinity'", "postgres")?
+    check_val_error("ALTER USER u PASSWORD 'secret' VALID UNTIL NULL", "postgres", "string literal, found: NULL")
     check_val_error("ALTER USER u SET DEFAULT_MFA_METHOD BAD", "snowflake", "PASSKEY, TOTP or DUO, found: BAD")
 }
 
@@ -340,14 +412,21 @@ test "DuckDB user properties allow trailing commas in lists of values" {
     check_val_error("CREATE USER sam A=('x', 'y',)", "snowflake", "another option, EOF, SemiColon, Comma or ')', found: ,")
 }
 
-test "user property lists consume their delimiter in strict batches" {
-    check_val_error("CREATE USER a; CREATE USER b", "snowflake", "end of statement, found: CREATE")
-    check_val_error("ALTER USER u SET x=1; ALTER USER u SET y=2", "snowflake", "end of statement, found: ALTER")
-    check_val_error("CREATE DATABASE d; CREATE TABLE t(x INT)", "snowflake", "end of statement, found: CREATE")
-    let sql = "CREATE USER a WITH TAG (dept='a'); CREATE USER b"
-    let ranges: Vec<Span> = []
-    assert (try val_parse_ranges(sql, lex(sql, "snowflake"), "snowflake", mut ranges)).is_ok()
-    assert ranges.len() == 2
+test "Snowflake user and database options preserve statement delimiters in strict batches" {
+    let batches = [
+        ("CREATE USER a", "CREATE USER b"),
+        ("ALTER USER u SET x=1", "ALTER USER u SET y=2"),
+        ("CREATE DATABASE d", "CREATE TABLE t(x INT)"),
+        ("CREATE USER a WITH TAG (dept='a')", "CREATE USER b"),
+    ]
+    for (first, second) in batches {
+        let sql = "$first; $second"
+        let rows = parse_sql_with_dialect(sql, "snowflake")?
+        assert rows.len() == 2
+        assert sql[rows[0].span.start..rows[0].span.end] == first
+        assert sql[rows[1].span.start..rows[1].span.end] == second
+    }
+    check_val_error("CREATE USER a; CREATE TABLE t(x INT", "snowflake", "found: EOF")
     check_val_error("CREATE DYNAMIC ICEBERG TABLE t (k INT)", "generic", "an object type after CREATE, found: DYNAMIC")
     check_val_error("CREATE ROLE testuser AUTHORIZATION dbo", "generic", "end of statement, found: AUTHORIZATION")
 }
@@ -355,6 +434,8 @@ test "user property lists consume their delimiter in strict batches" {
 test "procedure parameters consume defaults but stop at unsupported modifiers" {
     check_val_accept("CREATE PROCEDURE p (@n INT = 1, @v VARCHAR(32),) AS BEGIN SELECT @n; END", "mssql")
     check_val_accept("CREATE PROCEDURE p (IN x INTEGER, OUT y INTEGER) AS BEGIN END", "mssql")
-    check_val_error("CREATE PROCEDURE p (@n INT NULL = NULL) AS BEGIN END", "mssql", "after parameter definition, found: NULL")
-    check_val_error("CREATE PROCEDURE p (@n INT OUTPUT) AS BEGIN END", "mssql", "after parameter definition, found: OUTPUT")
+    check_val_accept("CREATE PROCEDURE p (@n INT NULL = NULL) AS BEGIN END", "mssql")
+    check_val_accept("CREATE PROCEDURE p (@n INT OUTPUT) AS BEGIN END", "mssql")
+    check_val_error("CREATE PROCEDURE p (@n INT NULL =) AS BEGIN END", "mssql", "an expression, found: )")
+    check_val_error("CREATE PROCEDURE p (@n INT OUTPUT OUTPUT) AS BEGIN END", "mssql", "Expected: ), found: OUTPUT")
 }

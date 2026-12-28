@@ -1,0 +1,396 @@
+namespace flowscope
+
+priv fn cp_quantified_call(t: [Token], open: u64) -> bool {
+    open >= 2 && (t[open - 1].upper is "ANY" | "ALL" | "SOME") &&
+        (t[open - 2].upper is "=" | "<" | ">" | "<>" | "!=" | "<=" | ">=" | "<=>") &&
+        (val_at(t, open + 1) is "SELECT" | "WITH" | "VALUES" | "FROM")
+}
+
+// A bare SELECT argument can follow another expression or contain
+// further calls. Record its first occurrence per group so a comma in
+// the query never makes us visit the same argument list a second time.
+priv fn cp_select_arguments(t: [Token], dialect: str, mut words: Map<u64, CpWord>) {
+    if dialect == "soql" { return }
+    let groups: Vec<(u64, u64, bool)> = []
+    for i in 0..t.len() {
+        if t[i].text == "(" {
+            groups.push((i, t.len(), false))
+            continue
+        }
+        if groups.is_empty() { continue }
+        let top = groups.len() - 1
+        let (open, first, repeated) = groups[top]
+        if t[i].text != ")" {
+            if first != t.len() || t[i].depth != t[open].depth + 1 { continue }
+            if t[i].text == "," { groups[top] = (open, first, true); continue }
+            let start = t[i - 1].text is "(" | ","
+            let next = val_at(t, i + 1)
+            if next is "." | "=>" | ":=" { continue }
+            // DuckDB accepts FROM-first queries as arguments. FROM(...)
+            // can also be a call after a complete delimited expression.
+            let from = t[i].word("FROM") && (t[i - 1].text == "," && next == "(" ||
+                dialect == "duckdb" && (start || repeated || next == "(" && val_at(t, i + 2) == ")"))
+            if from || start && (t[i].upper is "SELECT" | "WITH" | "VALUES") { groups[top] = (open, i, repeated) }
+            continue
+        }
+        groups.truncate(top)
+        if open < 2 || open + 1 == i { continue }
+        let name = t[open - 1]
+        let nested = name.word("SELECT") && t[open - 2].text == "(" &&
+            cp_nested_select(t, open, i + 1, dialect, words)
+        if name.word("SELECT") && t[open - 2].text == "(" && !nested &&
+            !(dialect != "clickhouse" && words.lookup(name.start) == .Some(CpWord.Protected)) {
+            words.insert(name.start, .Keyword)
+        }
+        if first >= i {
+            if nested { words.insert(name.start, .Function) }
+            continue
+        }
+        let quantified = cp_quantified_call(t, open)
+        let role = words.lookup(name.start) ?? CpWord.Ordinary
+        if dialect == "clickhouse" {
+            if cp_click_projection_group(t, open) { continue }
+        } else if role == .Protected && words.lookup(t[first].start) == .Some(CpWord.Protected) {
+            // A statement can own an opaque body, e.g. DECLARE CURSOR
+            // FOR SUBSCRIBE (...). Keep its inner tokens protected.
+            continue
+        }
+        let function = role == .Function || dialect == "clickhouse" && role == .Protected &&
+            cp_click_call(t, open - 1)
+        if dialect == "duckdb" && first == open + 1 && t[first].word("FROM") &&
+            (name.word("IN") || name.word("EXISTS") && !function) {
+            if val_at(t, first + 1) == "(" && val_at(t, first + 2) == ")" {
+                words.insert(t[first].start, .Function)
+            } else {
+                let labels: Vec<(u64, CpWord)> = []
+                let _ = cp_argument_select_end(t[..i], first, dialect, mut labels)
+                for (start, role) in labels { words.insert(start, role) }
+            }
+            continue
+        }
+        if first == open + 1 && t[first].word("VALUES") {
+            if (name.upper is "EXISTS" | "IN") || quantified || function ||
+                role != .Keyword && st_argument_call(t, open, dialect) {
+                cp_values_argument(t, open, i, dialect, mut words)
+            }
+            continue
+        }
+        let exists = name.word("EXISTS") && first == open + 1 &&
+            (function || cp_exists_arguments(t, first, i, dialect))
+        if first == open + 1 && t[first].word("SELECT") && t[open - 2].text != "." &&
+            (name.word("EXISTS") && !exists || name.word("IN") && !function &&
+                !cp_in_list(t[first..i], dialect)) {
+            cp_predicate_query(t[first..i], dialect, mut words)
+            continue
+        }
+        if !quantified && !nested && !exists {
+            if role == .Keyword && !name.word("IN") { continue }
+            if name.word("EXISTS") || !function && !st_argument_call(t, open, dialect) { continue }
+        }
+        let labels: Vec<(u64, CpWord)> = []
+        if cp_query_arguments(t[first..i], dialect, mut labels) {
+            if nested || exists { words.insert(name.start, .Function) }
+            if dialect == "duckdb" && t[first].word("FROM") && first > open + 1 &&
+                cp_date_unit(t[first - 1].upper, dialect) && val_at(t, first + 2) == ")" {
+                words.insert(t[first - 1].start, .ArgumentName)
+            }
+            for (start, role) in labels { words.insert(start, role) }
+        } else if quantified || exists {
+            // A complete subquery is a fallback for comparisons and
+            // EXISTS. Discard all tentative names from the call grammar.
+            words.insert(name.start, .Keyword)
+            if t[first].word("SELECT") { cp_predicate_query(t[first..i], dialect, mut words) }
+        }
+    }
+}
+
+// IN has a list of expressions, not the repeated production of ordinary
+// calls. A second alias, an incomplete expression or a clause following
+// a comma can require the fallback to a single complete subquery.
+priv fn cp_in_list(t: [Token], dialect: str) -> bool {
+    if dialect == "duckdb" { return false }
+    let p = ValParser { t, dialect, sql: "", lint_extensions: true }
+    while p.i < t.len() {
+        let start = p.i
+        if val_key(p) == "SELECT" { p.i = val_lint_call_query_end(t, start, t.len(), dialect) }
+        else if (try val_expr(mut p)).is_err() { return false }
+        if p.i <= start { return false }
+        if p.i < t.len() && !val_take(mut p, ",") { return false }
+    }
+    true
+}
+
+// When the predicate owns the query, a comma can introduce an aliased
+// source. Its optional column list is part of the alias, not a call.
+priv fn cp_predicate_query(t: [Token], dialect: str, mut words: Map<u64, CpWord>) {
+    let labels: Vec<(u64, CpWord)> = []
+    let _ = cp_argument_select_end(t, 0, dialect, mut labels, true)
+    for (start, role) in labels { words.insert(start, role) }
+}
+
+// If a comma after a scalar clause or a new SELECT after a source
+// cannot continue the predicate's subquery, these profiles retry
+// EXISTS as a function with separate arguments.
+priv fn cp_exists_arguments(t: [Token], start: u64, limit: u64, dialect: str) -> bool {
+    if !(dialect is "sqlite" | "trino") || !t[start].word("SELECT") { return false }
+    let end = val_lint_call_query_end(t, start, limit, dialect)
+    if end + 1 >= limit || t[end].text != "," { return false }
+    let scalar = false
+    let source = false
+    for i in start + 1..end {
+        if t[i].depth != t[start].depth || t[i - 1].text == "." { continue }
+        match t[i].upper {
+            "FROM" => { source = true; scalar = false },
+            "GROUP" | "ORDER" => { source = false; scalar = false },
+            "WHERE" | "HAVING" | "WINDOW" | "QUALIFY" | "LIMIT" | "OFFSET" => scalar = true,
+            "UNION" | "EXCEPT" | "INTERSECT" => return false,
+            _ => (),
+        }
+    }
+    scalar || source && t[end + 1].word("SELECT")
+}
+
+// In expression parentheses SELECT(...) can itself be the entire
+// expression. CTEs, set operators and EXISTS predicates require a query.
+priv fn cp_nested_select(t: [Token], open: u64, after: u64, dialect: str, words: Map<u64, CpWord>) -> bool {
+    if dialect_family(dialect) == "mssql" || val_at(t, after) != ")" { return false }
+    let outer = open - 2
+    while outer > 0 && t[outer - 1].text == "(" { outer -= 1 }
+    if outer == 0 { return false }
+    let prior = t[outer - 1]
+    if (prior.upper is "ALL" | "DISTINCT") && outer > 1 && lint_set_operator(t[outer - 2]) { return false }
+    if prior.word("IN") && dialect == "duckdb" { return false }
+    if prior.upper is "FROM" | "JOIN" | "LATERAL" { return outer == open - 2 }
+    if prior.word("EXISTS") { return words.lookup(prior.start) == .Some(CpWord.Function) }
+    if dialect == "clickhouse" && prior.word("WITH") { return true }
+    if outer < open - 2 && !(t[0].upper is "INSERT" | "REPLACE") && st_argument_call(t, outer, dialect) { return true }
+    if words.lookup(prior.start) == .Some(CpWord.Function) { return true }
+    if prior.text == "," && outer < open - 2 {
+        for k in 0..outer - 1 {
+            let token = t[outer - 2 - k]
+            if token.depth < prior.depth { break }
+            if token.depth != prior.depth { continue }
+            if token.word("FROM") { return false }
+            if token.upper is "SELECT" | "WHERE" | "ORDER" | "GROUP" { break }
+        }
+    }
+    prior.kind == "operator" || (prior.upper is "SELECT" | "IN" | "ON" | "WHERE" | "BETWEEN" |
+        "HAVING" | "WHEN" | "THEN" | "ELSE" | "AND" | "OR" | "BY" | "DISTINCT" | "RETURNING" |
+        "ANY" | "SOME" | "ALL" | "[" | "," | "=" | "+" | "-" | "*" | "/")
+}
+
+priv fn cp_query_arguments(t: [Token], dialect: str, mut labels: Vec<(u64, CpWord)>) -> bool {
+    let family = dialect_family(dialect)
+    if t[0].word("FROM") { return cp_query_argument_tail(t, 0, dialect, mut labels) }
+    if t[0].word("VALUES") {
+        if family == "mysql" || (dialect is "starrocks" | "doris") { return true }
+        if cp_reserved_word("VALUES", dialect) { return false }
+        labels.push((t[0].start, .ArgumentName))
+        return true
+    }
+    let first: u64 = 0
+    if t[0].word("WITH") {
+        if cp_reserved_word("WITH", dialect) { return false }
+        // An unreserved WITH is itself an expression. A following
+        // column list and AS (...) are parsed as calls in this grammar.
+        while first < t.len() && !(t[first].depth == t[0].depth && t[first].word("SELECT")) {
+            if t[first].depth == t[0].depth && t[first].kind == "word" {
+                let kind: CpWord = if val_at(t, first + 1) == "(" { .Function } else { .ArgumentName }
+                labels.push((t[first].start, kind))
+            }
+            first += 1
+        }
+    }
+    if first >= t.len() { return true }
+    let end = cp_argument_select_end(t, first, dialect, mut labels)
+    for i in first..t.len() {
+        if t[i].depth != t[0].depth || i > first && t[i - 1].text == "." { continue }
+        let key = t[i].upper
+        if (key is "UNION" | "EXCEPT" | "INTERSECT" | "MINUS") &&
+            (val_at(t, i + 1) is "SELECT" | "WITH" | "ALL" | "DISTINCT") {
+            // PostgreSQL and related dialects explicitly accept a
+            // set expression inside the function's argument list.
+            if family == "postgres" || (dialect is "duckdb" | "redshift" | "vertica") { return true }
+            if cp_reserved_word(key, dialect) { return false }
+            labels.push((t[i].start, .ArgumentName))
+            if val_at(t, i + 1) is "ALL" | "DISTINCT" {
+                if cp_reserved_word(t[i + 1].upper, dialect) { return false }
+                labels.push((t[i + 1].start, .ArgumentName))
+            }
+        }
+    }
+    cp_query_argument_tail(t, end, dialect, mut labels)
+}
+
+// The argument's SQL grammar owns some lists, e.g. FROM in SQLite
+// and SELECT in T-SQL. Use the same boundary as the query visitor and
+// leave later expressions for the function's argument grammar.
+priv fn cp_argument_select_end(t: [Token], start: u64, dialect: str, mut labels: Vec<(u64, CpWord)>,
+    complete: bool = false) -> u64 {
+    let end = if complete { t.len() } else { val_lint_call_query_end(t, start, t.len(), dialect) }
+    let call = !complete && t[start].word("SELECT") && dialect_family(dialect) != "mssql" && val_at(t, start + 1) == "(" &&
+        cp_group_end(t, start + 1) == end
+    labels.push((t[start].start, if call { .Function } else { .Keyword }))
+    let tables = t[start].word("FROM")
+    if tables { cp_argument_source(t, start + 1, dialect, mut labels) }
+    for i in start + 1..end {
+        if t[i].depth != t[start].depth || t[i - 1].text == "." { continue }
+        let key = t[i].upper
+        if key == "FROM" { tables = true }
+        if key is "SELECT" | "WHERE" | "HAVING" | "QUALIFY" | "GROUP" | "ORDER" | "LIMIT" { tables = false }
+        if tables && (key == "," || (complete || dialect == "databricks") && (key is "FROM" | "JOIN")) {
+            cp_argument_source(t[..end], i + 1, dialect, mut labels)
+        }
+        if complete && key == "SELECT" && t[i - 1].text == "," && val_at(t, i + 1) == "FROM" &&
+            dialect == "exasol" { labels.push((t[i].start, .Keyword)) }
+        // A later SELECT can reset a Databricks index argument to a
+        // projection. Its own AS and output name are part of that query.
+        if !tables && (dialect == "databricks" || complete) && key == "AS" && i + 1 < end && t[i + 1].ident() {
+            labels.push((t[i].start, .Keyword))
+            labels.push((t[i + 1].start, .ColumnAlias))
+        }
+    }
+    end
+}
+
+priv fn cp_argument_source(t: [Token], start: u64, dialect: str, mut labels: Vec<(u64, CpWord)>) {
+    if start >= t.len() { return }
+    let p = ValParser { t, i: start, dialect, sql: "", lint_extensions: true }
+    // A lateral view has its own table name and column list. In
+    // Databricks AS can itself occupy the table name slot.
+    if dialect_family(dialect) == "databricks" && val_key(p) == "LATERAL" && val_next(p) != "(" { return }
+    if val_key(p) == "LATERAL" && val_next(p) == "(" {
+        labels.push((t[start].start, if al_rf_lateral_call(dialect) { .Function } else { .Keyword }))
+    } else if val_key(p) == "(" && cp_dml(val_next(p)) &&
+        (dialect_family(dialect) == "postgres" || dialect == "redshift") {
+        labels.push((t[start + 1].start, .Keyword))
+    }
+    let .Ok(factor) = try val_factor(mut p) else { return }
+    if cp_factor_alias(t, factor) is .Some(alias) {
+        if alias > start && t[alias - 1].word("AS") { labels.push((t[alias - 1].start, .Keyword)) }
+        labels.push((t[alias].start, .TableAlias))
+    }
+}
+
+// A top-level comma ends an unbracketed SELECT argument. The remaining
+// arguments can be expressions or aggregate ORDER BY. A reserved clause
+// which cannot be read here forces a retry as a quantified subquery.
+priv fn cp_query_argument_tail(t: [Token], start: u64, dialect: str, mut labels: Vec<(u64, CpWord)>) -> bool {
+    let p = ValParser { t, i: start, dialect, sql: "", lint_extensions: true }
+    let first = true
+    let from_value = t.len()
+    while p.i < t.len() {
+        if val_take(mut p, ",") { first = true; continue }
+        let at = p.i
+        let token = t[at]
+        let key = token.upper
+        let next = val_at(t, at + 1)
+        let initial = first
+        first = false
+        if initial && token.word("SELECT") {
+            p.i = cp_argument_select_end(t, at, dialect, mut labels)
+            continue
+        }
+        // A parenthesized query is one argument, including a VALUES
+        // set expression or a PostgreSQL data-modifying statement.
+        if key == "(" && (next == "VALUES" || cp_dml(next) &&
+            (dialect_family(dialect) == "postgres" || dialect == "redshift")) {
+            p.i += 1
+            if next == "VALUES" {
+                if (try val_query(mut p)).is_err() { return false }
+            } else if (try val_dml(mut p)).is_err() { return false }
+            if !val_take(mut p, ")") { return false }
+            labels.push((t[at + 1].start, .Keyword))
+            continue
+        }
+        // FROM(...) can be the next function expression. In DuckDB
+        // a following alias can instead require a FROM-first query.
+        if key == "FROM" && next == "(" {
+            let end = cp_group_end(t, at + 1)
+            if end <= at + 1 { return false }
+            if dialect == "duckdb" && end < t.len() && t[end].text != "," {
+                p.i = cp_argument_select_end(t, at, dialect, mut labels)
+                continue
+            }
+            labels.push((token.start, .Function))
+            if val_at(t, at + 2) == "VALUES" && !cp_reserved_word("VALUES", dialect) {
+                labels.push((t[at + 2].start, .ArgumentName))
+            }
+            p.i = end
+            if !initial && val_key(p) == "AS" && p.i + 1 < t.len() && t[p.i + 1].ident() &&
+                (dialect == "clickhouse" || cp_literal_datatype(t[p.i + 1].upper, dialect, false)) {
+                labels.push((t[p.i].start, .Keyword))
+                labels.push((t[p.i + 1].start, .Type))
+                p.i += 2
+            }
+            continue
+        }
+        if key == "FROM" && dialect == "duckdb" {
+            p.i = cp_argument_select_end(t, at, dialect, mut labels)
+            continue
+        }
+        if key == "ORDER" && next == "BY" { return true }
+        if next == "(" && (key == "LATERAL" || key == "AS" && !cp_reserved_word(key, dialect)) {
+            labels.push((token.start, .Function))
+            p.i = cp_group_end(t, at + 1)
+            if p.i <= at + 1 { return false }
+            if key == "AS" {
+                for k in at + 2..p.i - 1 {
+                    if t[k].depth == token.depth + 1 && (t[k].upper is "PARTITION" | "BY") {
+                        labels.push((t[k].start, .ArgumentName))
+                    }
+                }
+            }
+            continue
+        }
+        if (key is "WHERE" | "HAVING" | "LIMIT" | "OFFSET") && at + 1 < t.len() &&
+            ((t[at + 1].kind is "number" | "string") || (next is "TRUE" | "FALSE" | "NULL")) &&
+            (dialect == "clickhouse" || cp_literal_datatype(key, dialect, false)) {
+            labels.push((token.start, .Type))
+            p.i += 1
+            if (try val_expr(mut p)).is_err() || p.i <= at + 1 { return false }
+            continue
+        }
+        if key is "AS" | "FROM" | "JOIN" | "ON" | "WHERE" | "LATERAL" | "HAVING" | "GROUP" | "BY" |
+            "QUALIFY" | "WINDOW" | "ASC" | "DESC" | "NULLS" | "FIRST" | "LAST" | "LIMIT" | "OFFSET" {
+            if cp_reserved_word(key, dialect) { return false }
+            labels.push((token.start, .ArgumentName))
+            p.i += 1
+            if !initial && val_take(mut p, "FROM") {
+                labels.push((t[p.i - 1].start, .Keyword))
+                from_value = p.i
+            }
+            continue
+        }
+        if (try val_expr(mut p)).is_err() || p.i <= at { return false }
+        // The expression FROM expression production takes one right
+        // operand. A comma there instead continues the subquery's
+        // FROM list. A later production has its own comma rules.
+        if at == from_value && val_key(p) == "," { return false }
+        // An IN predicate in the expression list is not the alias
+        // of the last source in the preceding query argument.
+        if val_at(t, at + 1) == "IN" && p.i > at + 2 { labels.push((t[at + 1].start, .Keyword)) }
+        if (key is "TRUE" | "FALSE" | "NULL") && p.i == at + 1 {
+            labels.push((token.start, .Literal))
+        } else if token.word("TABLE") && dialect == "databricks" && next == "(" {
+            labels.push((token.start, .ArgumentName))
+        } else if token.kind == "word" && next == "(" && !(key is "CAST" | "EXISTS") {
+            labels.push((token.start, .Function))
+        } else if token.kind == "word" && p.i == at + 1 && !cp_value_word(key, dialect) &&
+            !cp_bare_function(key, dialect) { labels.push((token.start, .ArgumentName)) }
+        // After the initial delimited expression SQLFluff can start
+        // another function production such as x FROM y or x AS type.
+        if !initial && val_take(mut p, "FROM") {
+            from_value = p.i
+            labels.push((t[p.i - 1].start, .Keyword))
+            if next == "FROM" && cp_date_unit(key, dialect) { labels.push((token.start, .Keyword)) }
+        } else if !initial && val_key(p) == "AS" && p.i + 1 < t.len() && t[p.i + 1].ident() &&
+            !(dialect == "databricks" && !cp_spark_argument_type(t, p.i + 1, dialect)) {
+            if dialect == "redshift" && !cp_literal_datatype(t[p.i + 1].upper, dialect, false) { return false }
+            labels.push((t[p.i].start, .Keyword))
+            labels.push((t[p.i + 1].start, .Type))
+            p.i += 2
+        }
+    }
+    true
+}

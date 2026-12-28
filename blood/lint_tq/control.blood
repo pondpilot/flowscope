@@ -1,0 +1,99 @@
+namespace flowscope
+
+// Follow the grammar cursor over the document. A branch can own a
+// semicolon before ELSE, and a procedure may contain nested branches.
+// Keep the lint grammar for the condition and body so a SQLFluff-only
+// expression cannot end the body early or hide the following ELSE.
+priv fn tq_control_bodies(doc: LintInput, mut issues: Vec<Issue>) {
+    if doc.tokenizer_fallback { return }
+    let t = doc.tokens
+    let indentation = indent_options(doc)
+    for i in 0..t.len() {
+        if t[i].depth != 0 || !(t[i].upper is "IF" | "WHILE") { continue }
+        let p = ValParser {
+            t, sql: doc.sql, dialect: doc.dialect, i: i + 1, lint_extensions: true,
+        }
+        if (try val_expr(mut p)).is_err() { continue }
+        if !tq_branch(doc, i, mut p, indentation, mut issues) { continue }
+        if t[i].word("IF") && val_take(mut p, "ELSE") && val_key(p) != "IF" {
+            let owner = p.i - 1
+            let _ = tq_branch(doc, owner, mut p, indentation, mut issues)
+        }
+    }
+}
+
+priv fn tq_branch(doc: LintInput, owner: u64, mut p: ValParser, indentation: IndentOptions,
+                  mut issues: Vec<Issue>) -> bool {
+    let start = p.i
+    if start >= p.t.len() { return false }
+    let block = val_key(p) == "BEGIN" && !(val_next(p) is "TRANSACTION" | "TRAN" | "DISTRIBUTED")
+    let nested = val_key(p) is "IF" | "WHILE"
+    if (try val_statement(mut p)).is_err() || p.i <= start { return false }
+    let end = p.i
+    val_mssql_separators(mut p)
+    if block { return true }
+    // A nested conditional owns its terminator. Ordinary statements leave
+    // it to the enclosing IF or WHILE and exclude it from the issue span.
+    let after = std.num.min(p.i, end + 1)
+    let span = st_span(doc.tokens, start, if nested { after } else { end })
+    if lint_ignored_anchor(doc, span) { return true }
+    let issue = Issue {
+        code: "LINT_TQ_005", severity: "warning", span: .Some(span),
+        message: "Wrap the body of IF, ELSE and WHILE in a BEGIN/END block.",
+    }
+    if p.i > end || p.i == p.t.len() || val_kind(p, "batch") || (val_key(p) is "ELSE" | "END") ||
+        val_mssql_statement_start(p) {
+        let before = p.t[start - 1].end
+        let multiline = lt_newline(doc.sql[before..span.start])
+        let leading = if multiline { lt_before_inline(doc.sql, span.start, before) } else { span.start }
+        // Only IF owns a following ELSE. A nested WHILE or final ELSE
+        // must leave the intervening comment to the enclosing branch.
+        let limit = if p.t[owner].word("IF") && after < p.t.len() && p.t[after].word("ELSE") {
+            p.t[after].start
+        } else { p.t[after - 1].end }
+        issue.autofix = tq_wrap(doc, owner, span, limit, leading, multiline, indentation)
+    }
+    issues.push(move issue)
+    true
+}
+
+// Move the terminator and inline comments before ELSE into the block.
+// Stop at a newline and leave all other whitespace and comments untouched.
+priv fn tq_tail(doc: LintInput, from: u64, limit: u64, mut removed: Vec<IssuePatchEdit>) -> u64 {
+    let sql = doc.sql
+    let last = from
+    while last < limit {
+        let next = lt_skip_inline(sql, last)
+        if next >= limit { break }
+        let end = if sql.byte(next) == ';' { next + 1 }
+        else if sql[next..].starts_with("--") || sql[next..].starts_with("/*") {
+            lex_read(sql, next, doc.dialect, 0, true).0
+        } else { break }
+        if next > last { removed.push(st_edit(Span { start: last, end: next }, "")) }
+        removed.push(st_edit(Span { start: next, end }, ""))
+        last = end
+    }
+    last
+}
+
+priv fn tq_wrap(doc: LintInput, owner: u64, span: Span, limit: u64, leading: u64, multiline: bool,
+                indentation: IndentOptions) -> Option<IssueAutofix> {
+    let sql = doc.sql
+    let removed: Vec<IssuePatchEdit> = []
+    let last = tq_tail(doc, span.end, limit, mut removed)
+    if !lint_is_literal(doc, Span { start: leading, end: last }) ||
+        fix_has_templates(sql[doc.tokens[owner].start..last]) { return .None }
+    let outer = lt_indent(sql, doc.tokens[owner].start, 0)
+    let eol = if sql.contains("\r\n") { "\r\n" } else { "\n" }
+    let edits: Vec<IssuePatchEdit> = []
+    if leading < span.start {
+        edits.push(st_edit(Span { start: leading, end: span.start }, outer.clone()))
+    }
+    let inner = if multiline { sql[leading..span.start].clone() } else {
+        let unit = indent_text(indentation, std.num.min(indentation.unit, 1024))
+        "$outer$unit"
+    }
+    edits.push(st_edit(span, "BEGIN$eol$inner${sql[span.start..last]}$eol${outer}END"))
+    edits.append_move(move removed)
+    .Some(IssueAutofix { applicability: "safe", edits })
+}

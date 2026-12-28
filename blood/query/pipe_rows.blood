@@ -1,0 +1,181 @@
+namespace flowscope
+
+// Scalar references can follow aliases straight to their sources. A set
+// output or a wildcard instead consumes a whole ordered row. Keep the
+// row named by AS separate from subsequent unqualified edits.
+priv fn query_pipe_boundaries(ctx: Context, t: Vec<Token>, start: u64, stages: Vec<Span>) -> Set<u64> {
+    let cuts: Set<u64> = []
+    let labels: Set<str> = if (stages.any { s => t[s.start].word("EXTEND") }) {
+        query_static_names(ctx, t, start, stages[0].start - 1)
+    } else { [] }
+    let row: u64 = 0
+    let projected: u64 = 0
+    let named: u64 = 0
+    let joined: u64 = 0
+    let multi = t[start].word("FROM") && t.view_of()[start + 1..stages[0].start - 1].any { token =>
+        token.depth == t[start].depth && (token.word("JOIN") || token.text == ",")
+    }
+    for i in 0..stages.len() {
+        let stage = stages[i]
+        let key = t[stage.start].upper
+        if query_pipe_star(t, stage) { continue }
+        if query_pipe_set(t, stage, "bigquery").is_some() {
+            if joined > 0 { let _ = cuts.insert(joined) }
+            let _ = cuts.insert(i + 1)
+            projected = 0
+            row = 0
+            named = 0
+            joined = 0
+            multi = false
+        } else if key == "AS" {
+            // A range variable on a join names the whole joined row.
+            // Boundary zero means the JOIN was part of the initial FROM.
+            if multi {
+                if joined > 0 { let _ = cuts.insert(joined) }
+                let _ = cuts.insert(row)
+                joined = 0
+                multi = false
+                projected = 0
+                row = 0
+            }
+            named = row
+        } else if key is "SELECT" | "EXTEND" | "AGGREGATE" {
+            if key == "EXTEND" {
+                if joined > 0 { let _ = cuts.insert(joined) }
+                if multi { let _ = cuts.insert(i + 1) }
+                if row > 0 && (t[stages[row - 1].start].upper is "RENAME" | "DROP" | "SET") {
+                    // An extension may reuse a label changed by an earlier stage.
+                    if named > 0 { let _ = cuts.insert(named) }
+                    let _ = cuts.insert(row)
+                }
+            }
+            if key != "EXTEND" { labels.clear() }
+            if key != "AGGREGATE" && (row > 0 || i + 1 < stages.len()) {
+                let at = query_projection_start(t, stage.start + 1, stage.end, "bigquery")
+                while at < stage.end {
+                    let stop = projection_item_end(t, at, stage.end, "bigquery")
+                    let item = projection_item(t, at, stop, "bigquery")
+                    if item.wildcard {
+                        let before = if t[item.start].text == "*" { row } else { named }
+                        if before > 0 { let _ = cuts.insert(before) }
+                        if joined > 0 { let _ = cuts.insert(joined) }
+                        // More targets before or after a star can repeat
+                        // one of its names. Keep the actual expanded row.
+                        if stop < stage.end || at > stage.start + 1 ||
+                            item.end < stop && (t[item.end].upper is "EXCEPT" | "REPLACE") {
+                            let _ = cuts.insert(i + 1)
+                        }
+                    }
+                    if !item.wildcard {
+                        let name = if item.alias is .Some(alias) { expr_identifier_name(t, alias, "bigquery") }
+                            else if projection_simple(t, item.start, item.end, "bigquery") {
+                                derive_column_name(t, item.start, item.end, 0, "bigquery")
+                            } else { "" }
+                        if !name.is_empty() && !labels.insert(normalize_identifier(ctx.reg, name)) {
+                            // A later scalar reference must report ambiguity
+                            // instead of silently using the last binding.
+                            if key == "EXTEND" && named > 0 { let _ = cuts.insert(named) }
+                            let _ = cuts.insert(i + 1)
+                        }
+                    }
+                    at = stop + 1
+                }
+            }
+            row = i + 1
+            projected = row
+            if key != "EXTEND" {
+                named = 0
+                joined = 0
+                multi = false
+            }
+        } else if key is "RENAME" | "SET" | "DROP" {
+            row = i + 1
+            projected = row
+        } else if query_pipe_join(t, stage, "bigquery") is .Some(join) {
+            if !labels.is_empty() {
+                let names = query_star_names(ctx, t, QueryRange { start: join.start, end: join.end }, .None)
+                for name in names.items_view() { let _ = labels.insert(name.clone()) }
+            }
+            // An implicit star after a join includes both the preceding
+            // projection and the new input, in that order.
+            joined = projected
+            row = i + 1
+            multi = true
+        }
+    }
+    if joined > 0 { let _ = cuts.insert(joined) }
+    cuts
+}
+
+// BigQuery pipe stars transform the current row. Exclude the original
+// fields before emitting edges and insert each replacement in its own
+// input slot. A later SET, RENAME or DROP can still consume that slot.
+priv fn query_pipe_star_edits(mut ctx: Context, t: Vec<Token>, item: ProjectionItem, end: u64,
+                              sink: Option<str>, selected: Set<str>, hidden: Set<str>,
+                              mut slots: Vec<(u64, str)>) {
+    let at = item.end
+    let excluded: Set<str> = []
+    if t[at].word("EXCEPT") && at + 1 < end {
+        if t[at + 1].text == "(" {
+            let stop = std.num.min(end, matching_paren(t, at + 1) + 1)
+            excluded = projection_exclusions(ctx.reg, t, at, stop)
+            at = stop
+        } else {
+            let _ = excluded.insert(normalize_identifier(ctx.reg, projection_alias_name(t[at + 1], "bigquery")))
+            at += 2
+        }
+    }
+    let omitted = excluded.clone()
+    for name in hidden.items_view() { let _ = omitted.insert(name.clone()) }
+    let replacements: Map<str, ProjectionItem> = []
+    if at + 2 < end && t[at].word("REPLACE") && t[at + 1].text == "(" {
+        let i = at + 2
+        let last = std.num.min(end, matching_paren(t, at + 1))
+        while i < last {
+            let stop = projection_item_end(t, i, last, "bigquery")
+            let replacement = projection_item(t, i, stop, "bigquery")
+            if replacement.alias is .Some(alias) {
+                let name = normalize_identifier(ctx.reg, expr_identifier_name(t, alias, "bigquery"))
+                let _ = omitted.insert(name.clone())
+                replacements.insert(move name, replacement)
+            }
+            i = stop + 1
+        }
+    }
+    let include = !selected.is_empty()
+    let names = if include { selected.clone() } else { omitted.clone() }
+    if include {
+        for name in omitted.items_view() { let _ = names.remove(name) }
+    }
+    let qualifier = wildcard_qualifier(t, item.start, item.end, "bigquery")
+    let skipped: Vec<(u64, str)> = []
+    let fields = projection_filtered_fields(mut ctx, t, qualifier, names, include, sink, []) { index, name =>
+        if omitted.contains(name) { skipped.push((index, name.clone())) }
+    }
+    // REPLACE addresses one name, whereas EXCEPT and a plain star
+    // operate on all matching positions.
+    let matched: Set<str> = []
+    for (_, name) in skipped {
+        if !replacements.contains(name) || matched.insert(name.clone()) { continue }
+        let _ = replacements.remove(name)
+        column_report(mut ctx, ColumnRef { column: name.clone(), table: qualifier.clone() }, .Unresolved {
+            message: "Column '$name' matches multiple projected fields in SELECT * REPLACE"
+            definite: true
+        })
+    }
+    let aliases: Map<str, Vec<ColumnRef>> = []
+    let next: u64 = 0
+    for i in 0..=fields.len() {
+        while next < skipped.len() && skipped[next].0 == i {
+            let name = skipped[next].1
+            next += 1
+            if excluded.contains(name) { continue }
+            if hidden.contains(name) { slots.push((ctx.query_columns.len(), name.clone())) }
+            else if replacements.remove(name) is .Some(replacement) &&
+                projection_column(mut ctx, t, replacement, i, sink, [], mut aliases, false, selected) is .Some(field) {
+                ctx.query_columns.push(move field)
+            }
+        }
+        if i < fields.len() { ctx.query_columns.push(fields[i].clone()) }
+    }
+}

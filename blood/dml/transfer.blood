@@ -1,48 +1,21 @@
 namespace flowscope
 
-// Snowflake stage paths are contiguous. A directory named "from" is
-// part of the path and cannot introduce a source clause.
-priv fn dml_stage_end(t: Vec<Token>, first: u64) -> u64 {
-    let i = first + 1
-    while i < t.len() && t[i].start == t[i - 1].end && t[i].text != ")" { i += 1 }
-    i
+// BigQuery's connection and destination URI describe the export. Only
+// the query after AS or the table after METADATA FROM supplies the rows.
+priv fn dml_export_input(t: Vec<Token>, start: u64, end: u64) -> Option<RelInput> {
+    let p = ValParser { t: t.view_of()[..end], sql: "", dialect: "bigquery", i: start + 1 }
+    let .Some((span, query)) = val_bigquery_export(mut p) ?? .None else { return .None }
+    .Some(RelInput { start: span.start, end: span.end, query })
 }
 
-priv fn dml_copy(mut ctx: Context, t: Vec<Token>) {
-    let start: u64 = 1
-    let into = ctx.reg.dialect == "snowflake" && dml_at(t, start) == "INTO"
-    let produced = true
-    if into {
-        start += 1
-        if start >= t.len() { return }
-        // Only stages and URLs mark an export. A load's parenthesized
-        // stage transformations aren't a query in sqlparser.
-        let stage = t[start].text.starts_with("@")
-        if stage || (t[start].kind == "string" && t[start].text.contains("://")) {
-            let after = if stage { dml_stage_end(t, start) } else { start + 1 }
-            start = dml_find(t, after, t.len(), "FROM") + 1
-            produced = false
-        }
+priv fn dml_export(mut ctx: Context, t: Vec<Token>) {
+    let .Some(input) = dml_export_input(t, 0, t.len()) else { return }
+    if input.query {
+        let _ = analyze_query(mut ctx, t, input.start, input.end, .None)
+    } else {
+        let raw = rel_table_name(t, input.start, input.end, ctx.reg.dialect)
+        rel_source(mut ctx, t, raw, .None, .None)
     }
-    if start >= t.len() { return }
-    if t[start].text == "(" {
-        let end = matching_paren(t, start)
-        if end < t.len() { let _ = analyze_query(mut ctx, t, start + 1, end, .None) }
-        return
-    }
-    let end = if into && t[start].text.starts_with("@") {
-        dml_stage_end(t, start)
-    } else { ddl_name_end(t, start, ctx.reg.dialect) }
-    if start == end { return }
-    if !into {
-        // COPY tbl [(columns)] TO file reads the table, FROM file writes it.
-        let direction = if dml_at(t, end) == "(" { matching_paren(t, end) + 1 } else { end }
-        produced = dml_at(t, direction) != "TO"
-    }
-    let raw = ddl_name(t, start, end, ctx.reg.dialect)
-    let canonical = normalize_table(ctx.reg, raw)
-    let id = dml_table(mut ctx, t, raw, canonical, produced)
-    dml_extended_span(mut ctx, t, start, end, raw, id)
 }
 
 priv fn dml_unload_warning(mut ctx: Context) {

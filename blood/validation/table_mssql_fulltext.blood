@@ -1,0 +1,101 @@
+namespace flowscope
+
+// Predicate column references can be qualified. An omitted schema or
+// database is legal, but the table immediately before the column must
+// be present. Wildcards and pseudo-columns have at most three qualifiers.
+priv fn val_mssql_search_column(mut p: ValParser, predicate: bool, star: bool) -> bool fails { ValError } {
+    let first = p.i
+    let parts: u64 = 0
+    if predicate {
+        loop {
+            if val_take(mut p, ".") { parts += 1; continue }
+            if !val_next_is(p, ".") { break }
+            val_mssql_source_ident(mut p)?
+            p.i += 1
+            parts += 1
+        }
+        if parts > 0 && (p.i < first + 2 || p.t[p.i - 2].text == ".") {
+            fail val_expected(p, "a table qualifier")
+        }
+    }
+    if parts <= 3 && star && val_take(mut p, "*") { return true }
+    if predicate && parts <= 3 && ((val_key(p) is "IDENTITYCOL" | "ROWGUIDCOL") || val_mssql_pseudocolumn(val_key(p))) {
+        p.i += 1
+    } else { val_mssql_source_ident(mut p)? }
+    false
+}
+
+// The star is an alternative to an entire list. PROPERTY accepts
+// exactly one bare column and a property name, even in a predicate.
+priv fn val_mssql_search_columns(mut p: ValParser, predicate: bool, property: bool) fails { ValError } {
+    if property && val_pair(mut p, "PROPERTY", "(") {
+        val_mssql_source_ident(mut p)?
+        val_need(mut p, ",")?
+        val_mssql_literal_string(mut p, "a string literal")?
+        val_need(mut p, ")")?
+        return
+    }
+    let grouped = val_take(mut p, "(")
+    let star = val_mssql_search_column(mut p, predicate, true)?
+    if !grouped { return }
+    while !star && val_take(mut p, ",") { let _ = val_mssql_search_column(mut p, predicate, false)? }
+    val_need(mut p, ")")?
+}
+
+// A full-text table allows LANGUAGE before or after top_n_by_rank.
+// In a predicate LANGUAGE is the only optional argument.
+priv fn val_mssql_search(mut p: ValParser, predicate: bool) fails { ValError } {
+    val_mssql_search_columns(mut p, predicate, true)?
+    val_need(mut p, ",")?
+    if val_key(p).starts_with("@") { p.i += 1 }
+    else { val_mssql_literal_string(mut p, "a string literal")? }
+    let language = false
+    let count = false
+    while val_take(mut p, ",") {
+        if !language && val_take(mut p, "LANGUAGE") {
+            language = true
+            if val_kind(p, "string") || val_key(p).starts_with("@") ||
+                val_kind(p, "number") && val_key(p).starts_with("0X") { p.i += 1 }
+            else { val_mssql_integer(mut p, if predicate { "a value" } else { "a full-text language" })? }
+        } else if !predicate && !count {
+            count = true
+            if val_key(p).starts_with("@") { p.i += 1 }
+            else { val_mssql_integer(mut p)? }
+        } else { fail val_expected(p, ")") }
+    }
+    val_need(mut p, ")")?
+    if predicate && !p.lint_extensions && val_precedence(p) > 10 {
+        fail val_expected(p, "a logical operator after a full-text predicate")
+    }
+}
+
+priv fn val_mssql_semantic_key(mut p: ValParser) fails { ValError } {
+    val_need(mut p, ",")?
+    val_mssql_constant(mut p)?
+}
+
+// Start after the opening parenthesis. Only the first argument is
+// a relation name. Leave the alias for the enclosing FROM parser.
+priv fn val_mssql_fulltext_table(mut p: ValParser) -> Span fails { ValError } {
+    let start = p.i
+    val_mssql_object_name(mut p, 4)?
+    let table = Span { start, end: p.i }
+    val_need(mut p, ",")?
+    let name = p.t[start - 2].upper
+    if name is "CONTAINSTABLE" | "FREETEXTTABLE" { val_mssql_search(mut p, false)? }
+    else {
+        if name == "SEMANTICSIMILARITYDETAILSTABLE" {
+            val_mssql_source_ident(mut p)?
+            val_mssql_semantic_key(mut p)?
+            val_need(mut p, ",")?
+            val_mssql_source_ident(mut p)?
+            val_mssql_semantic_key(mut p)?
+        } else {
+            let required = name == "SEMANTICSIMILARITYTABLE"
+            val_mssql_search_columns(mut p, false, false)?
+            if required || val_matches(p, ",") { val_mssql_semantic_key(mut p)? }
+        }
+        val_need(mut p, ")")?
+    }
+    table
+}

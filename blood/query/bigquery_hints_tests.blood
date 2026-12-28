@@ -1,0 +1,83 @@
+namespace flowscope
+
+test "BigQuery hints and SELECT output modes preserve real names and projected values" {
+    for sql in [
+        "@0xFF SELECT a AS shown FROM src",
+        "@{phase=1} WITH q AS (SELECT @2 * FROM src) SELECT q.a AS shown FROM q",
+        "SELECT @1 @{phase=2, x=@param} DISTINCT AS STRUCT a AS shown FROM src",
+        "SELECT WITH ANONYMIZATION OPTIONS(epsilon=1) a AS shown FROM src",
+        "SELECT AS ds.Msg a AS shown FROM src GROUP @1 BY a ORDER @{phase=1} BY shown",
+        "FROM src |> SELECT @2 WITH foo OPTIONS() DISTINCT AS x.y a AS shown",
+    ] {
+        let expected = if sql.starts_with("@{") { "q" } else { "src" }
+        assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == [expected.clone()]
+        let ctx = rel_alias_context("bigquery")
+        let fields = query_test_sql(mut ctx, sql)
+        assert fields.map { c => c.name.clone() } == ["shown"]
+        assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["src"]
+        assert ctx.nodes.any { n => n.qualified_name == .Some("src.a") }
+        assert !ctx.nodes.any { n => n.qualified_name == .Some("src.phase") || n.qualified_name == .Some("src.epsilon") }
+        if expected == "src" { assert query_source_flow(ctx, "src", "a", "shown") }
+    }
+    let ctx = rel_alias_context("bigquery")
+    let fields = query_test_sql(mut ctx, "SELECT @param AS p, @@sys.var AS v, a FROM src")
+    assert fields.len() == 3 && query_source_flow(ctx, "src", "a", "a")
+    assert !ctx.nodes.any { n => n.qualified_name == .Some("src.param") || n.qualified_name == .Some("src.var") }
+}
+
+test "BigQuery hinted creation and nested writes retain their original statement and source ranges" {
+    let prefix = "SELECT 'π'; BEGIN /* λ */ @{phase=1} CREATE TABLE dst AS SELECT @2 id FROM "
+    let sql = "${prefix}src; @1 INSERT INTO other SELECT id FROM dst; @1 CALL f(TABLE third); END;"
+    let parsed = parse_sql_with_dialect(sql, "bigquery")?
+    assert extract_tables(parsed) == ["dst","src","other","dst","third"]
+    let result = analyze_at(AnalyzeRequest { dialect: "bigquery", sql }, 0)
+    assert !result.summary.has_errors && result.statements.len() == 2
+    assert result.nodes.any { n => n.qualified_name == .Some("src") && n.statement_ids == [1] &&
+        n.name_spans == [Span { start: prefix.len(), end: prefix.len() + 3 }] }
+    for (source, target) in [("src", "dst"), ("dst", "other")] {
+        assert result.edges.any { e => e.source == node_id("table", source) && e.target == node_id("table", target) }
+    }
+    assert result.nodes.any { n => n.qualified_name == .Some("third") }
+}
+
+test "BigQuery strategy hints never replace the right input of a join or an aligned set" {
+    for sql in [
+        "SELECT l.a AS x, r.b AS y FROM src l LEFT HASH JOIN @1 @{phase=1} other r ON r.id=l.id",
+        "FROM src l |> JOIN @{phase=2} other r ON r.id=l.id |> SELECT @1 l.a AS x, r.b AS y",
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == ["src","other"]
+        let ctx = query_test_context("bigquery")
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["src","other"]
+        assert query_source_flow(ctx, "src", "a", "x") && query_source_flow(ctx, "other", "b", "y")
+    }
+    let sql = "SELECT a, b FROM src UNION @{phase=f(1)} ALL BY NAME ON (a) SELECT a, b FROM other"
+    assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == ["src","other"]
+    let ctx = query_test_context("bigquery")
+    let _ = query_test_sql(mut ctx, sql)
+    for name in ["src", "other"] {
+        assert query_source_flow(ctx, name, "a", "a") && !query_source_flow(ctx, name, "b", "b")
+    }
+}
+
+test "BigQuery scalar reads in statement, projection and clause hints stay out of the result layout" {
+    let sql = "@{h=(SELECT c FROM pre)} SELECT @{h=(SELECT c FROM opts)} a FROM src "
+    sql.push("JOIN @{h=(SELECT c FROM strategy)} dim USING (id) GROUP @{h=(SELECT c FROM gp)} BY a ")
+    sql.push("ORDER @{h=(SELECT c FROM ord)} BY a")
+    assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == ["src","dim"]
+    let ctx = query_test_context("bigquery")
+    let fields = query_test_sql(mut ctx, sql)
+    assert fields.map { c => c.name.clone() } == ["a"]
+    let reads = ctx.tracker.consumed.map { r => r.canonical.clone() }
+    assert reads.len() == 7
+    for table in ["pre","opts","src","strategy","dim","gp","ord"] { assert reads.contains(table) }
+}
+
+test "BigQuery aggregate pipes separate group hints and output options from fields" {
+    let sql = "FROM src |> AGGREGATE WITH foo OPTIONS(x=1) sum(a) AS n GROUP @{phase=1} AND ORDER BY b"
+    assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == ["src"]
+    let ctx = rel_alias_context("bigquery")
+    let fields = query_test_sql(mut ctx, sql)
+    assert fields.map { c => c.name.clone() } == ["b","n"]
+    assert query_source_flow(ctx, "src", "a", "n") && query_source_flow(ctx, "src", "b", "b")
+}

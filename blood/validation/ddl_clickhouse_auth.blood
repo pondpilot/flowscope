@@ -1,0 +1,90 @@
+namespace flowscope
+
+priv fn val_clickhouse_validity(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "VALID")?
+    if val_take(mut p, "UNTIL") { val_clickhouse_string_parameter(mut p)? }
+    else {
+        val_need(mut p, "FOR")?
+        val_expr(mut p)?
+    }
+}
+
+priv fn val_clickhouse_auth_tail(mut p: ValParser) fails { ValError } {
+    if val_matches(p, "VALID") { val_clickhouse_validity(mut p)? }
+    if val_take(mut p, "GRANTS") {
+        val_need(mut p, "(")?
+        val_click_rights(mut p)?
+        val_need(mut p, ")")?
+    }
+}
+
+priv fn val_clickhouse_auth_method(mut p: ValParser, typed: bool, add: bool) fails { ValError } {
+    let method = val_key(p).to_owned()
+    if method == "BY" && !typed {
+        p.i += 1
+        val_clickhouse_string_parameter(mut p)?
+        return
+    }
+    match method {
+        "NO_PASSWORD" | "NO_AUTHENTICATION" if !add => p.i += 1,
+        "PLAINTEXT_PASSWORD" | "SHA256_PASSWORD" | "DOUBLE_SHA1_PASSWORD" | "BCRYPT_PASSWORD" |
+        "SCRAM_SHA256_PASSWORD" | "SHA256_HASH" | "DOUBLE_SHA1_HASH" | "BCRYPT_HASH" | "SCRAM_SHA256_HASH" => {
+            p.i += 1
+            val_need(mut p, "BY")?
+            val_clickhouse_string_parameter(mut p)?
+            if (method is "SHA256_HASH" | "SCRAM_SHA256_HASH") && val_take(mut p, "SALT") {
+                val_clickhouse_string_parameter(mut p)?
+            }
+        },
+        "LDAP" | "HTTP" => {
+            p.i += 1
+            val_need(mut p, "SERVER")?
+            val_clickhouse_string_parameter(mut p)?
+            if method == "HTTP" && val_take(mut p, "SCHEME") { val_clickhouse_string_parameter(mut p)? }
+        },
+        "KERBEROS" => {
+            p.i += 1
+            if val_take(mut p, "REALM") { val_clickhouse_string_parameter(mut p)? }
+        },
+        "SSL_CERTIFICATE" => {
+            p.i += 1
+            if !val_take(mut p, "CN") { val_need(mut p, "SAN")? }
+            val_clickhouse_string_parameter(mut p)?
+            while val_matches(p, ",") && p.i + 1 < p.t.len() &&
+                (p.t[p.i + 1].kind == "string" || val_next_is(p, "{")) {
+                p.i += 1
+                val_clickhouse_string_parameter(mut p)?
+            }
+        },
+        "SSH_KEY" => {
+            p.i += 1
+            val_need(mut p, "BY")?
+            loop {
+                val_need(mut p, "KEY")?
+                val_ident(mut p)?
+                val_need(mut p, "TYPE")?
+                val_ident(mut p)?
+                if !val_matches(p, ",") || !val_next_is(p, "KEY") { break }
+                p.i += 1
+            }
+        },
+        _ => fail val_expected(p, "a ClickHouse authentication method"),
+    }
+}
+
+// The initial method introduces its type with WITH. Later methods can
+// specify either a type directly or another BY value.
+priv fn val_clickhouse_authentication(mut p: ValParser, alter: bool) -> bool fails { ValError } {
+    if val_pair(mut p, "NOT", "IDENTIFIED") { val_clickhouse_auth_tail(mut p)?; return true }
+    let add = alter && val_pair(mut p, "ADD", "IDENTIFIED")
+    if !add && !val_take(mut p, "IDENTIFIED") { return false }
+    let typed = val_take(mut p, "WITH")
+    if !typed && !val_matches(p, "BY") { fail val_expected(p, "WITH or BY") }
+    loop {
+        val_clickhouse_auth_method(mut p, typed, add)?
+        val_clickhouse_auth_tail(mut p)?
+        if !val_take(mut p, ",") { break }
+        typed = false
+    }
+    true
+}

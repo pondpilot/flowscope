@@ -1,0 +1,60 @@
+namespace flowscope
+
+priv fn val_pg_search_kind(mut p: ValParser) fails { ValError } {
+    if !(val_key(p) is "CONFIGURATION" | "DICTIONARY" | "PARSER" | "TEMPLATE") {
+        fail val_expected(p, "CONFIGURATION, DICTIONARY, PARSER or TEMPLATE")
+    }
+    p.i += 1
+}
+
+priv fn val_pg_create_search(mut p: ValParser) fails { ValError } {
+    let config = val_matches(p, "CONFIGURATION")
+    val_pg_search_kind(mut p)?
+    val_pg_name(mut p)?
+    if !config {
+        val_pg_definition_options(mut p)?
+        return
+    }
+    val_need(mut p, "(")?
+    if !val_take(mut p, "PARSER") { val_need(mut p, "COPY")? }
+    val_need(mut p, "=")?
+    val_pg_name(mut p)?
+    val_need(mut p, ")")?
+}
+
+priv fn val_pg_alter_search(mut p: ValParser) fails { ValError } {
+    let kind = p.i
+    val_pg_search_kind(mut p)?
+    val_pg_name(mut p)?
+    if p.t[kind].word("DICTIONARY") && val_matches(p, "(") { val_pg_definition_options(mut p)? }
+    else if p.t[kind].word("CONFIGURATION") && (val_key(p) is "ADD" | "ALTER" | "DROP") {
+        val_pg_search_mapping(mut p)?
+    } else {
+        if val_matches(p, "OWNER") && (p.t[kind].upper is "PARSER" | "TEMPLATE") {
+            fail val_expected(p, "RENAME TO or SET SCHEMA")
+        }
+        if !val_pg_rename_owner(mut p)? { fail val_expected(p, "a text search action") }
+    }
+}
+
+priv fn val_pg_search_mapping(mut p: ValParser) fails { ValError } {
+    let alter = val_matches(p, "ALTER")
+    let drop = val_matches(p, "DROP")
+    p.i += 1
+    val_need(mut p, "MAPPING")?
+    if drop && val_take(mut p, "IF") { val_need(mut p, "EXISTS")? }
+    // Only REPLACE can change every token type without listing them.
+    if !alter || !val_matches(p, "REPLACE") {
+        val_need(mut p, "FOR")?
+        val_pg_names(mut p, false)?
+    }
+    if drop { return }
+    if alter && val_take(mut p, "REPLACE") {
+        val_pg_name(mut p)?
+        val_need(mut p, "WITH")?
+        val_pg_name(mut p)?
+    } else {
+        val_need(mut p, "WITH")?
+        val_pg_names(mut p)?
+    }
+}

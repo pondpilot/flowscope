@@ -1,0 +1,57 @@
+namespace flowscope
+
+test "ClickHouse LIMIT BY keys and SETTINGS names never receive a table qualifier" {
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let sql = "SELECT x FROM sales LIMIT 1, 3 BY id, c.key FORMAT JSON SETTINGS async_insert=true, n=4"
+    rf_write_names(sql, "clickhouse", "x sales id c key async_insert true n")?
+    let issues = rf_test(sql, "clickhouse", cfg)?
+    assert rf_test_count(issues, "LINT_RF_001") == 0
+    assert rf_test_fix(sql, issues, "LINT_RF_003") == sql.replace("SELECT x", "SELECT sales.x")
+    rf_write_names("SELECT * FROM t LIMIT 2 BY (name,id)", "clickhouse", "t name id")?
+    rf_write_names("SELECT * FROM t LIMIT n OFFSET o", "clickhouse", "t n o")?
+    rf_write_names("SELECT * FROM t LIMIT 1 BY ALL", "clickhouse", "t ALL")?
+    rf_write_names("INSERT INTO dst SETTINGS x=foo, y='opaque' FORMAT CSV", "clickhouse", "dst x foo y")?
+    rf_write_names("SELECT settings FROM t SETTINGS x=1 UNION ALL SELECT x FROM u", "clickhouse", "settings t x x u")?
+}
+
+test "Exasol preference operators separate expressions and do not request qualification" {
+    let cfg = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    let sql = "SELECT x FROM sales WHERE id>0 PREFERRING (HIGH price PLUS LOW distance) PARTITION BY (id,dept) ORDER BY score"
+    rf_write_names(sql, "exasol", "x sales id price distance id dept score")?
+    assert rf_test_fix(sql, rf_test(sql, "exasol", cfg)?, "LINT_RF_003") ==
+        sql.replace("SELECT x", "SELECT sales.x").replace("WHERE id", "WHERE sales.id").replace("BY score", "BY sales.score")
+    rf_write_names("UPDATE orders SET qty=1 PREFERRING HIGH (order_date) PARTITION BY (shop_id, order_id)",
+        "exasol", "orders qty order_date shop_id order_id")?
+    rf_write_names("DELETE FROM staff PREFERRING (LOW change_date) PARTITION BY emp_no",
+        "exasol", "staff change_date emp_no")?
+}
+
+test "REPLACE object declarations own their query apart from INSERT-style REPLACE" {
+    let cfg = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    for (dialect, sql, names) in [
+        ("flink", "REPLACE TABLE dst (k INT) WITH ('connector' = 'blackhole') AS SELECT x FROM src s", "dst k x src s"),
+        ("teradata", "REPLACE VIEW v AS (WITH q AS (SELECT x FROM src s) SELECT * FROM q)", "v q x src s q"),
+        ("clickhouse", "REPLACE TABLE dst ENGINE=Memory AS SELECT x FROM src s", "dst x src s"),
+        ("mysql", "REPLACE INTO dst SELECT x FROM src s", "dst x src s"),
+    ] {
+        rf_write_names(sql, dialect, names)?
+        let issues = lint_test_findings(sql, dialect, "LINT_RF_003", cfg)?
+        assert issues.len() == 1 && rf_test_fix(sql, issues, "LINT_RF_003") == sql.replace("SELECT x", "SELECT s.x")
+        let aliases = lint_test_findings(sql, dialect, "LINT_AL_001")?
+        assert aliases.len() == 1 && al_test_fix(sql, aliases[0]) == sql.replace("src s", "src AS s")
+    }
+}
+
+test "Spark file providers are syntax and a simple path retains its delimiters" {
+    let keyword = r#"{"RF04":{"unquoted_identifiers_policy":"all"}}"#
+    let file = "SELECT * FROM CSV.`customers`"
+    let issues = rf_test(file, "sparksql", keyword)?
+    assert rf_test_count(issues, "LINT_RF_004") == 0
+    assert rf_test_count(issues, "LINT_RF_006") == 1
+    assert rf_test_fix(file, issues, "LINT_RF_006") == file
+    for d in ["databricks", "sparksql"] {
+        rf_write_names("SELECT * FROM DELTA.`/data/records` WHERE id=2", d, "id")?
+        rf_write_names("SELECT * FROM delta.records", d, "delta records")?
+        assert rf_test_count(rf_test("SELECT * FROM delta.records", d, keyword)?, "LINT_RF_004") == 1
+    }
+}

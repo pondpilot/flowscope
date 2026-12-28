@@ -1,0 +1,100 @@
+namespace flowscope
+
+priv fn lt_reference_options(name: str) -> std.json.Value fails { std.json.Bad } {
+    let raw = r#"{"enabledRules":["LT01"],"ruleConfigs":{"layout":{"type":{
+        "selector":{"spacing_before":"any","spacing_after":"any"}
+    }}}}"#
+    std.json.Value.parse(raw.replace("selector", name))?
+}
+
+test "LT01 resolves the two outer sides of qualified references independently of aliases" {
+    let sql = "SELECT  t.a  AS  n,  lib.f( t.x ),  t.* FROM  app.t  AS  t WHERE  t.a=1"
+    for (name, fixed) in [
+        ("table_reference", "SELECT t.a AS n, lib.f(t.x), t.* FROM  app.t  AS t WHERE t.a = 1"),
+        ("column_reference", "SELECT  t.a  AS n, lib.f( t.x ), t.* FROM app.t AS t WHERE  t.a= 1"),
+        ("function_name", "SELECT t.a AS n,  lib.f(t.x), t.* FROM app.t AS t WHERE t.a = 1"),
+        ("wildcard_identifier", "SELECT t.a AS n, lib.f(t.x),  t.* FROM app.t AS t WHERE t.a = 1"),
+        ("object_reference", "SELECT  t.a  AS n, lib.f( t.x ),  t.* FROM  app.t  AS t WHERE  t.a= 1")
+    ] {
+        let config = lt_reference_options(name)?
+        lt_check_reflow(sql, fixed, "postgres", config, "LINT_LT_001")
+        let result = fix_sql(sql, "postgres", config, FixOptions {})
+        assert result.changed && result.sql == fixed
+        assert !fix_sql(fixed, "postgres", config, FixOptions {}).changed
+    }
+    lt_check_reflow("SELECT  t.a,  app.my_fn  (  t.x  ),  t.* FROM  app.t  AS  t",
+        "SELECT t.a,  app.my_fn  (t.x), t.* FROM app.t AS t",
+        "postgres", lt_reference_options("function_name")?, "LINT_LT_001")
+}
+
+test "LT01 separates detached fields from dotted names and retains comments and templates" {
+    let code = "LINT_LT_001"
+    let sql = "SELECT t.\n    id, a.b . c.d, t.  v, t .w, s.t.*, lib.fn(x) FROM app.t"
+    let fields = std.json.Value.parse(r#"{"ruleConfigs":{"layout":{"type":{
+        "semi_structured_expression":{"spacing_within":"any"}
+    }}}}"#)?
+    lt_check_reflow(sql, "SELECT t.\n    id, a.b. c.d, t.  v, t.w, s.t.*, lib.fn(x) FROM app.t",
+        "postgres", fields, code)
+    let dots = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"layout":{"type":{
+        "dot":{"spacing_after":"any"}
+    }}}}"#)?
+    lt_check_reflow(sql, "SELECT t.    id, a.b. c.d, t.  v, t.w, s.t.*, lib.fn(x) FROM app.t", "postgres", dots, code)
+    lt_check_reflow("SELECT t. /* field */ id,  t. name, lib.f( x ) FROM app.t",
+        "SELECT t. /* field */ id, t. name, lib.f(x) FROM app.t", "postgres", dots, code)
+    let template = "SELECT {{ 't' }}.x,  t. y,  'a . b' FROM  app.t"
+    assert fix_sql(template, "postgres", dots, FixOptions {}).sql == "SELECT {{ 't' }}.x, t. y, 'a . b' FROM app.t"
+    let single = std.json.Value.parse(r#"{"ruleConfigs":{"layout":{"type":{
+        "dot":{"spacing_before":"single","spacing_after":"single"}
+    }}}}"#)?
+    lt_check_reflow("SELECT x.\n   *, y\n .*, t. col FROM t", "SELECT x .\n   *, y.*, t.col FROM t", "oracle", single, code)
+}
+
+test "LT01 distinguishes insert columns and foreign keys from the tables they reference" {
+    let code = "LINT_LT_001"
+    let columns = lt_reference_options("column_reference")?
+    let tables = lt_reference_options("table_reference")?
+    let insert = "INSERT INTO  s.t  (  a,  b ) SELECT  x,  y FROM  s.src"
+    lt_check_reflow(insert, "INSERT INTO s.t (  a,  b ) SELECT  x,  y FROM s.src", "postgres", columns, code)
+    lt_check_reflow(insert, "INSERT INTO  s.t  (a, b) SELECT x, y FROM  s.src", "postgres", tables, code)
+    let ddl = "CREATE TABLE  s.t  (  id  INT,  f INT, FOREIGN KEY (  f ) REFERENCES  s.x  (  id ))"
+    lt_check_reflow(ddl, "CREATE TABLE s.t (id INT, f INT, FOREIGN KEY (  f ) REFERENCES s.x (  id ))",
+        "postgres", columns, code)
+    lt_check_reflow(ddl, "CREATE TABLE s.t (  id  INT,  f INT, FOREIGN KEY (  f ) REFERENCES s.x (  id ))",
+        "duckdb", columns, code)
+}
+
+test "LT01 re-evaluates a detached name when removing the space after a period makes it a call" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01"]}"#)?
+    let sql = "SELECT lib. f(x), lib.f(x), lib .f(x) FROM t"
+    for (dialect, role) in [("oracle", "naked identifier"), ("sparksql", "semi structured element")] {
+        let issues = lt_test_rule(sql, dialect, config, "LINT_LT_001")
+        assert issues.len() == 3
+        assert issues[0].message == "Unexpected whitespace before $role."
+        assert issues[1].message == "Expected single whitespace between $role and start bracket '('."
+        assert lt_fixed(sql, issues) == "SELECT lib.f (x), lib.f(x), lib.f(x) FROM t"
+        let result = fix_sql(sql, dialect, config, FixOptions {})
+        assert result.sql == "SELECT lib.f(x), lib.f(x), lib.f(x) FROM t"
+        assert !fix_sql(result.sql, dialect, config, FixOptions {}).changed
+    }
+}
+
+test "LT01 refuses to join a wildcard with a clause when the dialect needs a separator" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"layout":{"type":{
+        "wildcard_identifier":{"spacing_before":"touch:inline","spacing_after":"touch:inline"}
+    }}}}"#)?
+    for sql in ["SELECT * FROM t", "SELECT  t.*\nFROM  t"] {
+        let issues = lt_test_rule(sql, "postgres", config, "LINT_LT_001")
+        assert !issues.is_empty() && issues.all { issue => issue.autofix.is_none() }
+        for unsafe in [false, true] {
+            assert !fix_sql(sql, "postgres", config, FixOptions { include_unsafe: unsafe }).changed
+        }
+    }
+    for dialect in ["mssql", "bigquery"] {
+        lt_check_reflow("SELECT * FROM t", "SELECT*FROM t", dialect, config, "LINT_LT_001")
+    }
+    let nested = "WITH c AS (SELECT  *  FROM  t) SELECT  2  FROM  c"
+    assert !fix_sql(nested, "postgres", config, FixOptions {}).changed
+    let separate = "SELECT  *  FROM  t; SELECT  x+2 FROM z;"
+    assert fix_sql(separate, "postgres", config, FixOptions {}).sql == "SELECT  *  FROM  t; SELECT x + 2 FROM z;"
+    lt_check_reflow("SELECT COUNT( * ), x*y FROM t", "SELECT COUNT(*), x * y FROM t", "postgres", config, "LINT_LT_001")
+}

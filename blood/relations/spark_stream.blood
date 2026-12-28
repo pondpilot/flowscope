@@ -1,0 +1,123 @@
+namespace flowscope
+
+// A STREAM wrapper belongs to the source syntax. A watermark, change
+// range or snapshot belongs to the input even when an alias follows it.
+priv struct RelSparkSource {
+    priv input: Span
+    priv call: Option<u64> = .None
+    priv stream: bool
+    priv alias_start: u64
+    priv alias: Option<u64> = .None
+    priv end: u64
+    priv expressions: Vec<Span> = []
+}
+
+priv fn rel_spark_source(t: Vec<Token>, start: u64, end: u64) -> Option<RelSparkSource> {
+    if start + 1 >= end || end > t.len() { return .None }
+    let p = ValParser { t: t.view_of()[..end], i: start, sql: "", dialect: "sparksql" }
+    if val_lateral_prefix(p.t, p.i, p.dialect) { p.i += 1 }
+    let stream = val_stream_source(p) || val_spark_wrapped_stream(p)
+    if stream { p.i += 1 }
+    let grouped = val_key(p) == "("
+    if stream && grouped { p.i += 1 }
+    let first = p.i
+    let call: Option<u64> = .None
+    if grouped && !stream {
+        p.i = matching_paren(t, first) + 1
+    } else {
+        if stream {
+            if (try val_spark_stream_name(mut p)).is_err() { return .None }
+        } else if first >= end || rel_values_factor(t, first, end, "sparksql") ||
+            (try val_table_name(mut p, true)).is_err() { return .None }
+        if val_key(p) == "(" {
+            call = .Some(p.i)
+            p.i = matching_paren(t, p.i) + 1
+        }
+    }
+    if p.i > end { return .None }
+    let input = Span { start: first, end: p.i }
+    if stream && grouped && !val_take(mut p, ")") { return .None }
+    let suffix = p.i
+    let expressions: Vec<Span> = []
+    if (try val_spark_visit_suffix(mut p, stream, call.is_some(), grouped, { part => expressions.push(part) })).is_err() ||
+        !stream && p.i == suffix { return .None }
+    let at = p.i
+    let alias: Option<u64> = .None
+    if (try val_alias(mut p, true)).is_ok() && p.i > at {
+        alias = .Some(rel_alias_start(t, at, p.i, "sparksql"))
+    } else { p.i = at }
+    .Some(RelSparkSource { input, call, stream, alias_start: at, alias, end: p.i, expressions })
+}
+
+// A simple event-time reference keeps its position. An explicitly named
+// expression adds an unqualified field before all of the input fields.
+priv fn rel_spark_watermark(t: Vec<Token>, source: RelSparkSource) -> Option<(Span, str)> {
+    if source.expressions.is_empty() { return .None }
+    let expr = source.expressions[source.expressions.len() - 1]
+    if expr.start == 0 || !t[expr.start - 1].word("WATERMARK") || expr.end >= source.end ||
+        t[expr.end].word("DELAY") && val_at(t.view_of(), expr.end + 1) == "OF" { return .None }
+    let i = expr.end
+    if t[i].word("AS") && !(val_at(t.view_of(), i + 1) == "DELAY" &&
+        val_at(t.view_of(), i + 2) == "OF") { i += 1 }
+    if i >= source.end { return .None }
+    if t[i].word("IDENTIFIER") && val_at(t.view_of(), i + 1) == "(" &&
+        rel_spark_alias(t, i, "sparksql").is_none() { return .None }
+    .Some((expr, expr_identifier_name(t, i, "sparksql")))
+}
+
+// An event-time alias projects the expression unchanged. WATERMARK
+// attaches the delay to that projection without casting its value.
+priv fn rel_spark_event_type(t: Vec<Token>, expr: Span) -> Option<str> {
+    if expr.start + 2 < expr.end && (t[expr.start].upper is "TO_TIMESTAMP" | "TRY_TO_TIMESTAMP") &&
+        t[expr.start + 1].text == "(" && matching_paren(t, expr.start + 1) == expr.end - 1 {
+        return .Some("TIMESTAMP")
+    }
+    infer_expr_type(t, expr.start, expr.end, "sparksql")
+}
+
+priv fn rel_spark_base(mut ctx: Context, t: Vec<Token>, source: RelSparkSource, target: Option<str>, depth: u64) {
+    let part = source.input
+    if source.call is .Some(open) {
+        let inputs = rel_call_inputs(t, part.start, open, part.end - 1, "sparksql") ?? []
+        if inputs.is_empty() && open == part.start + 1 &&
+            rel_expanding_call(mut ctx, t, part.start, part.end - 1, part.end, source.end, source.alias) { return }
+        rel_inputs(mut ctx, t, inputs, source.alias, target)
+    } else if t[part.start].text == "(" {
+        rel_base(mut ctx, t, part.start, part.end, target, depth, source.alias)
+    } else { rel_named_source(mut ctx, t, part.start, part.end, source.alias, target, source.end) }
+}
+
+priv fn rel_spark_visit_source(mut ctx: Context, t: Vec<Token>, source: RelSparkSource, target: Option<str>, depth: u64) {
+    let watermark: Option<(Span, str)> = if ctx.column_lineage { rel_spark_watermark(t, source) } else { .None }
+    if watermark.is_some() { push_scope(mut ctx) }
+    rel_spark_base(mut ctx, t, source, target, depth)
+    for part in source.expressions {
+        if watermark is .Some((expr, _)) && part == expr { continue }
+        query_clause_queries(mut ctx, t, QueryRange { start: part.start, end: part.end }, target)
+    }
+    let .Some((expr, label)) = watermark else { return }
+    let relation = rel_derived_owner(mut ctx, t, expr.start - 1, .None, "WATERMARK")
+    let sink: Option<str> = .Some(relation.id.clone())
+    let ranges: Vec<Relation> = []
+    let last = ctx.scopes.len() - 1
+    for i in column_instances(ctx.scopes[last]) {
+        let input = ctx.scopes[last].relations[i].clone()
+        column_flow(mut ctx, input.id, relation.id, .None, false)
+        ranges.push(move input)
+    }
+    let refs = rel_expansion_sources(mut ctx, t, expr.start, expr.end, false)
+    let expression = format_sql(t, expr.start, expr.end, "sparksql")
+    let data_type = rel_spark_event_type(t, expr)
+    if data_type.is_none() && projection_simple(t, expr.start, expr.end, "sparksql") {
+        data_type = projection_type(mut ctx, refs, true, .None)
+    }
+    if add_output(mut ctx, sink, label, refs, .Some(expression), data_type, .None, false) is .Some(output) {
+        relation.columns.push(move output)
+    }
+    let before = ctx.wildcards.len()
+    relation.columns.append_move(wildcard_expand_scope(mut ctx, t, sink))
+    for i in before..ctx.wildcards.len() {
+        let _ = ctx.wildcards[i].generated.insert(normalize_identifier(ctx.reg, label))
+    }
+    rel_spark_finish(mut ctx, move relation, move ranges, false)
+}

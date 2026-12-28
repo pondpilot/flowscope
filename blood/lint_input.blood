@@ -5,12 +5,21 @@ pub struct LintInput {
     pub sql: str
     pub dialect: str
     pub tokens: Vec<Token>
+    /// Physical boundaries of expanded MySQL version comments, in source order.
+    priv executable: Vec<Span> = []
     /// For rules that infer style from rendered SQL and fix the original text.
     pub rendered_tokens: Vec<Token> = []
     pub rendered_sql: Option<str> = .None
+    /// Measured source lengths for physical lines with template output.
+    priv rendered_lengths: Map<u64, u64> = []
+    /// Source ranges reached by the primary and valid alternate renders.
+    priv template_regions: LintTemplateRegions = LintTemplateRegions {}
     /// Original template when rules walk its rendered SQL.
     pub source_sql: Option<str> = .None
     pub is_templated: bool = false
+    /// Literal ranges in the rendered view. Source-based visitors already
+    /// receive original offsets and have no projection.
+    pub source_map: TemplateSourceMap = TemplateSourceMap {}
     pub tokenizer_fallback: bool = false
     /// Best-effort parsing restarts line and column numbers in each source slice.
     pub statement_local_positions: bool = false
@@ -25,10 +34,15 @@ priv fn lint_truth_suffix(tokens: Vec<Token>, i: u64) -> bool {
         (i > 1 && tokens[i - 1].word("NOT") && tokens[i - 2].word("IS")))
 }
 
-// PostgreSQL's @ is a unary operator. Elsewhere an adjacent parameter
-// name belongs to the placeholder and is not a column reference.
-priv fn lint_parameter_prefix(token: Token, dialect: str) -> bool {
-    token.text == ":" || (token.text == "@" && dialect != "postgres")
+// Prefix and infix @ operators both read their operands. Redshift also
+// supports compact @name placeholders where a value is expected.
+priv fn lint_parameter_prefix(t: [Token], i: u64, dialect: str) -> bool {
+    if dialect == "duckdb" && val_duck_named_marker(t, i) { return true }
+    if t[i].text != "@" { return t[i].text == ":" }
+    if dialect == "redshift" {
+        return val_redshift_at_parameter(t, i) && (i == 0 || lt_call_operand(t, i, dialect))
+    }
+    !(dialect_family(dialect) is "postgres" | "duckdb")
 }
 
 priv fn lint_set_operator(token: Token) -> bool {

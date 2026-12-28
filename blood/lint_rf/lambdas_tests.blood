@@ -1,0 +1,71 @@
+namespace flowscope
+
+test "RF01 uses standalone arrow parameters only when there is a FROM clause" {
+    for dialect in ["athena", "databricks", "duckdb", "snowflake", "trino"] {
+        let sql = "SELECT transform(items, x -> x.amount)"
+        let refs = rf_test(sql, dialect, "{}")?
+        assert refs.len() == 1 && refs[0].code == "LINT_RF_001"
+        assert refs[0].span == .Some(Span { start: 29, end: 30 })
+        assert rf_test("$sql FROM events", dialect, "{}")?.is_empty()
+        assert rf_test("SELECT x, transform(t.items, x -> x.amount) FROM t, u", dialect, "{}")?.is_empty()
+    }
+    let both = "SELECT bad.col, reduce(items, 0, (s, x) -> s.n+x.n, s -> s.n) FROM t"
+    let bad = lint_test_findings(both, "athena", "LINT_RF_001")?
+    assert bad.len() == 1 && bad[0].span == .Some(Span { start: 7, end: 10 })
+    let typed = "SELECT s, reduce(items, 0, (s numeric(10,3), v int) -> s + v) FROM t,u"
+    assert rf_test_count(rf_test(typed, "snowflake", "{}")?, "LINT_RF_002") == 1
+}
+
+test "RF02 and RF03 distinguish standalone parameters, JSON arrows and ordinary columns" {
+    for dialect in ["trino", "duckdb"] {
+        let json = "SELECT j, f(j -> 'k') FROM a, b"
+        assert rf_test_count(rf_test(json, dialect, "{}")?, "LINT_RF_002") == 2
+        let sql = "SELECT transform(t.arr, x -> x + amount) FROM t"
+        assert rf_test(sql, dialect, "{}")?.is_empty()
+        let cfg = r#"{"RF03":{"single_table_references":"qualified"}}"#
+        assert rf_test_fix(sql, rf_test(sql, dialect, cfg)?, "LINT_RF_003") == sql.replace("amount", "t.amount")
+        let field = r#"SELECT transform(arr, x -> x."field name") FROM t"#
+        assert rf_test_count(rf_test(field, dialect, "{}")?, "LINT_RF_005") == 1
+    }
+    let cols = "SELECT columns(x -> x.f) FROM t, u"
+    assert rf_test(cols, "duckdb", "{}")?.is_empty()
+}
+
+test "Athena field access after a group or subscript starts a read-only reference" {
+    for base in ["(id)", "ARRAY[1][1]", "row(1)"] {
+        let sql = "SELECT $base.x.y"
+        let refs = rf_test(sql, "athena", "{}")?
+        assert refs.len() == 1 && refs[0].code == "LINT_RF_001"
+        assert rf_test("$sql FROM t", "athena", "{}")?.is_empty()
+    }
+    let sql = "SELECT t.items[1].field FROM t, u"
+    assert lint_test_findings(sql, "athena", "LINT_RF_002")?.len() == 1
+    assert rf_test(sql, "trino", "{}")?.is_empty()
+    let single = "SELECT t.items[1].field FROM t"
+    let options = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let issues = rf_test(single, "athena", options)?
+    assert issues.len() == 1 && issues[0].autofix.is_none()
+}
+
+test "ClickHouse arrows report both sides but never qualify the lambda parameters" {
+    let sql = "SELECT arrayMap(x -> x + z, t.x) AS total FROM t"
+    let refs = rf_test(sql, "clickhouse", "{}")?
+    assert rf_test_count(refs, "LINT_RF_003") == 4
+    assert rf_test_fix(sql, refs, "LINT_RF_003") == sql.replace("+ z", "+ t.z")
+    let joined = "SELECT arrayMap((x,y) -> x.price + y.tax, t.x) AS total FROM t,s"
+    let columns = rf_test(joined, "clickhouse", "{}")?
+    assert rf_test_count(columns, "LINT_RF_002") == 2
+    assert rf_test_count(columns, "LINT_RF_001") == 2
+    let plain = "SELECT arrayMap(x -> x + 1, arr) FROM t"
+    assert rf_test(plain, "clickhouse", "{}")?.is_empty()
+}
+
+test "DuckDB LAMBDA visits the body without treating the declaration as an input column" {
+    let sql = "SELECT list_transform(t.x, lambda x: x+z) AS total FROM t"
+    let refs = rf_test(sql, "duckdb", "{}")?
+    assert rf_test_count(refs, "LINT_RF_003") == 3
+    assert rf_test_fix(sql, refs, "LINT_RF_003") == sql.replace("+z", "+t.z")
+    assert rf_test_count(rf_test("$sql,s", "duckdb", "{}")?, "LINT_RF_002") == 2
+    let arrow = sql.replace("lambda x:", "x ->")
+    assert rf_test_count(rf_test("$arrow,s", "duckdb", "{}")?, "LINT_RF_002") == 1
+}

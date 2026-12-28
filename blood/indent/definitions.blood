@@ -1,0 +1,268 @@
+namespace flowscope
+
+// Find the object kind in the header itself. A later TABLE, INDEX or
+// FILE may be part of a definition or an option on a different object.
+priv fn indent_object_kind(plan: IndentLayout, first: u64, end: u64) -> u64 {
+    let i = first + 1
+    while i < end && ((plan.t[i].upper is "OR" | "ALTER" | "REPLACE" | "TEMPORARY" | "TEMP" | "UNIQUE" |
+        "EDITIONABLE" | "NONEDITIONABLE" | "CLUSTERED" | "NONCLUSTERED" | "EXTERNAL" | "MATERIALIZED" |
+        "TRANSIENT" | "SECURE" | "GLOBAL" | "LOCAL" | "DYNAMIC" | "RECURSIVE" | "REFRESH" |
+        "LIVE" | "STREAMING") || (plan.dialect == "databricks" && plan.t[i].word("PRIVATE")) ||
+        (plan.dialect == "snowflake" && (plan.t[i].upper is "HYBRID" | "ICEBERG")) ||
+        (plan.dialect == "oracle" && ((plan.t[i].upper is "FORCE" | "EDITIONING") ||
+            (plan.t[i].word("NO") && i + 1 < end && plan.t[i + 1].word("FORCE"))))) { i += 1 }
+    // A MySQL account can be a name, user@host or CURRENT_USER().
+    // Only inspect the object header after a DEFINER specification.
+    if i < end && (plan.dialect is "mysql" | "mariadb") {
+        if plan.t[i].word("DEFINER") {
+            return indent_next_word(plan, i + 1, end, ["PROCEDURE", "FUNCTION", "VIEW", "TRIGGER", "EVENT"])
+        }
+        if plan.t[i].word("AGGREGATE") { i += 1 }
+    }
+    if plan.dialect == "postgres" {
+        if i < end && plan.t[i].word("TRUSTED") { i += 1 }
+        if i < end && plan.t[i].word("PROCEDURAL") { i += 1 }
+    }
+    i
+}
+
+priv fn indent_after_name(plan: IndentLayout, start: u64, end: u64) -> u64 {
+    lt_after_object_name(plan.t, start, end)
+}
+
+// The indentation and wrapping rules must agree on where the options
+// start, including when an existence guard precedes a qualified name.
+priv fn lt_after_object_name(t: [Token], start: u64, end: u64) -> u64 {
+    let i = start
+    if i < end && t[i].word("IF") {
+        i += 1
+        if i < end && t[i].word("NOT") { i += 1 }
+        if i < end && t[i].word("EXISTS") { i += 1 }
+    }
+    if i >= end { return end }
+    i += 1
+    while i + 1 < end && t[i].text == "." && t[i + 1].ident() { i += 2 }
+    i
+}
+
+// Options form a single operand, so a break inside a column list or a
+// bracketed option cannot make an inline header hang on its own.
+priv fn indent_options_body(mut plan: IndentLayout, first: u64, end: u64, level: u64) {
+    let nested = indent_operand(mut plan, first, end, level, false, false)
+    indent_expr(mut plan, first, end, nested, 0)
+}
+
+// ALTER and CREATE do not always share the same option scope. For
+// instance CREATE SERVER keeps its options level with the header,
+// while ALTER SERVER groups VERSION and OPTIONS under the server.
+priv fn indent_pg_options(plan: IndentLayout, kind: u64, after: u64, end: u64, alter: bool) -> u64 {
+    let next = if kind + 1 < end { plan.t[kind + 1].upper } else { "" }
+    let action = match plan.t[kind].upper {
+        "FOREIGN" if next == "DATA" && kind + 2 < end && plan.t[kind + 2].word("WRAPPER") =>
+            indent_after_name(plan, kind + 3, end),
+        "LANGUAGE" if !alter && after < end && plan.t[after].word("HANDLER") => after,
+        "ACCESS" if !alter && next == "METHOD" => indent_after_name(plan, kind + 2, end),
+        "SERVER" if alter => after,
+        "USER" if alter && next == "MAPPING" => indent_next_word(plan, after, end, ["OPTIONS"]),
+        _ => end,
+    }
+    if action < end && (plan.t[action].upper is "OWNER" | "RENAME") { end } else { action }
+}
+
+// Spark column actions contain an independently indented definition.
+// An inline ADD COLUMNS can therefore be followed by a vertical list.
+priv fn indent_alter_body(mut plan: IndentLayout, first: u64, end: u64, level: u64) {
+    let body = end
+    if first + 1 < end {
+        let action = plan.t[first].upper
+        let next = plan.t[first + 1].upper
+        if (action is "ALTER" | "CHANGE") && plan.dialect == "sparksql" {
+            body = if next == "COLUMN" { first + 2 } else { first + 1 }
+        } else if action == "ADD" && (next is "COLUMN" | "COLUMNS") {
+            body = first + 2
+        } else if (action is "ADD" | "DROP") && next == "CONSTRAINT" {
+            if plan.dialect == "sparksql" {
+                // The Delta constraint action opens both the general
+                // ALTER scope and the constraint's own scope together.
+                let nested = indent_operand(mut plan, first, end, level, false, false)
+                if nested > level { nested += 1 }
+                indent_expr(mut plan, first, end, nested, 0)
+                if plan.points[first].mode == .Split { indent_source_margin(mut plan, first + 1, end, first, false) }
+                return
+            }
+            if action == "ADD" { body = indent_next_word(plan, first + 2, end, ["FOREIGN"]) }
+        }
+    }
+    let nested = indent_operand(mut plan, first, body, level, false, false)
+    indent_expr(mut plan, first, body, nested, 0)
+    if body < end { indent_options_body(mut plan, body, end, nested) }
+}
+
+// Tasks and alerts scope their options, conditions and SQL statements
+// independently. EXECUTE AS USER belongs to the task options.
+priv fn indent_task(mut plan: IndentLayout, first: u64, end: u64, level: u64, alert: bool,
+                    mut script: IndentScript) -> u64 {
+    let body = end
+    if alert {
+        let cond = indent_next_word(plan, first, end, ["IF"])
+        body = indent_next_word(plan, cond, end, ["THEN"])
+        indent_options_body(mut plan, first, cond, level)
+        indent_expr(mut plan, cond, body, level, 0)
+    } else {
+        body = indent_next_word(plan, first, end, ["AS"])
+        if body > first && body < end && plan.t[body - 1].word("EXECUTE") {
+            body = indent_next_word(plan, body + 1, end, ["AS"])
+        }
+        indent_task_options(mut plan, first, body, level)
+    }
+    if body == end { return end }
+    plan.points[body].level = level
+    // A task can contain several statements. Once AS has established
+    // the action's margin, the ordinary block stack owns it through END.
+    if body + 1 < end && (plan.t[body + 1].upper is "BEGIN" | "DECLARE") {
+        let action = body + 1
+        let base = if indent_broken(plan, action) { level + 1 } else { level }
+        plan.points[action].level = base
+        if plan.t[action].word("BEGIN") { indent_push(mut script, .Begin, base, action + 1) }
+        else { indent_push(mut script, .Declarations, base) }
+        return action + 1
+    }
+    let nested = indent_operand(mut plan, body + 1, end, level, false, false)
+    indent_query(mut plan, body + 1, end, nested, 0)
+    end
+}
+
+priv fn indent_task_options(mut plan: IndentLayout, first: u64, body: u64, level: u64) {
+    let stop = if body > first && (plan.t[body - 1].upper is "STARTED" | "SUSPENDED") { body - 1 } else { body }
+    let cond = indent_next_word(plan, first, stop, ["WHEN"])
+    indent_options_body(mut plan, first, cond, level)
+    if cond < stop {
+        plan.points[cond].level = level
+        indent_options_body(mut plan, cond + 1, stop, level)
+    }
+    indent_levels(mut plan, stop, body, level)
+}
+
+// In a PostgreSQL rule, the event and the action can both use a DML
+// keyword. Only DO [ALSO | INSTEAD] introduces the action.
+priv fn lt_rule_action(t: [Token], at: u64, end: u64) -> u64 {
+    let body = at + 1
+    if body < end && (t[body].upper is "ALSO" | "INSTEAD") { body += 1 }
+    if body < end && (t[body].upper is "SELECT" | "WITH" | "VALUES" | "INSERT" | "UPDATE" | "DELETE") {
+        return body
+    }
+    end
+}
+
+// SELECT can name a rule's event, and a function can return a scalar.
+// Only the command immediately following the introducer opens a query.
+priv fn indent_ddl_command(plan: IndentLayout, obj: str, after: u64, end: u64) -> u64 {
+    if obj == "FUNCTION" && (plan.dialect is "sparksql" | "databricks") {
+        let body = indent_next_word(plan, after, end, ["RETURN"]) + 1
+        if body < end && (plan.t[body].upper is "SELECT" | "WITH" | "VALUES") { return body }
+    } else if obj == "RULE" && plan.dialect == "postgres" {
+        return lt_rule_action(plan.t, indent_next_word(plan, after, end, ["DO"]), end)
+    }
+    end
+}
+
+priv fn indent_ddl(mut plan: IndentLayout, first: u64, end: u64, level: u64) {
+    let kind = indent_object_kind(plan, first, end)
+    let alter = plan.t[first].word("ALTER")
+    if kind < end {
+        let obj = plan.t[kind].upper
+        let format = obj == "FILE" && kind + 1 < end && plan.t[kind + 1].word("FORMAT")
+        let search = !alter && plan.dialect == "snowflake" && obj == "CORTEX" && kind + 2 < end &&
+            plan.t[kind + 1].word("SEARCH") && plan.t[kind + 2].word("SERVICE")
+        let name = if search { kind + 3 } else if format { kind + 2 } else { kind + 1 }
+        let after = indent_after_name(plan, name, end)
+        if !alter && plan.dialect == "databricks" && (obj == "FLOW" ||
+            (obj == "TABLE" && indent_next_word(plan, first, kind, ["STREAMING"]) < kind)) {
+            let inline = obj == "TABLE"
+            let flow = if inline { indent_next_word(plan, after, end, ["FLOW", "AS"]) }
+                else { indent_next_word(plan, after, end, ["AS"]) }
+            if flow + 1 < end && (!inline || plan.t[flow].word("FLOW")) &&
+                (plan.t[flow + 1].upper is "INSERT" | "AUTO" | "REPLACE") {
+                indent_expr(mut plan, first, flow + 1, level, 0)
+                indent_flow(mut plan, flow + 1, end, level, inline)
+                return
+            }
+        }
+        if obj == "MACRO" && plan.dialect == "duckdb" {
+            // A scalar macro is an expression. Only AS TABLE opens an
+            // optional margin around the query (including set operators).
+            let separator = indent_next_word(plan, after, end, ["AS"])
+            if separator + 2 < end && plan.t[separator + 1].word("TABLE") {
+                let query = separator + 2
+                let nested = if indent_broken(plan, query) { level + 1 } else { level }
+                indent_expr(mut plan, first, query, level, 0)
+                indent_query(mut plan, query, end, nested, 0)
+                return
+            }
+        }
+        if alter && obj == "TABLE" && plan.dialect == "clickhouse" {
+            // A mutation's WHERE has the usual predicate indent. Its
+            // assignments and trailing SETTINGS are flat option lists.
+            let mutation = indent_next_word(plan, after, end, ["DELETE", "UPDATE"])
+            let predicate = indent_next_word(plan, mutation, end, ["WHERE"])
+            if predicate < end {
+                indent_expr(mut plan, first, predicate, level, 0)
+                indent_query(mut plan, predicate, end, level, 0)
+                return
+            }
+        }
+        let action = end
+        if alter && obj == "TABLE" && (plan.dialect is "mysql" | "sparksql" | "databricks") {
+            action = after
+        } else if plan.dialect == "mssql" && !alter && (obj is "STATISTICS" | "INDEX") {
+            action = indent_next_word(plan, after, end, ["ON"])
+        } else if plan.dialect == "postgres" {
+            action = indent_pg_options(plan, kind, after, end, alter)
+        } else if plan.dialect == "snowflake" {
+            if !alter && (format || (obj is "USER" | "STAGE") ||
+                (obj == "PIPE" && plan.t[first].word("DEFINE"))) {
+                action = after
+            } else if alter && (format || obj == "STAGE") && after < end && plan.t[after].word("SET") {
+                action = after + 1
+            }
+        }
+        if action < end {
+            indent_expr(mut plan, first, action, level, 0)
+            if plan.dialect == "mssql" {
+                // An index column list can wrap without opening ON.
+                // A delimiter on its own line closes both scopes.
+                let list = indent_after_name(plan, action + 1, end)
+                let wrapped = list < end && plan.t[list].text == "(" && plan.points[list].close > list &&
+                    plan.points[list].row != plan.points[plan.points[list].close].row
+                let closed = end < plan.t.len() && indent_broken(plan, end)
+                let nested = if wrapped && !closed && !indent_broken(plan, action) { level } else {
+                    indent_operand(mut plan, action, end, level, false, false, wrapped && closed)
+                }
+                indent_expr(mut plan, action, end, nested, 0)
+            } else if plan.dialect is "sparksql" | "databricks" { indent_alter_body(mut plan, action, end, level) }
+            else { indent_options_body(mut plan, action, end, level) }
+            return
+        }
+        let query = if alter { end } else { indent_ddl_command(plan, obj, after, end) }
+        if (obj is "TABLE" | "VIEW" | "MODEL") || search || (obj == "PROJECTION" && plan.dialect == "vertica") ||
+            (obj == "WIDGET" && (plan.dialect is "sparksql" | "databricks")) {
+            query = indent_next_word(plan, after, end, ["SELECT", "WITH", "VALUES"])
+            // WITH (...) can specify storage parameters before AS SELECT.
+            while query < end && !plan.t[query].word("SELECT") && !plan.t[query - 1].word("AS") {
+                query = indent_next_word(plan, query + 1, end, ["SELECT", "WITH", "VALUES"])
+            }
+        }
+        let constraints = plan.dialect == "databricks" && obj == "TABLE"
+        let routine = obj == "FUNCTION" && query < end && plan.t[query].word("SELECT")
+        indent_expr(mut plan, first, query, level, 0)
+        if constraints { indent_foreign_keys(mut plan, after, query) }
+        if query < end { indent_query(mut plan, query, end, level, 0) }
+        if routine {
+            let target = lt_first_target(plan.t, query, end)
+            let stop = indent_next_word(plan, target, end, ["FROM", "WHERE", "GROUP", "ORDER", "LIMIT"])
+            indent_header_list(mut plan, after, query, target, stop, end)
+        }
+        return
+    }
+    indent_expr(mut plan, first, end, level, 0)
+}

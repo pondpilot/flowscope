@@ -1,0 +1,183 @@
+namespace flowscope
+
+test "generic pivot wrappers stay opaque to legacy extraction while analysis reads the base table" {
+    let sql = "SELECT * FROM test PIVOT (SUM(x) FOR y IN ('z','q'))"
+    for dialect in ["generic", "bigquery", "duckdb", "snowflake"] {
+        let tables = extract_tables(parse_sql_with_dialect(sql, dialect)?)
+        if dialect == "generic" { assert tables.is_empty() }
+        else { assert tables == ["test"] }
+        let result = analyze_at(AnalyzeRequest { dialect: dialect.clone(), sql: sql.clone() }, 0)
+        let physical = result.nodes.filter { n => n.node_type == "table" }
+        assert !result.summary.has_errors && physical.len() == 1
+        assert lower(physical[0].qualified_name ?? "") == "test"
+        assert result.summary.table_count == (if dialect == "generic" { 1 } else { 2 })
+    }
+}
+
+test "Oracle restricted SELECTs retain their full input lists and real aliases" {
+    for suffix in ["WITH READ ONLY", "WITH CHECK OPTION", "WITH CHECK OPTION CONSTRAINT check_dept"] {
+        let sql = "SELECT e.id FROM (SELECT id, dept FROM employees WHERE dept = 10 $suffix) e"
+        assert extract_tables(parse_sql_with_dialect(sql, "oracle")?) == ["employees"]
+        let result = analyze_at(AnalyzeRequest { sql, dialect: "oracle" }, 0)
+        let names = result.nodes.filter { n => n.node_type == "table" }
+        assert !result.summary.has_errors && names.len() == 1 && names[0].qualified_name == .Some("EMPLOYEES")
+        assert result.nodes.any { n => n.qualified_name == .Some("EMPLOYEES.id") }
+    }
+    let sql = "SELECT * FROM (SELECT id FROM a UNION ALL SELECT id FROM b WITH READ ONLY) e"
+    assert extract_tables(parse_sql_with_dialect(sql, "oracle")?) == ["a", "b"]
+}
+
+test "clickhouse and exasol VALUES functions produce rows without a physical source" {
+    for (dialect, sql) in [
+        ("clickhouse", "SELECT id FROM VALUES ('id Int, kind String', (1, 'a'), (2, 'b'))"),
+        ("exasol", "SELECT q.a FROM values(('x','2'), ('y','2')) AS q(a,b)"),
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?).is_empty()
+        let result = analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: dialect.clone() }, 0)
+        // The summary counts derived relations too. The VALUES relation
+        // is the only owner and consumes no physical table.
+        assert !result.summary.has_errors && result.summary.table_count == 1
+        assert result.nodes.filter { n => n.node_type == "cte" }.len() == 1
+        assert !(result.nodes.any { n => n.node_type is "table" | "view" })
+        let ctx = query_test_context(dialect)
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.tracker.consumed.is_empty()
+    }
+}
+
+test "Snowflake semantic views name one logical source independent of their qualified expressions" {
+    let sql = "SELECT v.order_date, v.revenue FROM SEMANTIC_VIEW(analytics.sales DIMENSIONS orders.order_date METRICS orders.revenue) v"
+    assert extract_tables(parse_sql_with_dialect(sql, "snowflake")?) == ["analytics.sales"]
+    let ctx = query_test_context("snowflake")
+    let _ = query_test_sql(mut ctx, sql)
+    assert ctx.tracker.consumed.map { source => source.canonical.clone() } == ["ANALYTICS.SALES"]
+    assert ctx.nodes.any { n => n.node_type == "view" && n.qualified_name == .Some("ANALYTICS.SALES") }
+    let owner = node_id("view", "ANALYTICS.SALES")
+    let amount = column_id(.Some(owner), "REVENUE")
+    assert ctx.edges.any { e => e.source == amount && e.target == column_id(ctx.sink, "REVENUE") }
+}
+
+test "extract_tables walks only the data inputs of specialized table functions" {
+    let predict = "SELECT * FROM ML.PREDICT(MODEL `my.sql.model`, TABLE `my.dataset.rows`)"
+    assert extract_tables(parse_sql_with_dialect(predict, "bigquery")?) == ["`my`.`dataset`.`rows`"]
+    let args = "SELECT * FROM my_tvf(TABLE my-project.raw.events, TABLE data.users, 1)"
+    assert extract_tables(parse_sql_with_dialect(args, "bigquery")?) == ["my-project.raw.events", "data.users"]
+    let query = "SELECT * FROM ML.PREDICT(MODEL d.model, (SELECT * FROM examples JOIN labels USING(id)))"
+    assert extract_tables(parse_sql_with_dialect(query, "bigquery")?) == ["examples", "labels"]
+    let generated = "SELECT * FROM ML.WEIGHTS(MODEL d.model), UNNEST([1, 2]) AS item"
+    assert extract_tables(parse_sql_with_dialect(generated, "bigquery")?).is_empty()
+    let nested = "SELECT * FROM f(TABLE(SELECT * FROM real_table))"
+    assert extract_tables(parse_sql_with_dialect(nested, "sparksql")?) == ["real_table"]
+}
+
+test "explicit table arguments survive wrappers and per-input partition clauses" {
+    for (dialect, sql) in [
+        ("flink", "SELECT * FROM my_ptf(input => TABLE events PARTITION BY user_id ORDER BY ts, on_time => DESCRIPTOR(ts))"),
+        ("flink", "SELECT * FROM f(input => TABLE (SELECT id FROM events) PARTITION BY id)"),
+        ("flink", "SELECT * FROM ML_PREDICT(INPUT => TABLE events, MODEL => MODEL sentiment, ARGS => DESCRIPTOR(txt))"),
+        ("bigquery", "SELECT * FROM TABLE(f(TABLE events))"),
+        ("snowflake", "SELECT * FROM TABLE(f(input => TABLE(events)))"),
+        ("trino", "SELECT * FROM TABLE(f(TABLE(events)))"),
+        ("mssql", "SELECT * FROM CONTAINSTABLE(events, notes, 'green') AS ft"),
+        ("mssql", "SELECT * FROM events (NOLOCK)"),
+        ("mssql", "SELECT * FROM OPENROWSET('provider', 'server', events) AS e"),
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["events"]
+        let result = analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: dialect.clone() }, 0)
+        assert !result.summary.has_errors
+        let tables = result.nodes.filter { n => n.node_type == "table" || n.node_type == "view" }
+        assert tables.len() == 1 && lower(tables[0].label) == "events"
+    }
+}
+
+test "generators and scalar functions in named FROM clauses are not physical tables" {
+    for (dialect, sql) in [
+        ("postgres", "SELECT * FROM substring('Thomas' FROM 2 FOR 3)"),
+        ("postgres", "SELECT * FROM regexp_split_to_table('a,b', ',')"),
+        ("sqlite", "SELECT * FROM json_tree('{}') AS j"),
+        ("sparksql", "SELECT id FROM range(1, 10)"),
+        ("databricks", "SELECT * FROM read_files('s3://bucket')"),
+        ("mssql", "SELECT * FROM OPENROWSET(BULK 'a.csv', SINGLE_CLOB) AS f"),
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?).is_empty()
+        let result = analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: dialect.clone() }, 0)
+        assert !result.summary.has_errors && result.summary.table_count == 0
+        assert !(result.issues.any { issue => issue.code == "UNRESOLVED_REFERENCE" })
+    }
+}
+
+test "extract_tables follows set modifiers, operand tails and row expansions" {
+    let bq = "SELECT id FROM a FULL OUTER UNION ALL BY NAME ON (id) SELECT id FROM b"
+    assert extract_tables(parse_sql_with_dialect(bq, "bigquery")?) == ["a", "b"]
+    let click = "WITH 1 AS k SELECT x FROM events e ARRAY JOIN e.tags AS x LEFT JOIN users USING id, name"
+    assert extract_tables(parse_sql_with_dialect(click, "clickhouse")?) == ["events", "users"]
+    let set = "SELECT a FROM src ORDER BY a LIMIT 4 UNION ALL SELECT a FROM other ORDER BY b"
+    assert extract_tables(parse_sql_with_dialect(set, "clickhouse")?) == ["src", "other"]
+    let implicit = "SELECT item.tag FROM users u, u.items AS item, archive.items AS history"
+    assert extract_tables(parse_sql_with_dialect(implicit, "bigquery")?) == ["users", "archive.items"]
+    let path = "SELECT item FROM customer c, c.orders item AT idx"
+    assert extract_tables(parse_sql_with_dialect(path, "redshift")?) == ["customer"]
+    let implicit_name = "SELECT results FROM Coordinates, Coordinates.position AS results"
+    let result = analyze_at(AnalyzeRequest { dialect: "bigquery", sql: implicit_name.clone() }, 0)
+    assert result.issues.is_empty() && result.summary.table_count == 1
+    assert extract_tables(parse_sql_with_dialect(implicit_name, "bigquery")?) == ["Coordinates"]
+    let nested = "SELECT item FROM UNNEST((SELECT ARRAY_AGG(id) FROM source)) AS item"
+    assert extract_tables(parse_sql_with_dialect(nested, "bigquery")?) == ["source"]
+}
+
+test "Redshift distinguishes joined schema names from implicit array paths" {
+    for sql in [
+        "SELECT * FROM t.t JOIN t.c1 ON c1.c2 = t.c3",
+        "SELECT c.c2 FROM t.t AS t LEFT JOIN t.c1 AS c ON c.c2 = t.c3",
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, "redshift")?) == ["t.t", "t.c1"]
+        let ctx = query_test_context("redshift")
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.tracker.consumed.map { c => c.canonical.clone() } == ["t.t", "t.c1"]
+    }
+    for (dialect, sql) in [
+        ("redshift", "SELECT c1 FROM t AS t CROSS JOIN t.c1"),
+        ("redshift", "SELECT c1 FROM t AS t, t.c1"),
+        ("bigquery", "SELECT c1 FROM t AS t LEFT JOIN t.c1 ON TRUE"),
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["t"]
+        let ctx = query_test_context(dialect)
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.tracker.consumed.map { c => c.canonical.clone() } == ["t"]
+        assert query_source_flow(ctx, "t", "c1", "c1")
+    }
+}
+
+test "extract_tables preserves named operands and skips generated relations and VALUES rows" {
+    let only = "SELECT p.id FROM ONLY (public.people) p JOIN logs* l USING (id)"
+    assert extract_tables(parse_sql_with_dialect(only, "postgres")?) == ["public.people", "logs"]
+    assert extract_tables(parse_sql_with_dialect("TABLE ONLY public.people", "postgres")?) == ["public.people"]
+    let rows = "SELECT x FROM ROWS FROM (generate_series(1,3)) AS r(x)"
+    assert extract_tables(parse_sql_with_dialect(rows, "postgres")?).is_empty()
+    let values = "SELECT x FROM VALUES 1, 2, 3 AS t(x)"
+    assert extract_tables(parse_sql_with_dialect(values, "sparksql")?).is_empty()
+    let unnest = "SELECT x FROM people p CROSS JOIN UNNEST(p.tags) AS u(x)"
+    assert extract_tables(parse_sql_with_dialect(unnest, "trino")?) == ["people"]
+    for sql in [
+        "PIVOT cities ON year USING sum(population) GROUP BY country",
+        "FROM cities PIVOT (sum(population) FOR year IN (2010, 2020))",
+        "UNPIVOT (FROM cities) ON jan, feb INTO NAME month VALUE revenue",
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, "duckdb")?) == ["cities"]
+        let result = analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: "duckdb" }, 0)
+        assert !result.summary.has_errors
+        assert result.nodes.filter { n => n.node_type == "table" }.len() == 1
+        assert result.nodes.any { n => n.qualified_name == .Some("cities") }
+    }
+}
+
+test "BigQuery shard and numeric source suffixes retain their complete table names" {
+    for source in ["x.*", "x.y*", "foo.bar.25", "foo.bar.25x", "foo.bar.25_"] {
+        let sql = "SELECT s.id FROM $source s WHERE s.id > 0"
+        let names = extract_tables(parse_sql_with_dialect(sql, "bigquery")?)
+        assert names.len() == 1 && names[0] == source
+        let ctx = query_test_context("bigquery")
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.issues.is_empty() && query_source_flow(ctx, source, "id", "id")
+    }
+}

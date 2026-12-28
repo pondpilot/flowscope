@@ -1,0 +1,87 @@
+namespace flowscope
+
+priv fn completion_oracle_request(marked: str) -> CompletionRequest {
+    let request = completion_test_request(marked)
+    request.dialect = "oracle"
+    request.schema = .Some(rel_oracle_json_schema())
+    move request
+}
+
+priv fn completion_oracle_names(marked: str) -> Vec<str> {
+    completion_items(completion_oracle_request(marked)).items.map { item => item.insert_text.clone() }
+}
+
+test "Oracle JSON range variables expose only the visible generated columns" {
+    let fields = "COLUMNS(k NUMBER, title, NESTED tags[*] COLUMNS(val, ord FOR ORDINALITY))"
+    let generated = ["k", "ord", "title", "val"]
+    for source in [
+        "orders o NESTED o.doc.entries[*] $fields j",
+        "orders o NESTED doc, '$.entries[*]' $fields j",
+        "orders o LEFT JOIN JSON_TABLE(o.doc $fields) j ON 1=1",
+        "orders o, JSON_TABLE(o.doc $fields) AS j",
+    ] {
+        let context = completion_context(completion_oracle_request("SELECT j.| FROM $source"))
+        assert context.tables_in_scope.map { t => t.alias.clone() ?? "" } == ["o", "j"]
+        assert context.tables_in_scope[1].name.is_empty()
+        assert context.columns_in_scope.any { f => f.name == "ord" && f.data_type == .Some("NUMBER") }
+        assert context.columns_in_scope.any { f => f.name == "title" && f.data_type == .Some("VARCHAR2(4000)") }
+        for sql in [
+            "SELECT j.| FROM $source", "SELECT * FROM $source WHERE j.|",
+            "SELECT * FROM $source JOIN later l ON j.| = l.id",
+            "SELECT d.| FROM (SELECT j.* FROM $source) d",
+            "SELECT * FROM $source WHERE EXISTS (SELECT 1 FROM other t WHERE j.|)",
+        ] { assert completion_oracle_names(sql) == generated }
+        for sql in [
+            "SELECT o.| FROM $source", "SELECT d.| FROM (SELECT o.* FROM $source) d",
+            "SELECT * FROM $source WHERE EXISTS (SELECT 1 FROM orders j WHERE j.|)",
+        ] { assert completion_oracle_names(sql) == ["doc", "id", "posted"] }
+    }
+}
+
+test "Oracle NESTED omits the document only from the unqualified star" {
+    for (source, expected) in [
+        ("orders o NESTED o.doc COLUMNS(k NUMBER) j", "id k posted"),
+        ("orders NESTED doc, '$.entries[*]' COLUMNS(k NUMBER)", "id k posted"),
+        ("orders o, JSON_TABLE(o.doc COLUMNS(k NUMBER)) j", "doc id k posted"),
+        ("(SELECT id, doc FROM orders) o NESTED o.doc COLUMNS(k NUMBER) j", "id k")
+    ] {
+        for sql in [
+            "SELECT d.| FROM (SELECT * FROM $source) d",
+            "WITH d AS (SELECT * FROM $source) SELECT d.| FROM d",
+        ] { assert completion_oracle_names(sql) == expected.split(" ") }
+    }
+    let marked = "SELECT \"json alias\".| FROM orders o NESTED o.doc COLUMNS(id INTEGER, \"Delivery Date\" DATE) \"json alias\""
+    assert completion_oracle_names(marked) == ["\"Delivery Date\"", "id"]
+    let context = completion_context(completion_oracle_request(marked))
+    assert context.columns_in_scope.filter { f => f.name == "id" && f.is_ambiguous }.len() == 2
+    assert completion_oracle_names("SELECT nested.| FROM orders nested") == ["doc", "id", "posted"]
+}
+
+test "Oracle JSON source expressions and JOIN TO ONE conditions hide later bindings" {
+    for sql in [
+        "SELECT * FROM orders o NESTED o.| COLUMNS(k) j",
+        "SELECT * FROM orders o NESTED o.doc COLUMNS(k NUMBER DEFAULT o.| ON EMPTY) j",
+        "SELECT * FROM orders o, JSON_TABLE(o.| COLUMNS(k)) j",
+        "SELECT * FROM items i JOIN TO ONE (orders o ON o.| = i.oid, customers c)",
+        "SELECT * FROM items i JOIN TO ONE (LEFT OUTER JOIN orders o ON o.| = i.oid)",
+        "SELECT o.| FROM items i JOIN TO ONE (INNER JOIN orders o ON o.id=i.oid)",
+    ] { assert completion_oracle_names(sql) == ["doc", "id", "posted"] }
+    let query = "SELECT * FROM orders o JOIN items i ON j.| = i.oid JOIN JSON_TABLE(o.doc COLUMNS(k)) j ON 1=1"
+    assert completion_oracle_names(query).is_empty()
+    let source = "items i JOIN TO ONE (orders o ON o.id=i.oid, customers c)"
+    let context = completion_context(completion_oracle_request("SELECT c.| FROM $source"))
+    assert context.tables_in_scope.map { t => t.name.clone() } == ["items", "orders", "customers"]
+    let on = "SELECT * FROM items i JOIN TO ONE (orders o ON o.| = i.oid, customers c)"
+    let partial = completion_context(completion_oracle_request(on))
+    assert partial.tables_in_scope.map { t => t.name.clone() } == ["items", "orders"]
+}
+
+test "Oracle JSON completion retains the UTF-16 field range across comments" {
+    let request = CompletionRequest {
+        sql: "SELECT /*🍎*/ j./*hello*/king FROM orders o NESTED o.doc COLUMNS(king NUMBER) j", dialect: "oracle",
+        cursor_offset: 26, encoding: .Some("utf16"), schema: .Some(rel_oracle_json_schema()),
+    }
+    let result = std.json.decode<CompletionItemsResult>(request_json(COMPLETION_ITEMS, 0, std.json.encode(request)))?
+    assert result.token is .Some(t) && t.value == "king" && t.span == Span { start: 25, end: 29 }
+    assert result.items.map { i => i.insert_text.clone() } == ["king"]
+}

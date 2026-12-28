@@ -1,0 +1,199 @@
+namespace flowscope
+
+// AM04 consumes a CTE when a wildcard names it directly. Through an
+// alias it only reads the binding, but its child wildcards can still
+// consume other CTEs. AM07 restores the binding after each expansion.
+@derive(Copy)
+priv struct AmAccess {
+    binding: u64
+    alias: bool
+    anchor: Span
+    visible_before: u64 = std.u64.MAX
+}
+
+priv struct AmStars {
+    // AM07 counts the first SELECT when this query is another query's
+    // source. AM04 follows every branch until the first unknown star.
+    first: Vec<AmAccess> = []
+    reads: Vec<AmAccess> = []
+    unknown: Option<Span> = .None
+    // An anonymous subquery returns directly from the current query's
+    // wildcard walk. This affects AM04 only.
+    terminal: bool = false
+}
+
+priv struct AmBinding {
+    width: AmWidth
+    stars: AmStars
+    owner: u64
+}
+
+priv fn am_append_stars(mut targets: AmStars, next: AmStars) {
+    if targets.terminal || targets.unknown.is_some() { return }
+    for read in next.reads { targets.reads.push(read) }
+    targets.unknown = next.unknown
+    targets.terminal = next.terminal
+}
+
+// Declaration token positions distinguish shadowed names. A reference
+// contributes no fixed targets of its own. Its width is added by the
+// graph walk after all definitions (including forward ones) are known.
+priv fn am_binding(at: u64, first_cte: u64) -> AmWidth {
+    AmWidth { binding: at, strict_binding: at, first_cte, ..am_known_width(0) }
+}
+
+priv fn am_bind(width: AmWidth, at: u64, stars: AmStars, mut checks: AmChecks,
+    owner: u64 = std.u64.MAX) -> AmWidth {
+    checks.bindings.insert(at, AmBinding { width, owner, stars: stars.clone() })
+    am_binding(at, width.first_cte)
+}
+
+priv fn am_access(width: AmWidth, alias: bool, anchor: Span, mut stars: AmStars) -> AmWidth {
+    if width.binding != std.u64.MAX {
+        stars.first.push(AmAccess { binding: width.binding, alias, anchor, visible_before: width.visible_before })
+    }
+    let binding = width.strict_binding
+    if binding != std.u64.MAX && !stars.terminal && stars.unknown.is_none() {
+        stars.reads.push(AmAccess { binding, alias, anchor, visible_before: width.visible_before })
+    }
+    width
+}
+
+// A CTE reference resolves its output in the local WITH. A derived
+// table starts at the first SELECT, so the same projection can reach
+// an outer declaration instead, including through its own subqueries.
+priv fn am_visible_read(child: AmAccess, parent: AmAccess, checks: AmChecks) -> Option<AmAccess> {
+    if parent.visible_before == std.u64.MAX { return .Some(child) }
+    let at = child.binding
+    while checks.bindings.get_view(at) is .Some(node) {
+        if node.owner == std.u64.MAX || node.owner < parent.visible_before { break }
+        let .Some(outer) = checks.shadowed.lookup(at) else { return .None }
+        at = outer
+    }
+    .Some(AmAccess { binding: at, visible_before: std.num.min(child.visible_before, parent.visible_before), ..child })
+}
+
+// Resolve only paths reached by a wildcard in the outer projection.
+// Alias expansion is reusable until another CTE has been consumed.
+// The explicit stack also bounds recursion on long chains of aliases.
+priv fn am_unknown_star(stars: AmStars, checks: AmChecks) -> Option<Span> {
+    let consumed: Set<u64> = []
+    let visited: Map<(u64, u64), (u64, bool)> = Map.new()
+    let pending: Vec<(AmAccess, bool)> = []
+    for root in stars.reads {
+        pending.push((root, false))
+        while pending.try_pop() is .Some((read, done)) {
+            let at = read.binding
+            if done {
+                let key = (at, read.visible_before)
+                if visited.lookup(key) == .Some((consumed.len(), false)) {
+                    visited.insert(key, (consumed.len(), true))
+                }
+                continue
+            }
+            while consumed.contains(at) {
+                // Once a local name has been consumed, the lookup can
+                // still find a declaration in its enclosing query.
+                let .Some(parent) = checks.shadowed.lookup(at) else { return .Some(root.anchor) }
+                at = parent
+            }
+            if !read.alias { let _ = consumed.insert(at) }
+            let key = (at, read.visible_before)
+            if visited.lookup(key) is .Some((count, complete)) && count == consumed.len() {
+                // Re-entering an unfinished alias with no additional
+                // consumed name is an unresolved recursive wildcard.
+                if !complete { return .Some(root.anchor) }
+                continue
+            }
+            let .Some(node) = checks.bindings.get_view(at) else { return .Some(root.anchor) }
+            if node.stars.unknown.is_some() || node.width.strict.is_none() { return .Some(root.anchor) }
+            visited.insert(key, (consumed.len(), false))
+            pending.push((AmAccess { binding: at, ..read }, true))
+            let i = node.stars.reads.len()
+            while i > 0 {
+                i -= 1
+                let .Some(child) = am_visible_read(node.stars.reads[i], read, checks) else { return .Some(root.anchor) }
+                pending.push((child, false))
+            }
+        }
+    }
+    stars.unknown
+}
+
+priv struct AmExpansion {
+    parent: AmWidth
+    context: u64
+    // One-based position of the active declaration supplying a
+    // shadowed binding. Zero means the width is independent of it.
+    depends_on: u64 = 0
+}
+
+priv fn am_cycle(mut path: Vec<AmExpansion>, position: u64) {
+    for i in position..path.len() {
+        path[i].depends_on = std.num.max(path[i].depends_on, position + 1)
+    }
+}
+
+// Resolving a wildcard in a set is local to its current path. Count a
+// shared subtree once, even for repeated aliases. Only a recursive path
+// that falls through to a shadowed binding depends on its entry point.
+priv fn am_first_width(shape: AmShape, checks: AmChecks) -> AmWidth {
+    let result = shape.width
+    if shape.stars.first.is_empty() || result.first.is_none() { return result }
+    let active: Map<u64, u64> = Map.new()
+    let aliases: Set<(u64, u64)> = []
+    let known: Map<(u64, u64, bool), (u64, u64, AmWidth)> = Map.new()
+    let path: Vec<AmExpansion> = []
+    let serial: u64 = 0
+    let pending: Vec<(AmAccess, bool)> = []
+    for root in shape.stars.first {
+        pending.push((root, false))
+        while pending.try_pop() is .Some((read, done)) {
+            let at = read.binding
+            if done {
+                if read.alias { let _ = aliases.remove((at, active.len())) }
+                else { let _ = active.remove(at) }
+                let .Some(frame) = path.try_pop() else { return AmWidth {} }
+                // On a cycle a binding can resolve differently through
+                // another entry point. Descendants can still reuse its
+                // width while the same declaration remains active.
+                if frame.depends_on <= path.len() {
+                    let context = if frame.depends_on == 0 { 0 } else { path[frame.depends_on - 1].context }
+                    known.insert((at, read.visible_before, read.alias), (frame.depends_on, context, result))
+                }
+                result = am_join_width(frame.parent, result, 0)
+                continue
+            }
+            while active.lookup(at) is .Some(position) {
+                let .Some(parent) = checks.shadowed.lookup(at) else { return AmWidth { first: .None, ..result } }
+                am_cycle(mut path, position)
+                at = parent
+            }
+            if known.lookup((at, read.visible_before, read.alias)) is .Some((depth, context, width)) &&
+                (depth == 0 || depth <= path.len() && path[depth - 1].context == context) {
+                if depth > 0 { am_cycle(mut path, depth - 1) }
+                result = am_join_width(result, width, 0)
+                continue
+            }
+            let .Some(node) = checks.bindings.get_view(at) else { return AmWidth { first: .None, ..result } }
+            if read.alias {
+                // No name was consumed on a cycle of pure aliases.
+                if !aliases.insert((at, active.len())) { return AmWidth { first: .None, ..result } }
+            } else { active.insert(at, path.len()) }
+            pending.push((AmAccess { binding: at, ..read }, true))
+            serial += 1
+            path.push(AmExpansion { parent: result, context: serial })
+            result = node.width
+            if node.owner < read.visible_before { result.first_cte = std.num.min(result.first_cte, node.owner) }
+            let i = node.stars.first.len()
+            while i > 0 {
+                i -= 1
+                let .Some(child) = am_visible_read(node.stars.first[i], read, checks) else {
+                    return AmWidth { first: .None, ..result }
+                }
+                pending.push((child, false))
+            }
+        }
+    }
+    result
+}

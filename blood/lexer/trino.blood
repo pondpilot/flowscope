@@ -1,0 +1,44 @@
+namespace flowscope
+
+priv fn lex_trino_name_end(sql: str, start: u64) -> u64 {
+    let i = start
+    while i < sql.len() && (std.text.is_ascii_alnum(sql.byte(i)) || sql.byte(i) == '_') { i += 1 }
+    i
+}
+
+priv fn lex_trino_radix(text: str) -> u8 {
+    if text.len() < 2 || text.byte(0) != '0' { return 10 }
+    match std.text.ascii_lower(text.byte(1)) {
+        'x' => 16,
+        'o' => 8,
+        'b' => 2,
+        _ => 10,
+    }
+}
+
+// Classify a number token after scanning. A radix-prefixed integer
+// can contain E as a hexadecimal digit, never as an exponent marker.
+priv fn lex_trino_integer(raw: str) -> bool {
+    lex_trino_radix(raw) != 10 || !raw.contains(".") && !raw.contains("e") && !raw.contains("E")
+}
+
+// Trino chooses the longest token. A complete number wins a tie with a
+// digit-leading identifier. A dot or exponent sign ends the identifier
+// candidate, leaving room for an adjacent alias after the number.
+priv fn lex_trino_number(sql: str, start: u64) -> (u64, str) {
+    let name = lex_trino_name_end(sql, start)
+    let radix = lex_trino_radix(sql[start..])
+    if radix != 10 {
+        let first = start + 2
+        if first < name && sql.byte(first) == '_' { first += 1 }
+        if first >= name || lex_digits(sql, first, radix, true) < name { return (name, "symbol") }
+        return (name, "number")
+    }
+    let end = lex_digits(sql, start, 10, true)
+    if end < sql.len() && sql.byte(end) == '.' { end = lex_digits(sql, end + 1, 10, true) }
+    // Separators are allowed in decimal literals but not in DOUBLE_VALUE.
+    if end < sql.len() && (sql.byte(end) is 'e' | 'E') && !sql[start..end].contains("_") {
+        end = lex_exponent(sql, end, false)
+    }
+    if name > end { (name, "symbol") } else { (end, "number") }
+}

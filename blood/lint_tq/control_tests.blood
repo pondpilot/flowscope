@@ -1,0 +1,168 @@
+namespace flowscope
+
+test "TQ05 preserves body spans, attached comments and separate ELSE IF arms" {
+    let code = "LINT_TQ_005"
+    let options = r#"{"tsql.if_while_begin_end":{"force_enable":true}}"#
+    let sql = "IF @a = 1\n    SELECT 1; -- one\nELSE IF @a = 2\n    PRINT 'two'\nELSE\n    SELECT 3;\n"
+    let issues = lint_test_findings(sql, "mssql", code, options)?
+    assert issues.len() == 3
+    let bodies = ["SELECT 1", "PRINT 'two'", "SELECT 3"]
+    for i in 0..bodies.len() {
+        let start = sql.find(bodies[i])?
+        assert issues[i].span == .Some(Span { start, end: start + bodies[i].len() })
+        assert issues[i].autofix.is_some()
+    }
+    let counts = SkippedFixes {}
+    let groups = fix_plan(sql, "mssql", issues, FixOptions {}, mut counts)
+    let fixed = fix_apply(sql, groups, .None)
+    assert fixed == "IF @a = 1\nBEGIN\n    SELECT 1; -- one\nEND\nELSE IF @a = 2\nBEGIN\n    PRINT 'two'\nEND\nELSE\nBEGIN\n    SELECT 3;\nEND\n"
+    assert lint_test_findings(fixed, "mssql", code, options)?.is_empty()
+    let config = lint_test_selection(code, options)?
+    assert fix_sql(sql, "mssql", config, FixOptions {}).sql == fixed
+}
+
+test "TQ05 distinguishes transaction statements from blocks and stays inside each batch" {
+    let code = "LINT_TQ_005"
+    let options = r#"{"TQ05":{"force_enable":true}}"#
+    let config = lint_test_selection(code, options)?
+    for statement in ["BEGIN TRAN", "ROLLBACK TRAN", "THROW 50000, 'bad', 1", "BREAK"] {
+        let sql = "IF @x = 1 $statement;"
+        let issues = lint_test_findings(sql, "mssql", code, options)?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: sql.find(statement)?, end: sql.len() - 1 })
+        assert fix_sql(sql, "mssql", config, FixOptions {}).sql == "IF @x = 1 BEGIN\n    $statement;\nEND"
+    }
+    let batches = "IF @x=1 SELECT 1\nGO\nIF @x=2 PRINT 2;\nGO\n"
+    let expected = "IF @x=1 BEGIN\n    SELECT 1\nEND\nGO\nIF @x=2 BEGIN\n    PRINT 2;\nEND\nGO\n"
+    assert fix_sql(batches, "mssql", config, FixOptions {}).sql == expected
+    let label = "IF @x=1 label: RETURN;"
+    let labelled = lint_test_findings(label, "mssql", code, options)?
+    assert labelled.len() == 1 && labelled[0].span == .Some(Span { start: 8, end: 14 })
+    assert fix_sql(label, "mssql", config, FixOptions {}).sql == "IF @x=1 BEGIN\n    label:\nEND RETURN;"
+    assert fix_sql("IF @x=1 PRINT 1;;", "mssql", config, FixOptions {}).sql == "IF @x=1 BEGIN\n    PRINT 1;\nEND;"
+    let inline = "IF @a=1 WHILE @b=2 PRINT 1;"
+    let findings = lint_test_findings(inline, "mssql", code, options)?
+    assert findings.len() == 2
+    assert findings[0].autofix == .Some(IssueAutofix {
+        applicability: "safe",
+        edits: [st_edit(Span { start: 8, end: inline.len() }, "BEGIN\n    WHILE @b=2 PRINT 1;\nEND")],
+    })
+    assert findings[1].autofix == .Some(IssueAutofix {
+        applicability: "safe",
+        edits: [
+            st_edit(Span { start: inline.find("PRINT")?, end: inline.len() - 1 }, "BEGIN\n    PRINT 1;\nEND"),
+            st_edit(Span { start: inline.len() - 1, end: inline.len() }, ""),
+        ],
+    })
+    let nested = fix_sql(inline, "mssql", config, FixOptions {})
+    assert nested.sql == "IF @a=1 BEGIN\n    WHILE @b=2 BEGIN\n    PRINT 1;\nEND\nEND"
+    assert nested.fix_counts.total == 2
+    let sequence = "IF @x=1 IF @y=2 IF @z=3 SELECT 1;"
+    let wrapped = fix_sql(sequence, "mssql", config, FixOptions {})
+    assert wrapped.sql == "IF @x=1 BEGIN\n    IF @y=2 BEGIN\n    IF @z=3 BEGIN\n    SELECT 1;\nEND\nEND\nEND"
+    assert wrapped.fix_counts.total == 3
+}
+
+test "TQ05 wraps single statements with configured indentation and leaves real blocks intact" {
+    let options = r#"{"TQ05":{"force_enable":true},"indentation":{"indent_unit":"tab"}}"#
+    let code = "LINT_TQ_005"
+    let sql = "    IF @x IS NULL RETURN;\r\n"
+    let issues = lint_test_findings(sql, "mssql", code, options)?
+    assert issues.len() == 1
+    assert al_test_fix(sql, issues[0]) == "    IF @x IS NULL BEGIN\r\n    \tRETURN;\r\n    END\r\n"
+    let nested = "IF @a = 1\n    IF @b = 2\n        SELECT 1;"
+    let result = lint_test_findings(nested, "mssql", code, options)?
+    assert result.len() == 2
+    assert result[0].span == .Some(Span { start: nested.find("IF @b")?, end: nested.len() })
+    assert result[1].span == .Some(Span { start: nested.find("SELECT")?, end: nested.len() - 1 })
+    for query in [
+        "IF @x = 1 BEGIN SELECT 1; END ELSE BEGIN PRINT 'no'; END",
+        "WHILE @i < 3 BEGIN SET @i = @i + 1; END",
+        "IF @a = 1 BEGIN TRY SELECT 1; END TRY BEGIN CATCH SELECT 2; END CATCH",
+        "SELECT CASE WHEN @a = 1 THEN 2 ELSE 3 END",
+        "SELECT 'IF @flag = 1 SELECT 1;' -- WHILE @n > 0 PRINT @n",
+    ] {
+        assert lint_test_findings(query, "mssql", code, options)?.is_empty()
+    }
+}
+
+test "TQ05 replaces the body and separately moves inline terminators and comments" {
+    let code = "LINT_TQ_005"
+    let options = r#"{"TQ05":{"force_enable":true}}"#
+    let sql = "IF @a = 1\n    SELECT 1; -- one\nELSE\n    SELECT 2;\n"
+    let issues = lint_test_findings(sql, "mssql", code, options)?
+    assert issues.len() == 2
+    assert issues[0].autofix == .Some(IssueAutofix {
+        applicability: "safe",
+        edits: [
+            st_edit(Span { start: 10, end: 14 }, ""),
+            st_edit(Span { start: 14, end: 22 }, "BEGIN\n    SELECT 1; -- one\nEND"),
+            st_edit(Span { start: 22, end: 23 }, ""),
+            st_edit(Span { start: 23, end: 24 }, ""),
+            st_edit(Span { start: 24, end: 30 }, ""),
+        ],
+    })
+    let config = lint_test_selection(code, options)?
+    let separator = "IF @x=1 SELECT 1\n;\n"
+    assert fix_sql(separator, "mssql", config, FixOptions {}).sql == "IF @x=1 BEGIN\n    SELECT 1\nEND\n;\n"
+    let no_leading = "  IF @x=1\nSELECT 1;"
+    assert fix_sql(no_leading, "mssql", config, FixOptions {}).sql == "  IF @x=1\nBEGIN\nSELECT 1;\n  END"
+}
+
+test "TQ05 moves a comment before ELSE with the IF body that owns it" {
+    let code = "LINT_TQ_005"
+    let options = r#"{"TQ05":{"force_enable":true}}"#
+    let sql = "IF @x=1 WHILE @y=1 PRINT 1; -- inner\nELSE SELECT 1;"
+    let issues = lint_test_findings(sql, "mssql", code, options)?
+    assert issues.len() == 3
+    let child = issues[1].autofix ?? IssueAutofix { applicability: "" }
+    assert child.edits.len() == 2
+    assert child.edits[0].replacement == "BEGIN\n    PRINT 1;\nEND"
+    let fixed = fix_sql(sql, "mssql", lint_test_selection(code, options)?, FixOptions {})
+    assert fixed.sql == "IF @x=1 BEGIN\n    WHILE @y=1 BEGIN\n    PRINT 1;\nEND -- inner\nEND\nELSE BEGIN\n    SELECT 1;\nEND"
+}
+
+test "TQ05 keeps a multiline comment intact when moving it into a branch" {
+    let config = lint_test_selection("LINT_TQ_005", r#"{"TQ05":{"force_enable":true}}"#)?
+    let sql = "IF @n=1 PRINT N'λ'; /* first\nsecond */\nELSE SELECT 0;"
+    let wrapped = fix_sql(sql, "mssql", config, FixOptions {})
+    assert wrapped.sql == "IF @n=1 BEGIN\n    PRINT N'λ'; /* first\nsecond */\nEND\nELSE BEGIN\n    SELECT 0;\nEND"
+    assert wrapped.fix_counts.total == 2
+    assert parse_sql_with_dialect(wrapped.sql, "mssql")?.len() == 1
+    assert !fix_sql(wrapped.sql, "mssql", config, FixOptions {}).changed
+}
+
+test "TQ05 keeps both branches after a line comment ending at a bare carriage return" {
+    let config = lint_test_selection("LINT_TQ_005", r#"{"TQ05":{"force_enable":true}}"#)?
+    let sql = "IF @x=1 PRINT 1; -- keep\rELSE SELECT 2;\nSELECT 3;"
+    let fixed = fix_sql(sql, "mssql", config, FixOptions {})
+    assert fixed.sql == "IF @x=1 BEGIN\n    PRINT 1; -- keep\nEND\rELSE BEGIN\n    SELECT 2;\nEND\nSELECT 3;"
+    assert fixed.fix_counts.total == 2
+    assert !fix_sql(fixed.sql, "mssql", config, FixOptions {}).changed
+}
+
+test "TQ05 retains complete branch ranges when the condition or SELECT needs the lint grammar" {
+    let code = "LINT_TQ_005"
+    let config = lint_test_selection(code, r#"{"TQ05":{"force_enable":true}}"#)?
+    for (head, body) in [
+        ("IF EXISTS(SELECT * FROM (SELECT 1))", "PRINT 1"),
+        ("IF @x=1", "SELECT * FROM (SELECT 1)"),
+        ("WHILE @x=1", "SELECT a AS x(id,k), n = 1 FROM t"),
+        ("IF @x=1", "SELECT x = t.* + 1 FROM t"),
+    ] {
+        let sql = "$head $body;"
+        let start = head.len() + 1
+        let issues = lint_source(sql, "mssql", config, .None)
+        assert issues.len() == 1 && issues[0].code == code
+        assert issues[0].span == .Some(Span { start, end: sql.len() - 1 })
+        assert al_test_fix(sql, issues[0]) == "$head BEGIN\n    $body;\nEND"
+        // Native recovery reports a second error on the added END.
+        // The fix planner must still reject that increase.
+        assert !fix_sql(sql, "mssql", config, FixOptions {}).changed
+    }
+    let sql = "IF @x=1 SELECT x = f(SELECT 1); ELSE PRINT 2;"
+    let issues = lint_source(sql, "mssql", config, .None)
+    let start = sql.find("PRINT")?
+    assert issues.len() == 2 && issues[0].code == code && issues[1].code == code
+    assert issues[0].span == .Some(Span { start: 8, end: sql.find(";")? })
+    assert issues[1].span == .Some(Span { start, end: sql.len() - 1 })
+}

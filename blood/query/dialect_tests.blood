@@ -1,0 +1,764 @@
+namespace flowscope
+
+test "DuckDB quantified operands visit list and tuple elements without inventing quantifier columns" {
+    for expression in ["x = ANY [v,w]", "x <> ALL (v,w)", "x < SOME [v,w]", "x ~ ANY (v,w)", "x !~* ALL [v,w]"] {
+        let sql = "SELECT $expression AS flag FROM t"
+        assert extract_tables(parse_sql_with_dialect(sql, "duckdb")?) == ["t"]
+        assert expr_test_refs(expression, "duckdb") == ["x", "v", "w"]
+        let ctx = query_test_context("duckdb")
+        let fields = query_test_sql(mut ctx, sql)
+        assert fields.len() == 1 && fields[0].name == "flag"
+        for name in ["x", "v", "w"] { assert query_source_flow(ctx, "t", name, "flag") }
+    }
+    let ctx = query_test_context("duckdb")
+    let sql = "SELECT x = ANY (SELECT v FROM u) AS flag FROM t"
+    assert extract_tables(parse_sql_with_dialect(sql, "duckdb")?) == ["t"]
+    let fields = query_test_sql(mut ctx, sql)
+    assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["t", "u"]
+    assert query_source_flow(ctx, "t", "x", "flag") && !query_source_flow(ctx, "t", "v", "flag")
+    assert ctx.nodes.any { n => n.label == "v" && ctx.edge_ids.contains(edge_id(n.id, fields[0].node_id)) }
+}
+
+test "DuckDB type names can be projected columns before quoted aliases and binary operators" {
+    let sql = "SELECT DATE \"a\", TEXT \"s\", INTERVAL \"n\" FROM t"
+    assert extract_tables(parse_sql_with_dialect(sql, "duckdb")?) == ["t"]
+    let ctx = query_test_context("duckdb")
+    let fields = query_test_sql(mut ctx, sql)
+    assert fields.map { c => c.name.clone() } == ["a", "s", "n"]
+    for (field, alias) in [("DATE", "a"), ("TEXT", "s"), ("INTERVAL", "n")] {
+        assert ctx.nodes.any { n => n.qualified_name == .Some("t.$field") &&
+            ctx.edge_ids.contains(edge_id(n.id, column_id(ctx.sink, alias))) }
+    }
+    let request = completion_test_request("SELECT d.| FROM ($sql) d")
+    request.dialect = "duckdb"
+    let names = completion_items(request).items.map { item => item.label.clone() }
+    assert names.len() == 3 && names.contains("a") && names.contains("s") && names.contains("n")
+    for expr in ["DATE @v", "DATE @ v", "DATE @ (v+1)", "TEXT @v", "INTERVAL @v", "x @v"] {
+        let tokens = lex(expr, "duckdb")
+        assert infer_root(tokens, 0, tokens.len(), "duckdb") == 1
+        assert infer_expr_type(tokens, 0, tokens.len(), "duckdb").is_none()
+        assert expr_test_refs(expr, "duckdb") == [tokens[0].text.clone(), "v"]
+        let _ = parse_sql_with_dialect("SELECT $expr AS result FROM t", "duckdb")?
+    }
+    for expr in ["DATE '2022-01-01'", "INTERVAL 5 DAY", "DATE ?", "DATE :arg"] {
+        assert expr_test_refs(expr, "duckdb").is_empty()
+    }
+}
+
+test "DuckDB minus as a field, source or alias never interrupts a SELECT scope" {
+    for (sql, source) in [
+        ("SELECT a minus FROM t", "a"),
+        ("SELECT minus FROM t", "minus"),
+        ("SELECT minus.x AS minus FROM t minus JOIN b ON minus.x=b.x", "x"),
+    ] {
+        let tables = extract_tables(parse_sql_with_dialect(sql, "duckdb")?)
+        if source == "x" { assert tables == ["t", "b"] }
+        else { assert tables == ["t"] }
+        let ctx = query_test_context("duckdb")
+        let _ = query_test_sql(mut ctx, sql)
+        assert query_source_flow(ctx, "t", source, "minus")
+    }
+    for sql in ["SELECT m.| FROM minus m", "SELECT m.|, minus FROM minus m", "SELECT m.| AS minus FROM minus m"] {
+        let request = completion_test_request(sql)
+        request.dialect = "duckdb"
+        let tables = completion_context(request).tables_in_scope
+        assert tables.len() == 1 && tables[0].name == "minus" && tables[0].alias == .Some("m")
+    }
+    let req = completion_test_request("SELECT a.| FROM first_input a MINUS SELECT b.k FROM second_input b")
+    req.dialect = "oracle"
+    let tables = completion_context(req).tables_in_scope
+    assert tables.len() == 1 && tables[0].name == "first_input"
+}
+
+test "the lint projection cursor distinguishes ON calls from DISTINCT ON modifiers" {
+    let sql = "SELECT DISTINCT ON (x) x, y FROM t"
+    for dialect in ["ansi", "athena", "bigquery", "databricks", "db2", "doris", "exasol", "flink",
+        "hive", "impala", "mariadb", "mysql", "oracle", "snowflake", "soql", "sparksql", "sqlite",
+        "starrocks", "teradata", "trino", "vertica"] {
+        let tokens = lex(sql, dialect)
+        assert query_projection_start(tokens, 1, tokens.len(), dialect, true) == 2
+    }
+    for dialect in ["generic", "clickhouse", "duckdb", "greenplum", "materialize", "postgres", "redshift"] {
+        let tokens = lex(sql, dialect)
+        assert query_projection_start(tokens, 1, tokens.len(), dialect, true) == 6
+        assert query_projection_start(tokens, 1, tokens.len(), dialect) == 6
+    }
+}
+
+test "grouped top calls keep their arguments separate from row limits" {
+    for dialect in ["ansi", "databricks", "duckdb", "snowflake", "postgres"] {
+        let sql = "SELECT top(v) AS score, y FROM t"
+        let _ = parse_sql_with_dialect(sql, dialect)?
+        let ctx = query_test_context(dialect)
+        let columns = query_test_sql(mut ctx, sql)
+        assert columns.len() == 2 && ctx.issues.is_empty()
+        let owner = node_id("table", normalize_table(ctx.reg, "t"))
+        let input = normalize_identifier(ctx.reg, "v")
+        assert ctx.edge_ids.contains(edge_id(column_id(.Some(owner.clone()), input), columns[0].node_id))
+        assert !ctx.node_index.contains(column_id(.Some(owner.clone()), normalize_identifier(ctx.reg, "AS")))
+    }
+    for quantifier in ["DISTINCT", "ALL"] {
+        for items in ["top(v), y", "y, top(v)"] {
+            let sql = "SELECT $quantifier $items FROM t"
+            assert (try parse_sql_with_dialect(sql, "redshift")).is_err()
+            let _ = parse_sql_input(sql, "redshift", true)?
+            let lint = lex(sql, "redshift")
+            assert query_projection_start(lint, 1, lint.len(), "redshift", true) == 2
+            let quoted = sql.replace("top(v)", "\"top\"(v)")
+            let _ = parse_sql_with_dialect(quoted, "redshift")?
+            for query in [sql, quoted] {
+                let ctx = query_test_context("redshift")
+                let fields = query_test_sql(mut ctx, query)
+                assert fields.len() == 2 && query_source_flow(ctx, "t", "v", "top")
+                assert query_source_flow(ctx, "t", "y", "y")
+            }
+        }
+    }
+    for dialect in ["ansi", "mssql", "fabric", "snowflake", "teradata"] {
+        let sql = "SELECT TOP (1) y FROM t"
+        let _ = parse_sql_with_dialect(sql, dialect)?
+        let t = lex(sql, dialect)
+        assert query_projection_start(t, 1, t.len(), dialect) == 5
+    }
+    // ClickHouse treats a numeric TOP as a count, even when the first
+    // projection is a column called AS. SQLFluff reads a function call.
+    let sql = "SELECT TOP (1) AS score, y FROM t"
+    let _ = parse_sql_with_dialect(sql, "clickhouse")?
+    let ctx = query_test_context("clickhouse")
+    let _ = query_test_sql(mut ctx, sql)
+    assert query_source_flow(ctx, "t", "AS", "score")
+    for arg in ["v", "1"] {
+        let lint = "SELECT TOP($arg) AS score, y FROM t"
+        let _ = parse_sql_input(lint, "clickhouse", true)?
+        let tokens = lex(lint, "clickhouse")
+        assert query_projection_start(tokens, 1, tokens.len(), "clickhouse", true) == 1
+    }
+    let sum = lex("SELECT top + 2 FROM t LEFT JOIN u ON u.k=t.k", "clickhouse")
+    assert query_projection_start(sum, 1, sum.len(), "clickhouse", true) == 1
+}
+
+priv fn query_source_flow(ctx: Context, table: str, input: str, output: str) -> bool {
+    let source = column_id(.Some(node_id("table", table)), input)
+    let target = column_id(ctx.sink, output)
+    ctx.edges.any { e => e.source == source && e.target == target }
+}
+
+test "BigQuery table arguments supply the result without introducing a model or function table" {
+    let sql = "SELECT p.id FROM ML.PREDICT(MODEL dataset.model, TABLE my-project.dataset.input) p"
+    let ctx = query_test_context("bigquery")
+    let _ = query_test_sql(mut ctx, sql)
+    assert ctx.issues.is_empty() && ctx.tracker.consumed.len() == 1
+    assert query_source_flow(ctx, "my-project.dataset.input", "id", "id")
+    let nested = "SELECT label FROM ML.PREDICT(MODEL d.model, (SELECT label FROM examples))"
+    let result = analyze_at(AnalyzeRequest { dialect: "bigquery", sql: nested }, 0)
+    assert result.issues.is_empty()
+    assert result.nodes.filter { n => n.node_type == "table" }.len() == 1
+    assert result.nodes.any { n => n.qualified_name == .Some("examples.label") }
+    let generated = analyze_at(AnalyzeRequest {
+        dialect: "bigquery", sql: "SELECT * FROM ML.WEIGHTS(MODEL d.model)"
+    }, 0)
+    assert !generated.summary.has_errors && generated.summary.table_count == 0
+}
+
+test "ClickHouse scalar WITH declarations and ARRAY JOIN aliases retain their column inputs" {
+    let ctx = query_test_context("clickhouse")
+    let sql = "WITH 1 AS k, a.price + k AS price_k SELECT id, x, price_k FROM sales a LEFT ARRAY JOIN a.tags AS x LEFT JOIN shop b USING id, name"
+    let _ = query_test_sql(mut ctx, sql)
+    assert ctx.issues.is_empty() && ctx.scopes.is_empty()
+    assert ctx.tracker.consumed.map { c => c.canonical.clone() } == ["sales", "shop"]
+    assert ctx.join_conditions.lookup(node_id("table", "shop")) == .Some("USING id, name")
+    assert query_source_flow(ctx, "sales", "id", "id")
+    assert query_source_flow(ctx, "sales", "tags", "x")
+    assert query_source_flow(ctx, "sales", "price", "price_k")
+    assert !(ctx.nodes.any { n => n.qualified_name == .Some("sales.k") })
+    let scalar = query_test_context("clickhouse")
+    let _ = query_test_sql(mut scalar, "WITH (SELECT MAX(id) FROM events) AS last_id SELECT id, last_id FROM users")
+    assert scalar.issues.is_empty() && scalar.scopes.is_empty()
+    assert scalar.tracker.consumed.map { c => c.canonical.clone() } == ["events", "users"]
+}
+
+test "prediction outputs depend on their input rows without inventing source columns" {
+    let ctx = query_test_context("bigquery")
+    let sql = "SELECT p.id, p.predicted_label, predicted_label_probs FROM ML.PREDICT(MODEL d.m, TABLE d.users) p"
+    let _ = query_test_sql(mut ctx, sql)
+    assert ctx.issues.is_empty() && query_source_flow(ctx, "d.users", "id", "id")
+    assert !(ctx.nodes.any { n => n.qualified_name is .Some(q) && q.starts_with("d.users.predicted_") })
+    let input = node_id("table", "d.users")
+    let label = column_id(ctx.sink, "predicted_label")
+    assert ctx.edges.any { e => e.source == input && e.target == label }
+    for sql in [
+        "SELECT p.prediction FROM PREDICT(MODEL = @m, DATA = dbo.src AS d) WITH (prediction FLOAT) AS p",
+        "SELECT p.prediction FROM dbo.src s CROSS APPLY PREDICT(MODEL = @m, DATA = s AS d) WITH (prediction FLOAT) AS p",
+    ] {
+        let result = query_test_context("mssql")
+        let _ = query_test_sql(mut result, sql)
+        assert extract_tables(parse_sql_with_dialect(sql, "mssql")?) == ["dbo.src"]
+        assert result.tracker.consumed.map { source => source.canonical.clone() } == ["dbo.src"]
+        assert !(result.nodes.any { n => n.qualified_name == .Some("dbo.src.prediction") })
+    }
+}
+
+test "a projected subquery supplies the expression without leaking into the outer scope" {
+    for (dialect, body) in [
+        ("postgres", "(SELECT max(id) AS id FROM child)"),
+        ("postgres", "(SELECT id FROM child)::bigint"),
+        ("mssql", "CAST((SELECT id FROM child) AS VARCHAR)"),
+        ("sparksql", "CAST((SELECT id FROM child) AS STRING)"),
+        ("duckdb", "{'items': ARRAY(SELECT {'value': id} FROM child)}"),
+        ("bigquery", "ARRAY(SELECT AS STRUCT c.id, c.name FROM child c WHERE c.parent_id = p.id)"),
+    ] {
+        let sql = "SELECT $body AS nested, id FROM parent p"
+        let ctx = query_test_context(dialect)
+        let cols = query_test_sql(mut ctx, sql)
+        assert cols.map { c => c.name.clone() } == ["nested", "id"]
+        assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["parent", "child"]
+        assert query_source_flow(ctx, "parent", "id", "id")
+        assert !query_source_flow(ctx, "child", "id", "id")
+        let child = column_id(.Some(node_id("table", "child")), "id")
+        assert ctx.edges.any { inner => inner.source == child && ctx.edges.any { outer =>
+            outer.source == inner.target && outer.target == cols[0].node_id && outer.edge_type == "derivation"
+        } }
+        assert ctx.issues.is_empty() && ctx.scopes.is_empty()
+        // The strict extractor's public contract omits expression queries.
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["parent"]
+    }
+}
+
+test "UNNEST columns follow their positional arrays and ordinality has no physical source column" {
+    let ctx = query_test_context("trino")
+    let sql = "SELECT u.x, u.y, u.idx FROM events e CROSS JOIN UNNEST(e.a, e.b) WITH ORDINALITY AS u(x, y, idx)"
+    let _ = query_test_sql(mut ctx, sql)
+    assert ctx.issues.is_empty()
+    assert query_source_flow(ctx, "events", "a", "x") && query_source_flow(ctx, "events", "b", "y")
+    assert !query_source_flow(ctx, "events", "a", "y") && !query_source_flow(ctx, "events", "idx", "idx")
+    let bq = query_test_context("bigquery")
+    let _ = query_test_sql(mut bq, "SELECT item.tag, idx FROM users u, u.items AS item WITH OFFSET AS idx")
+    assert bq.issues.is_empty() && bq.tracker.consumed.len() == 1
+    assert query_source_flow(bq, "users", "items", "tag") && !query_source_flow(bq, "users", "idx", "idx")
+}
+
+test "CTE and derived alias lists reuse the original projection and name VALUES outputs" {
+    for query in [
+        ("WITH d(a) AS (SELECT x FROM src) SELECT a FROM d", "cte"),
+        ("SELECT d.a FROM (SELECT x FROM src) AS d(a)", "derived"),
+    ] {
+        let ctx = query_test_context("postgres")
+        let columns = query_test_sql(mut ctx, query.0)
+        let inner = column_id(.Some(scoped_id(query.1, 3, "d")), "x")
+        assert columns.len() == 1 && columns[0].name == "a" && ctx.issues.is_empty()
+        assert ctx.edges.any { e => e.source == inner && e.target == columns[0].node_id }
+    }
+    for sql in [
+        "SELECT * FROM (VALUES (1,2),(3,4)) AS t(a,b)",
+        "SELECT * FROM (VALUES (1,2),(3,4)) AS (a,b)",
+        "WITH t AS (VALUES (1,2),(3,4) AS x(a,b)) SELECT * FROM t",
+    ] {
+        let ctx = query_test_context("sparksql")
+        let columns = query_test_sql(mut ctx, sql)
+        assert columns.map { c => c.name.clone() } == ["a", "b"]
+        assert ctx.tracker.consumed.is_empty() && ctx.issues.is_empty()
+    }
+}
+
+test "SQLite window names stay out of the source list and OVER aliases retain their inputs" {
+    let sql = "SELECT max(d) OVER 'w' AS peak, min(d) OVER LEFT AS low, sum(d) OVER FROM t1 WINDOW 'w' AS (), LEFT AS ()"
+    let ctx = query_test_context("sqlite")
+    let columns = query_test_sql(mut ctx, sql)
+    assert ctx.issues.is_empty() && ctx.tracker.consumed.len() == 1
+    assert columns.map { c => c.name.clone() } == ["peak", "low", "over"]
+    for name in ["peak", "low", "over"] { assert query_source_flow(ctx, "t1", "d", name) }
+}
+
+test "dialect window suffixes and typed ARRAY literals keep the outer projection and FROM" {
+    for dialect in ["oracle", "snowflake"] {
+        let sql = "SELECT NTH_VALUE(t.x, 2) FROM LAST IGNORE NULLS OVER (ORDER BY t.id) AS val FROM src t"
+        let ctx = query_test_context(dialect)
+        let _ = query_test_sql(mut ctx, sql)
+        assert query_source_flow(ctx, "SRC", "X", "VAL") && ctx.tracker.consumed.len() == 1
+    }
+    let ctx = query_test_context("bigquery")
+    let sql = "SELECT ARRAY<STRUCT<x INT64, y STRING>>[STRUCT(s.x, s.y)] AS xs, s.id FROM dataset.src s"
+    let columns = query_test_sql(mut ctx, sql)
+    assert columns.map { c => c.name.clone() } == ["xs", "id"]
+    assert ctx.issues.is_empty() && query_source_flow(ctx, "dataset.src", "id", "id")
+    assert query_source_flow(ctx, "dataset.src", "x", "xs") && query_source_flow(ctx, "dataset.src", "y", "xs")
+}
+
+test "FROM-first pipes visit each JOIN and set input in order and preserve the final projection" {
+    let sql = "FROM alpha a |> JOIN beta b USING (id) |> SELECT a.val AS v, b.flag"
+    assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == ["alpha", "beta"]
+    let ctx = query_test_context("bigquery")
+    let columns = query_test_sql(mut ctx, sql)
+    assert columns.map { c => c.name.clone() } == ["v", "flag"]
+    assert query_source_flow(ctx, "alpha", "val", "v") && query_source_flow(ctx, "beta", "flag", "flag")
+    let set = "FROM base |> UNION ALL (FROM other), (SELECT * FROM third)"
+    assert extract_tables(parse_sql_with_dialect(set, "bigquery")?) == ["base", "other", "third"]
+    let joined = "FROM x |> CROSS JOIN y"
+    assert extract_tables(parse_sql(joined)?) == ["x", "y"]
+}
+
+test "SELECT INTO writes to real table targets and excludes procedural variables" {
+    for (dialect, sql) in [
+        ("postgres", "SELECT a IS DISTINCT FROM b AS diff INTO TEMP TABLE dest FROM src"),
+        ("postgres", "SELECT INTO LOCAL TEMP TABLE dest FROM src WHERE ready"),
+        ("postgres", "SELECT id INTO GLOBAL TEMPORARY dest FROM src"),
+        ("greenplum", "SELECT id INTO UNLOGGED dest FROM src"),
+        ("mssql", "SELECT TOP (5) id INTO dest FROM src"),
+        ("redshift", "SELECT id INTO TEMPORARY dest FROM src"),
+        ("exasol", "SELECT id INTO TABLE dest FROM src"),
+    ] {
+        let parsed = parse_sql_with_dialect(sql, dialect)?
+        assert extract_tables(parsed) == ["dest", "src"]
+        let ctx = query_test_context(dialect)
+        let _ = query_test_sql(mut ctx, sql)
+        let dest = normalize_table(ctx.reg, "dest")
+        let source = normalize_table(ctx.reg, "src")
+        assert ctx.tracker.produced.contains(dest) && ctx.tracker.consumed.len() == 1
+        assert ctx.edge_ids.contains(edge_id(node_id("table", source), node_id("table", dest)))
+    }
+    for (dialect, sql) in [
+        ("oracle", "SELECT id INTO val FROM src"),
+        ("snowflake", "SELECT id INTO :val FROM src"),
+        ("mysql", "SELECT id INTO @val FROM src"),
+        ("postgres", "SELECT id AS into FROM src"),
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["src"]
+        let ctx = query_test_context(dialect)
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.tracker.produced.is_empty() && ctx.tracker.consumed.len() == 1
+        let regular = analyze_at(AnalyzeRequest { dialect: dialect.clone(), sql: sql.clone() }, 0)
+        assert regular.nodes.any { n => n.node_type == "output" }
+    }
+    let query = "SELECT id INTO #dest FROM src UNION ALL SELECT id FROM other"
+    assert extract_tables(parse_sql_with_dialect(query, "mssql")?) == ["#dest", "src", "other"]
+    let result = analyze_at(AnalyzeRequest { sql: query, dialect: "mssql" }, 0)
+    assert !result.nodes.any { n => n.node_type == "output" }
+    let dest = column_id(.Some(node_id("table", "#dest")), "id")
+    for table in ["src", "other"] {
+        let source = node_id("column", "$table.id")
+        assert result.edges.any { e => e.source == source && e.target == dest }
+    }
+    let with_query = "WITH c AS (SELECT id FROM src) SELECT id INTO dest FROM c"
+    let into = analyze_at(AnalyzeRequest { sql: with_query, dialect: "postgres" }, 0)
+    assert !into.summary.has_errors && !into.nodes.any { n => n.node_type == "output" }
+    assert into.edges.any { e => e.source == scoped_id("cte", 0, "c") && e.target == node_id("table", "dest") }
+    let read = analyze_at(AnalyzeRequest { sql: "WITH c AS (SELECT id FROM src) SELECT id FROM c", dialect: "postgres" }, 0)
+    assert read.nodes.any { n => n.id == output_id(0) && n.node_type == "output" }
+    assert read.edges.any { e => e.source == output_id(0) && e.target == column_id(.Some(output_id(0)), "id") }
+}
+
+test "Trino table functions visit only the relation arguments in source order" {
+    let sql = """
+        SELECT * FROM TABLE(some_ptf(
+            arg1 => TABLE(orders) AS ord(a,b,c) PARTITION BY a PRUNE WHEN EMPTY ORDER BY b ASC NULLS LAST,
+            arg2 => TABLE(SELECT k FROM nation) PARTITION BY k COPARTITION (ord, nation)))
+        """
+    assert extract_tables(parse_sql_with_dialect(sql, "trino")?) == ["orders", "nation"]
+    let ctx = query_test_context("trino")
+    let _ = query_test_sql(mut ctx, sql)
+    assert ctx.tracker.consumed.map { c => c.canonical.clone() } == ["orders", "nation"]
+    let single = "SELECT t.k FROM TABLE(some_ptf(TABLE(sales.orders) PARTITION BY k ORDER BY ts)) t"
+    assert extract_tables(parse_sql_with_dialect(single, "trino")?) == ["sales.orders"]
+    let one = query_test_context("trino")
+    let _ = query_test_sql(mut one, single)
+    assert query_source_flow(one, "sales.orders", "k", "k")
+    let session = "WITH SESSION query_max_run_time='2h' WITH FUNCTION f(v BIGINT) RETURNS BIGINT RETURN v + 1"
+    let combined = "$session WITH q AS (SELECT id FROM sales) SELECT f(id) FROM TABLE(some_ptf(TABLE(q)))"
+    assert extract_tables(parse_sql_with_dialect(combined, "trino")?) == ["q"]
+    let nested = query_test_context("trino")
+    let _ = query_test_sql(mut nested, combined)
+    assert nested.tracker.consumed.map { c => c.canonical.clone() } == ["sales"]
+    assert nested.edge_ids.contains(edge_id(node_id("table", "sales"), scoped_id("cte", 3, "q")))
+}
+
+test "Trino ALL can be a projected column or a set quantifier" {
+    for list in ["ALL", "ALL, SOME, ANY", "ALL id"] {
+        let sql = "SELECT $list FROM t"
+        assert extract_tables(parse_sql_with_dialect(sql, "trino")?) == ["t"]
+        let ctx = query_test_context("trino")
+        let columns = query_test_sql(mut ctx, sql)
+        let expected: Vec<str> = if list == "ALL" { ["all"] }
+            else if list == "ALL id" { ["id"] } else { ["all", "some", "any"] }
+        assert columns.map { c => lower(c.name) } == expected
+        for field in expected { assert query_source_flow(ctx, "t", field, field) }
+    }
+}
+
+test "Trino CORRESPONDING aligns only matching fields or the explicit BY subset" {
+    for dialect in ["trino", "presto", "athena", "dune"] {
+        for op in ["UNION ALL CORRESPONDING", "INTERSECT CORRESPONDING BY (id)", "EXCEPT CORRESPONDING"] {
+            let sql = "SELECT id, x FROM a $op SELECT y, id FROM b"
+            let ctx = query_test_context(dialect)
+            let outputs = query_test_sql(mut ctx, sql)
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["a", "b"]
+            assert outputs.len() == 2 && outputs.all { col => col.name == "id" }
+            assert query_source_flow(ctx, "a", "id", "id") && query_source_flow(ctx, "b", "id", "id")
+        }
+    }
+}
+
+test "named sets expand known table stars before applying their alignment" {
+    let schema = SchemaMetadata { tables: [
+        SchemaTable { name: "l", columns: [ColumnSchema { name: "id" }, ColumnSchema { name: "left_only" }] },
+        SchemaTable { name: "r", columns: [ColumnSchema { name: "right_only" }, ColumnSchema { name: "id" }] },
+    ] }
+    for (dialect, sql) in [
+        ("bigquery", "SELECT * FROM l INNER UNION ALL BY NAME SELECT * FROM r"),
+        ("bigquery", "SELECT a.* FROM l AS A INNER UNION ALL BY NAME SELECT r.* FROM r"),
+        ("bigquery", "FROM l |> INNER UNION ALL BY NAME (FROM r)"),
+        ("trino", "SELECT * FROM l UNION ALL CORRESPONDING SELECT * FROM r"),
+        ("trino", "TABLE l UNION ALL CORRESPONDING TABLE r"),
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["l", "r"]
+        let ctx = query_test_context(dialect)
+        ctx.reg = schema_new(.Some(schema.clone()), dialect, mut ctx.issues)
+        let fields = query_test_sql(mut ctx, sql)
+        assert fields.map { c => c.name.clone() } == ["id", "id"]
+        assert query_source_flow(ctx, "l", "id", "id") && query_source_flow(ctx, "r", "id", "id")
+        assert !ctx.nodes.any { n => n.node_type == "column" && n.label is "left_only" | "right_only" }
+    }
+    let ctx = query_test_context("bigquery")
+    ctx.reg = schema_new(.Some(schema), "bigquery", mut ctx.issues)
+    let fields = query_test_sql(mut ctx, "SELECT l.* FROM l LEFT UNION ALL BY NAME SELECT * FROM r")
+    assert fields.map { c => c.name.clone() } == ["id", "left_only", "id"]
+    assert query_source_flow(ctx, "l", "left_only", "left_only") && !query_source_flow(ctx, "r", "right_only", "right_only")
+}
+
+test "named set stars respect CTE aliases and unknown sources retain their competing fields" {
+    let sql = "WITH l AS (SELECT x AS k, extra FROM src) SELECT * FROM l INNER UNION ALL BY NAME SELECT y AS k, other FROM r"
+    assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == ["l", "r"]
+    let ctx = query_test_context("bigquery")
+    let fields = query_test_sql(mut ctx, sql)
+    assert fields.map { c => c.name.clone() } == ["k", "k"]
+    let inner = column_id(.Some(scoped_id("cte", 3, "l")), "k")
+    assert ctx.edge_ids.contains(edge_id(inner, fields[0].node_id)) && query_source_flow(ctx, "r", "y", "k")
+    let trino = query_test_context("trino")
+    let renamed = "WITH l(k, extra) AS (SELECT x, z FROM src) SELECT * FROM l UNION ALL CORRESPONDING SELECT y AS k, other FROM r"
+    let _ = parse_sql_with_dialect(renamed, "trino")?
+    let aliases = query_test_sql(mut trino, renamed)
+    assert aliases.map { c => c.name.clone() } == ["k", "k"]
+    assert trino.edge_ids.contains(edge_id(column_id(.Some(scoped_id("cte", 3, "l")), "x"), aliases[0].node_id))
+    let unknown = query_test_context("bigquery")
+    let kept = query_test_sql(mut unknown, "SELECT * FROM l INNER UNION ALL BY NAME SELECT y AS k, other FROM r")
+    assert kept.map { c => c.name.clone() } == ["k", "other"]
+    assert unknown.issues.any { issue => issue.code == "APPROXIMATE_LINEAGE" }
+}
+
+test "BigQuery local pipe windows end the projection and do not declare new fields" {
+    let sql = "FROM t |> SELECT k, sum(v) OVER w AS total WINDOW w AS (PARTITION BY k), w2 AS (ORDER BY k) |> ORDER BY k"
+    assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == ["t"]
+    let ctx = query_test_context("bigquery")
+    let columns = query_test_sql(mut ctx, sql)
+    assert columns.map { col => col.name.clone() } == ["k", "total"]
+    assert query_source_flow(ctx, "t", "v", "total")
+    let extended = "FROM t |> EXTEND sum(v) OVER w AS total WINDOW w AS (PARTITION BY k) |> SELECT total"
+    let other = query_test_context("bigquery")
+    let outputs = query_test_sql(mut other, extended)
+    assert outputs.len() == 1 && outputs[0].name == "total"
+    assert query_source_flow(other, "t", "v", "total")
+}
+
+test "pipe aggregate grouping sets publish actual keys once and omit the empty group" {
+    for group in ["GROUPING SETS ((x,y),(x),())", "ROLLUP(x,y)", "CUBE(x, y)"] {
+        let sql = "FROM sales |> AGGREGATE SUM(amount) AS total GROUP BY $group"
+        let ctx = query_test_context("bigquery")
+        let cols = query_test_sql(mut ctx, sql)
+        assert cols.map { col => col.name.clone() } == ["x", "y", "total"]
+        assert query_source_flow(ctx, "sales", "x", "x") && query_source_flow(ctx, "sales", "y", "y")
+        assert query_source_flow(ctx, "sales", "amount", "total")
+    }
+    let ctx = query_test_context("bigquery")
+    let cols = query_test_sql(mut ctx, "FROM sales |> AGGREGATE COUNT(*) AS n GROUP BY ()")
+    assert cols.map { col => col.name.clone() } == ["n"]
+}
+
+test "pipe set operators visit actual operands after an explicit alignment list" {
+    for dialect in ["generic", "bigquery"] {
+        let sql = "FROM src |> SELECT id, extra |> FULL OUTER UNION ALL BY NAME ON (id) (SELECT id, other FROM dst), (SELECT id FROM third)"
+        let parsed = parse_sql_with_dialect(sql, dialect)?
+        assert extract_tables(parsed) == ["src", "dst", "third"]
+        let ctx = query_test_context(dialect)
+        let cols = query_test_sql(mut ctx, sql)
+        assert cols.len() == 3 && cols.all { c => c.name == "id" }
+        for table in ["src", "dst", "third"] { assert query_source_flow(ctx, table, "id", "id") }
+        assert !query_source_flow(ctx, "dst", "other", "other")
+        let inner = "FROM src |> SELECT id, extra |> INNER UNION ALL BY NAME (SELECT id, other FROM dst)"
+        assert extract_tables(parse_sql_with_dialect(inner, dialect)?) == ["src", "dst"]
+        let ctx2 = query_test_context(dialect)
+        let common = query_test_sql(mut ctx2, inner)
+        assert common.len() == 2 && common.all { c => c.name == "id" }
+    }
+}
+
+test "pipe AS, SET and RENAME preserve input ownership across stages" {
+    for sql in [
+        "FROM src |> SELECT id AS v |> AS t |> SELECT t.v AS value",
+        "FROM src |> RENAME id AS v |> SELECT v AS value",
+        "FROM src |> SET v = id + 1 |> SELECT v AS value",
+        "FROM src |> SET id = other, v = id |> SELECT v AS value",
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == ["src"]
+        let ctx = query_test_context("bigquery")
+        let columns = query_test_sql(mut ctx, sql)
+        assert columns.len() == 1 && columns[0].name == "value"
+        assert ctx.issues.is_empty() && query_source_flow(ctx, "src", "id", "value")
+        assert !query_source_flow(ctx, "src", "v", "value")
+        assert !query_source_flow(ctx, "src", "other", "value")
+    }
+}
+
+test "temporal and STREAM prefixes leave table identity and aliases intact" {
+    for (dialect, sql) in [
+        ("trino", "SELECT x.id FROM orders FOR VERSION AS OF 'v1' AS x"),
+        ("mssql", "SELECT x.id FROM orders FOR SYSTEM_TIME BETWEEN '2020' AND '2025' AS x"),
+        ("sparksql", "SELECT x.id FROM orders@v123 x"),
+        ("databricks", "SELECT x.id FROM STREAM orders AS x"),
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["orders"]
+        let ctx = query_test_context(dialect)
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.table_aliases.lookup("x") == .Some("orders")
+        assert query_source_flow(ctx, "orders", "id", "id")
+    }
+    for sql in ["SELECT * FROM '@ext/location' (FILE_FORMAT => 'csv')", "SELECT * FROM @stage/path"] {
+        assert extract_tables(parse_sql_with_dialect(sql, "snowflake")?).is_empty()
+        let result = analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: "snowflake" }, 0)
+        assert !result.summary.has_errors && result.summary.table_count == 0
+    }
+}
+
+test "Exasol invalid foreign keys visit the referenced table separately" {
+    let sql = "SELECT INVALID FOREIGN KEY(id) FROM orders REFERENCING users(id)"
+    assert extract_tables(parse_sql_with_dialect(sql, "exasol")?) == ["orders", "users"]
+    let ctx = query_test_context("exasol")
+    let _ = query_test_sql(mut ctx, sql)
+    assert ctx.tracker.consumed.map { c => c.canonical.clone() } == ["ORDERS", "USERS"]
+    assert !(ctx.nodes.any { n => n.node_type == "column" && n.label == "COL_0" })
+}
+
+test "DuckDB prefix aliases and derived description queries resolve the underlying tables" {
+    let sql = "SELECT label: s.id FROM s: db.main.source"
+    assert extract_tables(parse_sql_with_dialect(sql, "duckdb")?) == ["db.main.source"]
+    let ctx = query_test_context("duckdb")
+    let _ = query_test_sql(mut ctx, sql)
+    assert ctx.issues.is_empty() && query_source_flow(ctx, "db.main.source", "id", "label")
+    for (dialect, body) in [
+        ("duckdb", "DESCRIBE main.tbl"),
+        ("duckdb", "DESCRIBE SELECT id FROM main.tbl"),
+        ("sparksql", "DESCRIBE HISTORY main.tbl LIMIT 1"),
+    ] {
+        let query = "SELECT * FROM ($body) q"
+        assert extract_tables(parse_sql_with_dialect(query, dialect)?) == ["main.tbl"]
+        let result = analyze_at(AnalyzeRequest { sql: query, dialect: dialect.clone() }, 0)
+        assert !result.summary.has_errors && (result.nodes.any { n => n.qualified_name == .Some("main.tbl") })
+    }
+    assert extract_tables(parse_sql_with_dialect("SELECT * FROM (SHOW TABLES FROM main)", "duckdb")?).is_empty()
+}
+
+test "optional AS separates the CTE body from its alias list" {
+    let sql = "WITH mycte (SELECT foo FROM data) INSERT INTO dest SELECT foo FROM mycte"
+    let statements = parse_sql_with_dialect(sql, "ansi")?
+    let t = statements[0].tokens
+    let (body, items) = query_with_ranges(t, 0, t.len(), "ansi")
+    assert items.len() == 1 && items[0].columns.start == items[0].columns.end
+    assert t[body].word("INSERT") && t[items[0].query.start].word("SELECT")
+    assert extract_tables(statements) == ["dest", "mycte"]
+    let result = analyze_at(AnalyzeRequest { dialect: "ansi", sql }, 0)
+    assert result.nodes.any { n => n.node_type == "cte" && n.body_span.is_some() }
+    let inner = "WITH c (SEL a FROM t) SEL a FROM c"
+    assert extract_tables(parse_sql_with_dialect(inner, "teradata")?) == ["c"]
+    let ctx = query_test_context("teradata")
+    let _ = query_test_sql(mut ctx, inner)
+    assert ctx.issues.is_empty() && ctx.tracker.consumed.map { c => c.canonical.clone() } == ["t"]
+}
+
+test "function names and implicit aliases preserve a following FROM" {
+    for (dialect, sql) in [
+        ("snowflake", "SELECT TOP(x) FROM t"),
+        ("redshift", "SELECT 1 EXCLUDE FROM t"),
+        ("oracle", "SELECT UNIQUE x FROM t"),
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["t"]
+        let ctx = query_test_context(dialect)
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.tracker.consumed.len() == 1 && lower(ctx.tracker.consumed[0].canonical) == "t"
+    }
+}
+
+test "Exasol derived imports read database tables but never connection or file names" {
+    for body in ["IMPORT INTO (id INT) FROM EXA AT server TABLE db.events",
+        "EXPLAIN VIRTUAL SELECT id FROM db.events"] {
+        let sql = "SELECT * FROM ($body) q"
+        assert extract_tables(parse_sql_with_dialect(sql, "exasol")?) == ["db.events"]
+        let ctx = query_test_context("exasol")
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.tracker.consumed.map { source => source.canonical.clone() } == ["DB.EVENTS"]
+    }
+    let file = "SELECT * FROM (IMPORT FROM CSV AT server FILE 'events.csv') q"
+    assert extract_tables(parse_sql_with_dialect(file, "exasol")?).is_empty()
+}
+
+test "UNNEST of a single map carries both columns while ordinality remains generated" {
+    let sql = "SELECT u.k, u.v, u.pos FROM events e CROSS JOIN UNNEST(e.attrs) WITH ORDINALITY AS u(k, v, pos)"
+    let ctx = query_test_context("trino")
+    let _ = query_test_sql(mut ctx, sql)
+    assert ctx.issues.is_empty() && query_source_flow(ctx, "events", "attrs", "k")
+    assert query_source_flow(ctx, "events", "attrs", "v")
+    assert !query_source_flow(ctx, "events", "attrs", "pos")
+}
+
+test "DuckDB pivot grouping keys and static measures preserve their inputs" {
+    let sql = "PIVOT cities ON yr IN (2010, 2011) USING sum(pop) AS total GROUP BY country"
+    let ctx = query_test_context("duckdb")
+    assert extract_tables(parse_sql_with_dialect(sql, "duckdb")?) == ["cities"]
+    let columns = query_test_sql(mut ctx, sql)
+    assert columns.map { c => c.name.clone() } == ["country", "2010_total", "2011_total"]
+    assert query_source_flow(ctx, "cities", "country", "country")
+    assert query_source_flow(ctx, "cities", "pop", "2010_total")
+    assert query_source_flow(ctx, "cities", "yr", "2011_total")
+    assert !query_source_flow(ctx, "cities", "country", "2010_total")
+    let dynamic = query_test_context("duckdb")
+    let fields = query_test_sql(mut dynamic, "PIVOT cities ON yr USING sum(pop) GROUP BY country")
+    assert fields.map { c => c.name.clone() } == ["country"]
+    assert query_source_flow(dynamic, "cities", "country", "country")
+}
+
+test "DuckDB pivot aliases are query operands, including inside a derived table" {
+    for (sql, input, output) in [
+        ("PIVOT_WIDER cities ON yr IN (2010, 2020) USING sum(pop)", "pop", "2010"),
+        ("PIVOT_LONGER cities ON jan, feb INTO NAME month VALUE revenue", "jan", "revenue"),
+    ] {
+        let ctx = query_test_context("duckdb")
+        let _ = query_test_sql(mut ctx, sql)
+        assert query_source_flow(ctx, "cities", input, output)
+        assert extract_tables(parse_sql_with_dialect(sql, "duckdb")?) == ["cities"]
+        assert extract_tables(parse_sql_with_dialect("FROM ($sql) t", "duckdb")?) == ["cities"]
+    }
+}
+
+test "DuckDB UNPIVOT aligns grouped inputs by position and carries through declared keys" {
+    let sql = "UNPIVOT (SELECT id, jan, feb, apr, may FROM src) s ON (jan, feb) AS q1, (apr, may) AS q2 INTO NAME quarter VALUE first_month, second_month"
+    let ctx = query_test_context("duckdb")
+    assert extract_tables(parse_sql_with_dialect(sql, "duckdb")?) == ["src"]
+    let columns = query_test_sql(mut ctx, sql)
+    assert columns.map { c => c.name.clone() } == ["id", "quarter", "first_month", "second_month"]
+    let input = scoped_id("derived", 3, "s")
+    let jan = column_id(.Some(input.clone()), "jan")
+    let apr = column_id(.Some(input), "apr")
+    assert ctx.edges.any { e => e.source == jan && e.target == columns[2].node_id }
+    assert ctx.edges.any { e => e.source == apr && e.target == columns[2].node_id }
+    assert !(ctx.edges.any { e => e.source == apr && e.target == columns[3].node_id })
+}
+
+test "FROM pipelines retain aggregate, rename and extension lineage between stages" {
+    let ctx = query_test_context("bigquery")
+    let sql = "FROM events |> AS e |> AGGREGATE SUM(e.score) AS total GROUP BY e.country"
+    let columns = query_test_sql(mut ctx, sql)
+    assert columns.map { c => c.name.clone() } == ["country", "total"]
+    assert query_source_flow(ctx, "events", "country", "country")
+    assert query_source_flow(ctx, "events", "score", "total")
+    let extended = query_test_context("bigquery")
+    let fields = query_test_sql(mut extended, "FROM users |> SELECT id AS v |> EXTEND v + 1 AS n")
+    assert fields.map { c => c.name.clone() } == ["v", "n"]
+    assert query_source_flow(extended, "users", "id", "n")
+    assert !query_source_flow(extended, "users", "v", "n")
+    let joined = query_test_context("bigquery")
+    let _ = query_test_sql(mut joined, "FROM events |> AGGREGATE SUM(score) AS total GROUP BY id |> JOIN users USING(id) |> SELECT total")
+    assert query_source_flow(joined, "events", "score", "total")
+    assert joined.issues.is_empty()
+}
+
+test "Hive and Spark lateral views bind generated values to their inputs" {
+    for (dialect, sql) in [
+        ("hive", "FROM src LATERAL VIEW explode(tags) t AS val SELECT t.val"),
+        ("sparksql", "SELECT val FROM src LATERAL VIEW explode(tags) AS val"),
+        ("databricks", "SELECT t.val, t.pos FROM src LATERAL VIEW OUTER posexplode(tags) t AS pos, val"),
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["src"]
+        let ctx = query_test_context(dialect)
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.issues.is_empty() && query_source_flow(ctx, "src", "tags", "val")
+        assert !query_source_flow(ctx, "src", "val", "val") && !query_source_flow(ctx, "src", "tags", "pos")
+    }
+}
+
+test "BigQuery named set lists restrict columns from both operands" {
+    for operator in ["FULL OUTER UNION ALL BY NAME ON (key)", "UNION ALL CORRESPONDING BY (key)"] {
+        let sql = "SELECT x AS key, a FROM left_rows $operator SELECT b, y AS key FROM right_rows"
+        let ctx = query_test_context("bigquery")
+        assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == ["left_rows", "right_rows"]
+        let columns = query_test_sql(mut ctx, sql)
+        assert ctx.issues.is_empty() && columns.map { c => c.name.clone() } == ["key", "key"]
+        assert query_source_flow(ctx, "left_rows", "x", "key")
+        assert query_source_flow(ctx, "right_rows", "y", "key")
+        assert !(ctx.nodes.any { n => n.node_type == "column" && n.label is "a" | "b" })
+    }
+}
+
+test "BigQuery named alignment filters parenthesized operands and implicit result names" {
+    let cases: Vec<(str, Vec<str>)> = [
+        ("FULL OUTER UNION ALL BY NAME ON (k)", ["k", "k"]),
+        ("LEFT OUTER UNION ALL BY NAME", ["k", "left_only", "k"]),
+        ("INNER UNION ALL BY NAME", ["k", "k"]),
+        ("UNION ALL CORRESPONDING", ["k", "k"]),
+        ("FULL OUTER UNION ALL BY NAME", ["k", "left_only", "right_only", "k"]),
+    ]
+    for (op, names) in cases {
+        let sql = "(SELECT x AS k, left_only FROM l) $op (SELECT right_only, y AS k FROM r)"
+        let ctx = query_test_context("bigquery")
+        let columns = query_test_sql(mut ctx, sql)
+        assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == ["l", "r"]
+        assert columns.map { c => c.name.clone() } == names
+        assert query_source_flow(ctx, "l", "x", "k") && query_source_flow(ctx, "r", "y", "k")
+        assert query_source_flow(ctx, "r", "right_only", "right_only") == names.contains("right_only")
+    }
+}
+
+test "case folding and implicit range variables keep the complete source identity" {
+    let ctx = query_test_context("bigquery")
+    let sql = "SELECT users.id, item.tag FROM `project.ds.users`, users.items item"
+    let _ = query_test_sql(mut ctx, sql)
+    assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == ["`project`.`ds`.`users`"]
+    assert query_source_flow(ctx, "project.ds.users", "id", "id")
+    assert query_source_flow(ctx, "project.ds.users", "items", "tag")
+    assert ctx.nodes.any { n => n.qualified_name == .Some("project.ds.users.id") }
+    let cte = query_test_context("bigquery")
+    let _ = query_test_sql(mut cte, "WITH C AS (SELECT id FROM users U) SELECT c.id FROM c")
+    assert cte.tracker.consumed.map { r => r.canonical.clone() } == ["users"]
+    let inner = column_id(.Some(scoped_id("cte", 3, "C")), "id")
+    assert cte.edges.any { e => e.source == inner && e.target == column_id(cte.sink, "id") }
+    let distinct = query_test_context("clickhouse")
+    let _ = query_test_sql(mut distinct, "WITH C AS (SELECT id FROM users) SELECT id FROM c")
+    assert distinct.tracker.consumed.map { r => r.canonical.clone() } == ["users", "c"]
+}
+
+test "range variables, temporal values and locking modifiers cannot introduce extra inputs" {
+    for (dialect, sql, source, column, output) in [
+        ("bigquery", "SELECT item.val FROM users U, u.items Item", "users", "items", "val"),
+        ("bigquery", "SELECT u.id FROM users U", "users", "id", "id"),
+        ("mssql", "SELECT x.id FROM history FOR SYSTEM_TIME AS OF pivot(now) x", "history", "id", "id"),
+        ("teradata", "LOCKING TABLE locks FOR ACCESS LOCK ROW FOR READ SEL id FROM users", "users", "id", "id"),
+    ] {
+        let tables = extract_tables(parse_sql_with_dialect(sql, dialect)?)
+        assert tables.len() == 1 && tables[0] == source
+        let ctx = query_test_context(dialect)
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.issues.is_empty() && ctx.tracker.consumed.len() == 1
+        assert query_source_flow(ctx, source, column, output)
+    }
+    let sql = "LOCK TABLE locks FOR WRITE INSERT INTO dest SELECT id FROM events"
+    assert extract_tables(parse_sql_with_dialect(sql, "teradata")?) == ["dest", "events"]
+    let result = analyze_at(AnalyzeRequest { dialect: "teradata", sql }, 0)
+    assert !result.summary.has_errors && result.summary.table_count == 2
+}
+
+test "ClickHouse consumes keyword JSON selectors before looking for a source clause" {
+    let ctx = query_test_context("clickhouse")
+    let columns = query_test_sql(mut ctx, "SELECT data.^ FROM t")
+    assert columns.len() == 1 && columns[0].name == "t" && ctx.tracker.consumed.is_empty()
+    let src = query_test_context("clickhouse")
+    let _ = query_test_sql(mut src, "SELECT t.payload.@name AS who, t.payload.^FROM AS field FROM events t")
+    assert src.issues.is_empty() && query_source_flow(src, "events", "payload", "who")
+    assert query_source_flow(src, "events", "payload", "field")
+    assert !query_source_flow(src, "events", "name", "who")
+}

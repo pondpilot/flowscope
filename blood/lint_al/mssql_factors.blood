@@ -1,0 +1,123 @@
+namespace flowscope
+
+// SQL Server permits hints before or after the alias. Without WITH,
+// t(nolock) is a lock hint but t(nolock, id) is a function call. After
+// an alias SQLFluff also accepts a column mapping such as u(nolock).
+priv fn al_rf_mssql_hint_end(
+    t: Vec<Token>, start: u64, end: u64, dialect: str, after_alias: bool = false
+) -> u64 {
+    if start >= end || !(t[start].upper is "WITH" | "HOLDLOCK" | "(") ||
+        dialect_family(dialect) != "mssql" { return start }
+    let p = ValParser { t: t.view_of()[..end], i: start, sql: "", dialect, lint_extensions: true }
+    if after_alias && t[start].text == "(" && !(val_next(p) is "INDEX" | "HOLDLOCK") {
+        if (try val_names(mut p)).is_ok() { return start }
+        p.i = start
+    }
+    if (try val_mssql_table_hints(mut p, after_alias)) is .Ok(true) { return p.i }
+    start
+}
+
+// The span starts after temporal bounds, FOR PATH and TABLESAMPLE.
+// Its end follows the last table hint.
+priv fn al_rf_mssql_hints(
+    t: Vec<Token>, at: u64, end: u64, dialect: str, after_alias: bool = false
+) -> Span {
+    let p = ValParser { t: t.view_of()[..end], i: at, sql: "", dialect, lint_extensions: true }
+    if !after_alias && ((try val_table_version(mut p)).is_err() || (try val_mssql_for_path(mut p)).is_err()) ||
+        (try val_mssql_sample(mut p)).is_err() {
+        return Span { start: at, end: at }
+    }
+    Span { start: p.i, end: al_rf_mssql_hint_end(t, p.i, end, dialect, after_alias) }
+}
+
+// WITH introduces either typed rowset columns or a table supplying the
+// schema to OPENXML. Both are part of the call, ahead of its alias.
+priv fn al_rf_schema_end(t: Vec<Token>, source: u64, i: u64, end: u64, dialect: str) -> u64 {
+    if i + 1 >= end || !t[i].word("WITH") { return i }
+    let sql_server = dialect_family(dialect) == "mssql"
+    if dialect == "mssql" && t[source].word("VECTOR_SEARCH") && i + 3 < end && t[i + 1].text == "(" &&
+        t[i + 2].word("FORCE_ANN_ONLY") && t[i + 3].text == ")" { return i + 4 }
+    if !t[source].word("OPENJSON") && !(sql_server && (t[source].upper is "OPENXML" | "OPENROWSET" | "PREDICT")) {
+        return i
+    }
+    if t[i + 1].text == "(" { return std.num.min(matching_paren(t, i + 1) + 1, end) }
+    if t[source].word("OPENXML") && t[i + 1].ident() { return al_object_end(t, i + 1, end, dialect) }
+    i
+}
+
+// SQLFluff can read USING (a, b) as a T-SQL alias with a column
+// mapping. A following MERGE source is handled by the DML grammar.
+priv fn al_rf_mssql_using(t: Vec<Token>, at: u64, end: u64, dialect: str) -> bool {
+    if at >= end || !t[at].word("USING") || dialect_family(dialect) != "mssql" { return false }
+    if at + 1 == end || t[at + 1].word("ON") { return true }
+    if t[at + 1].text != "(" { return false }
+    let p = ValParser { t: t.view_of()[..end], i: at + 1, dialect, sql: "" }
+    (try val_names(mut p)).is_ok()
+}
+
+// The index path in a hint can count as a qualifier before the
+// alias. Later hints belong to a separate post-table expression.
+priv fn al_mssql_hint_uses(doc: LintInput, factor: AlFactor, end: u64, mut skip: Map<u64, u64>) {
+    let t = doc.tokens
+    let before = al_rf_mssql_hints(t, factor.name_end, factor.end, doc.dialect)
+    let after = al_rf_mssql_hints(t, factor.next, end, doc.dialect, true)
+    if before.start < before.end && before.start == factor.name_end {
+        skip.insert(factor.start, before.start)
+        if before.end < after.end { skip.insert(before.end, after.end) }
+    } else { skip.insert(factor.start, after.end) }
+}
+
+// In T-SQL, a parenthesized join can be a table expression with
+// a lint-only alias. If its first source already has an alias, the
+// group is a full FROM expression and a trailing bare name starts
+// a separate procedure invocation instead.
+@derive(Copy)
+priv enum AlMsGroup { Ordinary, Relation(Span), Procedure }
+
+// Each joined table wraps its left table expression. Only the first
+// physical path can be an implicit name for the whole group.
+priv fn al_rf_mssql_left(t: Vec<Token>, start: u64, close: u64, dialect: str) -> Span {
+    let first = start + 1
+    while first < close && t[first].text == "(" { first += 1 }
+    first = lint_source_start(t, first, close, dialect)
+    let end = al_object_end(t, first, close, dialect)
+    if first == end || end >= close || t[end].text == ")" || al_query_start(t[first], dialect) ||
+        t[end].text == "(" && al_rf_mssql_hint_end(t, end, close, dialect) == end {
+        return Span { start: first, end: first }
+    }
+    Span { start: first, end }
+}
+
+priv fn al_rf_mssql_group(t: Vec<Token>, start: u64, close: u64, end: u64, dialect: str) -> AlMsGroup {
+    if dialect_family(dialect) != "mssql" || close + 1 >= end { return .Ordinary }
+    let explicit = t[close + 1].word("AS")
+    let alias = if explicit { close + 2 } else { close + 1 }
+    if alias >= end || !t[alias].ident() || !explicit && lint_table_reserved(t, alias, end, dialect) {
+        return .Ordinary
+    }
+    let groups = st_outer_groups(t, start, close + 1)
+    let first = start + groups
+    let limit = close + 1 - groups
+    if first >= limit { return .Ordinary }
+    if st_mssql_join_element(t, start, close, dialect) {
+        return .Relation(al_rf_mssql_left(t, start, close, dialect))
+    }
+    if !explicit && alias + 1 == end {
+        for i in first..limit {
+            if t[i].depth == t[first].depth && (t[i].upper is "JOIN" | "APPLY") { return .Procedure }
+        }
+    }
+    .Ordinary
+}
+
+// OPENDATASOURCE occupies the server slot of a multipart name.
+// The provider strings and any omitted components are not identifiers.
+priv fn al_rf_mssql_remote(t: Vec<Token>, i: u64, end: u64, dialect: str) -> Option<Span> {
+    if i + 1 >= end || !t[i].word("OPENDATASOURCE") || t[i + 1].text != "(" ||
+        dialect_family(dialect) != "mssql" { return .None }
+    let p = ValParser { t: t.view_of()[..end], i, sql: "", dialect }
+    let .Ok(.Some(path)) = try val_mssql_data_source(mut p) else { return .None }
+    let start = path.start
+    while start < path.end && t[start].text == "." { start += 1 }
+    .Some(Span { start, end: path.end })
+}

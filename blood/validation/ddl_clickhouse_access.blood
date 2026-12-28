@@ -1,0 +1,156 @@
+namespace flowscope
+
+// Access entities, storage names and clusters accept identifiers and
+// nonempty string literals. A bit or hex string may encode non-ASCII bytes.
+priv fn val_clickhouse_access_name(mut p: ValParser, expected: str = "a non-empty access name") fails { ValError } {
+    if !val_kind(p, "string") { val_ident(mut p)?; return }
+    let t = p.t[p.i]
+    if t.upper.starts_with("X'") || t.upper.starts_with("B'") {
+        if t.text.len() <= 3 { fail val_expected(p, expected) }
+    } else if val_click_unit_text(t).is_empty() { fail val_expected(p, expected) }
+    p.i += 1
+}
+
+// Unlike table DDL, access entities place OR REPLACE after the object
+// kind. IF NOT EXISTS and OR REPLACE are mutually exclusive.
+priv fn val_clickhouse_access_prefix(mut p: ValParser, action: str) {
+    if action == "CREATE" {
+        if !val_pair(mut p, "OR", "REPLACE") { val_if_not_exists(mut p) }
+    } else { let _ = val_pair(mut p, "IF", "EXISTS") }
+}
+
+priv fn val_clickhouse_drop_access(mut p: ValParser, cluster: bool = false) fails { ValError } {
+    if val_take(mut p, "FROM") { val_clickhouse_access_name(mut p)? }
+    if !cluster { val_click_cluster(mut p)? }
+}
+
+priv fn val_clickhouse_access(mut p: ValParser, action: str) -> bool fails { ValError } {
+    if val_pair(mut p, "ROW", "POLICY") || val_take(mut p, "POLICY") {
+        val_clickhouse_access_prefix(mut p, action)
+        val_clickhouse_row_policy(mut p, action)?
+    } else if val_pair(mut p, "MASKING", "POLICY") {
+        val_clickhouse_access_prefix(mut p, action)
+        val_clickhouse_masking_policy(mut p, action)?
+    } else if val_key(p) is "USER" | "ROLE" {
+        let user = val_matches(p, "USER")
+        p.i += 1
+        val_clickhouse_access_prefix(mut p, action)
+        val_clickhouse_account(mut p, action, user)?
+    } else if val_take(mut p, "QUOTA") || val_pair(mut p, "SETTINGS", "PROFILE") || val_take(mut p, "PROFILE") {
+        let quota = p.t[p.i - 1].word("QUOTA")
+        val_clickhouse_access_prefix(mut p, action)
+        val_clickhouse_named_access(mut p, action, quota)?
+    } else { return false }
+    true
+}
+
+// ClickHouse diagnoses a substitution written as a literal, including
+// a parameter at the start of an account with a folded @host. Other
+// braces and embedded names are ordinary text.
+priv fn val_clickhouse_quoted_parameter(name: str) -> bool {
+    if !name.starts_with("{") || name.len() < 14 { return false }
+    let end = if lex_word_start(name, 1, "clickhouse") { lex_word_end(name, 1, "clickhouse") }
+        else if std.text.is_ascii_digit(name.byte(1)) {
+            let (stop, kind) = lex_numeric(name, 1, "clickhouse", 0)
+            if kind != "word" { return false }
+            stop
+        } else { return false }
+    name[end..].starts_with(":Identifier}")
+}
+
+// A string is a complete account name. Only identifiers may receive
+// a separate @host or stand for an Identifier parameter.
+priv fn val_clickhouse_account_name(mut p: ValParser) fails { ValError } {
+    if val_kind(p, "string") {
+        let name = val_click_unit_text(p.t[p.i])
+        if val_clickhouse_quoted_parameter(name) {
+            fail val_expected(p, "an unquoted Identifier parameter")
+        }
+        val_clickhouse_access_name(mut p, "a non-empty account name")?
+        return
+    }
+    val_click_identifier(mut p)?
+    if val_take(mut p, "@") {
+        val_clickhouse_access_name(mut p, "a non-empty host pattern")?
+    }
+}
+
+priv fn val_clickhouse_hosts(mut p: ValParser) fails { ValError } {
+    loop {
+        if val_key(p) is "ANY" | "NONE" | "LOCAL" { p.i += 1 }
+        else {
+            if !(val_key(p) is "NAME" | "IP" | "REGEXP" | "LIKE") {
+                fail val_expected(p, "a host type, ANY, LOCAL or NONE")
+            }
+            p.i += 1
+            val_comment_value(mut p)?
+            while val_matches(p, ",") && p.i + 1 < p.t.len() && p.t[p.i + 1].kind == "string" {
+                p.i += 1
+                val_comment_value(mut p)?
+            }
+        }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_clickhouse_account(mut p: ValParser, action: str, user: bool) fails { ValError } {
+    val_clickhouse_account_name(mut p)?
+    let multiple = false
+    while val_take(mut p, ",") {
+        multiple = true
+        val_clickhouse_account_name(mut p)?
+    }
+    if action == "DROP" { val_clickhouse_drop_access(mut p)?; return }
+    let alter = action == "ALTER"
+    let start = p.i
+    let renamed = !alter || multiple
+    let auth = false
+    let valid = false
+    let roles = alter
+    let defaults = false
+    let database = false
+    let grantees = false
+    let cluster = false
+    let storage = false
+    loop {
+        if !renamed && val_pair(mut p, "RENAME", "TO") {
+            renamed = true
+            val_clickhouse_account_name(mut p)?
+        } else if !cluster && val_pair(mut p, "ON", "CLUSTER") {
+            cluster = true
+            val_clickhouse_access_name(mut p)?
+        } else if !storage && val_take(mut p, "IN") {
+            storage = true
+            val_clickhouse_access_name(mut p)?
+        } else if val_clickhouse_access_settings(mut p, alter, false)? { continue }
+        else if !user { break }
+        else if !auth && alter && val_triple(mut p, "RESET", "AUTHENTICATION", "METHODS") {
+            val_need(mut p, "TO")?
+            val_need(mut p, "NEW")?
+            auth = true
+        } else if !auth && val_clickhouse_authentication(mut p, alter)? {
+            // After IDENTIFIED, validity belongs to the method itself.
+            auth = true
+            valid = true
+        } else if !valid && val_matches(p, "VALID") {
+            valid = true
+            val_clickhouse_validity(mut p)?
+        } else if val_take(mut p, "HOST") ||
+            (alter && (val_pair(mut p, "ADD", "HOST") || val_pair(mut p, "DROP", "HOST"))) {
+            val_clickhouse_hosts(mut p)?
+        } else if !defaults && val_pair(mut p, "DEFAULT", "ROLE") {
+            defaults = true
+            val_click_principals(mut p, false, false)?
+        } else if !roles && val_take(mut p, "ROLE") {
+            roles = true
+            val_click_principals(mut p, false, false)?
+        } else if !database && val_pair(mut p, "DEFAULT", "DATABASE") {
+            database = true
+            val_click_identifier(mut p)?
+        } else if !grantees && val_take(mut p, "GRANTEES") {
+            grantees = true
+            val_click_principals(mut p, true, false)?
+        } else { break }
+    }
+    if alter && user && start == p.i { fail val_expected(p, "an ALTER USER change") }
+}

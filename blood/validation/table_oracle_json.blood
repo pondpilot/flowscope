@@ -1,0 +1,65 @@
+namespace flowscope
+
+// A dot path in NESTED is relative to the current JSON item. Oracle
+// uses integer array positions or inclusive ranges, not SQL expressions.
+priv fn val_oracle_json_path(mut p: ValParser) fails { ValError } {
+    loop {
+        if !(val_kind(p, "word") || val_kind(p, "quoted")) || val_has_pair(p, "COLUMNS", "(") {
+            fail val_expected(p, "a JSON object key")
+        }
+        val_ident(mut p)?
+        while val_take(mut p, "[") {
+            if !val_take(mut p, "*") {
+                loop {
+                    val_uint(mut p)?
+                    if val_take(mut p, "TO") { val_uint(mut p)? }
+                    if !val_take(mut p, ",") { break }
+                }
+            }
+            val_need(mut p, "]")?
+        }
+        if !val_take(mut p, ".") { break }
+    }
+}
+
+// These are row-level behaviors. DEFAULT, EMPTY ARRAY and the other
+// column-level behaviors belong inside the COLUMNS list.
+priv fn val_oracle_json_behaviors(mut p: ValParser, nested: bool) fails { ValError } {
+    if (val_key(p) is "ERROR" | "NULL") && val_at(p.t, p.i + 2) == "ERROR" {
+        p.i += 1
+        val_need(mut p, "ON")?
+        val_need(mut p, "ERROR")?
+    }
+    if !nested && val_take(mut p, "TYPE") {
+        val_need(mut p, "(")?
+        if !val_take(mut p, "STRICT") { val_need(mut p, "LAX")? }
+        val_need(mut p, ")")?
+    }
+    if val_take(mut p, "ERROR") || val_take(mut p, "NULL") {
+        val_need(mut p, "ON")?
+        val_need(mut p, "EMPTY")?
+    }
+}
+
+priv fn val_oracle_nested_start(p: ValParser) -> bool {
+    if p.dialect != "oracle" || !val_matches(p, "NESTED") || p.i + 1 >= p.t.len() { return false }
+    let next = ValParser { t: p.t, sql: p.sql, dialect: p.dialect, i: p.i + 1 }
+    val_ident_at(next) && !val_reserved(next, true) && val_key(next) != "AS"
+}
+
+// NESTED is shorthand for a left outer join to JSON_TABLE. Retain the
+// input path and the generated columns as separate ranges. An output
+// alias belongs to the resulting table, outside both ranges.
+priv fn val_oracle_nested(mut p: ValParser) -> (Span, Span) fails { ValError } {
+    val_need(mut p, "NESTED")?
+    let _ = val_take(mut p, "PATH")
+    let start = p.i
+    val_oracle_json_path(mut p)?
+    let path = Span { start, end: p.i }
+    if val_take(mut p, ",") { val_query_string(mut p)? }
+    val_oracle_json_behaviors(mut p, true)?
+    let columns = p.i
+    if !val_matches(p, "COLUMNS") || !val_next_is(p, "(") { fail val_expected(p, "COLUMNS followed by a column list") }
+    val_json_columns(mut p, true, { _ => () })?
+    (path, Span { start: columns, end: p.i })
+}

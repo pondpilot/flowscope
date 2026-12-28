@@ -1,0 +1,100 @@
+namespace flowscope
+
+test "mapped JJ01 emits one diagnostic and one edit per tag including adjacent duplicates" {
+    let config = fix_config(["LINT_JJ_001"])
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let sql = "SELECT '🍵', x{{1}}{{1}}y FROM t"
+    let issues = lint_source(sql, "ansi", config, template)
+    assert issues.len() == 2
+    for i in 0..2 {
+        let start = "SELECT '🍵', x".len() + i * 5
+        assert issues[i].message == "Jinja tags should have a single whitespace on either side: {{1}}"
+        assert issues[i].span == .Some(Span { start: "SELECT '🍵', ".len(), end: sql.find(" FROM")? })
+        assert issues[i].autofix == .Some(IssueAutofix {
+            applicability: "safe",
+            edits: [IssuePatchEdit { span: Span { start, end: start + 5 }, replacement: "{{ 1 }}" }]
+        })
+    }
+    let safe = fix_sql(sql, "ansi", config, FixOptions {}, template)
+    assert !safe.changed && safe.skipped_counts.protected_range_blocked == 2
+    let fixed = fix_sql(sql, "ansi", config, FixOptions { include_unsafe: true }, template)
+    assert fixed.sql == "SELECT '🍵', x{{ 1 }}{{ 1 }}y FROM t"
+    assert lint_source(fixed.sql, "ansi", config, template).is_empty()
+}
+
+test "mapped JJ01 anchors the first affected token and keeps edits inside delimiters" {
+    let config = fix_config(["LINT_JJ_001"])
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    for (sql, anchor, tag) in [
+        ("SELECT a{{-\"1 + b\"}}2 FROM t", "a{{-\"1 + b\"}}", "{{-\"1 + b\"}}"),
+        ("SELECT {{\"\"-}}1", "{{\"\"-}}", "{{\"\"-}}"),
+        ("SELECT '{{1}}'", "'{{1}}'", "{{1}}"),
+        ("SELECT {{ \"abc\" }}{{\"def\"}} FROM t", "{{ \"abc\" }}{{\"def\"}}", "{{\"def\"}}"),
+        ("SELECT 1 -- {{3}}", "-- {{3}}", "{{3}}"),
+    ] {
+        let issues = lint_source(sql, "ansi", config, template)
+        assert issues.len() == 1
+        let start = sql.find(anchor)?
+        assert issues[0].span == .Some(Span { start, end: start + anchor.len() })
+        let edit_start = sql.find(tag)?
+        assert issues[0].autofix is .Some(fix) && fix.edits.len() == 1 &&
+            fix.edits[0].span == Span { start: edit_start, end: edit_start + tag.len() }
+    }
+}
+
+test "mapped JJ01 respects multiline edges, signs, branch separators, comments and raw text" {
+    let config = fix_config(["LINT_JJ_001"])
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let options = FixOptions { include_unsafe: true }
+    for (sql, expected) in [
+        ("SELECT {{\n  1\n}}, {{\n  2}}, {{3\n}}", "SELECT {{\n  1\n}}, {{\n  2 }}, {{ 3\n}}"),
+        ("SELECT {{ -1}}, {{ -2 }}", "SELECT {{ -1 }}, {{ -2 }}"),
+        ("SELECT '{{\"}}\"}}'", "SELECT '{{ \"}}\" }}'"),
+        ("SELECT '{%raw%}{{bad}}{%endraw%}' {#hidden#}", "SELECT '{% raw %}{{bad}}{% endraw %}' {#hidden#}"),
+        ("SELECT {%if false%}{{1}}{%elif true%}{{2}}{%else%}{{3}}{%endif%}",
+         "SELECT {% if false %}{{ 1 }}{%elif true%}{{ 2 }}{%else%}{{ 3 }}{% endif %}"),
+    ] {
+        let result = fix_sql(sql, "ansi", config, options, template)
+        assert result.sql == expected
+        assert lint_source(expected, "ansi", config, template).is_empty()
+    }
+    let comment = "SELECT 1 -- {{3}}"
+    assert !fix_sql(comment, "ansi", config, options, template).changed
+}
+
+test "mapped JJ01 uses original lines for suppression even after long substitutions" {
+    let config = fix_config(["LINT_JJ_001"])
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let sql = "SELECT {{123456789 + 2}} -- noqa: JJ01\n,{{3}}"
+    let issues = lint_source(sql, "ansi", config, template)
+    assert issues.len() == 1
+    assert issues[0].span == .Some(Span { start: sql.find("{{3}}")?, end: sql.len() })
+}
+
+test "mapped JJ01 checks tags even when no SQL is emitted or a statement fails parsing" {
+    let config = fix_config(["LINT_JJ_001"])
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let options = FixOptions { include_unsafe: true }
+    assert lint_source("{#comment#}", "ansi", config, template).is_empty()
+    let block = "{%if false%}SELECT 1{%endif%}"
+    let issues = lint_source(block, "ansi", config, template)
+    assert issues.len() == 2 && issues[1].span == .Some(Span { start: 20, end: block.len() })
+    assert fix_sql(block, "ansi", config, options, template).sql == "{% if false %}SELECT 1{% endif %}"
+    let invalid = "SELECT {{1}}, {{2}} FROM"
+    let findings = lint_source(invalid, "ansi", config, template)
+    assert fix_errors(findings, "PARSE_ERROR")
+    assert findings.filter { issue => issue.code == "LINT_JJ_001" }.len() == 2
+    let layout = fix_config(["LINT_JJ_001", "LINT_LT_001"])
+    let trailing = "SELECT {{1}} \nFROM"
+    assert fix_sql(trailing, "ansi", layout, FixOptions {}, template).sql == "SELECT {{1}}\nFROM"
+}
+
+test "explicit raw templaters keep literal Jinja-like text unchanged" {
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("raw"))
+    let raw = std.json.Value.parse(r#"{"enabledRules":["JJ01"],"ruleConfigs":{"core":{"templater":"raw"}}}"#)?
+    let sql = "SELECT '{{foo}}'"
+    let config = fix_config(["LINT_JJ_001"])
+    assert lint_source(sql, "ansi", config, template).is_empty()
+    assert lint_source(sql, "ansi", raw, .None).is_empty()
+    assert !fix_sql(sql, "ansi", config, FixOptions { include_unsafe: true }, template).changed
+}

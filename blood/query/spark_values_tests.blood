@@ -1,0 +1,142 @@
+namespace flowscope
+
+test "Spark names physical VALUES sources and keeps row expressions and empty calls out of extraction" {
+    let cases: Vec<(str, Vec<str>)> = [
+        ("VALUES", ["VALUES"]), ("VALUES x", ["VALUES"]), ("VALUES AS x", ["VALUES"]),
+        ("VALUES x(a,b)", ["VALUES"]), ("VALUES x, other", ["VALUES","other"]),
+        ("VALUES x LEFT JOIN other o ON x.k=o.k", ["VALUES","other"]),
+        ("VALUES() v", []), ("VALUES (1,2) AS v(x,y)", []), ("VALUES 1, VALUES 2", []),
+        ("VALUES (1),(2),src", []), ("VALUES 1,2 AS data(x)", []),
+    ]
+    for (source, names) in cases {
+        let sql = "SELECT * FROM $source"
+        assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == names
+        let ctx = query_test_context("sparksql")
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.tracker.consumed.map { input => input.canonical.clone() } == names.map { name => lower(name) }
+    }
+    for sql in ["SELECT * FROM VALUES 1, 2 AS v(a)", "SELECT * FROM VALUES 1, VALUES 2"] {
+        assert extract_tables(parse_sql_with_dialect(sql, "databricks")?).is_empty()
+        let ctx = query_test_context("databricks")
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.tracker.consumed.is_empty()
+    }
+    for source in ["values v", "values AS v", "values v(a,b)"] {
+        let sql = "SELECT * FROM $source"
+        assert extract_tables(parse_sql_with_dialect(sql, "databricks")?) == ["values"]
+        let ctx = query_test_context("databricks")
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.tracker.consumed.map { input => input.canonical.clone() } == ["values"]
+    }
+}
+
+test "Spark VALUES derives one-based names and exposes only the outer row or STRUCT" {
+    let cases: Vec<(str, Vec<str>)> = [
+        ("VALUES (1,2),(3,4)", ["col1","col2"]),
+        ("VALUES 1,2,3", ["col1"]),
+        ("VALUES (1+2)*3, (4)+5", ["col1"]),
+        ("VALUES STRUCT(1,2)", ["col1","col2"]),
+        ("VALUES (STRUCT(1,2),3)", ["col1","col2"]),
+        ("VALUES ((1,2))", ["col1","col2"]),
+        ("VALUES (1 AS id, 2 AS amount)", ["col1","col2"]),
+        ("VALUES STRUCT()", []),
+        ("VALUES (1,2) AS t(k,v)", ["k","v"]),
+        ("VALUES (1,2) AS (k,v)", ["k","v"]),
+        ("SELECT v.* FROM VALUES (1,2),(3,4) AS v", ["col1","col2"]),
+        ("SELECT v.* FROM VALUES (1,2) AS IDENTIFIER('v')(IDENTIFIER('k'),v)", ["k","v"]),
+        ("SELECT * FROM VALUES (1,2) (k,v)", ["k","v"]),
+        ("SELECT v.* FROM (VALUES (1,2) AS t(x,y)) v", ["x","y"]),
+        ("FROM VALUES (1,2) AS kv(k,v) SELECT *", ["k","v"]),
+    ]
+    for (sql, names) in cases {
+        assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?).is_empty()
+        let ctx = query_test_context("sparksql")
+        let columns = query_test_sql(mut ctx, sql)
+        assert columns.map { c => c.name.clone() } == names
+        assert ctx.tracker.consumed.is_empty() && ctx.issues.is_empty()
+    }
+    let typed = query_test_context("sparksql")
+    let fields = query_test_sql(mut typed, "SELECT v.* FROM VALUES (1,'hello'),(2,'world') AS v(k,v)")
+    assert fields.len() == 2 && fields[0].data_type == .Some("FLOAT") && fields[1].data_type == .Some("TEXT")
+    let cast = query_test_context("sparksql")
+    let explicit = query_test_sql(mut cast, "VALUES (CAST(1 AS INT), 'a'), (CAST(2 AS INT), 3)")
+    assert explicit.len() == 2 && explicit[0].data_type == .Some("INTEGER") && explicit[1].data_type.is_none()
+    let bad = query_test_context("sparksql")
+    let _ = query_test_sql(mut bad, "SELECT * FROM (VALUES (1,2)) v(x)")
+    assert bad.issues.any { issue => issue.code == "SCHEMA_CONFLICT" }
+}
+
+test "Spark VALUES preserves scalar and set inputs and never attributes constants to a neighboring table" {
+    let ctx = rel_alias_context("sparksql")
+    let fields = query_test_sql(mut ctx, "SELECT v.* FROM src CROSS JOIN VALUES (1,2) v(x,y)")
+    assert fields.len() == 2 && ctx.issues.is_empty()
+    let src = node_id("table", "src")
+    assert !(ctx.edges.any { edge => edge.source == src && edge.edge_type != "ownership" })
+    let union = query_test_context("sparksql")
+    let cols = query_test_sql(mut union, "SELECT q.* FROM (VALUES (1,2) UNION ALL SELECT a,b FROM src) q")
+    assert cols.map { c => c.name.clone() } == ["col1","col2"]
+    let owner = scoped_id("derived", 3, "q")
+    for (original, visible) in [("a","col1"),("b","col2")] {
+        let projected = column_id(.Some(owner.clone()), visible)
+        assert union.edge_ids.contains(edge_id(column_id(.Some(src.clone()), original), projected))
+        assert union.edge_ids.contains(edge_id(projected, column_id(union.sink, visible)))
+    }
+    let scalar = query_test_context("sparksql")
+    let output = query_test_sql(mut scalar, "SELECT (VALUES +1) AS n, (values * 2) AS doubled FROM src")
+    assert output.len() == 2 && !query_source_flow(scalar, "src", "values", "n")
+    assert query_source_flow(scalar, "src", "values", "doubled")
+    assert scalar.nodes.any { n => n.node_type == "column" && n.label == "col1" &&
+        scalar.edge_ids.contains(edge_id(n.id, output[0].node_id)) }
+    let nested = query_test_context("sparksql")
+    let fields = query_test_sql(mut nested, "VALUES ((SELECT max(a) FROM src),1) AS data(x,y)")
+    assert fields.len() == 2 && nested.tracker.consumed.len() == 1
+    assert nested.nodes.any { n => n.node_type == "column" && n.label == "max" &&
+        nested.edge_ids.contains(edge_id(n.id, fields[0].node_id)) && !nested.edge_ids.contains(edge_id(n.id, fields[1].node_id)) }
+    let insert = analyze_at(AnalyzeRequest { dialect: "sparksql", sql: "INSERT INTO dst(a) VALUES (1)" }, 0)
+    assert !insert.summary.has_errors && !(insert.nodes.any { n => n.node_type == "column" && n.label == "col1" })
+}
+
+test "Spark IN preserves the tested operand and distinguishes a VALUES query from a list of scalar expressions" {
+    for list in ["values(x),(y)", "values(x)", "values+1", "values.x"] {
+        let sql = "SELECT a IN ($list) AS flag FROM src AS values"
+        let _ = parse_sql_with_dialect(sql, "sparksql")?
+        let ctx = query_test_context("sparksql")
+        let _ = query_test_sql(mut ctx, sql)
+        assert query_source_flow(ctx, "src", "a", "flag")
+        assert !(ctx.nodes.any { n => n.node_type == "cte" })
+        if list.starts_with("values(") { assert query_source_flow(ctx, "src", "x", "flag") }
+        if list == "values+1" { assert query_source_flow(ctx, "src", "values", "flag") }
+    }
+    for query in ["VALUES 1,2", "VALUES (1),(2) AS t(x)", "SELECT b FROM other", "FROM other SELECT b"] {
+        let sql = "SELECT a NOT IN ($query) AS flag FROM src"
+        let _ = parse_sql_with_dialect(sql, "sparksql")?
+        let ctx = query_test_context("sparksql")
+        let columns = query_test_sql(mut ctx, sql)
+        assert columns.len() == 1 && query_source_flow(ctx, "src", "a", "flag")
+        let name = if query == "VALUES 1,2" { "col1" } else if query.starts_with("VALUES") { "x" } else { "b" }
+        assert ctx.nodes.any { n => n.label == name && n.node_type == "column" &&
+            ctx.edge_ids.contains(edge_id(n.id, columns[0].node_id)) }
+        assert !query_source_flow(ctx, "src", "values", "flag")
+    }
+}
+
+test "Spark VALUES completion uses the same inline fields as analysis" {
+    let cases: Vec<(str, Vec<str>)> = [
+        ("SELECT v.| FROM VALUES (1,2), (3,4) AS v", ["col1", "col2"]),
+        ("SELECT v.| FROM VALUES 1,2 v", ["col1"]),
+        ("SELECT v.| FROM VALUES (1,2) AS v(x,y)", ["x","y"]),
+        ("SELECT v.| FROM VALUES (1,2) AS IDENTIFIER('v')(x,y)", ["x","y"]),
+        ("SELECT v.| FROM (VALUES (1,2)) v", ["col1","col2"]),
+        ("WITH q AS (VALUES STRUCT(1,2)) SELECT q.| FROM q", ["col1","col2"]),
+        ("SELECT q.| FROM (SELECT v.* FROM VALUES (1,2),(3,4) v) q", ["col1","col2"]),
+    ]
+    for (sql, expected) in cases {
+        let result = items_scoped_names("sparksql", sql)
+        assert result == expected
+    }
+    let bare = items_scoped_names("sparksql", "SELECT col| FROM VALUES (1,2)")
+    assert bare.contains("col1") && bare.contains("col2")
+    for name in ["VALUES v", "VALUES AS v", "VALUES() v"] {
+        assert items_scoped_names("sparksql", "SELECT v.| FROM $name").is_empty()
+    }
+}

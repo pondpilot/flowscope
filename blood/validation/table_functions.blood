@@ -2,75 +2,55 @@ namespace flowscope
 
 priv fn val_open_json(mut p: ValParser) fails { ValError } {
     val_need(mut p, "(")?
-    val_expr(mut p)?
-    if val_take(mut p, ",") { val_value(mut p)? }
-    val_need(mut p, ")")?
-    if val_take(mut p, "WITH") {
-        val_need(mut p, "(")?
-        loop {
-            val_ident(mut p)?
-            val_type(mut p)?
-            if val_plain_literal(p) && p.t[p.i].text.starts_with("'") { p.i += 1 }
-            if val_take(mut p, "AS") { val_need(mut p, "JSON")? }
-            if !val_take(mut p, ",") { break }
-            if p.dialect == "duckdb" && val_list_end(p) { break }
-        }
-        val_need(mut p, ")")?
+    if val_in_family(p, "mssql") {
+        val_mssql_scalar(mut p)?
+        if val_take(mut p, ",") { val_mssql_scalar(mut p)? }
+    } else {
+        val_expr(mut p)?
+        if val_take(mut p, ",") { val_value(mut p)? }
     }
+    val_need(mut p, ")")?
+    if val_pair(mut p, "WITH", "(") { val_rowset_columns(mut p, .Json)? }
 }
 
-priv fn val_json_columns(mut p: ValParser) fails { ValError } {
-    val_enter(mut p)?
-    val_need(mut p, "COLUMNS")?
-    val_need(mut p, "(")?
+// SQL Server WITH XMLNAMESPACES and XMLTABLE both introduce
+// namespace bindings. The opening parenthesis is already consumed.
+priv fn val_namespaces(mut p: ValParser, sql_server: bool) fails { ValError } {
+    let default = false
     loop {
-        if val_take(mut p, "NESTED") {
-            let _ = val_take(mut p, "PATH")
-            val_value(mut p)?
-            val_json_columns(mut p)?
+        if (sql_server || (dialect_family(p.dialect) is "oracle" | "postgres")) && val_take(mut p, "DEFAULT") {
+            if default { fail val_error(p, "Duplicate default XML namespace") }
+            default = true
+            if sql_server { val_mssql_literal_string(mut p, "a namespace URI")? }
+            else if val_in_family(p, "postgres") { val_expr(mut p)? }
+            else { val_query_string(mut p)? }
         } else {
-            val_ident(mut p)?
-            if val_take(mut p, "FOR") { val_need(mut p, "ORDINALITY")? }
-            else {
-                val_type(mut p)?
-                let _ = val_take(mut p, "EXISTS")
-                val_need(mut p, "PATH")?
-                val_value(mut p)?
-                while val_key(p) is "NULL" | "ERROR" | "DEFAULT" {
-                    if val_take(mut p, "DEFAULT") { val_value(mut p)? } else { p.i += 1 }
-                    val_need(mut p, "ON")?
-                    if !val_take(mut p, "EMPTY") { val_need(mut p, "ERROR")? }
-                }
-            }
+            if sql_server { val_mssql_literal_string(mut p, "a namespace URI")? } else { val_expr(mut p)? }
+            val_need(mut p, "AS")?
+            if sql_server && !p.lint_extensions { val_mssql_source_ident(mut p, "a namespace prefix")? }
+            else { val_ident(mut p)? }
         }
         if !val_take(mut p, ",") { break }
-        if p.dialect == "duckdb" && val_list_end(p) { break }
     }
     val_need(mut p, ")")?
-    p.level -= 1
 }
 
 priv fn val_xml_table(mut p: ValParser) fails { ValError } {
     val_need(mut p, "(")?
     if val_take(mut p, "XMLNAMESPACES") {
         val_need(mut p, "(")?
-        loop {
-            val_expr(mut p)?
-            val_need(mut p, "AS")?
-            val_ident(mut p)?
-            if !val_take(mut p, ",") { break }
-        }
-        val_need(mut p, ")")?
+        val_namespaces(mut p, false)?
         val_need(mut p, ",")?
     }
     val_expr(mut p)?
-    if val_take(mut p, "PASSING") {
-        loop {
-            let _ = val_pair(mut p, "BY", "VALUE")
-            val_expr(mut p)?
-            if val_take(mut p, "AS") { val_ident(mut p)? }
-            if !val_take(mut p, ",") { break }
+    let postgres = val_in_family(p, "postgres")
+    val_xml_passing(mut p)?
+    if p.dialect == "oracle" {
+        if val_pair(mut p, "RETURNING", "SEQUENCE") {
+            val_need(mut p, "BY")?
+            val_need(mut p, "REF")?
         }
+        if val_take(mut p, ")") { return }
     }
     val_need(mut p, "COLUMNS")?
     loop {
@@ -79,129 +59,226 @@ priv fn val_xml_table(mut p: ValParser) fails { ValError } {
             val_need(mut p, "ORDINALITY")?
         } else {
             val_type(mut p)?
-            if val_take(mut p, "PATH") { val_expr(mut p)? }
-            if val_take(mut p, "DEFAULT") { val_expr(mut p)? }
-            if !val_pair(mut p, "NOT", "NULL") { let _ = val_take(mut p, "NULL") }
+            if postgres { val_xml_column_options(mut p)? }
+            else {
+                if val_take(mut p, "PATH") { val_expr(mut p)? }
+                if val_take(mut p, "DEFAULT") { val_expr(mut p)? }
+                if !val_pair(mut p, "NOT", "NULL") { let _ = val_take(mut p, "NULL") }
+            }
         }
         if !val_take(mut p, ",") { break }
     }
     val_need(mut p, ")")?
 }
 
-priv fn val_match_recognize(mut p: ValParser) fails { ValError } {
-    val_need(mut p, "(")?
-    if val_pair(mut p, "PARTITION", "BY") { val_expr_list(mut p)? }
-    if val_pair(mut p, "ORDER", "BY") { val_order_list(mut p)? }
-    if val_take(mut p, "MEASURES") {
-        loop {
+// PostgreSQL accepts these column options in any order. NULL and NOT
+// NULL are two spellings of the same option for duplication purposes.
+priv fn val_xml_column_options(mut p: ValParser) fails { ValError } {
+    let path = false
+    let default = false
+    let nullable = false
+    loop {
+        if !path && val_take(mut p, "PATH") {
+            path = true
             val_expr(mut p)?
-            let _ = val_take(mut p, "AS")
-            val_ident(mut p)?
-            if !val_take(mut p, ",") { break }
-        }
-    }
-    if val_at(p.t, p.i + 2) == "PER" && val_at(p.t, p.i + 3) == "MATCH" {
-        if val_pair(mut p, "ONE", "ROW") { p.i += 2 }
-        else if val_pair(mut p, "ALL", "ROWS") {
-            p.i += 2
-            let _ = val_triple(mut p, "SHOW", "EMPTY", "MATCHES") ||
-                val_triple(mut p, "OMIT", "EMPTY", "MATCHES") || val_triple(mut p, "WITH", "UNMATCHED", "ROWS")
-        }
-    }
-    if val_triple(mut p, "AFTER", "MATCH", "SKIP") {
-        if val_pair(mut p, "TO", "FIRST") || val_pair(mut p, "TO", "LAST") {
-            val_ident(mut p)?
-        } else if !val_triple(mut p, "PAST", "LAST", "ROW") && !val_triple(mut p, "TO", "NEXT", "ROW") {
-            fail val_expected(p, "after match skip option")
-        }
-    }
-    val_need(mut p, "PATTERN")?
-    val_pattern(mut p)?
-    val_need(mut p, "DEFINE")?
-    loop {
-        val_ident(mut p)?
-        val_need(mut p, "AS")?
-        val_expr(mut p)?
-        if !val_take(mut p, ",") { break }
-    }
-    val_need(mut p, ")")?
-}
-
-// MATCH_RECOGNIZE alternates concatenations of quantified patterns. Only
-// nested parentheses consume recursion budget, including for very long
-// sequences of alternatives.
-priv fn val_pattern(mut p: ValParser) fails { ValError } {
-    val_enter(mut p)?
-    val_need(mut p, "(")?
-    loop {
-        if val_key(p) == "(" { val_pattern(mut p)? }
-        else if val_take(mut p, "{") {
-            val_need(mut p, "-")?
-            val_ident(mut p)?
-            val_need(mut p, "-")?
-            val_need(mut p, "}")?
-        } else if p.i < p.t.len() && p.t[p.i].text == "PERMUTE" {
-            p.i += 1
-            val_names(mut p)?
-        } else if !val_take(mut p, "^") && !val_take(mut p, "$") { val_ident(mut p)? }
-        while val_key(p) is "*" | "+" | "?" | "{" {
-            if val_take(mut p, "{") { val_quantifier(mut p)? } else { p.i += 1 }
-        }
-        if val_take(mut p, ")") { break }
-        let _ = val_take(mut p, "|")
-    }
-    p.level -= 1
-}
-
-priv fn val_quantifier(mut p: ValParser) fails { ValError } {
-    let start = p.i
-    if val_take(mut p, ",") {
-        let _ = val_number_digits(p, "literal number")?
-        p.i += 1
-    } else {
-        let _ = val_number_digits(p, "quantifier range")?
-        p.i += 1
-        if val_take(mut p, ",") && val_key(p) != "}" {
-            let _ = val_number_digits(p, "} or upper bound")?
-            p.i += 1
-        }
-    }
-    val_need(mut p, "}")?
-    // sqlparser converts both bounds after seeing the closing brace and
-    // attaches conversion errors to the start of the range.
-    for i in start..p.i - 1 {
-        if p.t[i].text == "," { continue }
-        let raw = p.t[i].text
-        let n = if raw.ends_with("L") { raw[0..raw.len() - 1] } else { raw }
-        let size = std.num.parse_u64(n) ?? 4294967296
-        if size <= 4294967295 { continue }
-        let reason = "number too large to fit in target type"
-        for j in 0..n.len() {
-            if !std.text.is_ascii_digit(n.byte(j)) { reason = "invalid digit found in string" }
-        }
-        fail ValError { text: "Could not parse '$n' as u32: $reason", offset: .Some(p.t[start].start) }
+        } else if !default && val_take(mut p, "DEFAULT") {
+            default = true
+            val_expr(mut p)?
+        } else if !nullable && (val_pair(mut p, "NOT", "NULL") || val_take(mut p, "NULL")) {
+            nullable = true
+        } else { break }
     }
 }
 
-// Snowflake allows these clauses in any order but at most once each.
+// Snowflake displays semantic fields in clause order. Dimensions can
+// precede or follow metrics or facts, then WHERE and VARIABLES follow.
 priv fn val_semantic_view(mut p: ValParser) fails { ValError } {
     p.i += 2
     val_table_name(mut p)?
+    // Preserve SQLGlot's reference to an unfiltered view by name.
+    if val_take(mut p, ")") { return }
     let clauses: Set<str> = Set.new()
-    while !val_take(mut p, ")") {
+    while val_key(p) is "DIMENSIONS" | "METRICS" | "FACTS" {
         let clause = val_key(p)
-        if !(clause is "DIMENSIONS" | "METRICS" | "FACTS" | "WHERE") {
-            fail val_error(p, "Expected one of DIMENSIONS, METRICS, FACTS or WHERE, got ${val_found(p)}")
-        }
         if !clauses.insert(p.t[p.i].upper.clone()) {
             fail ValError { text: "$clause clause can only be specified once" }
         }
-        let predicate = clause == "WHERE"
-        p.i += 1
-        if predicate { val_expr(mut p)? }
-        else {
-            let _ = val_argument_expr(mut p)?
-            while val_take(mut p, ",") { let _ = val_argument_expr(mut p)? }
+        if clauses.contains("METRICS") && clauses.contains("FACTS") {
+            fail val_expected(p, "either METRICS or FACTS in a semantic view")
         }
+        let facts = clause == "FACTS"
+        p.i += 1
+        loop {
+            if val_matches(p, "*") { fail val_expected(p, "a qualified semantic wildcard") }
+            let _ = val_argument_expr(mut p)?
+            if !facts && (val_take(mut p, "AS") ||
+                val_ident_at(p) && !(val_key(p) is "DIMENSIONS" | "METRICS" | "FACTS" | "WHERE" | "VARIABLES")) {
+                val_snow_source_ident(mut p)?
+            }
+            if !val_take(mut p, ",") { break }
+        }
+    }
+    if clauses.is_empty() { fail val_expected(p, "DIMENSIONS, METRICS or FACTS") }
+    if val_take(mut p, "WHERE") { val_expr(mut p)? }
+    if val_take(mut p, "VARIABLES") { val_snow_view_variables(mut p)? }
+    val_need(mut p, ")")?
+}
+
+// PostgreSQL range functions include SQL value expressions written
+// without parentheses. Qualified and quoted names remain object names.
+priv fn val_pg_value_source(p: ValParser) -> bool {
+    p.dialect == "postgres" && val_kind(p, "word") && !(val_next(p) is "." | "(") &&
+        (val_key(p) is "CURRENT_CATALOG" | "CURRENT_DATE" | "CURRENT_ROLE" | "CURRENT_SCHEMA" |
+            "CURRENT_TIME" | "CURRENT_TIMESTAMP" | "CURRENT_USER" | "LOCALTIME" | "LOCALTIMESTAMP" |
+            "SESSION_USER" | "SYSTEM_USER" | "USER")
+}
+
+priv fn val_pg_special_source(mut p: ValParser) -> bool fails { ValError } {
+    if val_pg_value_source(p) {
+        p.i += 1
+        return true
+    }
+    if p.dialect != "postgres" || !val_pair(mut p, "COLLATION", "FOR") { return false }
+    val_need(mut p, "(")?
+    val_expr(mut p)?
+    val_need(mut p, ")")?
+    true
+}
+
+// PostgreSQL ROWS FROM accepts typed results per function. The outer
+// ordinality and alias apply to the collection of functions.
+priv fn val_rows_from(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    loop {
+        if !val_pg_special_source(mut p)? {
+            if p.dialect == "postgres" { val_pg_source_name(mut p)? } else { val_name(mut p)? }
+            val_table_arguments(mut p, false)?
+        }
+        if val_take(mut p, "AS") {
+            // SQLGlot also permits a name on an individual typed result.
+            if !val_matches(p, "(") {
+                if p.dialect == "postgres" { val_pg_colid(mut p)? } else { val_ident(mut p)? }
+            }
+            val_record_columns(mut p)?
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+    let _ = val_pair(mut p, "WITH", "ORDINALITY")
+}
+
+// An anonymous record definition declares every field's type. A regular
+// table alias followed by a list of column names does not require types.
+priv fn val_record_columns(mut p: ValParser, allow_aliases: bool = false, projection: bool = false) fails { ValError } {
+    val_need(mut p, "(")?
+    let first = true
+    let typed = !allow_aliases
+    loop {
+        if projection && (p.i >= p.t.len() || !val_lint_star_name(p.t[p.i], p.dialect)) {
+            fail val_expected(p, "a record field name")
+        }
+        if p.dialect == "postgres" { val_pg_colid(mut p)? } else { val_ident(mut p)? }
+        // The first name distinguishes alias(x,y) from alias(x int,y text).
+        if first && !(val_key(p) is "," | ")") { typed = true }
+        if typed {
+            if val_matches(p, "COLLATE") { fail val_expected(p, "a data type name") }
+            if projection { val_lint_projection_type(mut p)? }
+            else { val_type(mut p)? }
+            if !projection && val_take(mut p, "COLLATE") {
+                if p.dialect == "postgres" { val_pg_name(mut p)? } else { val_name(mut p)? }
+            }
+        }
+        if !val_take(mut p, ",") { break }
+        first = false
+    }
+    val_need(mut p, ")")?
+}
+
+// Spark SQL's DataFrame references contain a bare name. ClickHouse
+// requires a named parameter with the Identifier type in relation scope.
+priv fn val_relation_parameter(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "{")?
+    if !val_kind(p, "word") { fail val_expected(p, "a relation parameter") }
+    p.i += 1
+    if p.dialect == "clickhouse" {
+        val_need(mut p, ":")?
+        // ClickHouse type names are case sensitive, including Identifier.
+        if !val_matches(p, "IDENTIFIER") || p.t[p.i].text != "Identifier" {
+            fail val_expected(p, "IDENTIFIER")
+        }
+        p.i += 1
+    }
+    val_need(mut p, "}")?
+}
+
+// A query argument in view(), obfuscate() or viewIfPermitted() cannot
+// be a scalar subquery. Grouping is allowed around terms of a set query.
+priv fn val_click_grouped_set(p: ValParser) -> bool {
+    let depth = p.t[p.i].depth
+    let first = p.i + 1
+    while val_at(p.t, first) == "(" { first += 1 }
+    if !(val_at(p.t, first) is "SELECT" | "WITH" | "FROM") { return false }
+    for i in first + 1..p.t.len() {
+        if p.t[i].depth < depth { break }
+        if p.t[i].depth <= p.t[first].depth && (p.t[i].upper is "UNION" | "EXCEPT" | "INTERSECT") {
+            return true
+        }
+        if p.t[i].depth == depth && p.t[i].text != ")" { break }
+    }
+    false
+}
+
+// On entry the cursor points at the opening parenthesis of a table
+// function. Return the inner query's half-open token range for lineage,
+// leaving ordinary argument lists untouched. An ELSE function, if any,
+// starts one token beyond the returned range.
+priv fn val_click_query_arg(mut p: ValParser) -> Option<Span> fails { ValError } {
+    if p.dialect != "clickhouse" || !val_matches(p, "(") || p.i == 0 ||
+        p.i >= 2 && p.t[p.i - 2].text == "." { return .None }
+    let name = upper(unquote(p.t[p.i - 1].text))
+    if !(name is "VIEW" | "VIEWIFPERMITTED" | "OBFUSCATE" | "EVAL") { return .None }
+    let open = p.i
+    p.i += 1
+    if !(val_key(p) is "SELECT" | "WITH" | "FROM") &&
+        !(val_matches(p, "(") && val_click_grouped_set(p)) {
+        if name != "EVAL" { fail val_expected(p, "a SELECT query") }
+        p.i = open
+        return .None
+    }
+    let start = p.i
+    if name == "EVAL" {
+        // eval also takes ordinary scalar arguments, including columns
+        // whose names happen to begin a query.
+        if (try val_query_alternative(mut p, true)) is .Err(error) {
+            if error.text == "recursion limit exceeded" { fail error }
+            p.i = open
+            return .None
+        }
+        return .Some(Span { start, end: p.i - 1 })
+    }
+    val_query(mut p, .ReadOnly)?
+    let span = Span { start, end: p.i }
+    if name == "VIEWIFPERMITTED" {
+        val_need(mut p, "ELSE")?
+        if !val_kind(p, "word") && !val_kind(p, "quoted") { fail val_expected(p, "a table function") }
+        val_name(mut p)?
+        val_enter(mut p)?
+        val_table_arguments(mut p, true)?
+        p.level -= 1
+    }
+    val_need(mut p, ")")?
+    .Some(span)
+}
+
+// The database and table can each be an Identifier parameter. A literal
+// table name may include further components (e.g. nested table columns).
+priv fn val_click_relation_name(mut p: ValParser) fails { ValError } {
+    if val_matches(p, "{") { val_relation_parameter(mut p)? }
+    else { val_ident(mut p)? }
+    if !val_take(mut p, ".") { return }
+    if val_matches(p, "{") { val_relation_parameter(mut p)? }
+    else {
+        if val_kind(p, "string") { fail val_expected(p, "a table name") }
+        val_name(mut p)?
     }
 }

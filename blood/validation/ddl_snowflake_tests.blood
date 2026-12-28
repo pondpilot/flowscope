@@ -1,0 +1,150 @@
+namespace flowscope
+
+test "Snowflake IGNORE GRANTS and COPY GRANTS are alternatives independent of COPY TAGS" {
+    check_val_accept("CREATE OR REPLACE VIEW v (a) IGNORE GRANTS AS SELECT 1 AS a", "snowflake")
+    check_val_accept("CREATE OR REPLACE MATERIALIZED VIEW v IGNORE GRANTS (a) COMMENT='foo' AS SELECT a FROM t", "snowflake")
+    check_val_accept("CREATE OR REPLACE TABLE t (a INT) IGNORE GRANTS COPY TAGS AS SELECT 1 AS a", "snowflake")
+    check_val_accept("CREATE OR REPLACE VIEW v COPY TAGS COPY GRANTS AS SELECT 1 AS a", "snowflake")
+    check_val_accept("CREATE OR REPLACE TABLE t (a INT) COPY TAGS IGNORE GRANTS", "snowflake")
+    check_val_accept("CREATE OR REPLACE FUNCTION f(x INT) IGNORE GRANTS RETURNS INT AS 'x + 1'", "snowflake")
+    check_val_error("CREATE VIEW v IGNORE TAGS AS SELECT 1", "snowflake", "GRANTS, found: TAGS")
+    check_val_error("CREATE VIEW v COPY GRANTS IGNORE GRANTS AS SELECT 1", "snowflake", "a single COPY GRANTS or IGNORE GRANTS clause, found: IGNORE")
+    check_val_error("CREATE TABLE t (x INT) IGNORE GRANTS COPY GRANTS", "snowflake", "a single COPY GRANTS or IGNORE GRANTS clause, found: COPY")
+    check_val_error("CREATE TABLE t (x INT) COPY TAGS IGNORE GRANTS COPY TAGS", "snowflake", "a single COPY TAGS clause, found: COPY")
+    check_val_error("CREATE VIEW v COPY TAGS COPY TAGS AS SELECT 1", "snowflake", "a single COPY TAGS clause, found: COPY")
+    check_val_error("CREATE FUNCTION f() IGNORE GRANTS RETURNS INT COPY GRANTS AS '1'", "snowflake", "a single COPY GRANTS or IGNORE GRANTS clause, found: COPY")
+}
+
+test "Snowflake GET_DDL redacts row access policies on tables and views" {
+    check_val_accept("CREATE VIEW v WITH ROW ACCESS POLICY #unknown_policy AS SELECT 1", "snowflake")
+    check_val_accept("CREATE TABLE t (i INT) ROW ACCESS POLICY #UNKNOWN_POLICY COMMENT='t'", "snowflake")
+    check_val_error("CREATE VIEW v ROW ACCESS POLICY p AS SELECT 1", "snowflake", "ON, found: AS")
+    check_val_error("CREATE VIEW v ROW ACCESS POLICY #unknown_policy ON (i) AS SELECT 1", "snowflake", "AS, found: ON")
+    check_val_error("CREATE VIEW v ROW ACCESS POLICY #unknown_policy AS SELECT 1 +", "snowflake", "an expression, found: EOF")
+}
+
+test "Snowflake DCM task state belongs to DEFINE and the body remains a statement" {
+    let sql = r"DEFINE TASK child AFTER parent WHEN SYSTEM$STREAM_HAS_DATA('events') STARTED AS CALL proc()"
+    let tokens = lex(sql, "snowflake")
+    let p = ValParser { t: tokens, sql, dialect: "snowflake" }
+    val_create(mut p)?
+    assert p.i == p.t.len()
+    check_val_error("CREATE TASK t STARTED AS SELECT 1", "snowflake", "AS, found: STARTED")
+    check_val_accept("DROP PRIVACY POLICY IF EXISTS db.p", "snowflake")
+    check_val_accept("DROP PACKAGES POLICY db.p", "snowflake")
+    check_val_error("DROP PRIVACY POLICY IF EXISTS", "snowflake", "identifier, found: EOF")
+}
+
+test "Snowflake routine signatures require a return type and a complete body or handler" {
+    let secure = "CREATE OR REPLACE SECURE TEMP PROCEDURE p(a IN INT, b OUTPUT VARCHAR) COPY GRANTS RETURNS INT LANGUAGE SQL EXECUTE AS RESTRICTED CALLER AS BEGIN RETURN a; END"
+    assert (try parse_sql_with_dialect(secure, "snowflake")).is_ok()
+    check_val_accept("CREATE PROCEDURE p(a IN INT, b OUTPUT VARCHAR) COPY GRANTS RETURNS INT LANGUAGE SQL EXECUTE AS RESTRICTED CALLER AS BEGIN RETURN a; END", "snowflake")
+    check_val_accept("CREATE PROCEDURE p(x VARCHAR()) RETURNS VARCHAR() LANGUAGE JAVASCRIPT AS 'return x;'", "snowflake")
+    check_val_accept("CREATE FUNCTION f(x INT) RETURNS STRING LANGUAGE PYTHON ARTIFACT_REPOSITORY = snowflake.snowpark.pypi_shared_repository PACKAGES=() HANDLER='entry.run'", "snowflake")
+    check_val_error("CREATE PROCEDURE p() RETURNS LANGUAGE SQL AS BEGIN RETURN 1; END", "snowflake", "routine data type, found: LANGUAGE")
+    check_val_error("CREATE PROCEDURE p() RETURNS INT LANGUAGE AS BEGIN RETURN 1; END", "snowflake", "routine language, found: AS")
+    check_val_error("CREATE PROCEDURE p() RETURNS INT LANGUAGE SQL AS BEGIN RETURN 1;", "snowflake", "END, found: EOF")
+    check_val_error("CREATE PROCEDURE p(x OUT) RETURNS INT LANGUAGE SQL AS BEGIN RETURN 1; END", "snowflake", "a data type name, found: )")
+    check_val_error("CREATE PROCEDURE p() RETURNS INT EXECUTE AS RESTRICTED OWNER AS 'return 1;'", "snowflake", "CALLER, found: OWNER")
+    check_val_error("CREATE PROCEDURE p() RETURNS INT LANGUAGE PYTHON HANDLER=", "snowflake", "string literal, found: EOF")
+}
+
+test "Snowflake dynamic tables preserve inferred columns and require the query" {
+    check_val_accept("CREATE OR ALTER DYNAMIC TABLE d (n, x NUMBER, s COMMENT 'text') TARGET_LAG = DOWNSTREAM WAREHOUSE = w AS SELECT n,x,s FROM src", "snowflake")
+    for sql in [
+        "CREATE OR REPLACE HYBRID TABLE t (id INT PRIMARY KEY, x VARCHAR) WITH CONTACT (STEWARD = db.team)",
+        "CREATE SCOPED TEMPORARY TABLE t USING TEMPLATE (SELECT * FROM infer_schema)",
+    ] {
+        let rows = parse_sql_with_dialect(sql, "snowflake")?
+        assert rows.len() == 1 && rows[0].kind == "CREATE_TABLE"
+    }
+    check_val_accept("CREATE VIEW v (a MASKING POLICY mp) COPY GRANTS WITH ROW ACCESS POLICY rp ON (a) AS SELECT id FROM t", "snowflake")
+    check_val_error("CREATE DYNAMIC TABLE d (n, x NUMBER) WAREHOUSE = w", "snowflake", "AS after column names, found: EOF")
+    check_val_error("CREATE TABLE t WITH ROW ACCESS POLICY p", "snowflake", "ON, found: EOF")
+    check_val_error("CREATE TABLE t WITH CONTACT (UNKNOWN = db.team)", "snowflake", "STEWARD, SUPPORT or ACCESS_APPROVAL")
+    check_val_error("CREATE TABLE t USING TEMPLATE (SELECT FROM)", "snowflake", "found: FROM")
+    check_val_error("CREATE TABLE t REFRESH USING (SELECT 1)", "snowflake", "DML statement, found: SELECT")
+    check_val_error("CREATE VIEW v COPY GRANTS", "snowflake", "AS, found: EOF")
+}
+
+test "Snowflake table and column alterations distinguish nested argument lists from the next operation" {
+    check_val_accept("ALTER TABLE t ADD COLUMN IF NOT EXISTS a INT, IF NOT EXISTS b STRING, DROP COLUMN c, IF EXISTS d", "snowflake")
+    check_val_accept("ALTER TABLE t MODIFY (a SET MASKING POLICY mp USING(a,b) FORCE, COLUMN b UNSET PROJECTION POLICY)", "snowflake")
+    check_val_accept("ALTER TABLE t ADD SEARCH OPTIMIZATION ON EQUALITY(a,b), FULL_TEXT(s, ANALYZER => 'ENTITY_ANALYZER')", "snowflake")
+    check_val_accept("ALTER TABLE t DROP ROW ACCESS POLICY old_policy, ADD ROW ACCESS POLICY p ON (x,y)", "snowflake")
+    check_val_accept("ALTER TABLE t ADD DATA METRIC FUNCTION dq.n ON (a) EXPECTATION ok (VALUE < 2) EXECUTE AS ROLE checker", "snowflake")
+    check_val_accept("ALTER TABLE t SET DATA_RETENTION_TIME_IN_DAYS = 5, CHANGE_TRACKING = TRUE", "snowflake")
+    check_val_accept("ALTER DYNAMIC TABLE IF EXISTS d1, d2 REFRESH COPY SESSION", "snowflake")
+    check_val_error("ALTER TABLE t SET UNKNOWN = TRUE", "snowflake", "Snowflake object property, found: UNKNOWN")
+    check_val_error("ALTER TABLE t UNSET COMMENT,", "snowflake", "Snowflake object property, found: EOF")
+    check_val_error("ALTER TABLE t ADD COLUMN a INT, IF NOT EXISTS", "snowflake", "identifier, found: EOF")
+    check_val_error("ALTER TABLE t MODIFY a SET MASKING POLICY mp USING (a, )", "snowflake", "an expression, found: )")
+    check_val_error("ALTER TABLE t ADD SEARCH OPTIMIZATION ON BAD(a)", "snowflake", "search optimization method, found: BAD")
+    check_val_error("ALTER TABLE t ADD DATA METRIC FUNCTION dm ON (x) EXPECTATION ok (VALUE > )", "snowflake", "an expression, found: )")
+    check_val_error("ALTER DYNAMIC TABLE d1, d2 SUSPEND", "snowflake", "REFRESH, found: SUSPEND")
+}
+
+test "Snowflake stages validate option groups, names and parameters" {
+    let stage = r#"CREATE STAGE s STORAGE_INTEGRATION=$integration URL=$loc FILE_FORMAT=(TYPE='CSV' NULL_IF=('NULL', '-')) COPY_OPTIONS=(PURGE=TRUE)"#
+    assert (try parse_sql_with_dialect(stage, "snowflake")).is_ok()
+    assert (try parse_sql_with_dialect("ALTER STAGE s REFRESH SUBPATH='2025/'", "snowflake")).is_ok()
+    check_val_error("CREATE STAGE s URL = bare", "snowflake", "string literal, found: bare")
+    check_val_error("CREATE STAGE s URL='a' URL='b'", "snowflake", "distinct stage option, found: URL")
+    check_val_error("CREATE STAGE s FILE_FORMAT = (TYPE = UNKNOWN)", "snowflake", "file format type, found: UNKNOWN")
+    check_val_error("CREATE STAGE s FILE_FORMAT = (TYPE = CSV SKIP_HEADER = 'a')", "snowflake", "literal int, found: 'a'")
+    check_val_error("CREATE STAGE s COPY_OPTIONS = (PURGE = 1)", "snowflake", "TRUE or FALSE, found: 1")
+    check_val_error("CREATE STAGE s DIRECTORY=(ENABLE=TRUE", "snowflake", "Expected: ), found: EOF")
+    check_val_error("ALTER STAGE s SET", "snowflake", "stage option, found: EOF")
+    check_val_error("ALTER SEQUENCE s SET INCREMENT BY", "snowflake", "found: EOF")
+    check_val_error("CREATE SEQUENCE s START 1,", "snowflake", "sequence option, found: EOF")
+}
+
+test "Snowflake COPY transformations use the query projection grammar" {
+    check_val_accept(r#"COPY INTO target FROM (SELECT $1.c1, src.$2:name::string AS n FROM @stage AS src)"#, "snowflake")
+    check_val_accept(r#"COPY INTO target FROM (SELECT $1 FROM TABLE(DATA_SOURCE(TYPE => 'STREAMING')))"#, "snowflake")
+    check_val_error(r#"COPY INTO target FROM (SELECT $1:2 FROM @stage)"#, "snowflake", "variant object key name, found: 2")
+    check_val_error(r#"COPY INTO target FROM (SELECT $1: FROM @stage)"#, "snowflake", "No infix parser for token AtSign")
+    check_val_error("COPY INTO target FROM TABLE(DATA_SOURCE(TYPE => 'bad'))", "snowflake", "STREAMING, found: 'bad'")
+}
+
+test "Snowflake tasks, alerts and pipes require complete statement bodies" {
+    let statements = [
+        r#"CREATE TASK t WAREHOUSE = w AFTER t1, t2 EXECUTE AS USER u WHEN SYSTEM$STREAM_HAS_DATA('s') AS INSERT INTO dst SELECT * FROM src"#,
+        "ALTER TASK IF EXISTS t MODIFY AS BEGIN INSERT INTO dst VALUES (1); END",
+        "ALTER TASK t SET ERROR_INTEGRATION = a, SCHEDULE = '5 MINUTE' USER_TASK_TIMEOUT_MS = 100",
+        "ALTER TASK t ADD AFTER x, y",
+        "CREATE ALERT a SCHEDULE='1 MINUTE' IF (EXISTS (SHOW TABLES)) THEN CALL notify()",
+        "CREATE PIPE p AUTO_INGEST = TRUE AS COPY INTO target FROM @stage FILE_FORMAT = (TYPE=CSV)",
+        "CREATE STREAM s ON EXTERNAL TABLE t INSERT_ONLY=TRUE COMMENT='changes'",
+    ]
+    for sql in statements { assert (try parse_sql_with_dialect(sql, "snowflake")).is_ok() }
+    check_val_error("CREATE TASK t AFTER a,", "snowflake", "identifier, found: EOF")
+    check_val_error("CREATE TASK t WAREHOUSE = w AS SELECT FROM", "snowflake", "found: FROM")
+    check_val_error("CREATE TASK t OVERLAP_POLICY = BAD AS SELECT 1", "snowflake", "task overlap policy, found: BAD")
+    check_val_error("ALTER TASK t SET USER_TASK_TIMEOUT_MS = 'late'", "snowflake", "literal int, found: 'late'")
+    check_val_error("ALTER TASK t MODIFY WHEN", "snowflake", "an expression, found: EOF")
+    check_val_error("CREATE ALERT a IF (EXISTS (DELETE FROM t)) THEN CALL f()", "snowflake", "alert condition statement, found: DELETE")
+    check_val_error("CREATE PIPE p AS SELECT 1", "snowflake", "COPY, found: SELECT")
+    check_val_error("CREATE STREAM s ON src", "snowflake", "stream source type, found: src")
+    check_val_error("CREATE TASK t AS SELECT 1", "postgres", "an object type after CREATE")
+}
+
+test "Snowflake account object properties and drop names retain object-specific validation" {
+    let statements = [
+        "CREATE WAREHOUSE wh WAREHOUSE_SIZE='MEDIUM' AUTO_SUSPEND = 60 AUTO_RESUME = TRUE",
+        "ALTER WAREHOUSE IF EXISTS wh RESUME IF SUSPENDED",
+        "CREATE DATABASE ROLE db.reader COMMENT='role'",
+        "ALTER TAG t ADD ALLOWED_VALUES 'one', 'two'",
+        "CREATE STORAGE INTEGRATION s TYPE=EXTERNAL_STAGE STORAGE_PROVIDER='S3' ENABLED=TRUE STORAGE_ALLOWED_LOCATIONS=('s3://bucket/')",
+        "CREATE GIT REPOSITORY project API_INTEGRATION = git ORIGIN = 'https://example.org/r.git'",
+        "DROP NETWORK RULE IF EXISTS db.s.n",
+        "DROP ROW ACCESS POLICY IF EXISTS p",
+    ]
+    for sql in statements { assert (try parse_sql_with_dialect(sql, "snowflake")).is_ok() }
+    check_val_error("CREATE WAREHOUSE wh AUTO_RESUME = 2", "snowflake", "TRUE or FALSE, found: 2")
+    check_val_error("ALTER WAREHOUSE wh SET BAD = 1", "snowflake", "Snowflake object option, found: BAD")
+    check_val_error("CREATE STORAGE INTEGRATION s TYPE=EXTERNAL_STAGE", "snowflake", "TYPE, STORAGE_PROVIDER, ENABLED and STORAGE_ALLOWED_LOCATIONS")
+    check_val_error("CREATE STORAGE INTEGRATION s STORAGE_PROVIDER=OTHER", "snowflake", "storage provider, found: OTHER")
+    check_val_error("ALTER TAG t ADD ALLOWED_VALUES 'one',", "snowflake", "string literal, found: EOF")
+    check_val_error("DROP ROW ACCESS POLICY IF EXISTS", "snowflake", "identifier, found: EOF")
+}

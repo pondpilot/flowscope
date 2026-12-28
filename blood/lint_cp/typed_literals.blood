@@ -1,0 +1,303 @@
+namespace flowscope
+
+// Ordinary ClickHouse type names remain identifiers for capitalization.
+// Only the three literal keywords need explicit disambiguation here.
+priv fn cp_literal_datatype(key: str, dialect: str, sized: bool) -> bool {
+    if dialect == "clickhouse" { return key is "TRUE" | "FALSE" | "NULL" }
+    if sized && ((dialect == "athena" && key == "ROW") ||
+        (dialect == "databricks" && (key is "GEOGRAPHY" | "GEOMETRY"))) { return true }
+    val_lint_literal_datatype(key, dialect, sized)
+}
+
+// Named binds can be one token or two adjacent tokens depending on
+// the profile. BigQuery also accepts positional placeholders.
+priv fn cp_literal_parameter(t: [Token], at: u64, dialect: str) -> bool {
+    if (dialect is "sqlite" | "bigquery") && t[at].text.starts_with("?") && t[at].text != "??" { return true }
+    (dialect is "bigquery" | "sqlite" | "mssql" | "fabric") && val_lint_at_value(t, at, dialect) > at
+}
+
+// MySQL's numeric grammar includes nonempty binary strings and even
+// pairs of hexadecimal digits. Otherwise the prefix is a separate name.
+priv fn cp_mysql_radix_literal(text: str) -> bool {
+    if text.len() <= 3 || text.byte(1) != '\'' || !text.ends_with("'") { return false }
+    let radix: u8 = match std.text.ascii_upper(text.byte(0)) {
+        'B' => 2,
+        'X' if text.len() % 2 == 1 => 16,
+        _ => return false,
+    }
+    lex_digits(text, 2, radix, false) == text.len() - 1
+}
+
+// Date constructors take precedence over a typed literal. In BigQuery
+// the single-quoted form is a constructor and double quotes use a type.
+priv fn cp_date_constructor(key: str, literal: Token, dialect: str) -> bool {
+    if !(key is "DATE" | "DATETIME" | "TIME" | "TIMESTAMP" | "TIMESTAMP_NTZ" | "TIMESTAMP_LTZ") { return false }
+    let family = dialect_family(dialect)
+    if family == "postgres" || (dialect is "oracle" | "duckdb" | "redshift") { return false }
+    if family == "mysql" && (key is "DATE" | "TIME" | "TIMESTAMP") &&
+        (literal.kind == "number" || literal.kind == "string" && cp_mysql_radix_literal(literal.text)) { return true }
+    if !literal.text.starts_with("'") && !(dialect == "bigquery" && val_bigquery_chunk(literal) &&
+        literal.text.ends_with("'")) { return false }
+    if dialect == "sqlite" { return key is "DATE" | "DATETIME" }
+    if key == "DATETIME" { return dialect is "bigquery" | "generic" }
+    if family == "databricks" && (key is "TIMESTAMP_NTZ" | "TIMESTAMP_LTZ") { return true }
+    key is "DATE" | "TIME" | "TIMESTAMP"
+}
+
+// A sign is part of the literal when a reserved datatype cannot be
+// parsed as an operand. A function followed by + or - is arithmetic.
+priv fn cp_signed_literal(t: [Token], value: u64, name: u64, dialect: str, grouped: bool) -> bool {
+    if value + 1 >= t.len() || !(t[value].text is "+" | "-") || t[value + 1].kind != "number" { return false }
+    if grouped { return dialect == "bigquery" && t[name].word("ARRAY") }
+    (dialect == "exasol" || (t[name].upper is "ARRAY" | "RANGE" | "STRUCT" | "ROW" | "CONNECT_BY_ROOT")) &&
+        cp_reserved_word(t[name].upper, dialect)
+}
+
+// A user-defined type's length and precision use a literal list.
+// Complex argument expressions keep the preceding word a function.
+priv fn cp_literal_modifiers(t: [Token], open: u64, close: u64, dialect: str) -> bool {
+    if open + 1 == close { return true }
+    let p = ValParser { t: t[..close], dialect, sql: "", i: open + 1, lint_extensions: true }
+    loop {
+        if dialect == "postgres" && val_key(p) == "ARRAY" && val_next(p) == "[" { p.i += 1 }
+        if dialect == "postgres" && (val_key(p) is "-" | "+") && p.i + 1 < close &&
+            t[p.i + 1].kind == "number" { p.i += 1 }
+        if val_key(p) == "[" {
+            if (try val_array(mut p, false)).is_err() { return false }
+        } else if val_kind(p, "number") || val_kind(p, "string") || (val_key(p) is "NULL" | "TRUE" | "FALSE") ||
+            dialect == "redshift" && val_key(p) == "MAX" {
+            p.i += 1
+        } else { return false }
+        if !val_take(mut p, ",") { break }
+    }
+    p.i == close
+}
+
+// Use the closing parenthesis already found by the context visitor.
+// ANSI allows literal parameters, while T-SQL and Teradata also allow
+// expressions. A normal function followed by an alias keeps its CP03 role.
+priv fn cp_literal_group(t: [Token], group: CpCall, close: u64, dialect: str, ddl: bool, mut words: Map<u64, CpWord>) {
+    let open = group.open
+    if open < 2 || close + 1 >= t.len() || !t[open - 1].ident() { return }
+    let value = t[close + 1]
+    let name = open - 1
+    if !(value.kind is "string" | "number") && !(value.upper is "TRUE" | "FALSE" | "NULL") &&
+        !cp_literal_parameter(t, close + 1, dialect) &&
+        !cp_signed_literal(t, close + 1, name, dialect, true) { return }
+    let family = dialect_family(dialect)
+    let tsql = family == "mssql"
+    if t[name].kind != "word" && !tsql && dialect != "sqlite" { return }
+    // A type can be valid bare but have no size production. In that
+    // case the parentheses introduce a function before a quoted alias.
+    let key = t[name].upper
+    let geospatial = dialect == "databricks" && (key is "GEOGRAPHY" | "GEOMETRY") &&
+        cp_spark_argument_type(t, name, dialect)
+    if family == "trino" && !(key is "DECIMAL" | "CHAR" | "VARCHAR" | "TIME" | "TIMESTAMP") &&
+        !(dialect == "athena" && key == "ROW" && close > open + 1) { return }
+    if family == "hive" && !(key is "DECIMAL" | "DEC" | "NUMERIC") { return }
+    if !geospatial && !val_lint_literal_parameters(key, dialect) { return }
+    let start = if name >= 2 && t[name - 1].text == "." && t[name - 2].ident() { name - 2 } else { name }
+    let existing = words.lookup(t[start].start) ?? CpWord.Ordinary
+    if !(existing is .Ordinary | .Function) || (cp_syntax_word(t, name) && !(t[name].upper is "RANGE" | "ROW")) ||
+        (t[name].upper is "CAST" | "TRY_CAST" | "SAFE_CAST" | "TRYCAST") { return }
+    if tsql && (t[name].upper is "CONVERT" | "TRY_CONVERT") { return }
+    if !geospatial && open + 1 < close {
+        if tsql || dialect == "teradata" {
+            if t[open + 1].upper is "*" | "DISTINCT" | "ALL" | "SELECT" | "WITH" { return }
+            let p = ValParser { t: t[..close], dialect, sql: "", i: open + 1, lint_extensions: true }
+            if (try val_expr_list(mut p)).is_err() || p.i != close { return }
+        } else if !cp_literal_modifiers(t, open, close, dialect) { return }
+    }
+    if !cp_literal_operand(t, start, dialect, group.projection, ddl, mut words, close + 1) { return }
+    if geospatial && t[open + 1].word("ANY") { words.insert(t[open + 1].start, .Keyword) }
+    if (tsql || dialect == "redshift") && close == open + 2 && t[open + 1].word("MAX") {
+        words.insert(t[open + 1].start, cp_type_argument_role(t, open + 1, dialect, false))
+    }
+}
+
+// A quoted alias leaves the preceding expression in the identifier
+// grammar. MySQL parses reserved spellings in this slot as variables.
+priv fn cp_literal_name(key: str, dialect: str) -> CpWord {
+    if dialect_family(dialect) == "mysql" && cp_reserved_word(key, dialect) { return .Protected }
+    .Identifier
+}
+
+// These bare composite type constructors use keyword segments.
+priv fn cp_composite_literal(key: str, dialect: str) -> bool {
+    let family = dialect_family(dialect)
+    match key {
+        "ARRAY" => family is "trino" | "databricks" | "vertica",
+        "STRUCT" => (family is "hive" | "databricks" | "duckdb") || dialect == "athena",
+        "MAP" => family is "trino" | "duckdb",
+        "ROW" => dialect == "trino",
+        _ => false,
+    }
+}
+
+// Keep this lookahead bounded to a single name, its optional schema
+// qualifier and simple type modifiers. Declarations and alias lists
+// have their own grammar, even when they contain the same word pairs.
+priv fn cp_literal_operand(t: [Token], i: u64, dialect: str, projection: bool, ddl: bool, mut words: Map<u64, CpWord>,
+    after_group: u64 = 0) -> bool {
+    if i == 0 || i + 1 >= t.len() { return false }
+    let first = t[i].upper
+    if first == "INTERVAL" { return false }
+    let next = t[i + 1]
+    if next.kind == "word" && !cp_literal_parameter(t, i + 1, dialect) &&
+        !(next.upper is "NULL" | "TRUE" | "FALSE" | "WITH" | "WITHOUT" |
+        "PRECISION" | "VARYING" | "DATE" | "TIME" | "TIMESTAMP" | "INTERVAL" | "LEVEL" | "ROWNUM") { return false }
+    let name = i
+    let end = i + 1
+    if next.text == "." {
+        if i + 3 >= t.len() || !t[i + 2].ident() || t[i].end != next.start || next.end != t[i + 2].start ||
+            !(dialect is "ansi" | "db2" | "duckdb" | "flink" | "oracle" | "mssql" | "fabric" | "vertica" |
+                "redshift" | "snowflake") && dialect_family(dialect) != "postgres" { return false }
+        name += 2
+        end += 2
+    } else if cp_time_zone(t, i) {
+        end += 3
+    } else if (first == "DOUBLE" && next.word("PRECISION")) ||
+        ((first is "CHAR" | "CHARACTER" | "BINARY") && next.word("VARYING")) {
+        end += 1
+    }
+    let value = if after_group > 0 { after_group } else { end }
+    if value >= t.len() { return false }
+    if cp_signed_literal(t, value, name, dialect, after_group > 0) { value += 1 }
+    let quoted = t[value].kind == "string"
+    let double = t[value].text.starts_with("\"")
+    let interval = dialect == "oracle" && t[value].word("INTERVAL") && value + 2 < t.len() &&
+        t[value + 1].kind == "string" && infer_interval_field(t[value + 2].upper)
+    let keyword_value = interval || ((dialect == "vertica" && (t[value].upper is "DATE" | "TIME" | "TIMESTAMP" | "INTERVAL")) ||
+        (dialect == "oracle" && (t[value].upper is "LEVEL" | "ROWNUM"))) && !(val_at(t, value + 1) is "." | "(")
+    if !quoted && !double && !keyword_value && t[value].kind != "number" && !cp_literal_parameter(t, value, dialect) &&
+        !(t[value].upper is "NULL" | "TRUE" | "FALSE") { return false }
+    let prev = t[i - 1].upper
+    let head = t[i - 1].kind == "operator" || (prev == "PRIOR" && words.lookup(t[i - 1].start) == .Some(CpWord.Keyword)) ||
+        (prev is "SELECT" | "DISTINCT" | "ALL" | "WHERE" |
+        "HAVING" | "QUALIFY" | "THEN" | "ELSE" | "WHEN" | "CASE" | "AND" | "OR" | "BETWEEN" |
+        "DEFAULT" | "RETURN" | "RETURNING" | "USING" | "IN" | "(" | "[" | "," | "=" | "+" | "-" | "*" | "/")
+    let key = t[name].upper
+    let simple = after_group == 0 && end == i + 1
+    if simple && quoted && (dialect is "oracle" | "vertica") && (key is "DATE" | "TIME" | "TIMESTAMP") &&
+        value + 1 < t.len() && infer_interval_field(t[value + 1].upper) {
+        words.insert(t[i].start, .Keyword)
+        words.insert(t[value + 1].start, .Keyword)
+        return true
+    }
+    if simple && cp_date_constructor(key, t[value], dialect) {
+        words.insert(t[i].start, .Keyword)
+        return true
+    }
+    let family = dialect_family(dialect)
+    let tsql = family == "mssql" && !key.starts_with("_") && cp_mssql_literal_site(t, i, projection)
+    if !head && !tsql && !(prev == "NOT" && family == "mssql") && !(prev == "FROM" && val_literal_type(key)) &&
+        !(dialect == "postgres" && cp_pg_literal_head(t, i, words)) { return false }
+    // RANGE also names a BigQuery datatype inside expressions. Require
+    // an actual typed value so a window frame keeps its keyword role.
+    let fallback = !ddl && (dialect == "sqlite" || dialect == "bigquery" && key == "RANGE") &&
+        val_lint_typed_end(t, i, dialect) == value + 1
+    if name == i && ((cp_syntax_word(t, i) && !fallback &&
+        !(projection && (key is "REGEXP" | "RLIKE" | "ILIKE" | "ROW" | "RANGE")) &&
+        !(key == "ROW" && (dialect == "trino" || dialect == "athena" && after_group > 0))) ||
+        (key is "BOTH" | "LEADING" | "TRAILING" | "DEFAULT" | "RETURN" | "RETURNING" | "VALUES" | "FETCH")) { return false }
+    // A separately parsed prefix like ANSI N'x' already owns the
+    // literal. An earlier argument cannot reuse its quoted payload.
+    let prefix = if quoted { cp_string_prefix(t[value], dialect) } else { CpWord.Ordinary }
+    if !projection && (dialect == "bigquery" && key == "DOUBLE" && next.word("PRECISION") ||
+        quoted && dialect == "sqlite" && (t[value].upper.starts_with("X'") || prefix == .Type)) {
+        if after_group > 0 || (key is "TRUE" | "FALSE" | "NULL") { return false }
+        cp_mark_words(t[i..end], .Identifier, mut words)
+        return true
+    }
+    if cp_trino_radix(t[value], dialect) || prefix != .Ordinary ||
+        quoted && family == "databricks" && !projection && !t[value].text.starts_with("'") && !double {
+        if !simple || !val_literal_type(key) { return false }
+        if family == "mysql" && key == "BINARY" { return false }
+        words.insert(t[i].start, cp_literal_name(key, dialect))
+        return true
+    }
+    // Redshift has a closed datatype grammar that includes names such
+    // as SUPER and VARBYTE. Other dialects' types can instead be a
+    // column followed by another expression in a function argument.
+    let redshift = dialect == "redshift" && !ddl
+    let composite = simple && cp_composite_literal(key, dialect)
+    let datatype = cp_literal_datatype(key, dialect, value > end)
+    if !projection && !val_literal_type(key) {
+        if ddl { return false }
+        let specialized = redshift || after_group > 0 && (dialect is "databricks" | "athena")
+        if !quoted && !composite && !fallback && !(specialized && datatype) &&
+            val_lint_typed_end(t, i, dialect) != value + 1 { return false }
+    }
+    if double && !(family is "databricks" | "hive" | "bigquery") && dialect != "athena" {
+        if !simple || !val_literal_type(key) || (dialect == "teradata" && key == "DATE") ||
+            (dialect == "vertica" && (key is "DATE" | "TIME" | "TIMESTAMP")) { return false }
+        words.insert(t[i].start, cp_literal_name(key, dialect))
+        return true
+    }
+    if composite {
+        words.insert(t[i].start, .Keyword)
+        if t[value].upper is "TRUE" | "FALSE" | "NULL" { words.insert(t[value].start, .Literal) }
+        return true
+    }
+    if family == "mysql" && mysql_charset_introducer(t[i], dialect) {
+        words.insert(t[i].start, .Protected)
+        return true
+    }
+    let typed = datatype || (name > i && dialect == "redshift") ||
+        (end > i + 1 && name == i && (first is "TIME" | "TIMESTAMP" | "DOUBLE"))
+    if family == "mssql" && !tsql {
+        if !simple || !val_literal_type(key) { return false }
+        words.insert(t[i].start, .Identifier)
+        return true
+    }
+    if typed {
+        if name > i { cp_mark_words(t[i..name], .Protected, mut words) }
+        cp_mark_words(t[name..end], .Type, mut words)
+        if tsql && cp_mssql_bracket_name(t[name].text) { words.insert(t[name].start, .Type) }
+        if interval { cp_interval(t, value, dialect, mut words) }
+        else if keyword_value { words.insert(t[value].start, .Keyword) }
+        else if t[value].upper is "TRUE" | "FALSE" | "NULL" { words.insert(t[value].start, .Literal) }
+        else if after_group > 0 && t[value].kind == "number" { words.insert(t[value].start, .Protected) }
+        return true
+    }
+    if dialect == "databricks" && projection && simple && val_literal_type(key) {
+        words.insert(t[i].start, .Identifier)
+        return true
+    }
+    if (redshift || dialect == "athena" || dialect == "databricks") && !projection && simple && val_literal_type(key) {
+        words.insert(t[i].start, .ArgumentName)
+        return true
+    }
+    if family == "mysql" && simple && key != "BINARY" && val_literal_type(key) {
+        words.insert(t[i].start, cp_literal_name(key, dialect))
+        return true
+    }
+    if !(quoted || double) || !simple || !(val_literal_type(key) || (key is "TIMESTAMP_LTZ" | "TIMESTAMP_TZ" |
+        "REGEXP" | "RLIKE" | "ILIKE" | "ROW" | "RANGE" | "LONG")) { return false }
+    if family == "mysql" && key == "BINARY" { return false }
+    if family is "mysql" | "trino" | "bigquery" | "snowflake" | "databricks" | "mssql" | "exasol" | "duckdb" | "hive" {
+        words.insert(t[i].start, cp_literal_name(key, dialect))
+        return true
+    }
+    false
+}
+
+// Where a Boolean or NULL can be used as an alias it is an identifier,
+// except when the preceding datatype already consumed it as its value.
+priv fn cp_literal_alias(t: [Token], at: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    let bit = rf_dialect_bit(dialect)
+    if at == 0 || bit == 0 || (rf_keyword_mask(RF_KEYWORDS, t[at].upper) & (bit << 32)) != 0 { return }
+    let prev = t[at - 1]
+    if !prev.word("AS") {
+        if !cp_implicit_column(t, at, dialect) || (cp_syntax_word(t, at - 1) && !prev.word("END") &&
+            words.lookup(prev.start) != .Some(CpWord.Identifier)) ||
+            val_precedence(ValParser { t, sql: "", dialect, i: at - 1, lint_extensions: true }) > 0 ||
+            words.lookup(prev.start) == .Some(CpWord.Type) { return }
+        if dialect == "clickhouse" && !(prev.upper is ")" | "END") &&
+            (at < 2 || t[at - 2].text != ".") { return }
+        if prev.kind == "word" && val_literal_type(prev.upper) && !words.contains(prev.start) {
+            words.insert(prev.start, .Identifier)
+        }
+    }
+    words.insert(t[at].start, .ColumnAlias)
+}

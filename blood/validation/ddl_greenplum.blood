@@ -1,0 +1,162 @@
+namespace flowscope
+
+// Both CTAS and external tables put the distribution clause after the
+// source. Ordinary tables can interleave it with the storage options.
+priv fn val_greenplum_distribution(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "BY") {
+        val_need(mut p, "(")?
+        val_ddl_name_list(mut p)?
+        val_need(mut p, ")")?
+    } else if !val_take(mut p, "RANDOMLY") && !val_take(mut p, "REPLICATED") {
+        fail val_expected(p, "BY, RANDOMLY or REPLICATED")
+    }
+}
+
+priv fn val_greenplum_create(mut p: ValParser) -> bool fails { ValError } {
+    if val_key(p) is "READABLE" | "WRITABLE" { p.i += 1 }
+    else if !val_matches(p, "EXTERNAL") { return false }
+    val_need(mut p, "EXTERNAL")?
+    let _ = val_take(mut p, "WEB")
+    if !val_take(mut p, "TEMP") { let _ = val_take(mut p, "TEMPORARY") }
+    val_need(mut p, "TABLE")?
+    val_table_name(mut p)?
+    if val_take(mut p, "LIKE") { val_pg_like(mut p)? }
+    else {
+        if val_has_pair(p, "(", ")") { fail val_expected(p, "column definition or LIKE") }
+        val_columns(mut p)?
+    }
+    if val_take(mut p, "LOCATION") {
+        val_need(mut p, "(")?
+        val_comment_value(mut p)?
+        while val_take(mut p, ",") { val_comment_value(mut p)? }
+        val_need(mut p, ")")?
+    } else {
+        val_need(mut p, "EXECUTE")?
+        val_comment_value(mut p)?
+        if val_take(mut p, "ON") {
+            if val_take(mut p, "HOST") {
+                if val_kind(p, "string") { val_comment_value(mut p)? }
+            } else if !val_take(mut p, "ALL") && !val_take(mut p, "COORDINATOR") {
+                let _ = val_take(mut p, "SEGMENT")
+                val_uint(mut p)?
+            }
+        }
+    }
+    val_need(mut p, "FORMAT")?
+    val_comment_value(mut p)?
+    if val_take(mut p, "(") {
+        loop {
+            if !val_kind(p, "word") && !val_kind(p, "quoted") { fail val_expected(p, "format parameter") }
+            val_ident(mut p)?
+            if val_take(mut p, "=") || val_take(mut p, "AS") || val_kind(p, "string") {
+                val_comment_value(mut p)?
+            } else if val_kind(p, "quoted") { p.i += 1 }
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+    }
+    if val_take(mut p, "OPTIONS") { val_pg_foreign_options(mut p, false)? }
+    let seen: Set<str> = []
+    loop {
+        let key = val_key(p).to_owned()
+        if val_take(mut p, "ENCODING") { val_comment_value(mut p)? }
+        else if val_pair(mut p, "LOG", "ERRORS") { let _ = val_take(mut p, "PERSISTENTLY") }
+        else if val_pair(mut p, "SEGMENT", "REJECT") {
+            val_need(mut p, "LIMIT")?
+            val_uint(mut p)?
+            if !val_take(mut p, "ROWS") { let _ = val_take(mut p, "PERCENT") }
+        } else if val_take(mut p, "DISTRIBUTED") { val_greenplum_distribution(mut p)? }
+        else { break }
+        if !seen.insert(move key) { fail val_expected(p, "distinct external table option") }
+    }
+    true
+}
+
+priv fn val_greenplum_drop(mut p: ValParser) -> bool fails { ValError } {
+    if !val_take(mut p, "EXTERNAL") { return false }
+    let _ = val_take(mut p, "WEB")
+    val_need(mut p, "TABLE")?
+    let _ = val_pair(mut p, "IF", "EXISTS")
+    val_table_name(mut p)?
+    if !val_take(mut p, "CASCADE") { let _ = val_take(mut p, "RESTRICT") }
+    true
+}
+
+priv fn val_greenplum_layout(mut p: ValParser) fails { ValError } {
+    let seen: Set<str> = []
+    loop {
+        let key = val_key(p).to_owned()
+        if val_take(mut p, "DISTRIBUTED") { val_greenplum_distribution(mut p)? }
+        else if val_pair(mut p, "PARTITION", "BY") { val_greenplum_partitions(mut p)? }
+        else if val_take(mut p, "USING") { val_ident(mut p)? }
+        else if val_take(mut p, "WITH") { val_pg_options(mut p)? }
+        else if val_pair(mut p, "WITHOUT", "OIDS") { key = "WITH" }
+        else if val_pair(mut p, "ON", "COMMIT") { val_on_commit(mut p)? }
+        else if !val_plain_table_option(mut p)? { break }
+        if !seen.insert(move key) { fail val_expected(p, "distinct table option") }
+    }
+}
+
+// Greenplum supports PostgreSQL partition headers without an inline
+// clause, and legacy declarations with a hierarchy of partition lists.
+// Each SUBPARTITION BY fixes the method for that level, including its
+// optional template and any explicit overrides in the parent partition.
+priv fn val_greenplum_partitions(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "HASH") {
+        val_ddl_exprs(mut p)?
+        return
+    }
+    let ranges: Vec<bool> = []
+    loop {
+        let range = val_take(mut p, "RANGE")
+        if !range { val_need(mut p, "LIST")? }
+        val_ddl_exprs(mut p)?
+        ranges.push(range)
+        if ranges.len() > 1 && val_pair(mut p, "SUBPARTITION", "TEMPLATE") {
+            val_greenplum_parts(mut p, ranges.view_of(), ranges.len() - 1)?
+        }
+        if !val_pair(mut p, "SUBPARTITION", "BY") { break }
+    }
+    if ranges.len() > 1 || val_matches(p, "(") { val_greenplum_parts(mut p, ranges.view_of(), 0)? }
+}
+
+priv fn val_greenplum_parts(mut p: ValParser, ranges: [bool], level: u64) fails { ValError } {
+    val_enter(mut p)?
+    val_need(mut p, "(")?
+    let keyword: view str = if level == 0 { "PARTITION" } else { "SUBPARTITION" }
+    let fallback = false
+    loop {
+        if val_take(mut p, "DEFAULT") {
+            if fallback { fail val_expected(p, "only one default partition") }
+            fallback = true
+            val_need(mut p, keyword)?
+            val_ident(mut p)?
+        } else {
+            if val_take(mut p, keyword) && !(val_key(p) is "START" | "END" | "VALUES") { val_ident(mut p)? }
+            if ranges[level] {
+                let start = val_take(mut p, "START")
+                if start { val_greenplum_bound(mut p)? }
+                let end = val_take(mut p, "END")
+                if end { val_greenplum_bound(mut p)? }
+                if !start && !end { fail val_expected(p, "START or END") }
+                if val_take(mut p, "EVERY") { val_ddl_exprs(mut p)? }
+            } else {
+                val_need(mut p, "VALUES")?
+                val_bound_values(mut p, false)?
+            }
+        }
+        if val_take(mut p, "WITH") { val_pg_options(mut p)? }
+        if val_take(mut p, "TABLESPACE") { val_ident(mut p)? }
+        if val_matches(p, "(") && level + 1 < ranges.len() {
+            val_greenplum_parts(mut p, ranges, level + 1)?
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+    p.level -= 1
+}
+
+priv fn val_greenplum_bound(mut p: ValParser) fails { ValError } {
+    val_bound_values(mut p, true)?
+    if !val_take(mut p, "INCLUSIVE") { let _ = val_take(mut p, "EXCLUSIVE") }
+}

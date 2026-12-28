@@ -1,0 +1,180 @@
+namespace flowscope
+
+priv fn cp_duck_object(t: [Token], kind: str, after: u64, mut words: Map<u64, CpWord>) {
+    if t[0].word("CREATE") && kind == "INDEX" && val_at(t, after) == "ON" {
+        cp_index_target(t, after, "duckdb", mut words)
+    }
+    if !t[0].word("ALTER") { return }
+    if kind == "DATABASE" && val_at(t, after) == "SET" && val_at(t, after + 1) == "ALIAS" && val_at(t, after + 2) == "TO" {
+        // SET takes a parameter, TO introduces its new identifier.
+        words.insert(t[after].start, .Keyword)
+        words.insert(t[after + 1].start, .Protected)
+        words.insert(t[after + 2].start, .Keyword)
+        let _ = cp_object_name(t, after + 3, .Identifier, mut words)
+    } else if (kind is "TABLE" | "VIEW") && val_at(t, after) == "RENAME" && val_at(t, after + 1) == "TO" {
+        cp_mark_words(t[after..after + 2], .Keyword, mut words)
+        let _ = cp_object_name(t, after + 2, .Identifier, mut words)
+    }
+}
+
+// Index properties use identifiers, even when a key is spelled like
+// a clause. Leave each value to its own literal grammar.
+priv fn cp_duck_index_options(t: [Token], open: u64, mut words: Map<u64, CpWord>) {
+    let p = ValParser { t, sql: "", dialect: "duckdb", i: open + 1 }
+    while p.i < t.len() && val_key(p) != ")" {
+        let start = p.i
+        if (try val_duck_option_name(mut p)).is_err() { return }
+        cp_mark_words(t[start..p.i], .Identifier, mut words)
+        if val_take(mut p, "=") && (try val_duck_option_value(mut p, .Index)).is_err() { return }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+// SECRET and ATTACH options are provider-defined parameter names. COPY
+// and EXPORT instead use keywords. Let the validator locate each value
+// so that commas inside a list, dictionary or expression stay in it.
+priv fn cp_duck_options(t: [Token], open: u64, command: str, mut words: Map<u64, CpWord>) -> u64 {
+    if val_at(t, open) != "(" { return open }
+    let copy = command is "COPY" | "EXPORT"
+    let p = ValParser { t, sql: "", dialect: "duckdb", i: open + 1 }
+    while val_kind(p, "word") || val_kind(p, "quoted") {
+        let key = p.i
+        let start = key + 1
+        if copy {
+            if (try val_duck_copy_option(mut p, command == "EXPORT")).is_err() { return open }
+            if (t[key].upper is "PARTITION" | "PARTITIONED" | "ORDER") && val_at(t, start) == "BY" { start += 1 }
+            cp_mark_words(t[key..start], .Keyword, mut words)
+        } else {
+            words.insert(t[key].start, .Protected)
+            p.i += 1
+            if val_take(mut p, "=>") { start += 1 }
+            if !(val_key(p) is "," | ")") && (try val_expr(mut p)).is_err() { return open }
+        }
+        cp_expression_names(t, start, p.i, "duckdb", mut words)
+        // An unquoted provider value can name an external credential.
+        // Preserve it just like a literal path, even under a forced policy.
+        let external = (command == "SECRET" && !(t[key].upper is "TYPE" | "PROVIDER")) ||
+            (copy && (t[key].upper is "FILENAME_PATTERN" | "FILE_EXTENSION"))
+        if external && p.i == start + 1 && words.lookup(t[start].start) == .Some(CpWord.Identifier) {
+            words.insert(t[start].start, .ReadOnlyName)
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    if val_take(mut p, ")") { p.i } else { open }
+}
+
+priv fn cp_duck_secret(t: [Token], mut words: Map<u64, CpWord>) -> bool {
+    let p = ValParser { t, sql: "", dialect: "duckdb", i: 1 }
+    let create = t[0].word("CREATE")
+    if create { let _ = val_pair(mut p, "OR", "REPLACE") }
+    if val_key(p) is "TEMP" | "TEMPORARY" | "PERSISTENT" { p.i += 1 }
+    if !val_take(mut p, "SECRET") { return false }
+    if create { val_if_not_exists(mut p) } else { let _ = val_pair(mut p, "IF", "EXISTS") }
+    cp_mark_words(t[..p.i], .Keyword, mut words)
+    if !(val_key(p) is "(" | "IN") { p.i = cp_object_name(t, p.i, .Identifier, mut words) }
+    if val_key(p) is "IN" | "FROM" {
+        words.insert(t[p.i].start, .Keyword)
+        p.i = cp_object_name(t, p.i + 1, .Identifier, mut words)
+    }
+    if create { let _ = cp_duck_options(t, p.i, "SECRET", mut words) }
+    true
+}
+
+priv fn cp_duck_attach(t: [Token], mut words: Map<u64, CpWord>) {
+    let p = ValParser { t, sql: "", dialect: "duckdb", i: 1 }
+    let _ = val_pair(mut p, "OR", "REPLACE")
+    let _ = val_take(mut p, "DATABASE")
+    if t[0].word("ATTACH") { val_if_not_exists(mut p) } else { let _ = val_pair(mut p, "IF", "EXISTS") }
+    let _ = val_take(mut p, "DATABASE")
+    cp_mark_words(t[..p.i], .Keyword, mut words)
+    let start = p.i
+    if (try val_expr(mut p)).is_err() { return }
+    cp_expression_names(t, start, p.i, "duckdb", mut words)
+    if t[0].word("ATTACH") && cp_path_end(t, start) == p.i {
+        cp_mark_words(t[start..p.i], .ReadOnlyName, mut words)
+    }
+    if val_key(p) == "AS" {
+        words.insert(t[p.i].start, .Keyword)
+        p.i = cp_object_name(t, p.i + 1, .Identifier, mut words)
+    }
+    let _ = cp_duck_options(t, p.i, "ATTACH", mut words)
+}
+
+priv fn cp_duck_command(t: [Token], mut words: Map<u64, CpWord>) -> bool {
+    let head = t[0].upper
+    let kind = val_at(t, 1)
+    if (head is "CREATE" | "DROP") && cp_duck_secret(t, mut words) { return true }
+    if (head is "ATTACH" | "DETACH") && kind != "TO" { cp_duck_attach(t, mut words); return true }
+    if (head is "LOAD" | "INSTALL") || (head == "FORCE" && kind == "INSTALL") {
+        let name: u64 = if head == "FORCE" { 2 } else { 1 }
+        cp_mark_words(t[..name], .Keyword, mut words)
+        for i in name..t.len() {
+            if t[i].kind != "word" { continue }
+            let keyword = i != name && (t[i].upper is "FROM" | "VERSION")
+            words.insert(t[i].start, if keyword { .Keyword } else { .Identifier })
+        }
+        return true
+    }
+    if head == "EXPORT" && kind == "DATABASE" {
+        cp_mark_words(t[..2], .Keyword, mut words)
+        let i: u64 = 2
+        if val_at(t, i + 1) == "TO" {
+            words.insert(t[i].start, .Identifier)
+            words.insert(t[i + 1].start, .Keyword)
+            i += 2
+        }
+        let _ = cp_duck_options(t, i + 1, "EXPORT", mut words)
+        return true
+    }
+    if head == "PRAGMA" {
+        words.insert(t[0].start, .Keyword)
+        let after = cp_object_name(t, 1, .Identifier, mut words)
+        for i in after..t.len() {
+            if t[i].kind == "word" && val_at(t, i + 1) == "=" { words.insert(t[i].start, .Protected) }
+        }
+        cp_expression_names(t, after, t.len(), "duckdb", mut words)
+        return true
+    }
+    if head is "SET" | "RESET" {
+        let variable = kind == "VARIABLE" && !(val_at(t, 2) is "" | ";" | "=" | "TO")
+        let name: u64 = if variable || (kind is "SESSION" | "GLOBAL" | "LOCAL") { 2 } else { 1 }
+        if name >= t.len() || val_at(t, name) == "TIME" && val_at(t, name + 1) == "ZONE" { return false }
+        cp_mark_words(t[..name], .Keyword, mut words)
+        words.insert(t[name].start, if variable { .Identifier } else { .Protected })
+        if val_at(t, name + 1) == "TO" { words.insert(t[name + 1].start, .Keyword) }
+        let start = name + 2
+        if val_at(t, start) == "(" && (val_at(t, start + 1) is "WITH" | "SELECT" | "FROM") {
+            let end = cp_group_end(t, start)
+            if end > start { cp_query_names(t[start + 1..end - 1], "duckdb", mut words) }
+        } else if start < t.len() {
+            cp_expression_names(t, start, t.len(), "duckdb", mut words)
+            if !variable && (val_at(t, start + 1) is "" | ";") &&
+                words.lookup(t[start].start) == .Some(CpWord.Identifier) {
+                words.insert(t[start].start, .ReadOnlyName)
+            }
+        }
+        return true
+    }
+    if head == "DROP" && (kind is "MACRO" | "FUNCTION") && val_at(t, 2) == "TABLE" {
+        let p = ValParser { t, sql: "", dialect: "duckdb", i: 3 }
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        cp_mark_words(t[..p.i], .Keyword, mut words)
+        let _ = cp_object_name(t, p.i, .Function, mut words)
+        return true
+    }
+    if head == "CREATE" {
+        let p = ValParser { t, sql: "", dialect: "duckdb", i: 1 }
+        if (try val_create_prefix(mut p)).is_ok() && (val_key(p) is "MACRO" | "FUNCTION") {
+            for i in p.i + 1..t.len() {
+                if t[i].depth != 0 || !t[i].word("AS") || i + 1 >= t.len() { continue }
+                if t[i + 1].word("TABLE") {
+                    words.insert(t[i + 1].start, .Keyword)
+                    cp_query_names(t[i + 2..], "duckdb", mut words)
+                    break
+                }
+                if t[i + 1].ident() && val_at(t, i + 2) == "(" { words.insert(t[i + 1].start, .Function) }
+            }
+        }
+    }
+    false
+}

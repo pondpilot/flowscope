@@ -2,7 +2,7 @@ namespace flowscope
 
 /// Build context even for incomplete SQL. Schema warnings do not block editor
 /// suggestions. Projection enrichment happens later, when items are requested.
-pub fn completion_context(request: CompletionRequest) -> CompletionContext {
+pub fn completion_context(request: CompletionRequest, editing: bool = false) -> CompletionContext {
     let size = request.sql.len()
     let cursor = request.cursor_offset
     if size > 10 * 1024 * 1024 {
@@ -19,37 +19,108 @@ pub fn completion_context(request: CompletionRequest) -> CompletionContext {
         }
     }
 
-    let tokens = completion_lex(request)
-    if lex_failed(tokens, request.dialect) { return CompletionContext {} }
-
+    let tokens = completion_lex(request, editing)
+    if request.dialect == "databricks" {
+        for i in 0..tokens.len() {
+            let t = tokens[i]
+            if t.start > cursor { break }
+            if t.kind == "batch" && (cursor < t.end ||
+                (cursor == size && t.end == size && t.text != "%sql")) {
+                return CompletionContext {}
+            }
+            // Blank lines at the end of a commented notebook export are
+            // still part of the read-only cell, up to the next separator.
+            if t.kind == "batch" && t.text.starts_with("-- MAGIC") &&
+                (i + 1 == tokens.len() || cursor < tokens[i + 1].start) { return CompletionContext {} }
+        }
+    }
     let statement = completion_statement(tokens, cursor, size)
     completion_restrict(mut tokens, statement.span)
-    let clause = completion_clause(tokens, cursor)
+    if !tokens.is_empty() {
+        // Ignore only an unfinished tail strictly after the caret. Editing
+        // inside that same string, comment or delimited name stays quiet.
+        let last = tokens.len() - 1
+        if tokens[last].unterminated(request.dialect) {
+            if tokens[last].start <= cursor { return CompletionContext {} }
+            tokens.truncate(last)
+        }
+        // The editor accepts escaped delimiters in ClickHouse and BigQuery
+        // identifiers. lex_failed uses the original tokenizer's quote rules.
+        if editing {
+            if lex_invalid(tokens, request.dialect).is_some() { return CompletionContext {} }
+        } else if lex_failed(tokens, request.dialect) { return CompletionContext {} }
+    }
+    let token = completion_cursor_token(tokens, cursor, request, editing)
+    completion_local_tokens(mut tokens, cursor, request.dialect)
+    let clause = completion_clause(tokens, cursor, request.dialect)
     let warnings: Vec<Issue> = []
     let reg = schema_new(request.schema, request.dialect, mut warnings)
-    let tables = completion_tables(tokens, reg)
+    let oracle = CompletionOracleFields {}
+    let tables = if reg.dialect == "oracle" {
+        completion_scoped_sources(tokens, cursor, statement.span.end, reg, mut oracle)
+    } else { completion_scoped_tables(tokens, cursor, statement.span.end, reg) }
     let columns = completion_columns(tables, reg)
+    if reg.dialect is "bigquery" | "sparksql" | "snowflake" | "redshift" | "oracle" | "flink" {
+        let fields = if reg.dialect == "oracle" { oracle.generated } else {
+            let range = items_select_range(tokens, cursor)
+            completion_generated_fields(tokens, range, .Some(cursor), reg, tables)
+        }
+        for i in 0..tables.len() {
+            if fields.lookup(i) is .Some(values) { columns.append_move(move values) }
+        }
+        if !fields.is_empty() { completion_ambiguity(mut columns, reg) }
+    }
+    // Editor items apply the lists after CTE and subquery enrichment.
+    // A raw context contains only the columns known from metadata.
+    if !editing && !columns.is_empty() && rel_positional_dialect(reg.dialect) && request.sql.contains("(") {
+        items_table_aliases(tokens, items_select_range(tokens, cursor), request, reg, tables, mut columns, .None, true)
+    }
+    if !editing && reg.dialect == "sparksql" {
+        let defs = CompletionDefinitions { reg }
+        if completion_spark_active(tokens, request, defs) is .Some(rows) {
+            tables = move rows.tables
+            columns = move rows.fields
+            completion_spark_visible(mut columns, reg)
+            completion_ambiguity(mut columns, reg)
+        }
+    }
+    if reg.dialect == "bigquery" && request.sql.contains("|>") &&
+        completion_active_pipe(tokens, request, reg) is .Some(rows) {
+        tables = move rows.tables
+        columns = move rows.columns
+    }
+    if reg.dialect == "flink" && items_flink_descriptor(tokens, items_before_prefix(tokens, cursor)) is .Some((input, _)) {
+        let (sources, fields) = completion_flink_descriptor(tokens, input, request, reg)
+        tables = move sources
+        columns = move fields
+    }
     let hints = keyword_hints(request.dialect, clause)
     CompletionContext {
         statement_index: statement.index,
         statement_span: statement.span,
         clause,
-        token: completion_cursor_token(tokens, cursor, request),
+        token,
         tables_in_scope: tables,
         columns_in_scope: columns,
         keyword_hints: hints,
     }
 }
 
-priv fn completion_lex(request: CompletionRequest) -> Vec<Token> {
-    let tokens = lex_primary(request.sql, request.dialect)
+priv fn completion_lex(request: CompletionRequest, editing: bool) -> Vec<Token> {
+    // The raw context follows sqlparser's comment-relative positions.
+    // Replacement ranges must instead address the physical SQL text.
+    let tokens = if editing && (lex_has_executable(request.sql, request.dialect) ||
+        (request.dialect is "bigquery" | "clickhouse" &&
+        request.sql.contains("\\"))) {
+        lex_with_comments(request.sql, request.dialect)
+    } else { lex_primary(request.sql, request.dialect) }
     // In the completion API a line comment owns its terminating newline.
     for token in mut tokens {
         if token.kind != "comment" || token.text.starts_with("/*") { continue }
         let end = token.end
         if end < request.sql.len() && request.sql.byte(end) == '\r' { end += 1 }
         if end < request.sql.len() && request.sql.byte(end) == '\n' &&
-            (request.dialect != "postgres" || end == token.end) { end += 1 }
+            (dialect_family(request.dialect) != "postgres" || end == token.end) { end += 1 }
         if end > token.end {
             token.text.push(request.sql[token.end..end])
             token.end = end
@@ -66,13 +137,19 @@ priv fn completion_restrict(mut tokens: Vec<Token>, span: Span) {
 }
 
 /// Tokens for scope resolution and scoring use the same source coordinates as
-/// the public context, including comments and the entire active statement.
+/// the public context. Comments cannot split a qualified name or GROUP BY.
 pub fn completion_tokens(request: CompletionRequest, context: CompletionContext) -> Vec<Token> {
     if context.error.is_some() || context.statement_span.start == context.statement_span.end {
         return []
     }
-    let tokens = completion_lex(request)
+    completion_active_tokens(completion_lex(request, true), request, context)
+}
+
+priv fn completion_active_tokens(
+    move tokens: Vec<Token>, request: CompletionRequest, context: CompletionContext,
+) -> Vec<Token> {
     completion_restrict(mut tokens, context.statement_span)
+    completion_local_tokens(mut tokens, request.cursor_offset, request.dialect)
     move tokens
 }
 
@@ -82,12 +159,28 @@ priv struct CompletionStatement {
     priv span: Span
 }
 
-/// The cursor can be in the gap between two statements. The editor keeps the
-/// preceding statement active until it reaches the next significant token.
+/// A semicolon keeps the preceding statement active until the next token.
+/// A client delimiter ends the batch immediately. The command itself does
+/// not create a SQL statement or expose aliases from the preceding batch.
 priv fn completion_statement(tokens: Vec<Token>, cursor: u64, size: u64) -> CompletionStatement {
     let first: u64 = 0
     let index: u64 = 0
     for i in 0..tokens.len() {
+        if tokens[i].kind == "batch" {
+            if cursor < tokens[i].start {
+                return CompletionStatement {
+                    index, span: Span { start: tokens[first].start, end: tokens[i].start },
+                }
+            }
+            if i > first { index += 1 }
+            first = i + 1
+            if first == tokens.len() || cursor < tokens[first].start {
+                return CompletionStatement {
+                    index, span: Span { start: cursor, end: cursor },
+                }
+            }
+            continue
+        }
         if tokens[i].text != ";" { continue }
         if i + 1 == tokens.len() || cursor < tokens[i + 1].start {
             return CompletionStatement {
@@ -106,18 +199,135 @@ priv fn completion_statement(tokens: Vec<Token>, cursor: u64, size: u64) -> Comp
     CompletionStatement { index, span }
 }
 
-priv fn completion_clause(tokens: Vec<Token>, cursor: u64) -> str {
+priv fn completion_duck_pivot(t: Token, dialect: str) -> bool {
+    dialect == "duckdb" && t.upper is "PIVOT" | "UNPIVOT" | "PIVOT_WIDER" | "PIVOT_LONGER"
+}
+
+/// Parenthesized expressions inherit the enclosing clause. A nested query,
+/// OVER specification, or FILTER condition temporarily owns its own clauses.
+/// Closing it always restores the outer state, even for incomplete SQL.
+priv fn completion_clause(tokens: Vec<Token>, cursor: u64, dialect: str) -> str {
     let clause = "unknown"
+    let nested: Vec<(str, bool, bool)> = []
+    let query = true
+    let pivot = false
     for i in 0..tokens.len() {
-        if tokens[i].start > cursor { break }
-        if tokens[i].kind != "word" { continue }
-        match tokens[i].upper {
-            "SELECT" | "FROM" | "WHERE" | "JOIN" | "ON" | "HAVING" | "LIMIT" | "QUALIFY" |
-            "WINDOW" | "INSERT" | "UPDATE" | "DELETE" | "WITH" => clause = lower(tokens[i].upper),
+        let token = tokens[i]
+        if token.start > cursor { break }
+        if (token.text is "[" | "{") && token.start < cursor {
+            nested.push((clause.clone(), query, pivot))
+            query = false
+            pivot = false
+            continue
+        }
+        if token.text == "(" && token.start < cursor {
+            nested.push((clause.clone(), query, pivot))
+            pivot = false
+            query = i + 1 < tokens.len() && (tokens[i + 1].upper is "SELECT" | "WITH" | "VALUES" ||
+                tokens[i + 1].word("FROM") && hints_from_first(dialect) ||
+                completion_duck_pivot(tokens[i + 1], dialect))
+            if i > 0 && tokens[i - 1].word("OVER") {
+                clause = "window"
+                query = true
+            }
+            if i > 0 && tokens[i - 1].word("FILTER") { query = true }
+            if !query && i > 0 && (clause is "from" | "join") && tokens[i - 1].ident() &&
+                !(tokens[i - 1].upper is "USING" | "TABLE" | "FROM" | "JOIN" | "LATERAL" | "APPLY") {
+                // A table function takes expressions, just like a scalar call.
+                clause = "select"
+            }
+            continue
+        }
+        if (token.text is ")" | "]" | "}") && token.start < cursor {
+            if nested.try_pop() is .Some(pair) {
+                clause = pair.0
+                query = pair.1
+                pivot = pair.2
+            }
+            continue
+        }
+        // A comma after a JOIN predicate starts a new FROM factor.
+        // Commas inside calls, rows and arrays belong to the predicate.
+        if query && clause == "on" && token.text == "," && token.start < cursor { clause = "from" }
+        if !query || token.kind != "word" { continue }
+        if i > 0 && ((tokens[i - 1].text == "." && tokens[i - 1].end == token.start) ||
+            tokens[i - 1].word("AS") && !(token.upper is "SELECT" | "WITH" ||
+                token.word("FROM") && hints_from_first(dialect)) || (token.word("FROM") &&
+                (tokens[i - 1].word("DISTINCT") || expr_navigation_from(tokens, i, tokens.len(), dialect)))) {
+            continue
+        }
+        if (dialect is "oracle" | "snowflake" | "exasol") && i > 0 && token.word("WITH") && tokens[i - 1].word("START") {
+            clause = "where"
+            continue
+        }
+        if dialect == "oracle" && token.word("MODEL") &&
+            val_oracle_model_start(ValParser { t: tokens.view_of(), i, dialect, sql: "" }) {
+            clause = "select"
+            continue
+        }
+        if completion_duck_pivot(token, dialect) && (i == 0 || tokens[i - 1].text == "(") {
+            // The simplified form is itself a query. Its USING introduces
+            // aggregate expressions, unlike an ordinary JOIN key list.
+            clause = "from"
+            pivot = true
+            continue
+        }
+        if (token.upper is "AGGREGATE" | "EXTEND" | "SET" | "EVAL") && i > 0 &&
+            val_pipe_start(tokens.view_of(), i - 1, dialect) {
+            clause = "select"
+            continue
+        }
+        match token.upper {
+            "USING" if pivot && (i + 1 == tokens.len() || tokens[i + 1].text != "(") => clause = "select",
+            "DISTANCE" | "SIMILARITY" if dialect == "duckdb" && clause == "join" && i >= 2 &&
+                tokens[i - 1].word("BY") && (tokens[i - 2].word("NEAREST") ||
+                i >= 3 && tokens[i - 3].word("NEAREST")) => clause = "on",
+            "VALUES" if i == 0 || tokens[i - 1].text == "(" => clause = "select",
+            "FROM" if dialect == "clickhouse" && clause == "orderBy" && i > 0 &&
+                tokens[i - 1].word("FILL") => (),
+            "JOIN" if dialect == "clickhouse" && i > 0 && tokens[i - 1].word("ARRAY") => clause = "select",
+            // WITH inside an existing clause can modify a type, grouping,
+            // table hint or table function. It only begins a query at a
+            // statement, subquery or pipe boundary.
+            "WITH" if i > 0 && !(tokens[i - 1].text is "(" | "|>") && !tokens[i - 1].word("AS") &&
+                !(clause is "unknown" | "insert") => (),
+            "OFFSET" if i > 0 && tokens[i - 1].word("WITH") => (),
+            "ON" if i > 0 && tokens[i - 1].word("DISTINCT") => (),
+            "ON" if dialect == "oracle" && clause == "select" && i >= 2 &&
+                tokens[i - 2].word("REFERENCE") && i + 1 < tokens.len() && tokens[i + 1].text == "(" => (),
+            // WINDOW is also a valid alias in a projection. A named
+            // window definition has an AS after the window name.
+            "WINDOW" if (dialect == "sqlite" || clause == "select" && i + 1 < tokens.len()) &&
+                !(i + 2 < tokens.len() && tokens[i + 2].word("AS")) => (),
+            "INSERT" | "UPDATE" | "DELETE" if clause == "select" &&
+                dialect_family(dialect) is "hive" | "databricks" => (),
+            "INSERT" | "UPDATE" | "DELETE" | "QUALIFY" | "LIMIT" if i > 0 && clause == "select" &&
+                (tokens[i - 1].word("SELECT") || tokens[i - 1].text == ",") => (),
+            "SELECT" | "FROM" | "WHERE" | "JOIN" | "ON" | "HAVING" | "LIMIT" |
+            "WINDOW" | "INSERT" | "UPDATE" | "DELETE" | "WITH" => clause = lower(token.upper),
+            "QUALIFY" if hints_qualify(dialect) &&
+                (i == 0 || !(tokens[i - 1].upper is "FROM" | "JOIN")) => clause = "qualify",
+            "PREWHERE" if dialect == "clickhouse" => clause = "where",
+            "CONNECT" if dialect is "oracle" | "snowflake" | "exasol" => clause = "where",
+            "RETURNING" if dialect_family(dialect) is "postgres" | "duckdb" | "sqlite" | "oracle" ||
+                dialect == "mariadb" => clause = "select",
+            "OUTPUT" if dialect_family(dialect) == "mssql" => clause = "select",
+            "SEL" if dialect == "teradata" => clause = "select",
+            "UPD" if dialect == "teradata" => clause = "update",
+            "DEL" if dialect == "teradata" => clause = "delete",
+            "INS" if dialect == "teradata" => clause = "insert",
+            "REPLACE" if i == 0 && dialect_family(dialect) is "mysql" | "generic" | "sqlite" => clause = "insert",
+            "APPLY" if dialect_family(dialect) is "mssql" | "oracle" => clause = "join",
+            "STRAIGHT_JOIN" if dialect_family(dialect) == "mysql" && clause == "from" => clause = "join",
+            "OFFSET" | "FETCH" if clause is "from" | "join" | "on" | "where" | "groupBy" |
+                "having" | "qualify" | "window" | "limit" | "orderBy" => clause = "limit",
             "GROUP" | "ORDER" => {
                 if i + 1 < tokens.len() && tokens[i + 1].word("BY") {
-                    clause = if tokens[i].word("GROUP") { "groupBy" } else { "orderBy" }
+                    clause = if token.word("GROUP") { "groupBy" } else { "orderBy" }
                 }
+            },
+            "SORT" | "CLUSTER" | "DISTRIBUTE" if dialect_family(dialect) is "hive" | "databricks" => {
+                if i + 1 < tokens.len() && tokens[i + 1].word("BY") { clause = "orderBy" }
             },
             _ => (),
         }
@@ -131,7 +341,9 @@ priv fn completion_kind(t: Token, dialect: str) -> str {
         "quoted" => "quotedIdentifier",
         "comment" => "comment",
         "number" => "literal",
+        "operator" if dialect == "clickhouse" && t.text == "−" => "operator",
         "string" => {
+            if dialect == "clickhouse" && t.text.starts_with("‘") { return "literal" }
             // SQLParser exposes nonstandard literal forms as distinct tokens.
             if dialect == "bigquery" && (t.text.starts_with("'''") || t.text.starts_with("\"\"\"")) {
                 return "unknown"
@@ -150,12 +362,16 @@ priv fn completion_kind(t: Token, dialect: str) -> str {
 }
 
 priv fn completion_cursor_token(
-    tokens: Vec<Token>, cursor: u64, request: CompletionRequest,
+    tokens: Vec<Token>, cursor: u64, request: CompletionRequest, editing: bool,
 ) -> Option<CompletionToken> {
-    // At a shared boundary the token on the left wins.
-    for t in tokens {
+    // The raw context keeps the left token at a shared boundary. Replacing
+    // an existing name after a trigger must not duplicate that name.
+    for i in 0..tokens.len() {
+        let t = tokens[i]
         if t.start > cursor { break }
         if cursor <= t.end {
+            if editing && cursor == t.end && (t.text is "." | "," | "(") &&
+                i + 1 < tokens.len() && tokens[i + 1].start == cursor && tokens[i + 1].ident() { continue }
             // Executable comments may have a different token spelling and
             // source span. Editor clients need the original text at the span.
             let value = if t.end <= request.sql.len() && request.sql.is_char_boundary(t.start) &&

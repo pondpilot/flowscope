@@ -1,0 +1,26 @@
+namespace flowscope
+
+test "lint recognizes colon-delimited array bounds without changing native subscript grammar" {
+    for dialect in ["clickhouse", "trino"] {
+        for index in ["1:id", "f(1, 2):id", "1:id:2", "a.ids[1:n]:id", "1 /* λ */ : x+1"] {
+            check_query_lint_only("SELECT a.items[$index] FROM a", dialect)
+        }
+        for index in ["1:", "1: :", ":x", "1:2:", "1:2+", "1,2:x"] {
+            let sql = "SELECT a.items[$index] FROM a"
+            assert fix_errors(lint_source(sql, dialect, fix_config(["LINT_LT_001"]), .None), "PARSE_ERROR")
+        }
+    }
+    check_query_lint_only("SELECT ARRAY[1:id] FROM a", "clickhouse")
+    for index in ["1:2:id", "1:coalesce(:p, id)", "1:id:2"] {
+        check_query_lint_only("SELECT a.items[$index] FROM a", "snowflake")
+    }
+}
+
+test "Oracle bind names can follow a separate colon in standalone lint" {
+    for value in [": id", ": /* c */ id", ": \"arg\"", ": record.field"] {
+        check_query_lint_only("SELECT $value FROM dual", "oracle")
+    }
+    for sql in ["SELECT : FROM dual", "SELECT : 1 FROM dual", "SELECT : :x FROM dual"] {
+        assert fix_errors(lint_source(sql, "oracle", fix_config(["LINT_LT_001"]), .None), "PARSE_ERROR")
+    }
+}

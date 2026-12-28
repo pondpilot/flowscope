@@ -1,0 +1,173 @@
+namespace flowscope
+
+test "LT09 joins the target without moving a trailing comma or reordering comments" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT09"]}"#)?
+    let code = "LINT_LT_009"
+    for (sql, fixed) in [
+        ("SELECT\n   DISTINCT x, FROM t", "SELECT DISTINCT x   ,\n FROM t"),
+        ("SELECT\n  -- q\n  x,", "SELECT x  -- q\n,"),
+        ("SELECT\n  DISTINCT\n  x FROM t", "SELECT DISTINCT x  \n\n  FROM t"),
+        ("SELECT \n  x -- tail\nFROM t", "SELECT  x\n  -- tail\nFROM t"),
+        ("SELECT\n  -- left\n  x -- right\nFROM t", "SELECT x\n  -- left\n  -- right\nFROM t")
+    ] {
+        lt_check_reflow(sql, fixed, "ansi", config, code)
+        assert fix_sql(sql, "ansi", config, FixOptions {}).sql == fixed
+        assert !fix_sql(fixed, "ansi", config, FixOptions {}).changed
+    }
+    for sql in ["SELECT\n  -- q\n  x /* gap */, FROM t", "SELECT\n  /*+ INDEX(t) */ x FROM t",
+        "SELECT /* header */\n  DISTINCT x FROM t", "SELECT -- reason\n  x FROM t"] {
+        let issues = lt_test_rule(sql, "ansi", config, code)
+        assert issues.len() == 1 && issues[0].autofix.is_none()
+        assert !fix_sql(sql, "ansi", config, FixOptions { include_unsafe: true }).changed
+    }
+}
+
+test "LT09 splits the gaps around comments without rewriting their text" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT09"]}"#)?
+    for (sql, fixed) in [
+        ("SELECT a, /* note */ b FROM t", "SELECT\na,/* note */ \nb\nFROM t"),
+        ("SELECT a /*left*/, /*right*/ b FROM t", "SELECT\na/*left*/, /*right*/ \nb\nFROM t"),
+        ("SELECT a, b /*note*/ FROM t", "SELECT\na,\nb/*note*/\nFROM t"),
+        ("SELECT a, b, /*note*/ FROM t", "SELECT\na,\nb,/*note*/\nFROM t"),
+        ("SELECT /*note*/ a, b FROM t", "SELECT/*note*/ \na,\nb\nFROM t")
+    ] {
+        lt_check_reflow(sql, fixed, "ansi", config, "LINT_LT_009")
+        assert fix_sql(sql, "ansi", config, FixOptions {}).sql == fixed
+    }
+}
+
+test "LT09 accounts for a split modifier, the remainder of the line and Unicode in its width check" {
+    let sql = "SELECT\n  DISTINCT ON (é) é FROM tab"
+    let narrow = std.json.Value.parse(r#"{"enabledRules":["LT09"],"ruleConfigs":{"core":{"max_line_length":32}}}"#)?
+    let exact = std.json.Value.parse(r#"{"enabledRules":["LT09"],"ruleConfigs":{"core":{"max_line_length":33}}}"#)?
+    let issues = lt_test_rule(sql, "postgres", narrow, "LINT_LT_009")
+    assert issues.len() == 1 && issues[0].autofix.is_none()
+    lt_check_reflow(sql, "SELECT DISTINCT ON (é) é  \n FROM tab", "postgres", exact, "LINT_LT_009")
+    let padded = "SELECT \n  DISTINCT ON (é) é FROM tab"
+    assert !fix_sql(padded, "postgres", exact, FixOptions {}).changed
+}
+
+test "LT09 distinguishes SQL line breaks and comments from bytes inside a quoted target" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT09"]}"#)?
+    for (dialect, sql, fixed) in [
+        ("ansi", "SELECT\n  'a\nb' AS col FROM t", "SELECT 'a\nb' AS col\n  FROM t"),
+        ("ansi", "SELECT\n  \"a\nb\", k FROM t", "SELECT\n  \"a\nb\", k\nFROM t"),
+        ("postgres", r"SELECT
+  $$a
+b$$
+FROM t", r"SELECT $$a
+b$$
+FROM t"),
+        ("ansi", "SELECT\n  -- head\n  '/* literal */'\nFROM t", "SELECT '/* literal */'\n  -- head\nFROM t"),
+        ("ansi", "SELECT\n  DISTINCT a /* note */ + b\nFROM t", "SELECT DISTINCT a /* note */ + b\nFROM t")
+    ] {
+        lt_check_reflow(sql, fixed, dialect, config, "LINT_LT_009")
+        assert fix_sql(sql, dialect, config, FixOptions {}).sql == fixed
+        assert !fix_sql(fixed, dialect, config, FixOptions {}).changed
+    }
+    let comment = "SELECT\n  -- before\n  a /* inside */ + b FROM t"
+    let findings = lt_test_rule(comment, "ansi", config, "LINT_LT_009")
+    assert findings.len() == 1 && findings[0].autofix.is_none()
+    assert lt_test_rule("SELECT\n  a /* note\n details */ + b FROM t", "ansi", config, "LINT_LT_009").is_empty()
+    assert lt_test_rule("SELECT\n  f(\n    a\n) FROM t", "ansi", config, "LINT_LT_009").is_empty()
+}
+
+test "LT09 and LT10 share the modifier and honor the selected spacing rules" {
+    let targets = std.json.Value.parse(r#"{"enabledRules":["LT09","LT10"]}"#)?
+    let layout = std.json.Value.parse(r#"{"enabledRules":["LT01","LT02","LT09","LT10"]}"#)?
+    let padded = "SELECT \n    DISTINCT col FROM t"
+    assert fix_sql(padded, "ansi", targets, FixOptions {}).sql == "SELECT  DISTINCT col    \n FROM t"
+    let split = "SELECT\n  DISTINCT  \n  x FROM t"
+    let result = fix_sql(split, "ansi", layout, FixOptions {})
+    assert result.changed && result.sql == "SELECT DISTINCT x\nFROM t"
+    assert !fix_sql(result.sql, "ansi", layout, FixOptions {}).changed
+    let columns = "SELECT\n    DISTINCT x, y FROM t"
+    assert fix_sql(columns, "ansi", targets, FixOptions {}).sql == "SELECT DISTINCT\nx,\ny\nFROM t"
+}
+
+test "LT10 requires a break before the first comment and keeps the modifier together" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT10"]}"#)?
+    let code = "LINT_LT_010"
+    for (dialect, sql, fixed) in [
+        ("ansi", "SELECT \n  DISTINCT  k FROM t", "SELECT DISTINCT\n   k FROM t"),
+        ("ansi", "SELECT \n  DISTINCT\n    k FROM t", "SELECT DISTINCT\n    k FROM t"),
+        ("postgres", "SELECT\n  DISTINCT ON (k) k FROM t", "SELECT DISTINCT ON (k)\n  k FROM t"),
+        ("mysql", "SELECT\n # hi\n    DISTINCT v FROM tab", "SELECT DISTINCT\n # hi\n    v FROM tab"),
+        ("snowflake", "SELECT\r\n // hi\r\n    DISTINCT v FROM tab", "SELECT DISTINCT\r\n // hi\r\n    v FROM tab")
+    ] {
+        lt_check_reflow(sql, fixed, dialect, config, code)
+        assert fix_sql(sql, dialect, config, FixOptions {}).sql == fixed
+    }
+    for sql in ["SELECT -- reason\n  DISTINCT k FROM t", "SELECT /* note */\n  ALL k FROM t",
+        "SELECT /* first\nend */ DISTINCT k FROM t"] {
+        assert lt_test_rule(sql, "ansi", config, code).is_empty()
+    }
+    let hint = "SELECT\n  /*+ INDEX(t) */ DISTINCT v FROM t"
+    let issues = lt_test_rule(hint, "ansi", config, code)
+    assert issues.len() == 1 && issues[0].autofix.is_none()
+}
+
+test "LT09 and LT10 leave generated targets and modifiers to the template" {
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT09","LT10"]}"#)?
+    let explicit = std.json.Value.parse(r#"{"enabledRules":["LT09","LT10"],"ruleConfigs":{"core":{"ignore_templated_areas":false}}}"#)?
+    for sql in ["SELECT\n    {{ 1 }} FROM t", "SELECT\n    f({{ 2 }}) FROM t",
+        "SELECT\n    {{ 'DISTINCT' }} x FROM t"] {
+        assert lint_source(sql, "ansi", config, template).is_empty()
+        assert !fix_sql(sql, "ansi", config, FixOptions {}, template).changed
+        let issues = lint_source(sql, "ansi", explicit, template)
+        assert !issues.is_empty()
+        for issue in issues { assert issue.autofix.is_none() }
+        assert !fix_sql(sql, "ansi", explicit, FixOptions { include_unsafe: true }, template).changed
+    }
+    let outside = "SELECT\n    x FROM {{ 't' }}"
+    assert fix_sql(outside, "ansi", config, FixOptions {}, template).sql == "SELECT x\n    FROM {{ 't' }}"
+}
+
+test "LT10 retries indentation exposed by a moved modifier without losing a comment" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT02","LT10"]}"#)?
+    for (sql, fixed) in [
+        ("SELECT\nDISTINCT a FROM t", "SELECT DISTINCT\n    a\nFROM t"),
+        ("SELECT\nDISTINCT a, b FROM t", "SELECT DISTINCT\n    a, b\nFROM t"),
+        ("SELECT\n  -- first\n  DISTINCT -- second\n  a, b FROM t",
+            "SELECT DISTINCT\n-- first\n-- second\n    a, b\nFROM t")
+    ] {
+        for unsafe in [false, true] {
+            let options = FixOptions { include_unsafe: unsafe }
+            let result = fix_sql(sql, "ansi", config, options)
+            assert result.changed && result.sql == fixed
+            assert !fix_sql(fixed, "ansi", config, options).changed
+            assert lint_source(fixed, "ansi", config, .None).is_empty()
+        }
+    }
+    let layout = std.json.Value.parse(r#"{"enabledRules":["LT01","LT02","LT09","LT10"]}"#)?
+    let sql = "SELECT\n  DISTINCT /* trail */ a, b FROM t"
+    let fixed = "SELECT DISTINCT\n/* trail */\n    a,\n    b\nFROM t"
+    assert fix_sql(sql, "ansi", layout, FixOptions {}).sql == fixed
+    assert !fix_sql(fixed, "ansi", layout, FixOptions {}).changed
+    let nested = "SELECT * FROM (SELECT\n    DISTINCT -- note\n  a, b FROM t) s"
+    let expanded = "SELECT * FROM (\n    SELECT DISTINCT\n    -- note\n        a,\n        b\n    FROM t\n) s"
+    assert fix_sql(nested, "ansi", layout, FixOptions {}).sql == expanded
+    assert !fix_sql(expanded, "ansi", layout, FixOptions {}).changed
+}
+
+test "LT02 retries newly exposed indentation after LT09 and leaves existing comments in order" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT02","LT09"]}"#)?
+    for (sql, fixed) in [
+        ("SELECT f(\n    id\n) AS k, t.x FROM t", "SELECT\n    f(\n        id\n    ) AS k,\n    t.x\nFROM t"),
+        ("SELECT\n    -- head\n    x --note\nFROM t", "SELECT x\n-- head\n--note\nFROM t"),
+        ("WITH a AS (SELECT\n  x FROM t) SELECT a.x, 2 FROM a",
+            "WITH a AS (\n    SELECT x\n    FROM t) SELECT\n    a.x,\n    2\nFROM a"),
+        ("SELECT\n  DISTINCT\n  x FROM t", "SELECT DISTINCT x\nFROM t"),
+        ("SELECT\n  /* note */ x FROM t", "SELECT x\n/* note */\nFROM t"),
+        ("SELECT\n  x,\n  y /*note*/ FROM t", "SELECT\n    x,\n    y /*note*/\nFROM t")
+    ] {
+        for unsafe in [false, true] {
+            let options = FixOptions { include_unsafe: unsafe }
+            let result = fix_sql(sql, "ansi", config, options)
+            assert result.changed && result.sql == fixed
+            assert !fix_sql(fixed, "ansi", config, options).changed
+            assert lint_source(fixed, "ansi", config, .None).is_empty()
+        }
+    }
+}

@@ -113,6 +113,22 @@ test "qualified completion tracks shadowing, correlated aliases and union branch
     assert except.len() == 1 && except[0].name == "users"
 }
 
+test "completion ends a FROM-first source list at SELECT even after a trailing comma" {
+    for suffix in [", SELECT u.na|me", " SELECT u.na|me"] {
+        let sql = "FROM users u, orders o$suffix"
+        let request = completion_test_request(sql)
+        request.dialect = "duckdb"
+        request.schema = .Some(completion_test_schema())
+        let context = completion_context(request)
+        assert context.tables_in_scope.len() == 2
+        assert context.tables_in_scope[0].alias == .Some("u") && context.tables_in_scope[1].alias == .Some("o")
+        let result = completion_items(request)
+        assert result.items[0].insert_text == "name"
+        assert result.token is .Some(token) && token.value == "name" &&
+            token.span == Span { start: request.cursor_offset - 2, end: request.cursor_offset + 2 }
+    }
+}
+
 test "completion token values use source offsets inside executable comments" {
     let q = completion_context(completion_test_request("SELECT /*! VER|SION */ x"))
     assert q.token == .Some(CompletionToken {
@@ -127,4 +143,14 @@ test "completion token values use source offsets inside executable comments" {
     assert invalid.clause == "unknown" && invalid.token.is_none()
     let valid = completion_context(completion_test_request("SELECT t._valid|"))
     assert valid.clause == "select" && valid.token is .Some(t) && t.value == "_valid"
+}
+
+test "MariaDB editing uses byte ranges in active comment bodies" {
+    let request = completion_test_request("SELECT '雪', /*M!100101 cus|tomer_id */ FROM customers")
+    request.dialect = "mariadb"
+    let context = completion_context(request, true)
+    let .Some(token) = context.token else { assert false; return }
+    assert token.value == "customer_id"
+    assert request.sql[token.span.start..token.span.end] == "customer_id"
+    assert context.tables_in_scope[0].name == "customers"
 }

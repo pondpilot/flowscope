@@ -87,7 +87,7 @@ priv fn indent_controls(mut state: IndentTemplateState, text: str, width: u64) -
 priv fn indent_mark_templates(mut lines: Vec<IndentLine>, unit: u64) -> bool {
     let state = IndentTemplateState {}
     for line in mut lines {
-        if line.text.is_empty() { continue }
+        if line.text.is_empty() || line.inside_quote { continue }
         let controls = line.marker && indent_controls(mut state, line.text, line.width)
         if !state.close.is_empty() {
             line.template_only = true
@@ -158,7 +158,7 @@ priv fn indent_map_lines(mut projection: IndentProjection, mut lines: Vec<Indent
     for i in 0..lines.len() {
         while cursor < projection.starts.len() && projection.starts[cursor] < lines[i].start { cursor += 1 }
         let limit = if i + 1 < lines.len() { lines[i + 1].start } else { end }
-        lines[i].tokens = if cursor < projection.starts.len() && projection.starts[cursor] < limit {
+        lines[i].tokens = if !lines[i].inside_quote && cursor < projection.starts.len() && projection.starts[cursor] < limit {
             IndentTokens { present: true, offset: projection.starts[cursor] }
         } else { IndentTokens {} }
     }

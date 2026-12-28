@@ -1,0 +1,178 @@
+namespace flowscope
+
+// In SQLFluff an ANSI target can have a quoted or implicit alias.
+// SET and SELECT may never be the alias. WHERE can name the target
+// immediately before its SET clause or either MERGE separator.
+priv fn val_click_lint_alias(mut p: ValParser) fails { ValError } {
+    if val_key(p) is "SET" | "IN" | "SELECT" { return }
+    let explicit = val_take(mut p, "AS")
+    if val_key(p) is "SET" | "SELECT" { fail val_expected(p, "an identifier after AS") }
+    let start = p.i
+    if val_plain_literal(p) || val_matches(p, "WHERE") && (val_next(p) is "SET" | "USING" | "ON") {
+        p.i += 1
+    } else { val_alias_label(mut p, explicit, true)? }
+    if p.i > start { val_alias_columns(mut p)? }
+}
+
+// Only the ANSI lint form can omit WHERE or add FROM to an UPDATE.
+// An explicit ON CLUSTER keeps the native mutation grammar.
+priv fn val_click_mutation_target(mut p: ValParser) -> bool fails { ValError } {
+    val_click_table(mut p)?
+    if p.lint_extensions && !val_matches(p, "ON") { val_click_lint_alias(mut p)?; return true }
+    val_click_cluster(mut p)?
+    false
+}
+
+// Both mutation visitors need the predicate without the partition selector
+// or settings. An alias inside a larger expression is still allowed.
+priv fn val_click_mutation_where(mut p: ValParser, optional: bool = true) -> Span fails { ValError } {
+    if optional && p.lint_extensions && (val_key(p) is "" | ";") { return Span { start: p.i, end: p.i } }
+    if val_pair(mut p, "IN", "PARTITION") {
+        val_clickhouse_partition(mut p)?
+        while val_take(mut p, ",") { val_clickhouse_partition(mut p)? }
+    }
+    val_need(mut p, "WHERE")?
+    let start = p.i
+    val_expr(mut p)?
+    let end = p.i
+    if val_clickhouse_root_alias(p.t, start, end) { fail val_expected(p, "an unaliased predicate") }
+    let _ = val_settings(mut p)?
+    Span { start, end }
+}
+
+priv fn val_click_insert_object(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "FUNCTION") {
+        val_clickhouse_ident(mut p)?
+        while val_take(mut p, ".") { val_clickhouse_ident(mut p)? }
+        val_table_arguments(mut p, true)?
+    } else { val_click_table(mut p)? }
+}
+
+// Only wildcard and COLUMNS expansions take transformers. A qualified
+// expansion may use an Identifier parameter, a literal column path may not.
+priv fn val_click_insert_column(mut p: ValParser) fails { ValError } {
+    let parameter = false
+    loop {
+        if val_take(mut p, "*") { val_click_transformers(mut p)?; return }
+        if val_click_columns_name(p.t, p.i) {
+            p.i += 1
+            val_click_columns(mut p)?
+            val_click_transformers(mut p)?
+            return
+        }
+        if val_matches(p, "{") { parameter = true }
+        val_click_identifier(mut p)?
+        if !val_take(mut p, ".") { break }
+        if val_key(p) is "@" | ":" | "^" { p.i += 1 }
+    }
+    if parameter { fail val_expected(p, "a qualified wildcard or COLUMNS matcher") }
+}
+
+priv fn val_click_insert_target(mut p: ValParser) fails { ValError } {
+    let function = val_matches(p, "FUNCTION")
+    val_click_insert_object(mut p)?
+    if function && val_pair(mut p, "PARTITION", "BY") {
+        val_expr(mut p)?
+        val_click_value_alias(mut p)?
+    }
+    // A parenthesized source and a target column list can both begin
+    // with SELECT, FROM or WITH. A separator keeps the keyword a name.
+    if !val_matches(p, "(") || val_next_is(p, "(") { return }
+    if (val_next(p) is "SELECT" | "FROM" | "WITH" | "VALUES") &&
+        !(val_at(p.t, p.i + 2) is "," | ")" | ".") { return }
+    p.i += 1
+    loop {
+        val_click_insert_column(mut p)?
+        if !val_take(mut p, ",") || val_matches(p, ")") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+// RETURNING is itself a query over the inserted rows. It precedes the
+// input data, so it cannot be the source query for lineage.
+priv fn val_click_insert_options(mut p: ValParser) -> bool fails { ValError } {
+    if val_take(mut p, "RETURNING") {
+        val_need(mut p, "(")?
+        if !(val_key(p) is "SELECT" | "WITH" | "FROM" | "(") { fail val_expected(p, "a RETURNING query") }
+        val_query(mut p, .ReadOnly)?
+        val_need(mut p, ")")?
+    }
+    let infile = val_pair(mut p, "FROM", "INFILE")
+    if infile {
+        val_query_string(mut p)?
+        if val_take(mut p, "COMPRESSION") { val_query_string(mut p)? }
+    }
+    let _ = val_settings(mut p)?
+    infile
+}
+
+// A WITH before INSERT applies to each top-level SELECT. A separate WITH
+// may still start a scalar subquery or a derived table inside that SELECT.
+priv fn val_click_insert_with(p: ValParser, start: u64) fails { ValError } {
+    let first = start
+    let stop = p.i
+    while first + 2 < stop && p.t[first].text == "(" && p.t[stop - 1].text == ")" {
+        first += 1
+        stop -= 1
+    }
+    // Paired brackets may enclose the whole query or just the operands.
+    // The shallowest intervening token tells us which set is outermost.
+    let depth = p.t[first].depth
+    for i in first..stop {
+        if p.t[i].depth < depth { depth = p.t[i].depth }
+    }
+    let operand = start
+    for i in start..p.i + 1 {
+        if i < p.i && (p.t[i].depth != depth || !(p.t[i].upper is "UNION" | "INTERSECT" | "EXCEPT")) { continue }
+        let query = operand
+        while query < i && p.t[query].text == "(" { query += 1 }
+        if query < i && p.t[query].word("WITH") {
+            let nested_set = false
+            if p.t[query].depth > depth {
+                for j in query + 1..i {
+                    if p.t[j].depth <= p.t[query].depth && (p.t[j].upper is "UNION" | "INTERSECT" | "EXCEPT") {
+                        nested_set = true
+                        break
+                    }
+                }
+            }
+            if !nested_set {
+                fail ValError { text: "Only one WITH is allowed before INSERT or its SELECT", offset: .Some(p.t[query].start) }
+            }
+        }
+        operand = i + 1
+        if val_at(p.t, operand) is "ALL" | "DISTINCT" { operand += 1 }
+    }
+}
+
+// The Values input format reads literal maps, including maps nested in
+// arrays and tuples. In SQL expressions braces introduce typed parameters.
+priv fn val_click_values_row(mut p: ValParser) fails { ValError } {
+    loop {
+        let start = p.i
+        let level = p.level
+        if (try val_expr(mut p)) is .Err(error) {
+            if error.text == "recursion limit exceeded" || !(val_at(p.t, start) is "{" | "[" | "(") ||
+                p.i <= start || p.t[p.i - 1].text != "{" { fail error }
+            val_rewind_expr(mut p, start)
+            p.level = level
+            val_click_parameter_literal(mut p)?
+        }
+        if !val_take(mut p, ",") { return }
+    }
+}
+
+priv fn val_click_insert_source(mut p: ValParser, with_clause: bool) fails { ValError } {
+    let infile = val_click_insert_options(mut p)?
+    if !infile && val_take(mut p, "VALUES") { val_values(mut p, false, true)?; return }
+    let query = val_key(p) is "SELECT" | "FROM" | "WITH" | "("
+    if query {
+        let start = p.i
+        val_query(mut p, .ReadOnly)?
+        if with_clause { val_click_insert_with(p, start)? }
+    }
+    if val_take(mut p, "FORMAT") {
+        val_click_identifier(mut p)?
+        if !query && !infile && p.t[p.i - 1].word("VALUES") && val_matches(p, "(") { val_values(mut p, false, true)? }
+    } else if !infile && !query { fail val_expected(p, "a query, VALUES, FORMAT or FROM INFILE") }
+}

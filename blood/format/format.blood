@@ -72,6 +72,7 @@ priv fn fmt_group(
     let prev = if i > start { tokens[i - 1].upper } else { "" }
     let array = prev == "ARRAY" && !(dialect is "clickhouse" | "databricks")
     let quantified = i > start && fmt_quantified(tokens, i - 1, end, scope, dialect)
+    if after != .Value && val_scalar_relation(tokens.view_of()[..end], i + 1, dialect) { return .Query }
     if (after != .Value || array || quantified || dialect == "snowflake") &&
         fmt_query_start(tokens, i + 1, end, true) { return .Query }
     // ANY and ALL add parentheses only if their operand isn't already a subquery.
@@ -96,7 +97,7 @@ priv fn fmt_group(
         "TOP" if after == .Space => .Modifier
         "ON" if i >= start + 2 && tokens[i - 2].word("DISTINCT") => .Modifier
         "AGAINST" if after == .Space => .Against
-        "FILTER" if after == .Space && i + 1 < end && tokens[i + 1].word("WHERE") => .Filter
+        "FILTER" if after == .Space && i + 1 < end && (dialect == "duckdb" || tokens[i + 1].word("WHERE")) => .Filter
         _ => .Arguments
     }
 }
@@ -104,14 +105,16 @@ priv fn fmt_group(
 priv fn fmt_typed_value(tokens: Vec<Token>, i: u64, end: u64, dialect: str) -> bool {
     if i >= end { return false }
     let t = tokens[i]
+    // DuckDB's quoted labels and binary @ follow a column reference.
+    if dialect == "duckdb" && (t.kind == "quoted" || t.text == "@") { return false }
     if (t.kind is "string" | "number") || t.text.starts_with("\"") || t.word("NULL") { return true }
     if t.upper is "TRUE" | "FALSE" { return !(dialect is "mssql" | "oracle") }
     if t.text is ":" | "@" {
         return i + 1 < end && tokens[i + 1].start == t.end &&
-            (tokens[i + 1].ident() || tokens[i + 1].kind == "number")
+            (tokens[i + 1].ident() || tokens[i + 1].kind == "number" || val_psql_parameter(t, tokens[i + 1], dialect))
     }
     // Generic SQL retries the PostgreSQL JSON existence operator on "x ? 'key'".
-    t.text.starts_with("?") && !(dialect is "postgres" | "redshift") &&
+    t.text.starts_with("?") && t.text != "??" && !(dialect is "postgres" | "redshift") &&
         !(dialect == "generic" && i + 1 < end && tokens[i + 1].kind == "string")
 }
 
@@ -119,8 +122,13 @@ priv fn fmt_type_at(
     tokens: Vec<Token>, i: u64, end: u64, dialect: str, scope: FmtScope, after: FmtAfter,
 ) -> (u64, FmtAfter) {
     let prev = if i > scope.start { tokens[i - 1].upper } else { "" }
+    if prev == "::" && (dialect == "trino" || val_mssql_static_call(tokens.view_of()[..end], i - 1, dialect)) {
+        return (i, .Value)
+    }
     let first_type = dialect is "mssql" | "redshift"
-    if prev == "::" || (scope.group == .Cast && after == .Space && prev == "AS") ||
+    let postfix = if dialect == "singlestore" { prev is ":>" | "!:>" }
+        else { prev == "::" || (prev == "!" && dialect == "vertica" && i >= 2 && tokens[i - 2].text == "::") }
+    if postfix || (scope.group == .Cast && after == .Space && prev == "AS") ||
         (scope.group == .Arguments && after == .Space && prev == "RETURNING") ||
         (scope.group == .Convert && ((first_type && i == scope.start) || (!first_type && prev == ","))) {
         let stop = fmt_type_end(tokens, i, end, dialect)
@@ -134,10 +142,13 @@ priv fn fmt_type_at(
     // arguments in functions such as date_trunc(day, timestamp).
     if i + 1 >= end || tokens[i].word("INTERVAL") { return (i, .Value) }
     let next = tokens[i + 1]
-    if next.text == "<" && (tokens[i].upper is "ARRAY" | "STRUCT") {
+    if next.text == "<" && val_angle_type(tokens[i].upper) {
         let stop = fmt_type_end(tokens, i, end, dialect)
         if stop > i + 1 && stop < end {
-            if tokens[i].word("STRUCT") && tokens[stop].text == "(" { return (stop, .Value) }
+            if (tokens[i].word("STRUCT") && tokens[stop].text == "(") ||
+                (dialect == "bigquery" && tokens[i].word("ARRAY") && tokens[stop].text == "[") {
+                return (stop, .Value)
+            }
             if fmt_typed_value(tokens, stop, end, dialect) { return (stop, .Space) }
         }
         return (i, .Value)
@@ -169,7 +180,7 @@ priv fn fmt_operand_end(tokens: Vec<Token>, i: u64, end: u64, scope: FmtScope, a
 priv fn fmt_operator(mut out: str, op: str, after: FmtAfter, mut scope: FmtScope, dialect: str) -> FmtAfter {
     let value = after == .Value
     match op {
-        "." | "::" => {
+        "." | "::" | "::$" | "::%" | "::?" => {
             out.push(op)
             return .Member
         }
@@ -187,9 +198,14 @@ priv fn fmt_operator(mut out: str, op: str, after: FmtAfter, mut scope: FmtScope
             out.push(":")
             return .Space
         }
-        ":" if !scope.lambda && !(scope.group == .Arguments && value && dialect is "postgres" | "mssql") => {
+        ":" if !scope.lambda && !(dialect == "clickhouse" && value && scope.group != .Brackets) &&
+            !(scope.group == .Arguments && value && dialect is "postgres" | "mssql") => {
             if !value && after == .Space && scope.group != .Brackets { out.push(" ") }
             out.push(":")
+            return .Member
+        }
+        "!" if value && dialect == "snowflake" => {
+            out.push("!")
             return .Member
         }
         "!" if value => {
@@ -205,6 +221,10 @@ priv fn fmt_operator(mut out: str, op: str, after: FmtAfter, mut scope: FmtScope
         out.push("? ")
         out.push(op[1..op.len()])
         return .Space
+    }
+    if !value && op == "@@" && dialect == "clickhouse" {
+        out.push(op)
+        return .Member
     }
     if !value && (op is "-" | "+" | "~" | "!" | "!!" | "|/" | "||/" | "@") {
         out.push(op)
@@ -226,12 +246,68 @@ priv fn fmt_symbol(
     mut out: str, tokens: Vec<Token>, mut i: u64, end: u64, dialect: str, after: FmtAfter, mut scope: FmtScope,
 ) -> FmtAfter {
     let token = tokens[i]
+    if dialect == "clickhouse" && (token.text is "^" | "@" | ":") && after == .Member {
+        out.push(token.text)
+        return .Member
+    }
+    if dialect_family(dialect) == "postgres" && token.kind == "operator" && scope.start >= 2 &&
+        tokens[scope.start - 2].word("OPERATOR") && (after is .Tight | .Member) {
+        out.push(token.text)
+        return .Tight
+    }
     if scope.clause == .From && dialect == "bigquery" && token.text == "-" {
         out.push("-")
         return .Member
     }
+    if after == .Value && val_spark_unsigned_shift(tokens.view_of()[..end], i, dialect) {
+        out.push(" >>>")
+        i += 1
+        return .Space
+    }
+    if after == .Value && i + 1 < end && (token.text is "!" | "^" | "<" | ">") {
+        let comparison = val_split_comparison(token.text, tokens[i + 1].text, dialect)
+        if !comparison.is_empty() {
+            out.push(" ")
+            out.push(comparison)
+            i += 1
+            return .Space
+        }
+    }
+    if (after is .Space | .Tight) && dialect == "redshift" && token.text == "@" && i + 1 < end &&
+        tokens[i + 1].kind == "word" && token.end < tokens[i + 1].start {
+        // Joining @ and the operand would turn a column into a placeholder.
+        if after == .Space { out.push(" ") }
+        out.push("@")
+        return .Space
+    }
     if i + 1 < end && token.end == tokens[i + 1].start {
         let next = tokens[i + 1]
+        // A new parameter in IDENTIFIER(:db '.' :name) is a separate
+        // name component. A path such as doc:key still uses a tight colon.
+        if dialect == "databricks" && after == .Value && token.text == ":" && scope.start >= 2 &&
+            tokens[scope.start - 2].word("IDENTIFIER") && i > scope.start &&
+            (tokens[i - 1].kind == "string" || tokens[i - 1].text == "?" ||
+                (i > scope.start + 1 && tokens[i - 2].text == ":")) { out.push(" ") }
+        if after is .Space | .Tight {
+            let stop = if (dialect_family(dialect) is "postgres" | "redshift") && token.text == "%" {
+                val_percent_end(tokens.view_of()[..end], i)
+            } else if val_psql_parameter(token, next, dialect) { i + 2 }
+            else if dialect == "oracle" && (token.text is "&" | "&&") &&
+                (next.ident() || next.kind == "number") { i + 2 } else { i }
+            if stop > i {
+                if after == .Space { out.push(" ") }
+                for j in i..stop { out.push(tokens[j].text) }
+                i = stop - 1
+                return .Value
+            }
+        }
+        if after == .Value && ((dialect == "databricks" && token.text == "?" && next.text == "::") ||
+            (dialect == "vertica" && token.text == "::" && next.text == "!")) {
+            out.push(token.text)
+            out.push(next.text)
+            i += 1
+            return .Member
+        }
         // Lint callers may still have the original Generic tokens, before
         // parser fallback combines a PostgreSQL operator into one token.
         if dialect == "generic" && after == .Value && ((token.text == "?" &&
@@ -243,7 +319,7 @@ priv fn fmt_symbol(
             return .Space
         }
         if (after is .Space | .Tight) && scope.group != .Brackets && next.kind == "quoted" &&
-            (token.text == ":" || (token.text == "@" && dialect != "postgres")) {
+            (token.text == ":" || (token.text == "@" && !(dialect_family(dialect) is "postgres" | "redshift" | "duckdb"))) {
             if after == .Space { out.push(" ") }
             out.push(token.text)
             out.push(unquote(next.text))
@@ -270,6 +346,13 @@ pub fn format_sql(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> str
     while i < limit {
         let token = tokens[i]
         if token.kind == "comment" {
+            i += 1
+            continue
+        }
+        if token.kind == "copy_data" {
+            out.push(token.text)
+            if i + 1 < limit && tokens[i + 1].text != ";" { out.push("\n") }
+            after = .Tight
             i += 1
             continue
         }
@@ -300,7 +383,8 @@ pub fn format_sql(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> str
                     !(tokens[i - 2].upper is "FROM" | "JOIN" | "LATERAL" | "APPLY")))
             let precision = scope.interval && i > scope.start && tokens[i - 1].text == ")" &&
                 fmt_after_precision(tokens, i, limit) > i
-            if after == .Space || (after == .Value && (token.text == "{" || outer_join || alias_columns || precision)) {
+            let conversion = dialect == "teradata" && val_teradata_postfix(tokens.view_of()[..limit], i)
+            if after == .Space || (after == .Value && (token.text == "{" || outer_join || alias_columns || precision || conversion)) {
                 out.push(" ")
             }
             if scope.clause == .ExplicitRows && after == .Space && token.text == "(" { out.push("ROW") }
@@ -325,15 +409,33 @@ pub fn format_sql(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> str
                 if (dialect is "generic" | "clickhouse") && i + 1 < limit && tokens[i + 1].text == "(" {
                     after = .Call(.Arguments)
                 } else {
-                    i += fmt_omitted_filter(tokens, i + 1, limit, dialect)
+                    let skip = fmt_omitted_filter(tokens, i + 1, limit, dialect)
+                    if skip != 1 || !(dialect is "sqlite" | "trino") { i += skip }
                 }
             }
             scope = stack.pop() ?? FmtScope { start }
         } else if token.kind is "symbol" | "operator" {
             after = fmt_symbol(mut out, tokens, mut i, limit, dialect, after, mut scope)
+        } else if (dialect == "teradata" && val_teradata_hex(tokens.view_of(), i)) ||
+            (i > start && val_tuple_ordinal(tokens.view_of(), i, dialect)) {
+            out.push(token.text)
+            after = .Value
         } else {
             if (after is .Space | .Value) && !(after == .Value && scope.group == .SubstringComma &&
                 token.word("FOR")) { out.push(" ") }
+            if dialect == "db2" && token.word("CURRENT") && (after is .Space | .Tight) &&
+                (i == start || !tokens[i - 1].word("AS")) {
+                let stop = val_db2_register_end(tokens.view_of()[..limit], i)
+                if stop > i {
+                    for j in i..stop {
+                        if j != i { out.push(" ") }
+                        out.push(tokens[j].upper)
+                    }
+                    i = stop
+                    after = .Value
+                    continue
+                }
+            }
             if dialect == "mysql" && token.word("BINARY") && (after is .Space | .Tight) &&
                 !(scope.group == .Cast && i > scope.start && tokens[i - 1].word("AS")) {
                 let arg = fmt_binary_arg(tokens, i, limit)
@@ -349,7 +451,8 @@ pub fn format_sql(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> str
             // when it has a subsequent field of its own (t.date:p.day).
             let typed_field = after == .Member && i > start && tokens[i - 1].text == "." &&
                 i + 3 < limit && (tokens[i + 1].text is ":" | "@") && tokens[i + 3].text == "."
-            if token.ident() && (after != .Member || typed_field || (i > start && tokens[i - 1].text == "::")) {
+            if token.ident() && (after != .Member || typed_field ||
+                (i > start && (tokens[i - 1].text == "::" || dialect == "vertica" && tokens[i - 1].text == "!"))) {
                 let (stop, following) = fmt_type_at(tokens, i, limit, dialect, scope, after)
                 if stop > i {
                     // Geometry prefixes use a lowercase type name. The

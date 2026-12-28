@@ -1,0 +1,22 @@
+namespace flowscope
+
+// BigQuery ML.PREDICT passes through the input columns and creates
+// predicted_<label> and predicted_<label>_probs. Without model metadata
+// these generated values depend on the input rows, not a same-named field.
+priv fn rel_bigquery_prediction(mut ctx: Context, t: Vec<Token>, parts: QuerySelect) {
+    let first = parts.source.start
+    let end = parts.source.end
+    if first + 4 >= end || !t[first].word("ML") || t[first + 1].text != "." ||
+        !t[first + 2].word("PREDICT") || t[first + 3].text != "(" { return }
+    let after = infer_step(t, first + 3, end)
+    let alias = rel_alias_at(t, after, end)
+    let last = if alias is .Some(index) { index + 1 } else { after }
+    let owner = rel_alias_name(t, alias, "bigquery")
+    for i in parts.projection.start..parts.projection.end {
+        if !t[i].ident() { continue }
+        let name = projection_alias_name(t[i], "bigquery")
+        if !upper(name).starts_with("PREDICTED_") { continue }
+        if owner.is_some() { column_bind_alias(mut ctx, owner, name, []) }
+        if last == end { column_bind_alias(mut ctx, .None, name, []) }
+    }
+}

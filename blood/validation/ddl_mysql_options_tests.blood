@@ -1,0 +1,78 @@
+namespace flowscope
+
+test "MySQL table option values depend on the option and accept both assignment operators" {
+    for dialect in ["mysql", "mariadb"] {
+        for sql in [
+            "CREATE TABLE t (id INT) ENGINE:='InnoDB' STORAGE DISK TABLESPACE ts TABLE_CHECKSUM=1",
+            "ALTER TABLE t STORAGE MEMORY, ENGINE=InnoDB, MAX_ROWS=10, MIN_ROWS=1",
+            "CREATE TABLE t (x INT) UNION:=(t1,t2) INSERT_METHOD FIRST",
+            "CREATE TABLE t (x INT) PACK_KEYS=0x1 STATS_PERSISTENT DEFAULT STATS_SAMPLE_PAGES 65535",
+            "CREATE TABLE t (x INT) CHARACTER SET BINARY COLLATE BINARY",
+            "CREATE TABLE t (x INT) TABLESPACE ts STORAGE DISK",
+        ] {
+            check_utility(sql, dialect)?
+        }
+        for option in [
+            "ENGINE=DEFAULT", "ENGINE=1", "ENGINE=select", "ROW_FORMAT='compact'", "MAX_ROWS=-2",
+            "MIN_ROWS=0x10", "AUTO_INCREMENT=0x10", "AUTO_INCREMENT=two", "CHECKSUM=ON", "PACK_KEYS=2",
+            "STATS_AUTO_RECALC=NO", "STATS_PERSISTENT=3", "STATS_SAMPLE_PAGES=0", "STATS_SAMPLE_PAGES=65536",
+            "INSERT_METHOD=ON", "INSERT_METHOD='last'", "COMMENT=1", "DATA DIRECTORY x", "CONNECTION=DEFAULT",
+            "STORAGE=DISK", "STORAGE DEFAULT", "TABLESPACE 'name'", "TABLESPACE ``", "TABLESPACE ts STORAGE",
+            "ENGINE=InnoDB,", "ENGINE=InnoDB,,COMMENT='x'", "DEFAULT ENGINE=InnoDB",
+        ] {
+            assert (try parse_sql_input("CREATE TABLE t (x INT) $option", dialect, true)).is_err()
+            assert (try parse_sql_input("ALTER TABLE t $option", dialect, true)).is_err()
+        }
+    }
+}
+
+test "MySQL secondary storage and MariaDB engine-defined options stay dialect-specific" {
+    for sql in [
+        "CREATE TABLE t (id INT NOT SECONDARY) SECONDARY_ENGINE RAPID ENGINE_ATTRIBUTE='{}' AUTOEXTEND_SIZE 16M",
+        "ALTER TABLE t SECONDARY_ENGINE=NULL, SECONDARY_ENGINE_ATTRIBUTE:='{}'",
+        "CREATE TABLE t (x INT) TABLESPACE=ts STORAGE MEMORY",
+        "CREATE TABLE t (x INT) START TRANSACTION",
+    ] {
+        check_utility(sql, "mysql")?
+        assert (try parse_sql_with_dialect(sql, "mariadb")).is_err()
+    }
+    for sql in [
+        "CREATE TABLE t (x INT) ENGINE=Aria ROW_FORMAT=PAGE TRANSACTIONAL=1 PAGE_CHECKSUM=DEFAULT",
+        "CREATE TABLE t (x INT) PAGE_COMPRESSED='YES' PAGE_COMPRESSION_LEVEL=3 ENCRYPTED=NO",
+        "CREATE TABLE t (x INT) SEQUENCE=1 IETF_QUOTES:=YES WRAPPER='w' READ_ONLY=1 extra=DEFAULT",
+        "CREATE SEQUENCE test START 3 ENGINE=InnoDB PAGE_COMPRESSED='NO'",
+        "CREATE TABLE t (x INT) PAGE_CHECKSUM=2 MAX_ROWS=+1, STATS_SAMPLE_PAGES=+5",
+    ] {
+        check_utility(sql, "mariadb")?
+        assert (try parse_sql_with_dialect(sql, "mysql")).is_err()
+    }
+    for option in [
+        "SECONDARY_ENGINE=1", "SECONDARY_ENGINE_ATTRIBUTE=", "ENGINE_ATTRIBUTE=SELECT",
+        "AUTOEXTEND_SIZE=8MB", "AVG_ROW_LENGTH=4294967296", "KEY_BLOCK_SIZE=65536", "ROW_FORMAT=PAGE",
+    ] {
+        assert (try parse_sql_input("CREATE TABLE t (x INT) $option", "mysql", true)).is_err()
+    }
+    for sql in [
+        "CREATE TABLE t (x INT) SECONDARY_ENGINE_ATTRIBUTE='broken'",
+        "CREATE TABLE t (x INT) ENGINE_ATTRIBUTE='not JSON' DEFAULT CHARSET=utf8mb4",
+        "CREATE TABLE t (x INT, KEY k(x) ENGINE_ATTRIBUTE='text')",
+        "ALTER TABLE t ENGINE_ATTRIBUTE='text'",
+        "CREATE INDEX i ON t(x) SECONDARY_ENGINE_ATTRIBUTE='text'",
+    ] {
+        check_val_error(sql, "mysql", "JSON engine attribute")
+        let _ = parse_sql_input(sql, "mysql", true)?
+    }
+    for option in [
+        "ENCRYPTED=TRUE", "PAGE_COMPRESSED=1.5", "IETF_QUOTES", "foo bar", "PAGE_CHECKSUM=NO",
+        "PAGE_COMPRESSION_LEVEL 10", "ENCRYPTED MAYBE", "TRANSACTIONAL=ON",
+    ] {
+        assert (try parse_sql_input("CREATE TABLE t (x INT) $option", "mariadb", true)).is_err()
+    }
+    let charset = "CREATE TABLE t (x INT) DEFAULT CHARSET DEFAULT COLLATE DEFAULT"
+    check_utility(charset, "mariadb")?
+    assert (try parse_sql_with_dialect(charset, "mysql")).is_err()
+    let _ = parse_sql_input(charset, "mysql", true)?
+    let options = "CREATE TABLE t (x INT) ENCRYPTED YES IETF_QUOTES NO PAGE_COMPRESSED 1 PAGE_COMPRESSION_LEVEL 3 DEFAULT CHARACTER SET latin1"
+    assert (try parse_sql_with_dialect(options, "mariadb")).is_err()
+    let _ = parse_sql_input(options, "mariadb", true)?
+}

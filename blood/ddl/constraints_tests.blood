@@ -1,5 +1,142 @@
 namespace flowscope
 
+test "SQL Server storage and visibility attributes leave later column constraints visible" {
+    for dialect in ["mssql", "fabric"] {
+        let sql = "CREATE TABLE t (pk INT HIDDEN NOT NULL PRIMARY KEY, fk INT SPARSE REFERENCES dbo.parents(id), col XML COLUMN_SET FOR ALL_SPARSE_COLUMNS)"
+        let _ = parse_sql_with_dialect(sql, dialect)?
+        let ctx = ddl_test_context(dialect, .None)
+        precollect_ddl(mut ctx, lex(sql, dialect), "CREATE_TABLE")
+        let table = schema_lookup(ctx.reg, "t") ?? ResolvedSchemaTable { name: "" }
+        assert table.columns.len() == 3 && table.columns[0].is_primary_key == .Some(true)
+        assert table.columns[0].data_type == .Some("INT") && table.columns[1].data_type == .Some("INT")
+        assert table.columns[1].foreign_key == .Some(ForeignKeyRef { table: "dbo.parents", column: "id" })
+        assert table.columns[2].data_type == .Some("XML")
+    }
+}
+
+test "T-SQL implicit timestamp retains its own type without swallowing a constraint" {
+    for dialect in ["mssql", "fabric"] {
+        for field in ["timestamp", "[timestamp]"] {
+            let sql = "CREATE TABLE t ($field NOT NULL PRIMARY KEY, x INT)"
+            let _ = parse_sql_with_dialect(sql, dialect)?
+            let ctx = ddl_test_context(dialect, .None)
+            precollect_ddl(mut ctx, lex(sql, dialect), "CREATE_TABLE")
+            let table = schema_lookup(ctx.reg, "t") ?? ResolvedSchemaTable { name: "" }
+            assert table.columns.len() == 2 && table.columns[0].name == "timestamp"
+            assert table.columns[0].data_type == .Some("TIMESTAMP") && table.columns[0].is_primary_key == .Some(true)
+        }
+        let tokens = lex("CREATE TABLE t (timestamp INT)", dialect)
+        assert ddl_column(tokens, 4, 6, dialect).data_type == .Some("INT")
+    }
+}
+
+test "MySQL column modifiers leave primary and foreign keys visible" {
+    let sql = "CREATE TABLE t (id INT(10) UNSIGNED ZEROFILL PRIMARY KEY, k INT ZEROFILL REFERENCES parents(id))"
+    for dialect in ["mysql", "mariadb"] {
+        let _ = parse_sql_with_dialect(sql, dialect)?
+        let ctx = ddl_test_context(dialect, .None)
+        precollect_ddl(mut ctx, lex(sql, dialect), "CREATE_TABLE")
+        let table = schema_lookup(ctx.reg, "t") ?? ResolvedSchemaTable { name: "" }
+        assert table.columns.len() == 2 && table.columns[0].is_primary_key == .Some(true)
+        assert table.columns[0].data_type == .Some("INT(10) UNSIGNED ZEROFILL")
+        assert table.columns[1].foreign_key == .Some(ForeignKeyRef { table: "parents", column: "id" })
+        assert table.columns[1].data_type == .Some("INT ZEROFILL")
+    }
+}
+
+test "MariaDB qualified field declarations expose the final component to subsequent queries" {
+    let sql = "CREATE TABLE t (.id INT PRIMARY KEY, t.n BIGINT UNSIGNED, grammar.t.b INT REFERENCES parents(id), .`name.dot` TEXT)"
+    let _ = parse_sql_with_dialect(sql, "mariadb")?
+    let ctx = ddl_test_context("mariadb", .None)
+    precollect_ddl(mut ctx, lex(sql, "mariadb"), "CREATE_TABLE")
+    let table = schema_lookup(ctx.reg, "t") ?? ResolvedSchemaTable { name: "" }
+    assert table.columns.map { c => c.name.clone() } == ["id","n","b","name.dot"]
+    assert table.columns[0].is_primary_key == .Some(true)
+    assert table.columns[1].data_type == .Some("BIGINT UNSIGNED")
+    assert table.columns[2].foreign_key == .Some(ForeignKeyRef { table: "parents", column: "id" })
+    let fields = query_test_sql(mut ctx, "SELECT * FROM t")
+    assert fields.map { c => c.name.clone() } == ["id","n","b","name.dot"]
+    check_val_error(sql, "mysql", "sql parser error")
+}
+
+test "table attributes and secondary indexes do not declare columns" {
+    for (dialect, item) in [
+        ("mariadb", "FULLTEXT idx_a (a), INDEX idx_b (b DESC), PERIOD FOR SYSTEM_TIME (a, b)"),
+        ("singlestore", "KEY idx_a (a)"),
+        ("doris", "INDEX idx_a (a) USING INVERTED COMMENT 'search'"),
+        ("starrocks", "INDEX idx_a (a) USING GIN (\"parser\" = \"english\")"),
+        ("snowflake", "INDEX idx_a (a) INCLUDE (b)"),
+        ("mssql", "PERIOD FOR SYSTEM_TIME (a, b), INDEX idx_a UNIQUE NONCLUSTERED (a)"),
+        ("fabric", "CONSTRAINT link CONNECTION (dbo.A TO dbo.B)"),
+        ("postgres", "EXCLUDE USING gist (a WITH =), LIKE other INCLUDING DEFAULTS"),
+        ("clickhouse", "PROJECTION by_a (SELECT a ORDER BY a), INDEX idx_b b TYPE minmax GRANULARITY 1"),
+        ("trino", "LIKE other INCLUDING PROPERTIES"),
+        ("flink", "WATERMARK FOR a AS a - INTERVAL '5' SECOND"),
+    ] {
+        let tokens = lex("CREATE TABLE t (a INT, $item, b INT)", dialect)
+        let table = ResolvedSchemaTable { name: "t" }
+        ddl_columns(mut table, tokens, 3, dialect)
+        assert table.columns == [
+            ColumnSchema { name: "a", data_type: .Some("INT") },
+            ColumnSchema { name: "b", data_type: .Some("INT") },
+        ]
+    }
+    let ordinary = lex("CREATE TABLE t (index Int32, projection Int32, check Int32)", "clickhouse")
+    let table = ResolvedSchemaTable { name: "t" }
+    ddl_columns(mut table, ordinary, 3, "clickhouse")
+    assert table.columns.len() == 3
+}
+
+test "temporal references retain PERIOD as a name and omit it as a modifier" {
+    let sql = r#"CREATE TABLE t (period INT, start_day daterange,
+        FOREIGN KEY (period, PERIOD start_day) REFERENCES ranges (period, PERIOD "valid time"))"#
+    let table = ResolvedSchemaTable { name: "t" }
+    ddl_columns(mut table, lex(sql, "postgres"), 3, "postgres")
+    assert table.constraints == [
+        TableConstraintInfo {
+            constraint_type: "foreign_key", columns: ["period", "start_day"],
+            referenced_table: .Some("ranges"), referenced_columns: .Some(["period", "valid time"])
+        },
+    ]
+}
+
+test "computed columns without declared types do not get a type named AS" {
+    for dialect in ["flink", "mssql"] {
+        let table = ResolvedSchemaTable { name: "t" }
+        ddl_columns(mut table, lex("CREATE TABLE t (x INT, y AS x * 2)", dialect), 3, dialect)
+        assert table.columns[1] == ColumnSchema { name: "y" }
+    }
+}
+
+test "DuckDB compression and named constraints stay outside declared types" {
+    let ctx = ddl_test_context("duckdb", .None)
+    let sql = "CREATE TABLE t (i INTEGER USING COMPRESSION RLE CONSTRAINT 'pk' PRIMARY KEY, s VARCHAR USING COMPRESSION 'zstd' CONSTRAINT 'fk' REFERENCES parent(s), data INTEGER[2] ARRAY, items INT[(2)])"
+    let parsed = parse_sql_with_dialect(sql, "duckdb")?
+    precollect_ddl(mut ctx, parsed[0].tokens, parsed[0].kind)
+    let table = schema_lookup(ctx.reg, "t") ?? ResolvedSchemaTable { name: "" }
+    assert table.columns == [
+        ColumnSchema { name: "i", data_type: .Some("INTEGER"), is_primary_key: .Some(true) },
+        ColumnSchema { name: "s", data_type: .Some("VARCHAR"),
+            foreign_key: .Some(ForeignKeyRef { table: "parent", column: "s" }) },
+        ColumnSchema { name: "data", data_type: .Some("INTEGER[2] ARRAY") },
+        ColumnSchema { name: "items", data_type: .Some("INT[(2)]") },
+    ]
+}
+
+test "DuckDB infers a generated field only when no type was declared" {
+    let ctx = ddl_test_context("duckdb", .None)
+    let sql = "CREATE TABLE t (x INT, y AS (x+1), z GENERATED ALWAYS AS (x*2) VIRTUAL, w BIGINT GENERATED ALWAYS AS (x-1))"
+    let parsed = parse_sql_with_dialect(sql, "duckdb")?
+    precollect_ddl(mut ctx, parsed[0].tokens, parsed[0].kind)
+    let table = schema_lookup(ctx.reg, "t") ?? ResolvedSchemaTable { name: "" }
+    assert table.columns == [
+        ColumnSchema { name: "x", data_type: .Some("INT") },
+        ColumnSchema { name: "y" },
+        ColumnSchema { name: "z" },
+        ColumnSchema { name: "w", data_type: .Some("BIGINT") },
+    ]
+}
+
 test "column policies and SRID expressions cannot declare or hide keys" {
     let sql = "CREATE TABLE t (a INT WITH MASKING POLICY db.references USING(a), b INT PROJECTION POLICY s.default PRIMARY KEY, c INT MASKING POLICY references REFERENCES parent(id))"
     let t = lex(sql, "snowflake")

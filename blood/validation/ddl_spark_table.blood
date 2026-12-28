@@ -1,0 +1,208 @@
+namespace flowscope
+
+// The parser has already checked the expression. Parentheses and adjacent
+// string chunks preserve a string literal, while calls and casts do not.
+priv fn val_spark_string_expression(t: [Token], start: u64, end: u64) -> bool {
+    let i = start
+    let last = end
+    while i + 1 < last && t[i].text == "(" && t[last - 1].text == ")" {
+        i += 1
+        last -= 1
+    }
+    if i == last { return false }
+    for n in i..last {
+        if !val_spark_string(t[n]) { return false }
+    }
+    true
+}
+
+// CREATE TABLE OPTIONS accepts expressions, unlike the literal-only
+// properties of a temporary view. The final value of each exact key wins.
+// A path supplies the table location even when the key is capitalized.
+priv fn val_spark_table_options(mut p: ValParser, temporary: bool) -> bool fails { ValError } {
+    val_need(mut p, "(")?
+    let path = ""
+    let invalid: Set<str> = []
+    loop {
+        let key = val_spark_property_key(mut p)?
+        let location = upper(key) == "PATH"
+        if location {
+            if !path.is_empty() && path != key { fail val_expected(p, "a single path option") }
+            path = key.clone()
+        }
+        if val_key(p) is "=" | "==" { p.i += 1 }
+        let start = p.i
+        val_expr(mut p)?
+        if temporary || location {
+            let simple = p.lint_extensions && (p.i == start + 1 &&
+                (p.t[start].kind is "word" | "quoted" | "number") ||
+                p.i == start + 2 && p.t[start].text == ":" && p.t[start + 1].ident())
+            if simple || val_spark_string_expression(p.t, start, p.i) { let _ = invalid.remove(key) }
+            else { let _ = invalid.insert(key) }
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    if !invalid.is_empty() { fail val_expected(p, "a string literal for this table option") }
+    val_need(mut p, ")")?
+    !path.is_empty()
+}
+
+priv fn val_spark_ddl_string(mut p: ValParser) fails { ValError } {
+    if p.i >= p.t.len() || !val_spark_string(p.t[p.i]) { fail val_expected(p, "a string literal") }
+    while p.i < p.t.len() && val_spark_string(p.t[p.i]) { p.i += 1 }
+}
+
+priv fn val_spark_terminated(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "TERMINATED")?
+    val_need(mut p, "BY")?
+    val_spark_ddl_string(mut p)?
+}
+
+priv fn val_spark_row_format(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "SERDE") {
+        val_spark_ddl_string(mut p)?
+        if val_pair(mut p, "WITH", "SERDEPROPERTIES") { val_spark_property_list(mut p)? }
+        return
+    }
+    val_need(mut p, "DELIMITED")?
+    if val_take(mut p, "FIELDS") {
+        val_spark_terminated(mut p)?
+        if val_pair(mut p, "ESCAPED", "BY") { val_spark_ddl_string(mut p)? }
+    }
+    if val_pair(mut p, "COLLECTION", "ITEMS") { val_spark_terminated(mut p)? }
+    if val_pair(mut p, "MAP", "KEYS") { val_spark_terminated(mut p)? }
+    if val_take(mut p, "LINES") { val_spark_terminated(mut p)? }
+    if val_triple(mut p, "NULL", "DEFINED", "AS") { val_spark_ddl_string(mut p)? }
+}
+
+priv fn val_spark_file_format(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "INPUTFORMAT") {
+        val_spark_ddl_string(mut p)?
+        val_need(mut p, "OUTPUTFORMAT")?
+        val_spark_ddl_string(mut p)?
+    } else { val_spark_static_identifier(mut p)? }
+}
+
+priv fn val_spark_bucket_columns(mut p: ValParser, sort: bool) fails { ValError } {
+    val_need(mut p, "(")?
+    loop {
+        val_spark_static_identifier(mut p)?
+        if sort && !val_take(mut p, "ASC") { let _ = val_take(mut p, "DESC") }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_spark_bucket_spec(mut p: ValParser) fails { ValError } {
+    val_spark_bucket_columns(mut p, false)?
+    if val_pair(mut p, "SORTED", "BY") { val_spark_bucket_columns(mut p, true)? }
+    val_need(mut p, "INTO")?
+    let n = val_number_digits(p, "a positive bucket count")?
+    let parsed: Option<u64> = try std.num.parse_u64(n)
+    let count = parsed ?? 0
+    if count == 0 || count > 2147483647 || val_key(p).ends_with("L") {
+        fail val_expected(p, "a positive bucket count")
+    }
+    p.i += 1
+    val_need(mut p, "BUCKETS")?
+}
+
+priv fn val_spark_cluster_columns(mut p: ValParser) fails { ValError } {
+    if p.lint_extensions && val_take(mut p, "NONE") { return }
+    val_need(mut p, "(")?
+    loop {
+        val_spark_static_name(mut p)?
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+// A permanent Spark table uses either a data source or Hive storage
+// clauses. Temporary tables require a provider and can include both. In
+// CREATE TABLE LIKE the provider can follow any other allowed clause.
+// SQLFluff also recognizes a provider followed by a file format and a
+// CTAS with explicitly declared columns.
+priv fn val_spark_sql_table(mut p: ValParser, prefix: str, conditional: bool) -> bool fails { ValError } {
+    let temporary = prefix is "TEMP" | "TEMPORARY"
+    let strict = !p.lint_extensions
+    let like = val_take(mut p, "LIKE")
+    let declared = false
+    if like {
+        if strict && (temporary || (prefix is "EXTERNAL" | "REPLACE")) { fail val_expected(p, "CREATE TABLE before LIKE") }
+        val_spark_object(mut p)?
+    } else if val_matches(p, "(") {
+        if (val_next(p) is "SELECT" | "WITH") || val_next_is(p, "VALUES") && val_at(p.t, p.i + 2) == "(" {
+            if temporary { fail val_expected(p, "USING for a temporary table") }
+            return true
+        }
+        if val_next_is(p, ")") { fail val_expected(p, "a non-empty table schema") }
+        val_columns(mut p)?
+        declared = true
+    }
+    let start = p.i
+    let provider = false
+    let options = false
+    let properties = false
+    let comment = false
+    let collated = false
+    let location = false
+    let partitioned = false
+    let buckets = false
+    let clustered = false
+    let row = ""
+    let format = ""
+    loop {
+        if !provider && (start == p.i || like) && val_take(mut p, "USING") {
+            if strict && (!row.is_empty() || !format.is_empty()) { fail val_expected(p, "a table without Hive storage") }
+            provider = true
+            val_spark_static_name(mut p)?
+        } else if !like && !options && val_take(mut p, "OPTIONS") {
+            options = true
+            if val_spark_table_options(mut p, temporary)? {
+                if location { fail val_expected(p, "a single table location") }
+                location = true
+            }
+        } else if !properties && val_take(mut p, "TBLPROPERTIES") {
+            properties = true
+            val_spark_property_list(mut p)?
+        } else if !like && !comment && val_take(mut p, "COMMENT") {
+            comment = true
+            val_spark_ddl_string(mut p)?
+        } else if !like && !collated && val_pair(mut p, "DEFAULT", "COLLATION") {
+            collated = true
+            val_spark_static_identifier(mut p)?
+        } else if !location && val_take(mut p, "LOCATION") {
+            location = true
+            val_spark_ddl_string(mut p)?
+        } else if !like && !partitioned && !clustered && val_pair(mut p, "PARTITIONED", "BY") {
+            partitioned = true
+            if val_partition_fields(mut p)? { declared = true }
+        } else if !like && !buckets && !clustered && val_pair(mut p, "CLUSTERED", "BY") {
+            buckets = true
+            val_spark_bucket_spec(mut p)?
+        } else if !like && !partitioned && !buckets && !clustered && val_pair(mut p, "CLUSTER", "BY") {
+            clustered = true
+            val_spark_cluster_columns(mut p)?
+        } else if (temporary || !strict || !provider) && row.is_empty() && val_pair(mut p, "ROW", "FORMAT") {
+            row = val_key(p).to_owned()
+            val_spark_row_format(mut p)?
+        } else if (temporary || !strict || !provider) && format.is_empty() && val_pair(mut p, "STORED", "AS") {
+            format = val_key(p).to_owned()
+            val_spark_file_format(mut p)?
+        } else { break }
+    }
+    if strict && !row.is_empty() && !format.is_empty() && !(format is "TEXTFILE" | "INPUTFORMAT") &&
+        !(row == "SERDE" && (format is "SEQUENCEFILE" | "RCFILE")) {
+        fail val_expected(p, "a file format compatible with ROW FORMAT")
+    }
+    if like {
+        if strict && row == "SERDE" && format.is_empty() { fail val_expected(p, "STORED AS") }
+        return false
+    }
+    if temporary {
+        if strict && (!provider || conditional) { fail val_expected(p, "USING and no IF NOT EXISTS for a temporary table") }
+        return false
+    }
+    if strict && declared { return false }
+    val_take(mut p, "AS") || val_query_start(p)
+}

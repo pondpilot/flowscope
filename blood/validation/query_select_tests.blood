@@ -1,0 +1,223 @@
+namespace flowscope
+
+test "INTO recognizes qualified bind targets and bulk collections" {
+    check_val_accept("SELECT seq.NEXTVAL INTO :NEW.col FROM DUAL", "oracle")
+    check_val_accept("SELECT x,y INTO :NEW.x,:NEW.y FROM t", "oracle")
+    check_val_accept("SELECT a,b BULK COLLECT INTO ids,names FROM src", "oracle")
+    check_val_accept(r"SELECT $2 INTO :query_tag FROM TABLE(RESULT_SCAN(LAST_QUERY_ID()))", "snowflake")
+    check_val_accept("SELECT name INTO @name FROM customers", "mariadb")
+    check_val_accept("SELECT id FROM jobs ORDER BY id LIMIT 1 FOR UPDATE INTO @job_id", "mysql")
+    check_val_error("SELECT x INTO :NEW. FROM t", "oracle", "Expected: a bind field")
+    check_val_error("SELECT x BULK COLLECT FROM t", "oracle", "Expected: INTO")
+    check_val_error("SELECT x INTO : FROM t", "snowflake", "Expected: placeholder")
+    check_val_error("SELECT a INTO @x, WHERE x=1", "mariadb", "Expected: an INTO target")
+}
+
+test "Redshift row count parameters and procedural SELECT targets are bounded" {
+    check_val_accept("SELECT TOP %s x FROM y", "redshift")
+    check_val_accept("SELECT TOP %(n)s x FROM y", "redshift")
+    check_val_error("SELECT TOP % s x FROM y", "redshift", "Expected: a row count parameter")
+    check_val_error("SELECT TOP %(n) x FROM y", "redshift", "Expected: a row count parameter")
+    check_val_error("SELECT TOP %s x FROM y", "mssql", "Expected: literal int")
+    check_val_accept("SELECT INTO min_val MIN(id) FROM tmp_tbl", "redshift")
+    check_val_accept("SELECT INTO low,high MIN(id),MAX(id) FROM tmp_tbl", "redshift")
+    check_val_error("SELECT INTO min_val FROM tmp_tbl", "redshift", "Expected: an expression after the INTO target")
+    check_val_error("SELECT INTO min_val MIN(id) INTO other FROM t", "redshift", "Expected: a single INTO clause")
+}
+
+test "Exasol invalid keys require a source and a foreign reference" {
+    check_val_accept("SELECT * WITH INVALID FOREIGN KEY (a,b) FROM t REFERENCING ref (x,y)", "exasol")
+    check_val_accept("SELECT INVALID PRIMARY KEY (a,b) FROM t", "exasol")
+    check_val_accept("SELECT x WITH INVALID UNIQUE (a) FROM t", "exasol")
+    check_val_accept("SELECT * FROM t PREFERRING (HIGH a PRIOR TO LOW b PLUS HIGH c) PARTITION BY region", "exasol")
+    check_val_accept("SELECT * FROM t PREFERRING HIGH local.ranking PRIOR TO LOW local.budget INVERSE cost", "exasol")
+    check_val_error("SELECT INVALID FOREIGN KEY (a) FROM t", "exasol", "Expected: REFERENCING")
+    check_val_error("SELECT * WITH INVALID PRIMARY KEY () FROM t", "exasol", "Expected: identifier")
+    check_val_error("SELECT * FROM t PREFERRING HIGH a PRIOR TO LOW PARTITION BY b", "exasol", "Expected: a preference expression")
+}
+
+test "generic QUALIFY starts an expression and only query ORDER BY may end with a comma" {
+    check_val_accept("SELECT 1 QUALIFY row_number() OVER () = 1", "generic")
+    check_val_accept("SELECT 1 AS qualify FROM t", "generic")
+    check_val_error("SELECT 1 QUALIFY", "generic", "Expected: an expression")
+    check_val_accept("SELECT c FROM t ORDER BY a, b,", "generic")
+    check_val_accept("SELECT * FROM (SELECT x FROM t ORDER BY x,) AS a", "generic")
+    check_val_error("SELECT c FROM t ORDER BY a,,", "generic", "Expected: an expression")
+    check_val_error("SELECT rank() OVER (ORDER BY a,) FROM t", "generic", "Expected: an expression")
+    check_val_error("SELECT c FROM t ORDER BY a,", "postgres", "Expected: an expression")
+}
+
+test "Exasol CTAS comments remain outside select and table aliases" {
+    for sql in ["SELECT 1 COMMENT IS 'one'", "SELECT * FROM tab COMMENT IS 'src'"] {
+        let tokens = lex(sql, "exasol")
+        let p = ValParser { t: tokens.view_of(), sql, dialect: "exasol" }
+        val_query(mut p)?
+        assert val_key(p) == "COMMENT" && val_next(p) == "IS"
+    }
+    check_val_accept("SELECT col comment FROM tab comment", "exasol")
+    check_val_error("SELECT * FROM t COMMENT IS 'src'", "exasol", "end of statement, found: COMMENT")
+}
+
+test "Teradata normalizes periods and accepts fractional TOP only with PERCENT" {
+    assert parse_sql_with_dialect("SEL NORMALIZE ON MEETS OR OVERLAPS id, duration FROM projects", "teradata")?.len() == 1
+    check_val_accept("SELECT NORMALIZE ON OVERLAPS OR MEETS id, duration FROM projects", "teradata")
+    check_val_accept("SELECT TOP 0.1 PERCENT WITH TIES k FROM t ORDER BY k", "teradata")
+    check_val_error("SELECT TOP 0.1 k FROM t", "teradata", "Expected: PERCENT")
+    check_val_error("SELECT NORMALIZE ON MEETS OR MEETS x FROM t", "teradata", "Expected: OVERLAPS")
+}
+
+test "grouping sets accept mixed terms, empty groups and grouping modifiers" {
+    for dialect in ["snowflake", "bigquery", "duckdb", "sparksql", "postgres", "greenplum",
+                    "trino", "presto", "athena", "dune", "mssql", "fabric", "exasol"] {
+        check_val_accept("SELECT a, b, count(*) FROM t GROUP BY GROUPING SETS (a, (a,b), ())", dialect)
+        check_val_error("SELECT a FROM t GROUP BY GROUPING SETS ()", dialect, "Expected: an expression")
+    }
+    check_val_accept("SELECT a FROM t GROUP BY ALL CUBE(a,b), ROLLUP(c)", "trino")
+    for dialect in ["generic", "postgres", "duckdb"] {
+        check_val_accept("SELECT a FROM t GROUP BY GROUPING SETS ((a), GROUPING SETS (b,c), ROLLUP(d,e), ())", dialect)
+        check_val_error("SELECT a FROM t GROUP BY GROUPING SETS (a) GROUPING SETS (b)", dialect, "end of statement, found: GROUPING")
+        check_val_error("SELECT a FROM t GROUP BY GROUPING SETS (a, ROLLUP())", dialect, "Expected: an expression")
+    }
+    check_val_accept("SELECT a FROM t GROUP BY GROUPING SETS (a)", "generic")
+    check_val_accept("SELECT a FROM t GROUP BY GROUPING SETS (x, (), (x, y), q)", "generic")
+    check_val_accept("SELECT * FROM tbl GROUP BY GROUPING SETS (GROUPING SETS (course), GROUPING SETS (type), CUBE (a), ROLLUP (b))", "generic")
+    check_val_error("SELECT a FROM t GROUP BY GROUPING SETS ()", "generic", "Expected: an expression")
+    check_val_error("SELECT a FROM t GROUP BY GROUPING SETS (a,)", "generic", "Expected: an expression")
+    check_val_error("SELECT a FROM t GROUP BY GROUPING SETS (a, GROUPING SETS ())", "generic", "Expected: an expression")
+    check_val_error("SELECT a FROM t GROUP BY GROUPING SETS (a, (b,))", "generic", "Expected: an expression")
+    check_val_accept("SELECT a FROM t GROUP BY ALL a,b", "generic")
+    check_val_accept("SELECT a FROM t GROUP BY ALL CUBE(a,b)", "generic")
+    check_val_accept("SELECT a FROM t GROUP BY ALL HAVING count(*) > 0", "generic")
+    check_val_error("SELECT a FROM t GROUP BY ALL CUBE()", "generic", "Expected: an expression")
+    check_val_accept("SELECT a FROM t GROUP BY DISTINCT ROLLUP(a,b), ROLLUP(a,c)", "postgres")
+    check_val_accept("SELECT a FROM t GROUP BY a ASC, b DESC WITH ROLLUP HAVING count(*) > 0", "mariadb")
+    check_val_accept("SELECT a FROM t GROUP BY a WITH CUBE", "mssql")
+    check_val_accept("SELECT a FROM t GROUP BY a HAVING count(*) > 1 DISTRIBUTE BY a SORT BY a", "sparksql")
+    check_val_error("SELECT a FROM t GROUP BY ALL", "postgres", "Expected: an expression")
+    check_val_error("SELECT a FROM t GROUP BY a WITH CUBE", "mysql", "end of statement, found: WITH")
+}
+
+test "nested grouping sets share the expression recursion budget" {
+    let sql = "SELECT a FROM t GROUP BY "
+    for _ in 0..55 { sql.push("GROUPING SETS (") }
+    sql.push("a")
+    for _ in 0..55 { sql.push(")") }
+    check_val_error(sql, "generic", "recursion limit exceeded")
+}
+
+test "distribution, generator views and Hive aliases keep their clause boundaries" {
+    check_val_accept("SELECT * FROM x GROUP BY a HAVING b SORT BY s ORDER BY c LIMIT 1", "generic")
+    check_val_accept("SELECT * FROM (x CROSS JOIN foo LATERAL VIEW EXPLODE(y))", "generic")
+    check_val_accept("SELECT * FROM t ORDER BY a DISTRIBUTE BY a SORT BY b", "hive")
+    check_val_accept("(VALUES (1 AS a,2 AS b,3))", "hive")
+    check_val_accept("FROM x INSERT INTO t SELECT v QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY v)=1", "hive")
+    check_val_error("SELECT * FROM t SORT BY a HAVING b SORT BY c", "generic", "end of statement, found: SORT")
+    check_val_error("SELECT * FROM t ORDER BY a DISTRIBUTE BY", "hive", "Expected: an expression")
+    check_val_error("SELECT * FROM t DISTRIBUTE BY x ORDER BY a SORT BY k", "hive", "Expected: a single distribution clause")
+    check_val_error("VALUES (1 AS)", "hive", "Expected: identifier")
+}
+
+test "sort operators, hierarchical ordering and subquery restrictions are bounded" {
+    check_val_accept("SELECT * FROM t ORDER BY a USING < NULLS FIRST, b USING OPERATOR(schema.<<<)", "postgres")
+    check_val_error("SELECT * FROM t ORDER BY a USING nope", "postgres", "Expected: a sort operator")
+    check_val_error("SELECT * FROM t ORDER BY a USING OPERATOR(schema.)", "postgres", "Expected: a sort operator")
+    check_val_accept("SELECT id FROM t CONNECT BY PRIOR id=parent ORDER SIBLINGS BY id", "oracle")
+    check_val_error("SELECT id FROM t START WITH a=1 CONNECT BY PRIOR id=parent START WITH b=2", "generic", "Expected: a single START WITH")
+    check_val_accept("SELECT * FROM (SELECT x FROM t WITH READ ONLY) q", "oracle")
+    check_val_accept("SELECT * FROM (SELECT x FROM t WITH CHECK OPTION CONSTRAINT positive) q", "oracle")
+}
+
+test "TOP as identifier, function, path and ordered T-SQL query branch" {
+    check_val_accept("SELECT TOP(5), top, top:field, top.x FROM t AS top", "snowflake")
+    check_val_accept("SELECT top, TOP(5) FROM t", "oracle")
+    check_val_accept("SELECT * FROM (SELECT TOP (1) id FROM a ORDER BY id UNION ALL SELECT TOP (1) id FROM b ORDER BY id DESC) x", "mssql")
+    check_val_error("SELECT id FROM a ORDER BY id UNION SELECT id FROM b", "mssql", "end of statement, found: UNION")
+    check_val_error("SELECT TOP 1 id FROM a ORDER BY id ORDER BY id", "mssql", "Expected: a single ORDER BY")
+}
+
+test "PostgreSQL empty target lists stop at an enclosing clause or set operator" {
+    for sql in [
+        "SELECT",
+        "SELECT ALL",
+        "SELECT UNION SELECT",
+        "SELECT INTERSECT SELECT",
+        "SELECT EXCEPT SELECT",
+        "SELECT FROM t",
+        "SELECT WHERE false",
+        "SELECT ALL FROM t WHERE true",
+        "SELECT * FROM (SELECT WHERE false) s",
+        "SELECT ORDER BY 1 LIMIT 0",
+        "SELECT INTO TEMP scratch FROM t WHERE x > 0",
+        "SELECT INTO LOCAL TEMPORARY TABLE scratch FROM t",
+        "SELECT x INTO GLOBAL TEMP scratch FROM t",
+        "SELECT INTO UNLOGGED TABLE scratch FROM t",
+    ] { check_val_accept(sql, "postgres") }
+    assert parse_sql_with_dialect("SELECT; SELECT FROM t; SELECT UNION ALL SELECT;", "postgres")?.len() == 3
+    check_val_error("SELECT DISTINCT", "postgres", "an expression, found: EOF")
+    check_val_error("SELECT DISTINCT FROM t", "postgres", "Expected: an expression, found: FROM")
+    check_val_error("SELECT DISTINCT ON (x) FROM t", "postgres", "Expected: an expression, found: FROM")
+    check_val_error("SELECT DISTINCT ON () x FROM t", "postgres", "an expression, found: )")
+    check_val_error("SELECT UNION", "postgres", "query body, found: EOF")
+    check_val_error("SELECT FROM", "postgres", "identifier, found: EOF")
+    check_val_error("SELECT FROM WHERE true", "postgres", "a relation name")
+    check_val_error("SELECT INTO FROM t", "postgres", "a relation name")
+    check_val_error("SELECT INTO TEMP UNLOGGED TABLE scratch", "postgres", "end of statement, found: TABLE")
+    check_val_error("SELECT WHERE", "postgres", "an expression, found: EOF")
+    for dialect in ["generic", "duckdb", "redshift", "ansi"] {
+        check_val_error("SELECT", dialect, "an expression, found: EOF")
+    }
+}
+
+test "PostgreSQL schema statements and RETURNING cannot become implicit output labels" {
+    for word in ["CREATE", "GRANT"] {
+        check_val_accept("SELECT n AS $word FROM t", "postgres")
+        check_val_error("SELECT n $word FROM t", "postgres", "end of statement")
+        check_val_error("SELECT * FROM t $word", "postgres", "end of statement")
+        check_val_error("SELECT * FROM t AS $word", "postgres", "an identifier after AS")
+    }
+    check_val_accept("INSERT INTO zerocol SELECT RETURNING ctid, *", "postgres")
+    check_val_error("SELECT RETURNING ctid", "postgres", "end of statement")
+    check_val_error("SELECT * FROM (SELECT RETURNING ctid) q", "postgres", "Expected: )")
+}
+
+test "PostgreSQL permits SQL special expressions as table functions" {
+    check_val_accept("SELECT * FROM collation for ('x'::text) col, cast(1+2 AS int4) i4", "postgres")
+    check_val_accept("SELECT * FROM t, LATERAL COLLATION FOR (t.x) WITH ORDINALITY AS c(n, i)", "postgres")
+    check_val_error("SELECT * FROM COLLATION FOR (x, y)", "postgres", "Expected: )")
+    check_val_error("SELECT * FROM COLLATION FOR x", "postgres", "Expected: (")
+    check_val_error("SELECT * FROM CAST(1+2 AS)", "postgres", "Expected:")
+}
+
+test "SQLite VALUES only accepts a query tail after a final SELECT" {
+    check_val_accept("VALUES(1) UNION ALL SELECT 2 ORDER BY 1 LIMIT 1", "sqlite")
+    check_val_accept("SELECT * FROM (VALUES(1),(2)) ORDER BY 1 LIMIT 1", "sqlite")
+    check_val_error("VALUES(1) ORDER BY 1", "sqlite", "a SELECT before ORDER BY or LIMIT")
+    check_val_error("SELECT 1 UNION ALL VALUES(2) LIMIT 1", "sqlite", "a SELECT before ORDER BY or LIMIT")
+    check_val_accept("SELECT 1 UNION ALL VALUES(2) LIMIT 1", "postgres")
+}
+
+test "SQLite GROUP BY uses expressions without grouping quantifiers" {
+    check_val_accept("SELECT k, count(*) FROM t GROUP BY k, lower(x), 1", "sqlite")
+    check_val_accept(r#"SELECT "ALL", COUNT(*) FROM t GROUP BY "ALL""#, "sqlite")
+    check_val_error("SELECT k FROM t GROUP BY ALL", "sqlite", "Expected: an expression")
+    check_val_error("SELECT k FROM t GROUP BY DISTINCT k", "sqlite", "Expected: an expression")
+    check_val_error("SELECT k FROM t GROUP BY k, ALL", "sqlite", "Expected: an expression")
+    check_val_accept("SELECT k FROM t GROUP BY ALL", "duckdb")
+}
+
+test "SQLite projection modifiers and post-group clauses follow SELECT grammar" {
+    check_val_accept("SELECT top, top(5) AS n, t.top FROM t", "sqlite")
+    check_val_accept("SELECT DISTINCT top x FROM t WHERE x GROUP BY x HAVING count(*)>1 WINDOW w AS ()", "sqlite")
+    check_val_accept("SELECT x FROM t WINDOW 'w' AS (ORDER BY x)", "sqlite")
+    check_val_accept("SELECT * FROM ((t AS inner_a) mid_a) outer_a", "sqlite")
+    check_val_error("SELECT TOP 3 x FROM t", "sqlite", "end of statement, found: 3")
+    check_val_error("SELECT DISTINCT ON (x) x FROM t", "sqlite", "an expression, found: ON")
+    check_val_error("SELECT x INTO dst FROM t", "sqlite", "a SELECT without INTO")
+    check_val_error("SELECT x FROM t WINDOW select AS ()", "sqlite", "identifier, found: select")
+    for clause in ["START WITH 1", "CONNECT BY id", "QUALIFY true", "DISTRIBUTE BY id", "SORT BY id", "CLUSTER BY id"] {
+        check_val_error("SELECT x FROM t WHERE x>0 $clause", "sqlite", "end of statement")
+    }
+    check_val_error("SELECT x FROM t WINDOW w AS () QUALIFY x", "sqlite", "end of statement, found: QUALIFY")
+    check_val_error("SELECT x,", "sqlite", "an expression, found: EOF")
+    check_val_error("SELECT x, ORDER BY 1", "sqlite", "an expression, found: ORDER")
+}

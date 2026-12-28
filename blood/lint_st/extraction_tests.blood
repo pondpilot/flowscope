@@ -1,0 +1,86 @@
+namespace flowscope
+
+test "ST05 counts eligible anonymous sources without warning on bare table functions" {
+    let config = fix_config(["LINT_ST_005"])
+    let opts = FixOptions { include_unsafe: true }
+    let examples: Vec<(str, str, u64)> = [
+        ("fn((SELECT 1))", "prep_2", 1), ("fn((SELECT 1)) f", "prep_1", 1),
+        ("fn((SELECT u.k FROM q))", "prep_1", 1), ("LATERAL (SELECT 1)", "prep_2", 1),
+        ("((SELECT 1))", "prep_2", 2), ("((SELECT 1)) y", "prep_1", 2),
+        ("(VALUES ((SELECT 1)))", "prep_2", 2),
+    ]
+    for (input, alias, count) in examples {
+        let sql = "SELECT u.k FROM u JOIN $input ON true JOIN (SELECT k FROM q) ON true"
+        let hits = lint_test_findings(sql, "ansi", "LINT_ST_005")?
+        let start = sql.find("(SELECT k FROM q)")?
+        assert hits.len() == count && hits[count - 1].span == .Some(Span { start, end: start + 1 })
+        let body = sql.replace("(SELECT k FROM q)", alias)
+        assert !fix_sql(sql, "ansi", config, FixOptions {}).changed
+        let fixed = fix_sql(sql, "ansi", config, opts)
+        assert fixed.sql == "WITH $alias AS (SELECT k FROM q)\n$body"
+        assert !fix_sql(fixed.sql, "ansi", config, opts).changed
+    }
+}
+
+test "ST05 assigns names before editing and inserts definitions before their consumers" {
+    let config = fix_config(["LINT_ST_005"])
+    let opts = FixOptions { include_unsafe: true }
+    for (table, name) in [("b", "prep_2"), ("b AS z", "prep_1")] {
+        let query = "SELECT u.k FROM u JOIN ($table JOIN (SELECT 1) ON true) ON true"
+        let body = query.replace("(SELECT 1)", name)
+        assert fix_sql(query, "ansi", config, opts).sql == "WITH $name AS (SELECT 1)\n$body"
+    }
+    let first = "SELECT * FROM b JOIN (SELECT 1) ON true"
+    let root = "SELECT * FROM u JOIN (SELECT 2) ON true"
+    let sql = "WITH src AS ($first) $root"
+    let decl = first.replace("(SELECT 1)", "prep_2")
+    let body = root.replace("(SELECT 2)", "prep_1")
+    let fixed = fix_sql(sql, "ansi", config, opts)
+    assert fixed.sql == "WITH prep_2 AS (SELECT 1),\nsrc AS ($decl),\nprep_1 AS (SELECT 2)\n$body"
+    assert !fix_sql(fixed.sql, "ansi", config, opts).changed
+    let claimed = "WITH prep_1 AS (SELECT 0) $root"
+    let after = root.replace("(SELECT 2)", "prep_2")
+    assert fix_sql(claimed, "ansi", config, opts).sql == "WITH prep_1 AS (SELECT 0),\nprep_2 AS (SELECT 2)\n$after"
+}
+
+test "ST05 retains the names planned for immediate dependencies in a CTE" {
+    let config = fix_config(["LINT_ST_005"])
+    let opts = FixOptions { include_unsafe: true }
+    let inner = "SELECT * FROM b JOIN (SELECT 1) ON 1=1 JOIN (SELECT 2) ON 1=1"
+    let root = "SELECT * FROM u JOIN (x JOIN (SELECT 3) ON 1=1) ON 1=1"
+    let sql = "WITH src AS (SELECT * FROM q JOIN ($inner) ON 1=1) $root"
+    let output = root.replace("(SELECT 3)", "prep_2")
+    let parent = inner.replace("(SELECT 1)", "prep_4").replace("(SELECT 2)", "prep_5")
+    let defs = "prep_4 AS (SELECT 1),\nprep_5 AS (SELECT 2),\nprep_3 AS ($parent)"
+    let fixed = fix_sql(sql, "ansi", config, opts)
+    assert fixed.sql == "WITH $defs,\nsrc AS (SELECT * FROM q JOIN prep_3 ON 1=1),\nprep_2 AS (SELECT 3)\n$output"
+    assert !fix_sql(fixed.sql, "ansi", config, opts).changed
+    let child = "SELECT ? AS a FROM b JOIN (SELECT ? AS k) d ON b.k=d.k"
+    let bound = "WITH src AS (SELECT * FROM q JOIN ($child) c ON q.a=c.a) SELECT * FROM src"
+    assert fix_sql(bound, "sqlite", config, opts).sql ==
+        "WITH c AS ($child),\nsrc AS (SELECT * FROM q JOIN c ON q.a=c.a)\nSELECT * FROM src"
+}
+
+test "ST05 keeps the statement intact when bracketed table edits overlap" {
+    let config = fix_config(["LINT_ST_005"])
+    let opts = FixOptions { include_unsafe: true }
+    let examples: Vec<(str, u64)> = [
+        ("((b) JOIN (SELECT k FROM q) x ON 1=1)", 3),
+        ("((fn((SELECT 1))))", 2),
+        ("(((fn((SELECT 1)))) JOIN (SELECT k FROM q) x ON 1=1)", 3),
+    ]
+    for (group, count) in examples {
+        let sql = "SELECT u.k FROM u JOIN $group ON true JOIN (SELECT 2) ON true"
+        let hits = lint_test_findings(sql, "ansi", "LINT_ST_005")?
+        assert hits.len() == count
+        for hit in hits { assert hit.autofix.is_none() }
+        assert !fix_sql(sql, "ansi", config, opts).changed
+    }
+    // T-SQL represents this VALUES input as a table expression, not
+    // an overlapping bracketed element. Its joined query is independent.
+    let sql = "SELECT u.k FROM u JOIN ((VALUES ((SELECT 1))) JOIN (SELECT k FROM q) ON 1=1) ON 1=1"
+    let body = sql.replace("(SELECT k FROM q)", "prep_2")
+    assert fix_sql(sql, "mssql", config, opts).sql == "WITH prep_2 AS (SELECT k FROM q)\n$body"
+    let conflict = sql.replace(" JOIN (SELECT k", " f JOIN (SELECT k")
+    assert !fix_sql("$conflict JOIN (SELECT 2) ON 1=1", "mssql", config, opts).changed
+}

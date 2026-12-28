@@ -1,0 +1,139 @@
+namespace flowscope
+
+test "LT01 separates nested struct closers without splitting ARRAY contents or a shift" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"layout":{"type":{
+        "end_angle_bracket":{"spacing_before":"single"}
+    }}}}"#)?
+    let sql = "SELECT CAST(x AS ARRAY<ARRAY<INT64>>), CAST(y AS STRUCT<v ARRAY<INT64>>), a>>2 FROM t"
+    let fixed = "SELECT CAST(x AS ARRAY<ARRAY<INT64>>), CAST(y AS STRUCT<v ARRAY<INT64> >), a >> 2 FROM t"
+    let issues = lt_test_rule(sql, "bigquery", cfg, "LINT_LT_001")
+    assert issues.len() == 3
+    assert issues[0].message == "Expected single whitespace between end angle bracket '>' and end angle bracket '>'."
+    assert issues[0].span == .Some(Span { start: 70, end: 71 })
+    assert issues[0].autofix is .Some(patch) && patch.edits[0].span == Span { start: 70, end: 70 }
+    assert lt_fixed(sql, issues) == fixed
+    for (dialect, input, expected) in [
+        ("bigquery", sql, fixed),
+        ("sparksql", "SELECT CAST(y AS STRUCT<v: ARRAY<INT>>), x>>>2 FROM t",
+            "SELECT CAST(y AS STRUCT<v: ARRAY<INT> >), x >>> 2 FROM t"),
+        ("databricks", "SELECT CAST(y AS STRUCT<v: ARRAY<INT>>), x>>>2 FROM t",
+            "SELECT CAST(y AS STRUCT<v: ARRAY<INT> >), x >>> 2 FROM t"),
+        ("bigquery", "SELECT CAST(y AS STRUCT<v ARRAY<INT64> /*keep*/ >), a>>2 FROM t",
+            "SELECT CAST(y AS STRUCT<v ARRAY<INT64> /*keep*/ >), a >> 2 FROM t")
+    ] {
+        for unsafe in [false, true] {
+            let options = FixOptions { include_unsafe: unsafe }
+            assert fix_sql(input, dialect, cfg, options).sql == expected
+            assert !fix_sql(expected, dialect, cfg, options).changed
+        }
+        assert lint_source(expected, dialect, cfg, .None).is_empty()
+    }
+    let wrapped = "SELECT CAST(y AS STRUCT<v ARRAY<INT64>\r\n>) FROM t"
+    assert lt_test_rule(wrapped, "bigquery", cfg, "LINT_LT_001").is_empty()
+    let inline = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"layout":{"type":{
+        "end_angle_bracket":{"spacing_before":"single:inline"}
+    }}}}"#)?
+    assert fix_sql(wrapped, "bigquery", inline, FixOptions {}).sql ==
+        "SELECT CAST(y AS STRUCT<v ARRAY<INT64> >) FROM t"
+}
+
+test "LT01 applies the array literal policy independently of casts and struct fields" {
+    let code = "LINT_LT_001"
+    let literal = std.json.Value.parse(r#"{"ruleConfigs":{"layout":{"type":{
+        "typed_array_literal":{"spacing_within":"any"}
+    }}}}"#)?
+    let data = std.json.Value.parse(r#"{"ruleConfigs":{"layout":{"type":{
+        "data_type":{"spacing_within":"any"}
+    }}}}"#)?
+    let fields = std.json.Value.parse(r#"{"ruleConfigs":{"layout":{"type":{
+        "struct_type_schema":{"spacing_within":"any"}
+    }}}}"#)?
+    lt_check_reflow("SELECT ARRAY < STRUCT < v  INT64 > > [ STRUCT(1) ], a+b FROM t",
+        "SELECT ARRAY < STRUCT < v  INT64 > > [ STRUCT(1) ], a + b FROM t", "bigquery", literal, code)
+    lt_check_reflow("SELECT  CAST(y AS ARRAY < INT64 >), ARRAY < INT64 > [ 1,2 ], a+b FROM t",
+        "SELECT CAST(y AS ARRAY < INT64 >), ARRAY<INT64>[1, 2], a + b FROM t", "bigquery", data, code)
+    lt_check_reflow("SELECT CAST(y AS ARRAY < INT64 >), CAST(x AS STRUCT < v  INT64 >), a+b FROM t",
+        "SELECT CAST(y AS ARRAY<INT64>), CAST(x AS STRUCT< v  INT64 >), a + b FROM t", "bigquery", fields, code)
+}
+
+test "LT01 disambiguates ARRAY comparisons and literals using the dialect's operand grammar" {
+    let code = "LINT_LT_001"
+    lt_check_reflow("SELECT ARRAY<INT>[1], ARRAY < item >[1], ARRAY < unknown >[2] FROM t",
+        "SELECT ARRAY <INT> [1], ARRAY < item > [1], ARRAY <unknown> [2] FROM t", "flink", .Null, code)
+    lt_check_reflow("SELECT ARRAY < item >[1], ARRAY < item >'value' FROM t",
+        "SELECT ARRAY<item>[1], ARRAY < item > 'value' FROM t", "starrocks", .Null, code)
+    for dialect in ["flink", "starrocks", "bigquery", "databricks"] {
+        assert lt_test_rule("SELECT * FROM t WHERE array < x AND y > 3", dialect, .Null, code).is_empty()
+    }
+}
+
+test "LT01 honors primitive, named field and container spacing at their own boundaries" {
+    let code = "LINT_LT_001"
+    let field = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"layout":{"type":{
+        "data_type_identifier":{"spacing_before":"any"}
+    }}}}"#)?
+    let primitive = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"layout":{"type":{
+        "primitive_type":{"spacing_before":"any"}
+    }}}}"#)?
+    let colon = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"layout":{"type":{
+        "colon":{"spacing_after":"touch"}
+    }}}}"#)?
+    let data = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"layout":{"type":{
+        "data_type":{"spacing_after":"any"}
+    }}}}"#)?
+    lt_check_reflow("SELECT CAST(x AS  STRUCT < k  STRING , v  DECIMAL(10, 2)  >  ) FROM tb",
+        "SELECT CAST(x AS STRUCT<k  STRING, v  DECIMAL(10, 2)>) FROM tb", "bigquery", field, code)
+    let spark = "SELECT CAST(x AS  STRUCT < k:  STRING , v:  DECIMAL(10, 2)  >  ) FROM tb"
+    for dialect in ["sparksql", "databricks"] {
+        lt_check_reflow(spark, "SELECT CAST(x AS STRUCT<k:  STRING, v:  DECIMAL(10, 2)>) FROM tb",
+            dialect, primitive, code)
+        lt_check_reflow(spark, "SELECT CAST(x AS STRUCT<k:STRING, v:DECIMAL(10, 2)>) FROM tb", dialect, colon, code)
+    }
+    let map = "SELECT CAST(x AS  MAP <  INT  ,  ARRAY < INT >  >  ) FROM tb"
+    let fixed = "SELECT CAST(x AS MAP <INT, ARRAY<INT >  >  ) FROM tb"
+    lt_check_reflow(map, fixed, "trino", data, code)
+    assert fix_sql(map, "trino", data, FixOptions {}).sql == fixed
+}
+
+test "LT01 applies literal spacing between a type and its values, leaving accessors alone" {
+    let code = "LINT_LT_001"
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"layout":{"type":{
+        "typed_array_literal":{"spacing_within":"single"},"typed_struct_literal":{"spacing_within":"single"}
+    }}}}"#)?
+    for dialect in ["hive", "impala"] {
+        lt_check_reflow("SELECT ARRAY < INT > [ 1 ,2 ],  0 FROM t", "SELECT ARRAY<INT> [1, 2], 0 FROM t",
+            dialect, config, code)
+        lt_check_reflow("SELECT x::ARRAY < INT > [ 1 ], a + b FROM t", "SELECT x::ARRAY<INT>[1], a + b FROM t",
+            dialect, config, code)
+    }
+    let sql = "SELECT STRUCT < x INT64 >(1),STRUCT( 1 AS x ),ARRAY[ 1,2 ], ARRAY(SELECT 1) FROM t"
+    let fixed = "SELECT STRUCT<x INT64> (1), STRUCT (1 AS x), ARRAY [1, 2], ARRAY(SELECT 1) FROM t"
+    lt_check_reflow(sql, fixed, "bigquery", config, code)
+    assert fix_sql(sql, "bigquery", config, FixOptions {}).sql == fixed
+    assert !fix_sql(fixed, "bigquery", config, FixOptions {}).changed
+    let broken = "SELECT STRUCT\n(1 AS x), STRUCT<INT64>\n(1) FROM t"
+    assert lt_test_rule(broken, "bigquery", .Null, code).is_empty()
+    let inner = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"layout":{"type":{
+        "struct_literal":{"spacing_within":"any"},"array_literal":{"spacing_within":"touch"}
+    }}}}"#)?
+    lt_check_reflow("SELECT STRUCT ( x,  y ) , ARRAY [ 3, 4 ],  f(1,2) FROM t",
+        "SELECT STRUCT( x,  y ), ARRAY[3,4], f(1, 2) FROM t", "bigquery", inner, code)
+}
+
+test "LT01 closes a constructor style at the bracket even across comments" {
+    let code = "LINT_LT_001"
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"layout":{"type":{
+        "typed_struct_literal":{"spacing_after":"touch"},"array_literal":{"spacing_after":"any"}
+    }}}}"#)?
+    let sql = "SELECT STRUCT<INT64> /*note*/ ( 1 ), STRUCT (2) /*after*/, f(x)  AS extra FROM t"
+    let fixed = "SELECT STRUCT<INT64> /*note*/ (1), STRUCT(2) /*after*/, f(x) AS extra FROM t"
+    lt_check_reflow(sql, fixed, "bigquery", config, code)
+    assert fix_sql(sql, "bigquery", config, FixOptions {}).sql == fixed
+    lt_check_reflow("SELECT ARRAY[2,3] /*last*/, arr[1]  AS b FROM t",
+        "SELECT ARRAY[2, 3] /*last*/, arr[1] AS b FROM t", "bigquery", config, code)
+    let inner = std.json.Value.parse(r#"{"enabledRules":["LT01"],"ruleConfigs":{"layout":{"type":{
+        "typed_struct_literal":{"spacing_within":"any"}
+    }}}}"#)?
+    lt_check_reflow("SELECT STRUCT /*note*/ ( 1 AS a , 2 AS b ) , f( a,b ) FROM t",
+        "SELECT STRUCT /*note*/ ( 1 AS a , 2 AS b ), f(a, b) FROM t", "bigquery", inner, code)
+}

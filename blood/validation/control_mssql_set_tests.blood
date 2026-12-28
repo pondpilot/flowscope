@@ -1,0 +1,66 @@
+namespace flowscope
+
+test "T-SQL SET distinguishes session switches, constants, and transaction modes" {
+    for dialect in ["mssql", "fabric"] {
+        for sql in [
+            "SET NOCOUNT, ANSI_WARNINGS, XACT_ABORT ON", "SET NO_BROWSETABLE OFF",
+            "SET IDENTITY_INSERT db..t ON", "SET STATISTICS IO, TIME, PROFILE, XML ON",
+            "SET OFFSETS SELECT, FROM, PARAM, EXEC, PROC, ORDER, COMPUTE, TABLE, STATEMENT OFF",
+            "SET ROWCOUNT @count", "SET TEXTSIZE -1", "SET ERRLVL 2147483647",
+            "SET LANGUAGE British, DATEFIRST 1, DATEFORMAT dmy", "SET DEADLOCK_PRIORITY LOW",
+            "SET FIPS_FLAGGER 'intermediate', QUERY_GOVERNOR_COST_LIMIT 10",
+            "SET FIPS_FLAGGER OFF", "SET CONTEXT_INFO 0x010203", "SET LOCK_TIMEOUT -1",
+            "SET TRAN ISOLATION LEVEL READ COMMITTED", "SET TRANSACTION ISOLATION LEVEL SNAPSHOT"
+        ] { check_val_accept(sql, dialect) }
+        let sql = "SET TRAN ISOLATION LEVEL REPEATABLE READ SET NOCOUNT ON SELECT 1"
+        assert parse_sql_with_dialect(sql, dialect)?.len() == 3
+        for bad in [
+            "SET TRAN", "SET TRANSACTION READ ONLY", "SET TRANSACTION ISOLATION LEVEL READ ONLY",
+            "SET TRAN ISOLATION LEVEL SERIALIZABLE, READ ONLY", "SET TIME ZONE 'UTC'", "SET ROLE x",
+            "SET NOCOUNT 1", "SET NOCOUNT, INVALID ON", "SET NOEXEC = 1", "SET INVALID ON",
+            "SET IDENTITY_INSERT server.db.dbo.t OFF", "SET IDENTITY_INSERT @t ON",
+            "SET STATISTICS PROFILE ON, IO OFF", "SET OFFSETS WHERE ON", "SET OFFSETS SELECT, ON",
+            "SET ROWCOUNT -1", "SET ROWCOUNT 1+1", "SET TEXTSIZE @n", "SET ERRLVL 2147483648",
+            "SET DATEFIRST DEFAULT", "SET DATEFIRST 1, ROWCOUNT 5", "SET LOCK_TIMEOUT (SELECT 1)",
+            "SET FIPS_FLAGGER 'invalid'", "SET FIPS_FLAGGER N'FULL'", "SET LANGUAGE x.y"
+        ] { assert (try parse_sql_with_dialect(bad, dialect)).is_err() }
+    }
+}
+
+test "SQL Server variables accept one property or a mutator method in SET" {
+    for dialect in ["mssql", "fabric"] {
+        for sql in [
+            "SET @x.amount += 1", "SET @x::[text] ||= N'abc'", "SET @x.[select] = NULL",
+            "SET @x::member = (SELECT id FROM src)", "SET @x.method()",
+            "SET @x::method(1,DEFAULT,(SELECT v FROM t))", "SET @c = CURSOR LOCAL FOR SELECT id FROM t",
+            "SET @a = 1, @b -= 2, @c ||= @d"
+        ] { check_val_accept(sql, dialect) }
+        for sql in [
+            "SET x = 1", "SET [@x] = 1", "SET @x..a = 1", "SET @x.a.b = 1", "SET @x.@p = 2",
+            "SET @x::select = 3", "SET @x.a = DEFAULT", "SET @x::member = CURSOR FOR SELECT 1",
+            "SET @x.method(*)", "SET @x::method(1,)", "SET @x.method() = 1", "SET @x.a = b=b",
+            "SET @x.a = 1, @y=2", "SET @x = 1, @y.a=2"
+        ] { assert (try parse_sql_with_dialect(sql, dialect)).is_err() }
+    }
+}
+
+test "SQLFluff session extensions retain known settings and complete values" {
+    for dialect in ["mssql", "fabric"] {
+        for sql in [
+            "SET DATEFORMAT = dmy", "SET RESULT_SET_CACHING ON", "SET NOCOUNT ON, ANSI_NULLS OFF",
+            "SET DATEFIRST=1", "SET ROWCOUNT @n, NOCOUNT ON", "SET FIPS_FLAGGER 'other'",
+            "SET @x = DEFAULT", "SET @x = 1, @y = DEFAULT", "SET @v += SELECT k FROM t",
+            "SET @x = WITH q AS (SELECT k FROM t) SELECT * FROM q",
+            "SET STATISTICS IO, NOCOUNT ON", "SET NOCOUNT, IDENTITY_INSERT dbo.t OFF",
+            "SET NOCOUNT, STATISTICS IO, TIME ON"
+        ] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+            assert parse_sql_input(sql, dialect, true)?.len() == 1
+        }
+        for sql in ["SET INVALID ON", "SET DATEFORMAT =", "SET ROWCOUNT", "SET NOCOUNT ON,",
+            "SET OFFSETS WHERE ON", "SET @x::member(1,)", "SET TRAN ISOLATION LEVEL READ",
+            "SET DATEFORMAT = invalid", "SET STATISTICS IO, INVALID ON", "SET @v = SELECT FROM"] {
+            assert (try parse_sql_input(sql, dialect, true)).is_err()
+        }
+    }
+}

@@ -1,0 +1,41 @@
+namespace flowscope
+
+test "ST05 and ST11 visit Redshift array references at their original byte positions" {
+    let prefix = "-- λ😄\r\nSELECT "
+    let tail = "FROM t LEFT JOIN u ON u.k=t.k"
+    for value in ["[u.x]", "t.x [u.k]", "[x]", "t.x [x]"] {
+        assert lint_source("$prefix$value, t.k $tail", "redshift", fix_config(["LINT_ST_011"]), .None).is_empty()
+    }
+    let sql = "${prefix}[t.x], t.k $tail"
+    let hits = lint_test_findings(sql, "redshift", "LINT_ST_011")?
+    let at = sql.find("u ON")?
+    assert hits.len() == 1 && hits[0].span == .Some(Span { start: at, end: at + 1 })
+    let config = fix_config(["LINT_ST_005"])
+    for value in ["[t.k]", "[T.k]", "[t].k"] {
+        let query = "SELECT 1 FROM t JOIN (SELECT $value FROM j) x ON TRUE"
+        if value == "[t.k]" { assert lint_source(query, "redshift", config, .None).is_empty() }
+        else { assert lint_test_findings(query, "redshift", "LINT_ST_005")?.len() == 1 }
+        assert !fix_sql(query, "redshift", config, FixOptions { include_unsafe: true }).changed
+    }
+}
+
+test "Redshift fixes move complete arrays and preserve the inside of bracket tokens" {
+    let prefix = "-- λ😄\r\nSELECT "
+    let config = fix_config(["LINT_ST_006"])
+    let sql = "${prefix}[u.x], t.k FROM t LEFT JOIN u ON t.k=u.k"
+    let fixed = fix_sql(sql, "redshift", config, FixOptions {})
+    assert fixed.sql == sql.replace("[u.x], t.k", "t.k, [u.x]")
+    assert !fix_sql(fixed.sql, "redshift", config, FixOptions {}).changed
+    let body = "[CASE WHEN t.k=1 THEN TRUE ELSE FALSE END]"
+    for (query, code, name) in [
+        ("$prefix$body FROM t", "LINT_ST_002", "t.k=1"),
+        ("${prefix}t.x $body FROM t", "LINT_ST_002", "t.k=1"),
+        ("${prefix}t.x FROM t JOIN u ON [u.k>t.k]", "LINT_ST_009", "u.k"),
+    ] {
+        let at = query.find(name)?
+        let hits = lint_test_findings(query, "redshift", code)?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: at, end: at + name.len() })
+        assert hits[0].autofix.is_none()
+        assert !fix_sql(query, "redshift", fix_config([code.clone()]), FixOptions { include_unsafe: true }).changed
+    }
+}

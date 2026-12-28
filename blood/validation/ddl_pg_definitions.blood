@@ -1,0 +1,96 @@
+namespace flowscope
+
+// A rule embeds statements, but its action list has a smaller grammar than
+// a script. In particular another DDL statement cannot be an action.
+priv fn val_pg_rule_action(mut p: ValParser) fails { ValError } {
+    if !(val_key(p) is "SELECT" | "WITH" | "TABLE" | "VALUES" | "(" | "INSERT" | "UPDATE" | "DELETE" | "NOTIFY") {
+        fail val_expected(p, "a query, INSERT, UPDATE, DELETE or NOTIFY")
+    }
+    val_statement(mut p)?
+}
+
+priv fn val_pg_rule(mut p: ValParser) fails { ValError } {
+    val_pg_object(mut p, false)?
+    val_need(mut p, "AS")?
+    val_need(mut p, "ON")?
+    if !(val_key(p) is "SELECT" | "INSERT" | "UPDATE" | "DELETE") {
+        fail val_expected(p, "SELECT, INSERT, UPDATE or DELETE")
+    }
+    p.i += 1
+    val_need(mut p, "TO")?
+    val_pg_object(mut p)?
+    if val_take(mut p, "WHERE") { val_expr(mut p)? }
+    val_need(mut p, "DO")?
+    if !val_take(mut p, "ALSO") { let _ = val_take(mut p, "INSTEAD") }
+    if val_take(mut p, "NOTHING") { return }
+    if !val_take(mut p, "(") {
+        val_pg_rule_action(mut p)?
+        return
+    }
+    // PostgreSQL allows empty actions, including a trailing semicolon.
+    while !val_take(mut p, ")") {
+        if val_take(mut p, ";") { continue }
+        val_pg_rule_action(mut p)?
+        if val_take(mut p, ")") { break }
+        val_need(mut p, ";")?
+    }
+}
+
+priv fn val_pg_language(mut p: ValParser) fails { ValError } {
+    let _ = val_take(mut p, "TRUSTED")
+    let _ = val_take(mut p, "PROCEDURAL")
+    val_need(mut p, "LANGUAGE")?
+    val_pg_ident(mut p)?
+    if !val_take(mut p, "HANDLER") { return }
+    val_pg_name(mut p)?
+    if val_take(mut p, "INLINE") { val_pg_name(mut p)? }
+    if val_take(mut p, "VALIDATOR") { val_pg_name(mut p)? }
+    else if val_take(mut p, "NO") { val_need(mut p, "VALIDATOR")? }
+}
+
+priv fn val_pg_transform(mut p: ValParser, creating: bool) fails { ValError } {
+    val_need(mut p, "FOR")?
+    val_standalone_type(mut p)?
+    val_need(mut p, "LANGUAGE")?
+    val_pg_ident(mut p)?
+    if !creating { return }
+    val_need(mut p, "(")?
+    let from_sql = false
+    let to_sql = false
+    loop {
+        if !from_sql && val_take(mut p, "FROM") { from_sql = true }
+        else if !to_sql && val_take(mut p, "TO") { to_sql = true }
+        else { fail val_expected(p, "a new FROM SQL or TO SQL direction") }
+        val_need(mut p, "SQL")?
+        val_need(mut p, "WITH")?
+        val_need(mut p, "FUNCTION")?
+        val_pg_conversion_function(mut p)?
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_pg_alter_domain(mut p: ValParser) fails { ValError } {
+    val_pg_object(mut p)?
+    if val_pair(mut p, "SET", "DEFAULT") { val_expr(mut p)? }
+    else if val_pair(mut p, "DROP", "DEFAULT") || val_triple(mut p, "SET", "NOT", "NULL") ||
+        val_triple(mut p, "DROP", "NOT", "NULL") { return }
+    else if val_take(mut p, "ADD") {
+        if val_take(mut p, "CONSTRAINT") { val_pg_object(mut p, false)? }
+        if val_take(mut p, "CHECK") { val_check_expr(mut p)? }
+        else {
+            let _ = val_take(mut p, "NOT")
+            val_need(mut p, "NULL")?
+        }
+        let _ = val_pair(mut p, "NOT", "VALID")
+    } else if val_pair(mut p, "DROP", "CONSTRAINT") {
+        if val_take(mut p, "IF") { val_need(mut p, "EXISTS")? }
+        val_pg_object(mut p, false)?
+        if !val_take(mut p, "CASCADE") { let _ = val_take(mut p, "RESTRICT") }
+    } else if val_pair(mut p, "RENAME", "CONSTRAINT") {
+        val_pg_object(mut p, false)?
+        val_need(mut p, "TO")?
+        val_pg_object(mut p, false)?
+    } else if val_pair(mut p, "VALIDATE", "CONSTRAINT") { val_pg_object(mut p, false)? }
+    else if !val_pg_rename_owner(mut p)? { fail val_expected(p, "an ALTER DOMAIN action") }
+}

@@ -1,0 +1,202 @@
+namespace flowscope
+
+// Some dialects allow string delimiters in a qualified column. A
+// Snowflake stage or positional column has its own reference grammar.
+priv fn st_case_column_end(t: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
+    if dialect == "clickhouse" { return al_rf_column_end(t, start, end, dialect) }
+    if dialect == "databricks" && start + 3 < end && t[start].text == ":" && t[start + 2].text == "." {
+        return st_reference_end(t, start + 1, end, dialect)
+    }
+    st_reference_end(t, start, end, dialect)
+}
+
+// Compare leaves separately so a string literal and an identifier never
+// become equal by formatting. ST04 compares the raw children of an entire
+// expression, including its internal trivia. ST02 ignores whitespace and
+// compares comments inside multipart references separately.
+priv fn st_same_expr(doc: LintInput, a: u64, b: u64, x: u64, y: u64, nested: bool = false) -> bool {
+    if b - a != y - x { return false }
+    let t = doc.tokens
+    let dialect = if doc.dialect == "fabric" { "mssql" } else { doc.dialect }
+    for i in a..b {
+        let j = x + (i - a)
+        if t[i].kind != t[j].kind { return false }
+        if nested && i > a && dialect != "generic" &&
+            doc.sql[t[i - 1].end..t[i].start] != doc.sql[t[j - 1].end..t[j].start] { return false }
+        if t[i].text == t[j].text { continue }
+        if dialect == "generic" {
+            // Generic SQL has no declared identifier folding policy.
+            if t[i].kind != "word" || t[i].upper != t[j].upper { return false }
+            return format_sql(t, a, b, dialect) == format_sql(t, x, y, dialect)
+        }
+        if st_case_piece(t, a, i, b, dialect) != st_case_piece(t, x, j, y, dialect) { return false }
+    }
+    true
+}
+
+// CAST and :: can take both keyword types and catalog names. An
+// unrecognized type identifier retains its spelling. Precision and
+// length arguments do not turn a type into a function call.
+priv fn st_case_type_keyword(t: Vec<Token>, i: u64, dialect: str) -> bool {
+    let key = t[i].upper
+    let next = val_at(t, i + 1)
+    let family = dialect_family(dialect)
+    if family is "databricks" | "trino" | "hive" | "redshift" | "exasol" { return true }
+    if dialect is "bigquery" | "clickhouse" | "teradata" { return false }
+    if key == "DOUBLE" { return next == "PRECISION" }
+    if key is "TIME" | "TIMESTAMP" { return dialect != "sqlite" }
+    if (key is "CHARACTER" | "BINARY") && (next is "VARYING" | "LARGE") { return true }
+    if family == "mysql" { return key is "SIGNED" | "UNSIGNED" }
+    if !(family is "postgres" | "duckdb" | "mssql" | "vertica") { return false }
+    if key is "SMALLINT" | "INT" | "BIGINT" | "REAL" | "FLOAT" | "DECIMAL" | "NUMERIC" |
+        "MONEY" | "CHAR" | "VARCHAR" | "DATE" { return true }
+    if family == "mssql" {
+        return key is "TINYINT" | "BIT" | "SMALLMONEY" | "DEC" | "SMALLDATETIME" | "DATETIME" |
+            "DATETIME2" | "DATETIMEOFFSET" | "CHARACTER" | "TEXT" | "NCHAR" | "NATIONAL" |
+            "NVARCHAR" | "NTEXT" | "BINARY" | "VARBINARY" | "IMAGE" | "CURSOR" | "SQL_VARIANT" |
+            "TABLE" | "ROWVERSION" | "UNIQUEIDENTIFIER" | "XML" | "JSON" | "GEOGRAPHY" |
+            "GEOMETRY" | "HIERARCHYID" | "VECTOR"
+    }
+    if key is "INTEGER" | "INT8" | "FLOAT8" | "BOOLEAN" | "BYTEA" | "UUID" | "INTERVAL" { return true }
+    if family == "vertica" {
+        return key is "TINYINT" | "DATETIME" | "SMALLDATETIME" | "NUMBER" | "GEOMETRY" |
+            "GEOGRAPHY" | "LONG" | "BINARY" | "VARBINARY" | "RAW"
+    }
+    (key is "INT2" | "INT4" | "FLOAT4" | "SMALLSERIAL" | "SERIAL" | "SERIAL2" | "SERIAL4" |
+        "SERIAL8" | "BIGSERIAL" | "DEC" | "BPCHAR" | "CHARACTER" | "NCHAR" | "NATIONAL" | "TEXT" |
+        "BOOL" | "POINT" | "LINE" | "LSEG" | "BOX" | "PATH" | "POLYGON" | "CIRCLE" | "CIDR" |
+        "INET" | "MACADDR" | "MACADDR8" | "TSVECTOR" | "TSQUERY" | "BIT" | "XML" | "JSON" |
+        "JSONB" | "PG_LSN" | "VECTOR" | "TIMETZ" | "TIMESTAMPTZ") || val_pg_range_type(key, "postgres")
+}
+
+priv fn st_case_piece(t: Vec<Token>, start: u64, i: u64, end: u64, dialect: str) -> str {
+    let token = t[i]
+    let family = dialect_family(dialect)
+    let field = i > start && t[i - 1].text == "."
+    let qualified = field || i + 1 < end && t[i + 1].text == "."
+    if i == start && i + 1 == end && token.word("END") { return al_rf_lookup_key(token, dialect) }
+    if dialect == "snowflake" && t[start].text == "@" { return token.text.clone() }
+    if token.kind == "quoted" || qualified && al_rf_string_name(token, dialect) {
+        if token.text.starts_with("[") && (dialect is "redshift" | "exasol") {
+            // Redshift parses [name] as an array literal. Exasol
+            // distinguishes a bracketed name from "name".
+            if dialect == "redshift" && !token.text.contains("\"") { return unicode_lower(token.text) }
+            return token.text.clone()
+        }
+        if dialect == "flink" && token.text.starts_with("\"") ||
+            !qualified && (dialect == "athena" || family == "hive") { return token.text.clone() }
+        return al_rf_lookup_key(token, dialect)
+    }
+    if token.kind != "word" || al_rf_parameter(token, dialect) ||
+        i > start && (t[i - 1].text == ":" && family != "databricks" ||
+            t[i - 1].text == "@" && dialect != "duckdb") { return token.text.clone() }
+    if !qualified && i > start && (t[i - 1].upper is "AS" | "::") {
+        if st_case_type_keyword(t, i, dialect) { return token.upper.clone() }
+        return token.text.clone()
+    }
+    if dialect != "databricks" && i > start && token.word("VARYING") &&
+        (t[i - 1].upper is "CHAR" | "CHARACTER" | "NCHAR" | "BINARY") {
+        return token.upper.clone()
+    }
+    // A literal constructor has a keyword, while an ordinary type
+    // identifier retains its spelling. In schema.type only the schema
+    // follows the usual identifier folding rules.
+    if i + 1 < end && family != "mssql" && !token.word("SELECT") {
+        if !qualified && (cp_date_constructor(token.upper, t[i + 1], dialect) ||
+            family == "mysql" && st_date_constructor(t, i, i + 2, dialect)) { return token.upper.clone() }
+        let first = if field && i >= start + 2 { i - 2 } else { i }
+        if (!qualified || field) && val_lint_typed_end(t.view_of()[..end], first, dialect) > i + 1 {
+            if (!field || (family is "postgres" | "duckdb")) && st_case_type_keyword(t, i, dialect) {
+                return token.upper.clone()
+            }
+            return token.text.clone()
+        }
+    }
+    if i + 1 < end && t[i + 1].text == "(" {
+        if !field && family == "mssql" && (token.upper is "CAST" | "CONVERT" | "COALESCE" | "NULLIF") {
+            return token.upper.clone()
+        }
+        return st_function_key(token, dialect)
+    }
+    // BigQuery table paths keep their case, unlike column references.
+    if dialect == "bigquery" && i > start && (t[i - 1].upper is "FROM" | "JOIN") { return token.text.clone() }
+    if qualified {
+        // Reserved field names are raw path segments in some grammars.
+        if field && (family is "postgres" | "duckdb" | "redshift" | "bigquery") && st_reserved(token, dialect) {
+            return token.text.clone()
+        }
+        if field && dialect == "sparksql" && i >= start + 3 && t[i - 3].text == ":" { return token.text.clone() }
+        if i >= start + 2 && field && (family is "databricks" | "snowflake") &&
+            (t[i - 2].text == "]" || al_rf_reference_end(t, i - 2, i + 1, dialect) != i + 1) { return token.text.clone() }
+    } else if i + 1 < end && t[i + 1].kind == "string" && (token.upper is "DATE" | "TIME" | "TIMESTAMP" | "DATETIME") {
+        if token.word("DATETIME") && !(dialect is "bigquery" | "redshift" | "vertica") { return token.text.clone() }
+        return token.upper.clone()
+    } else if i >= start + 2 && t[i - 2].word("INTERVAL") && cp_time_unit(token.upper) &&
+        !((dialect is "vertica" | "trino" | "exasol") && t[i - 1].kind == "string") {
+        return token.text.clone()
+    } else if (token.upper is "AND" | "OR" | "XOR") || dialect != "db2" && st_bare_function(token, dialect) {
+        return token.text.clone()
+    } else if st_expr_keyword(token.upper) || st_boolean(token) ||
+        (token.upper is "NULL" | "SELECT" | "PRECISION" | "WITHOUT") { return token.upper.clone() }
+    al_rf_lookup_key(token, dialect)
+}
+
+// The lint dialect can fold more names than the target database.
+// Preserve both spellings under a case-sensitive T-SQL collation or
+// when non-ASCII folding depends on the server's locale.
+priv fn st_case_fold_safe(doc: LintInput, start: u64, end: u64, other: u64) -> bool {
+    for i in start..end {
+        let a = doc.tokens[i]
+        let b = doc.tokens[other + (i - start)]
+        if a.text == b.text { continue }
+        if !a.text.is_ascii() || !b.text.is_ascii() { return false }
+        if dialect_family(doc.dialect) == "mssql" && unquote(a.text) != unquote(b.text) { return false }
+    }
+    true
+}
+
+// SQLite and MySQL coerce a WHEN condition to truth, but COALESCE
+// returns the original value. Keep the diagnostic for a bare column,
+// number or expression whose result is not known to be Boolean.
+priv fn st_boolean_condition(t: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
+    let groups = st_outer_groups(t, start, end)
+    let first = start + groups
+    let limit = end - groups
+    if first >= limit || st_query_start(t, first, limit, dialect) { return false }
+    if first + 1 == limit { return st_boolean(t[first]) || t[first].word("NULL") || (t[first].text is "0" | "1") }
+    // A previous pass may already have simplified an inner CASE.
+    // COALESCE preserves truth only if every possible result does.
+    if t[first].word("COALESCE") && t[first + 1].text == "(" && matching_paren(t, first + 1) + 1 == limit {
+        let at = first + 2
+        if at >= limit - 1 || t[at].depth >= 64 { return false }
+        while at < limit - 1 {
+            let stop = am_item_end(t, at, limit - 1, dialect)
+            if !st_boolean_condition(t, at, stop, dialect) { return false }
+            at = stop + 1
+        }
+        return true
+    }
+    let i = infer_root(t, first, limit, dialect)
+    if i < limit {
+        return st_comparison_op(t[i]) || (t[i].upper is "AND" | "OR" | "XOR" | "NOT" | "IS" | "IN" |
+            "BETWEEN" | "LIKE" | "GLOB" | "REGEXP" | "RLIKE" | "ISNULL" | "NOTNULL" | "<=>")
+    }
+    let at = if t[first].word("NOT") { first + 1 } else { first }
+    at + 1 < limit && t[at].word("EXISTS") && t[at + 1].text == "(" && matching_paren(t, at + 1) + 1 == limit
+}
+
+// Flattening a simple CASE drops one evaluation of the operand. A
+// subquery, a function of unknown volatility, or a positional binding
+// can change the result even when the operand text is identical.
+priv fn st_case_repeatable(t: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
+    for i in start..end {
+        if st_ordered_binding(t[i], dialect) || st_query_start(t, i, end, dialect) ||
+            (t[i].upper is ":=" | "NEXTVAL") { return false }
+        if i + 2 < end && t[i].word("NEXT") && t[i + 1].word("VALUE") && t[i + 2].word("FOR") { return false }
+        if !t[i].ident() || i + 1 == end || t[i + 1].text != "(" { continue }
+        if i > start && t[i - 1].text == "." { return false }
+        if !(t[i].upper is "ABS" | "MOD" | "CAST" | "TRY_CAST" | "SAFE_CAST" | "COALESCE" | "NULLIF" |
+            "LOWER" | "UPPER" | "LENGTH" | "TRIM" | "SUBSTRING" | "ROUND" | "IN" | "NOT") { return false }
+    }
+    true
+}

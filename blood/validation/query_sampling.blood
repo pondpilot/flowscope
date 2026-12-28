@@ -1,0 +1,215 @@
+namespace flowscope
+
+// PostgreSQL sampling methods can be supplied by extensions. The method
+// takes one or more expressions and its optional seed is also an expression.
+priv fn val_pg_sample(mut p: ValParser) fails { ValError } {
+    if val_reserved_relation(p) || val_kind(p, "string") { fail val_expected(p, "a sampling method") }
+    val_name(mut p)?
+    val_need(mut p, "(")?
+    val_expr_list(mut p)?
+    val_need(mut p, ")")?
+    if val_take(mut p, "REPEATABLE") {
+        val_need(mut p, "(")?
+        val_expr(mut p)?
+        val_need(mut p, ")")?
+    }
+}
+
+// A trailing % can be a row-count unit. Keep ordinary modulo inside the
+// expression, including in nested subqueries, and stop only at a boundary
+// of this LIMIT clause.
+priv fn val_percent_limit(mut p: ValParser) fails { ValError } {
+    if p.i < p.t.len() {
+        let depth = p.t[p.i].depth
+        let end = p.i
+        while end < p.t.len() && p.t[end].depth >= depth {
+            if p.t[end].depth == depth {
+                if val_at(p.t, end) is ";" | "OFFSET" | "UNION" | "EXCEPT" | "INTERSECT" | "|>" { break }
+                if p.t[end].text == "%" && (val_at(p.t, end + 1) is "" | ")" | ";" | "OFFSET" |
+                    "UNION" | "EXCEPT" | "INTERSECT" | "|>") {
+                    let count = ValParser { t: p.t[..end], i: p.i, sql: p.sql, dialect: p.dialect, level: p.level }
+                    val_expr(mut count)?
+                    if count.i != end { fail val_expected(count, "a percentage limit") }
+                    for i in count.partial_filters { p.partial_filters.push(i) }
+                    for i in count.duck_windows { p.duck_windows.push(i) }
+                    p.i = end + 1
+                    return
+                }
+            }
+            end += 1
+        }
+    }
+    let start = p.i
+    val_expr(mut p)?
+    if p.dialect != "duckdb" || p.i == start + 1 && p.t[start].kind == "number" {
+        let _ = val_take(mut p, "PERCENT")
+    }
+}
+
+priv fn val_using_sample(mut p: ValParser) fails { ValError } {
+    if val_pair(mut p, "USING", "SAMPLE") { val_duck_sample(mut p)? }
+}
+
+// The method can surround the sample size or follow it with an optional
+// seed. Bernoulli sampling requires a percentage.
+priv fn val_duck_sample(mut p: ValParser) fails { ValError } {
+    let method = val_key(p) is "RESERVOIR" | "BERNOULLI" | "SYSTEM"
+    let bernoulli = val_matches(p, "BERNOULLI")
+    if method {
+        p.i += 1
+        val_need(mut p, "(")?
+    }
+    let grouped = method || val_take(mut p, "(")
+    let size = p.i
+    if p.dialect == "duckdb" && !val_kind(p, "number") { fail val_expected(p, "a constant sample size") }
+    val_ddl_number(mut p, false)?
+    let percent = val_take(mut p, "%") || val_take(mut p, "PERCENT")
+    if p.dialect == "duckdb" {
+        let value = std.num.parse_f64(p.t[size].text.replace("_", "")) ?? -1.0
+        if value < 0.0 || value > (if percent { 100.0 } else { 1000000000.0 }) {
+            fail val_expected(p, "a sample from 0 to 100 percent or up to one billion rows")
+        }
+    }
+    if !percent { let _ = val_take(mut p, "ROWS") }
+    if grouped {
+        if bernoulli && !percent { fail val_expected(p, "a percentage sample") }
+        val_need(mut p, ")")?
+    } else if val_take(mut p, "(") {
+        if !val_take(mut p, "RESERVOIR") && !val_take(mut p, "SYSTEM") &&
+            !(percent && val_take(mut p, "BERNOULLI")) { fail val_expected(p, "a compatible sample method") }
+        if val_take(mut p, ",") { val_sample_seed(mut p)? }
+        val_need(mut p, ")")?
+    }
+    if (grouped || p.dialect != "duckdb") && val_take(mut p, "REPEATABLE") {
+        val_need(mut p, "(")?
+        val_sample_seed(mut p)?
+        val_need(mut p, ")")?
+    }
+}
+
+// DuckDB converts numeric seeds to a signed 64-bit value. Parse integral
+// spellings exactly so the two adjacent values at the upper bound differ.
+priv fn val_sample_seed(mut p: ValParser) fails { ValError } {
+    if p.dialect != "duckdb" { val_uint(mut p)?; return }
+    if !val_kind(p, "number") { fail val_expected(p, "a numeric sample seed") }
+    let number = p.t[p.i].text.replace("_", "")
+    if number.contains(".") || number.contains("e") || number.contains("E") {
+        let value = std.num.parse_f64(number) ?? -1.0
+        if value < 0.0 || value >= 9223372036854775808.0 { fail val_expected(p, "a signed 64-bit seed") }
+    } else if (std.num.parse_i64(number) ?? -1) < 0 { fail val_expected(p, "a signed 64-bit seed") }
+    p.i += 1
+}
+
+// Catalyst evaluates bucket fractions as doubles and accepts integers
+// beyond 64 bits. Databricks compares the two unsigned counts exactly.
+priv fn val_spark_bucket(mut p: ValParser) fails { ValError } {
+    if p.dialect == "sparksql" {
+        if !val_kind(p, "number") || !val_number_suffix(val_key(p), "") {
+            fail val_expected(p, "a bucket count")
+        }
+        p.i += 1
+    } else { val_uint(mut p)? }
+}
+
+// Spark TABLESAMPLE requires a unit. Only percentage samples support
+// SYSTEM, which has no repeatable seed. Bucket sizes model a fraction.
+priv fn val_spark_sample(mut p: ValParser) fails { ValError } {
+    let system = val_take(mut p, "SYSTEM")
+    if !system { let _ = val_take(mut p, "BERNOULLI") }
+    val_need(mut p, "(")?
+    let spark = p.dialect == "sparksql"
+    let negative = spark && val_matches(p, "-") && val_at(p.t, p.i + 2) == "PERCENT"
+    if negative { p.i += 1 }
+    // Spark permits rounding error within one millionth of a fraction.
+    let epsilon = if spark { 0.000001 } else { 0.0 }
+    if !system && val_take(mut p, "BUCKET") {
+        let first = p.i
+        val_spark_bucket(mut p)?
+        val_need(mut p, "OUT")?
+        val_need(mut p, "OF")?
+        val_spark_bucket(mut p)?
+        let selected = p.t[first].text
+        let total = p.t[p.i - 1].text
+        let valid = if spark {
+            let n = std.num.parse_f64(selected) ?? -1.0
+            let d = std.num.parse_f64(total) ?? -1.0
+            d > 0.0 && n >= 0.0 && n / d <= 1.0 + epsilon
+        } else {
+            let n = std.num.parse_u64(selected) ?? 0
+            let d = std.num.parse_u64(total) ?? 0
+            d > 0 && n <= d
+        }
+        if !valid { fail val_expected(p, "a valid bucket fraction") }
+    } else if val_kind(p, "number") && val_next_is(p, "PERCENT") {
+        let value = std.num.parse_f64(p.t[p.i].text) ?? -1.0
+        if value < 0.0 || spark && val_key(p).contains("E") ||
+            value / 100.0 > (if negative { epsilon } else { 1.0 + epsilon }) {
+            fail val_expected(p, "a percentage from 0 to 100")
+        }
+        p.i += 2
+    } else {
+        if system { fail val_expected(p, "a percentage sample") }
+        val_expr(mut p)?
+        val_need(mut p, "ROWS")?
+    }
+    val_need(mut p, ")")?
+    // An identifier list after REPEATABLE can instead label the
+    // sampled table and its columns. Leave it for the alias parser.
+    if spark && val_has_pair(p, "REPEATABLE", "(") &&
+        p.i + 2 < p.t.len() && p.t[p.i + 2].ident() { return }
+    if !system && val_take(mut p, "REPEATABLE") {
+        val_need(mut p, "(")?
+        if spark { let _ = val_spark_type_int(mut p, 9223372036854775807)? }
+        else { val_uint(mut p)? }
+        val_need(mut p, ")")?
+    }
+}
+
+// GoogleSQL permits floating point sizes but integer-only repeatable
+// seeds. A CAST still requires an integer or a parameter as its input.
+// Report the full expression because FORMAT can contain a subquery.
+priv fn val_bigquery_sample_value(mut p: ValParser, size: bool, visit: Span -> ()) fails { ValError } {
+    let start = p.i
+    let cast = val_pair(mut p, "CAST", "(")
+    if val_bigquery_integer_at(p.t, p.i) || size && !cast && val_kind(p, "number") {
+        p.i += 1
+        val_bigquery_literal_tail(p, p.i - 1)?
+    } else if !val_take(mut p, "?") { val_bigquery_parameter(mut p)? }
+    if cast {
+        val_need(mut p, "AS")?
+        val_cast_type(mut p)?
+    }
+    visit(Span { start, end: p.i })
+}
+
+// Consume one sampling stage. The token for the generated weight
+// column is either its explicit alias or WEIGHT itself.
+priv fn val_bigquery_sample(mut p: ValParser, visit: Span -> ()) -> Option<u64> fails { ValError } {
+    val_need(mut p, "TABLESAMPLE")?
+    val_bigquery_identifier(mut p)?
+    val_need(mut p, "(")?
+    val_bigquery_sample_value(mut p, true, visit)?
+    if !val_take(mut p, "ROWS") { val_need(mut p, "PERCENT")? }
+    if val_pair(mut p, "PARTITION", "BY") {
+        loop {
+            let start = p.i
+            val_expr(mut p)?
+            visit(Span { start, end: p.i })
+            if !val_take(mut p, ",") { break }
+        }
+    }
+    val_need(mut p, ")")?
+    let weight: Option<u64> = .None
+    if val_pair(mut p, "WITH", "WEIGHT") {
+        if val_take(mut p, "AS") || val_bigquery_identifier_at(p) &&
+            !(val_has_pair(p, "REPEATABLE", "(")) {
+            val_bigquery_identifier(mut p)?
+        }
+        weight = .Some(p.i - 1)
+    }
+    if val_pair(mut p, "REPEATABLE", "(") {
+        val_bigquery_sample_value(mut p, false, visit)?
+        val_need(mut p, ")")?
+    }
+    weight
+}

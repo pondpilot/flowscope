@@ -1,0 +1,136 @@
+namespace flowscope
+
+// A single nested group is one load-balanced entry in the routing list.
+priv fn val_mssql_routing_list(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "NONE") { return }
+    val_need(mut p, "(")?
+    loop {
+        if val_take(mut p, "(") {
+            val_mssql_text(mut p)?
+            while val_take(mut p, ",") { val_mssql_text(mut p)? }
+            val_need(mut p, ")")?
+        } else if val_kind(p, "string") { val_mssql_text(mut p)? }
+        else { val_mssql_source_ident(mut p)? }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_mssql_replica_role(mut p: ValParser, primary: bool, modify: bool) fails { ValError } {
+    val_need(mut p, "(")?
+    let seen = Set.new<str>()
+    loop {
+        let key = val_mssql_setting(mut p, mut seen)?
+        if p.t[key].word("ALLOW_CONNECTIONS") {
+            if !val_take(mut p, "ALL") && !val_take(mut p, "NO") {
+                val_need(mut p, val_choice(primary, "READ_WRITE", "READ_ONLY"))?
+            }
+        } else if p.dialect == "mssql" && primary && p.t[key].word("READ_ONLY_ROUTING_LIST") {
+            val_mssql_routing_list(mut p)?
+        } else if p.dialect == "mssql" && p.t[key].upper == val_choice(primary, "READ_WRITE_ROUTING_URL", "READ_ONLY_ROUTING_URL") {
+            if !modify || !val_take(mut p, "NONE") { val_mssql_text(mut p)? }
+        } else { fail val_expected(p, "a replica role option") }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_mssql_replica_options(mut p: ValParser, distributed: bool, modify: bool) fails { ValError } {
+    val_need(mut p, "WITH")?
+    val_need(mut p, "(")?
+    let seen = Set.new<str>()
+    let sql_server = p.dialect == "mssql"
+    loop {
+        let key = p.i
+        if !seen.insert(val_key(p).to_owned()) { fail val_expected(p, "a distinct replica option") }
+        if !distributed && (val_key(p) is "PRIMARY_ROLE" | "SECONDARY_ROLE") {
+            let primary = p.t[key].word("PRIMARY_ROLE")
+            p.i += 1
+            val_mssql_replica_role(mut p, primary, modify)?
+        } else {
+            let _ = val_mssql_option_key(mut p)?
+            match p.t[key].upper {
+                "ENDPOINT_URL" if !distributed => val_mssql_text(mut p)?,
+                "SESSION_TIMEOUT" | "APPLY_DELAY" if !distributed => val_mssql_integer(mut p)?,
+                "AVAILABILITY_MODE" => {
+                    if !val_take(mut p, "SYNCHRONOUS_COMMIT") && !val_take(mut p, "ASYNCHRONOUS_COMMIT") {
+                        if !sql_server || distributed || modify { fail val_expected(p, "a replica commit mode") }
+                        val_need(mut p, "CONFIGURATION_ONLY")?
+                    }
+                },
+                "FAILOVER_MODE" if !distributed || !modify => {
+                    if !val_take(mut p, "MANUAL") && (distributed || !val_take(mut p, "AUTOMATIC")) &&
+                        !(sql_server && !distributed && val_take(mut p, "EXTERNAL")) {
+                        fail val_expected(p, "a failover mode")
+                    }
+                },
+                "SEEDING_MODE" if sql_server => { if !val_take(mut p, "AUTOMATIC") { val_need(mut p, "MANUAL")? } },
+                "BACKUP_PRIORITY" if sql_server && !distributed => { let _ = val_mssql_bounded_integer(mut p, 0, 100)? },
+                "LISTENER_URL" if distributed => val_mssql_text(mut p)?,
+                "LISTENER" if distributed && modify => val_mssql_text(mut p)?,
+                _ => fail val_expected(p, "a replica option"),
+            }
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    if distributed && !modify && seen.len() != 4 { fail val_expected(p, "a complete distributed replica") }
+    val_need(mut p, ")")?
+}
+
+// A distributed group joins two availability groups. An ordinary
+// group uses a nonempty list of named server instances instead.
+priv fn val_mssql_replicas(mut p: ValParser, distributed: bool, modify: bool, remove: bool = false) fails { ValError } {
+    val_need(mut p, "ON")?
+    let count: u64 = 0
+    loop {
+        val_mssql_text(mut p)?
+        if !remove { val_mssql_replica_options(mut p, distributed, modify)? }
+        count += 1
+        if !val_take(mut p, ",") { break }
+    }
+    if distributed && (count > 2 || !modify && count != 2) { fail val_expected(p, "two availability groups") }
+}
+
+priv fn val_mssql_ag_address(mut p: ValParser, remove: bool = false) fails { ValError } {
+    val_need(mut p, "(")?
+    val_mssql_text(mut p)?
+    if !remove && val_take(mut p, ",") { val_mssql_text(mut p)? }
+    val_need(mut p, ")")?
+}
+
+priv fn val_mssql_ag_port(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "PORT")?
+    val_need(mut p, "=")?
+    val_mssql_integer(mut p)?
+}
+
+priv fn val_mssql_ag_listener(mut p: ValParser, modify: bool) fails { ValError } {
+    val_mssql_text(mut p)?
+    val_need(mut p, "(")?
+    if modify && val_matches(p, "PORT") { val_mssql_ag_port(mut p)? }
+    else if modify {
+        let remove = val_take(mut p, "REMOVE")
+        if !remove { val_need(mut p, "ADD")? }
+        val_need(mut p, "IP")?
+        val_mssql_ag_address(mut p, remove)?
+    } else {
+        val_need(mut p, "WITH")?
+        if val_take(mut p, "DHCP") {
+            if val_take(mut p, "ON") {
+                val_need(mut p, "(")?
+                val_mssql_text(mut p)?
+                val_need(mut p, ",")?
+                val_mssql_text(mut p)?
+                val_need(mut p, ")")?
+            }
+        } else {
+            val_need(mut p, "IP")?
+            val_need(mut p, "(")?
+            val_mssql_ag_address(mut p)?
+            while val_take(mut p, ",") { val_mssql_ag_address(mut p)? }
+            val_need(mut p, ")")?
+            if val_take(mut p, ",") { val_mssql_ag_port(mut p)? }
+        }
+    }
+    val_need(mut p, ")")?
+}

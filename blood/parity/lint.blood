@@ -1,0 +1,21 @@
+namespace flowscope.parity
+
+@derive(std.Json)
+priv struct Highlights {
+    priv issues: Vec<flowscope.Issue>
+}
+
+// A diagnostic probe for the CLI's standalone lint path. The application
+// and the analysis executable use the strict parser. Keeping these paths
+// separate makes a retry visible in the upstream comparison.
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+    let request = std.json.decode<flowscope.AnalyzeRequest>(input)?
+    let options = request.options ?? flowscope.AnalysisOptions {}
+    let config = options.lint ?? .Null
+    let issues = flowscope.lint_source(request.sql, request.dialect, config, request.template_config)
+    let json = std.json.encode(Highlights { issues: move issues })
+    let result = if request.encoding == .Some("utf16") { flowscope.convert_spans_to_utf16(request.sql, json) } else { json }
+    std.sys.Stdio.write_out(result)?
+    0
+}

@@ -1,0 +1,129 @@
+namespace flowscope
+
+test "T-SQL window names that resemble paging clauses preserve following sources" {
+    for dialect in ["mssql", "fabric"] {
+        for name in ["OFFSET", "LIMIT", "[offset]"] {
+            let sql = "SELECT SUM(x) OVER $name AS total FROM t"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["t"]
+            let ctx = query_test_context(dialect)
+            let _ = query_test_sql(mut ctx, sql)
+            assert query_source_flow(ctx, "t", "x", "total")
+            assert !ctx.nodes.any { n => n.qualified_name == .Some("t.$name") }
+        }
+    }
+}
+
+test "Qualified SQL Server graph identifiers depend on their own row and preserve delimited fields" {
+    for dialect in ["mssql", "fabric"] {
+        let sql = r"SELECT n.$node_id AS nid, e.$edge_id AS eid, n.[$node_id] AS ordinary FROM nodes n JOIN edges e ON e.$from_id=n.$node_id"
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["nodes", "edges"]
+        let schema = SchemaMetadata { tables: [
+            SchemaTable { name: "nodes", columns: [ColumnSchema { name: r"$node_id" }] },
+            SchemaTable { name: "edges", columns: [ColumnSchema { name: "weight" }] },
+        ] }
+        let result = analyze_at(AnalyzeRequest { sql, dialect: dialect.clone(), schema: .Some(schema) }, 0)
+        assert !result.summary.has_errors && !result.issues.any { i => i.code == "UNKNOWN_COLUMN" }
+        for (input, name) in [("nodes", "nid"), ("edges", "eid")] {
+            let dest = column_id(.Some(output_id(0)), name)
+            assert result.edges.any { e => e.source == node_id("table", input) && e.target == dest }
+            assert result.edges.count { e => e.target == dest && e.edge_type != "ownership" } == 1
+        }
+        let source = node_id("column", r"nodes.$node_id")
+        assert result.edges.any { e => e.source == source && e.target == column_id(.Some(output_id(0)), "ordinary") }
+        assert !result.nodes.any { n => n.qualified_name == .Some(r"edges.$edge_id") }
+        let ctx = query_test_context(dialect)
+        let _ = query_test_sql(mut ctx, r"SELECT missing.$node_id AS unknown_id FROM nodes")
+        assert ctx.edges.all { e => ctx.node_index.contains(e.source) && ctx.node_index.contains(e.target) }
+    }
+}
+
+test "T-SQL pseudocolumn labels survive without inventing imported fields" {
+    for dialect in ["mssql", "fabric"] {
+        let sql = r"SELECT $node_id, $edge_id, $from_id, $to_id, $rowguid, $identity FROM src"
+        let _ = parse_sql_with_dialect(sql, dialect)?
+        let ctx = query_test_context(dialect)
+        let outputs = query_test_sql(mut ctx, sql)
+        assert outputs.map { c => c.name.clone() } == [
+            r"$node_id", r"$edge_id", r"$from_id", r"$to_id", r"$rowguid", r"$identity",
+        ]
+        assert ctx.nodes.count { n => n.node_type == "column" } == 6
+        assert ctx.edges.count { e => e.edge_type == "derivation" } == 6
+    }
+}
+
+test "SQL Server grouped SELECT INTO binds the whole set and excludes the filegroup" {
+    for dialect in ["mssql", "fabric"] {
+        for name in ["dst", "db..dst", ".dbo.dst", "..dst"] {
+            let sql = "((SELECT a INTO $name ON [PRIMARY] FROM src)) UNION ALL SELECT a FROM other"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == [name.clone(), "src", "other"]
+            let result = analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: dialect.clone() }, 0)
+            assert !result.summary.has_errors && !result.nodes.any { n => n.node_type == "output" }
+            let dest = node_id("table", name)
+            assert result.nodes.count { n => n.node_type == "table" } == 3
+            assert result.nodes.any { n => n.id == dest && n.name_spans.len() == 1 &&
+                sql[n.name_spans[0].start..n.name_spans[0].end] == "dst" }
+            for input in ["src", "other"] {
+                assert result.edges.any { e => e.source == node_id("table", input) && e.target == dest }
+                assert result.edges.any { e => e.source == node_id("column", "$input.a") &&
+                    e.target == column_id(.Some(dest.clone()), "a") }
+            }
+        }
+        let sql = "WITH q AS (SELECT a FROM src) (SELECT a INTO dst FROM q) UNION ALL SELECT a FROM other"
+        let result = analyze_at(AnalyzeRequest { sql, dialect: dialect.clone() }, 0)
+        assert !result.summary.has_errors && !result.nodes.any { n => n.node_type == "output" }
+        for input in [scoped_id("cte", 0, "q"), node_id("table", "other")] {
+            assert result.edges.any { e => e.source == input && e.target == node_id("table", "dst") }
+        }
+    }
+}
+
+test "T-SQL TOP ordering never discards subsequent set operands" {
+    for dialect in ["mssql", "fabric"] {
+        let sql = "SELECT a FROM (SELECT TOP (1) a FROM src ORDER BY a UNION ALL SELECT TOP (1) a FROM other ORDER BY a DESC) q"
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["src", "other"]
+        let result = analyze_at(AnalyzeRequest { sql, dialect: dialect.clone() }, 0)
+        assert !result.summary.has_errors
+        for input in ["src", "other"] {
+            assert result.nodes.any { n => n.id == node_id("table", input) }
+            assert result.edges.any { e => e.source == node_id("column", "$input.a") }
+        }
+    }
+}
+
+test "T-SQL row counts contribute dependencies without changing the selected fields" {
+    for sql in [
+        "SELECT TOP (SELECT k FROM limits) a FROM src",
+        "SELECT TOP ((SELECT k FROM limits) + 1) a FROM src",
+        "SELECT a FROM src ORDER BY a OFFSET (SELECT k FROM limits) ROWS FETCH NEXT 3 ROWS ONLY",
+        "SELECT a FROM src ORDER BY a FETCH APPROX NEXT (SELECT k FROM limits) ROWS ONLY",
+        "SELECT a FROM src ORDER BY a FETCH APPROXIMATE FIRST (SELECT k FROM limits) ROWS ONLY",
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, "mssql")?) == ["src"]
+        let ctx = query_test_context("mssql")
+        let outputs = query_test_sql(mut ctx, sql)
+        assert outputs.map { c => c.name.clone() } == ["a"]
+        assert ctx.tracker.consumed.any { r => r.canonical == "limits" }
+        assert query_source_flow(ctx, "src", "a", "a")
+    }
+    let sql = "SELECT TOP (5) WITH APPROXIMATE a INTO dst FROM src ORDER BY a"
+    assert extract_tables(parse_sql_with_dialect(sql, "mssql")?) == ["dst", "src"]
+    let result = analyze_at(AnalyzeRequest { sql, dialect: "mssql" }, 0)
+    assert !result.summary.has_errors && result.edges.any { e =>
+        e.source == node_id("column", "src.a") && e.target == column_id(.Some(node_id("table", "dst")), "a") }
+}
+
+test "SQL Server string aliases and assignment operators keep their expression input" {
+    for dialect in ["mssql", "fabric"] {
+        for (item, output) in [
+            ("a AS N'alias'", "alias"), ("a n'a''b'", "a'b"), ("N'結果' = a", "結果"),
+            ("'label' = a", "label"), ("@v += a", "@v"), ("@v ||= a", "@v"),
+        ] {
+            let sql = "SELECT $item FROM src"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["src"]
+            let ctx = query_test_context(dialect)
+            let outputs = query_test_sql(mut ctx, sql)
+            assert outputs.map { c => c.name.clone() } == [output.clone()]
+            assert query_source_flow(ctx, "src", "a", output)
+        }
+    }
+}

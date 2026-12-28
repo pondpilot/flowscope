@@ -1,0 +1,232 @@
+namespace flowscope
+
+// DATE and TIME constructors in the ANSI grammar put a literal directly
+// in the projection. An ordinary typed expression wraps it one level down.
+priv fn st_date_constructor(t: Vec<Token>, a: u64, b: u64, dialect: str) -> bool {
+    if a + 1 >= b { return false }
+    if dialect == "snowflake" && st_snow_variable(t, a + 1) { return false }
+    if dialect_family(dialect) == "mssql" && t[a].word("INTERVAL") && a + 3 == b &&
+        (t[a + 1].kind is "string" | "number") && val_interval_field(t[a + 2].upper, dialect) { return true }
+    if dialect_family(dialect) == "mysql" && a + 2 == b && t[a + 1].kind == "number" &&
+        (t[a].upper is "DATE" | "TIME" | "TIMESTAMP") { return true }
+    if t[a + 1].kind != "string" { return false }
+    if dialect == "bigquery" && !t[a + 1].text.starts_with("'") { return false }
+    if (dialect is "oracle" | "vertica") && t[a].word("INTERVAL") && a + 2 < b &&
+        val_interval_field(t[a + 2].upper, dialect) {
+        return a + 3 == b || (a + 5 == b && t[a + 3].word("TO") && val_interval_field(t[a + 4].upper, dialect))
+    }
+    if dialect == "oracle" { return false }
+    if !st_split_literal(t, a, b, dialect) { return false }
+    if dialect == "sqlite" {
+        return (t[a].upper is "DATE" | "DATETIME") && !am_parameter_reference(t, a + 1, b, dialect)
+    }
+    match t[a].upper {
+        "DATE" | "TIME" | "TIMESTAMP" => true,
+        "DATETIME" => dialect == "bigquery",
+        "TIMESTAMP_NTZ" | "TIMESTAMP_LTZ" => dialect_family(dialect) == "databricks",
+        "INTERVAL" => !(dialect is "bigquery" | "exasol"),
+        _ => false,
+    }
+}
+
+// A numeric-looking name can be an implicit label. SQLFluff tokenizes
+// binary or hexadecimal spelling as an identifier in Trino and
+// also accepts exponent spellings in several dialects.
+priv fn st_numeric_label(token: Token, dialect: str) -> bool {
+    if token.kind != "number" { return false }
+    let family = dialect_family(dialect)
+    if token.upper.starts_with("0X") || token.upper.starts_with("0B") {
+        return dialect == "trino" || (family is "mysql" | "databricks")
+    }
+    (dialect == "athena" || (family is "mysql" | "databricks" | "hive" | "exasol")) &&
+        token.upper.contains("E") && !token.text.contains(".") && !token.text.contains("+") && !token.text.contains("-")
+}
+
+// In dialects with a closed set of type names an unrecognized name
+// before a string is a column with a quoted alias. In the open grammar
+// the same tokens are an expression containing a type and a value.
+priv fn st_quoted_alias_type(word: str, dialect: str) -> bool {
+    if word is "INT" | "INTEGER" | "TINYINT" | "SMALLINT" | "BIGINT" | "DECIMAL" |
+        "BOOLEAN" | "DATE" | "TIMESTAMP" { return true }
+    match dialect_family(dialect) {
+        "bigquery" => word is "INT64" | "BYTEINT" | "FLOAT64" | "NUMERIC" | "BIGNUMERIC" | "BIGDECIMAL" |
+            "BOOL" | "STRING" | "BYTES" | "DATETIME" | "TIME" | "GEOGRAPHY" | "INTERVAL" | "JSON" |
+            "RANGE" | "ARRAY" | "STRUCT",
+        "databricks" => word is "LONG" | "FLOAT" | "REAL" | "DOUBLE" | "DEC" | "NUMERIC" | "STRING" | "TIME" |
+            "TIMESTAMP_NTZ" | "TIMESTAMP_LTZ" | "BINARY" | "INTERVAL" | "VARIANT" | "ARRAY" | "STRUCT",
+        "duckdb" => !(word is "ROW" | "EXISTS"),
+        "trino" => (word is "REAL" | "DOUBLE" | "CHAR" | "VARCHAR" | "VARBINARY" | "JSON" | "TIME" | "IPADDRESS") ||
+            (if dialect == "athena" { word is "FLOAT" | "STRING" | "BINARY" | "HYPERLOGLOG" | "P4HYPERLOGLOG" |
+                "ARRAY" | "MAP" | "STRUCT" }
+                else { word is "UUID" | "ARRAY" | "MAP" | "ROW" }),
+        "snowflake" => word is "NUMBER" | "NUMERIC" | "BYTEINT" | "FLOAT" | "FLOAT4" | "FLOAT8" | "DOUBLE" |
+            "REAL" | "DECFLOAT" | "VARCHAR" | "CHAR" | "CHARACTER" | "STRING" | "TEXT" | "BINARY" | "VARBINARY" |
+            "DATETIME" | "TIME" | "TIMESTAMP_LTZ" | "TIMESTAMP_NTZ" | "TIMESTAMP_TZ" | "VARIANT" | "OBJECT" |
+            "ARRAY" | "MAP" | "FILE" | "GEOGRAPHY" | "GEOMETRY" | "UUID",
+        "exasol" => word is "DEC" | "NUMBER" | "NUMERIC" | "DOUBLE" | "FLOAT" | "REAL" | "SHORTINT" | "BOOL" |
+            "GEOMETRY" | "HASHTYPE" | "CHAR" | "VARCHAR" | "VARCHAR2" | "NCHAR" | "NVARCHAR" | "NVARCHAR2",
+        _ => true,
+    }
+}
+
+// The ANSI type grammar accepts an optional schema, but not a three-part
+// path. A closed type grammar instead sees a column and its output label.
+priv fn st_qualified_literal(t: Vec<Token>, start: u64, path: u64, end: u64, dialect: str) -> bool {
+    if path != start + 3 || path >= end || t[start + 1].text != "." ||
+        t[start].end != t[start + 1].start { return false }
+    let family = dialect_family(dialect)
+    let tight = t[start + 1].end == t[start + 2].start
+    if dialect == "oracle" && tight && path + 2 == end && t[path].text == ":" &&
+        t[path].end == t[path + 1].start && t[path + 1].ident() { return true }
+    if (family is "postgres" | "duckdb" || tight && (family is "redshift" | "vertica")) {
+        if path + 3 <= end && st_unicode_literal(t, path, path + 3, dialect) { return true }
+        if t[path].kind == "string" && (t[path].upper.starts_with("E'") || val_unicode_token(t[path], dialect) ||
+            family != "vertica" && (t[path].upper.starts_with("B'") || t[path].upper.starts_with("X'"))) { return true }
+    }
+    if !(t[path].kind == "string" && t[path].text.starts_with("'") ||
+        t[path].kind == "number" || (t[path].upper is "TRUE" | "FALSE" | "NULL")) { return false }
+    if family is "postgres" | "mssql" | "duckdb" { return true }
+    val_lint_typed_end(t.view_of()[..end], start, dialect) == path + 1
+}
+
+// ANSI accepts literal type arguments. T-SQL and Teradata allow expressions.
+// An aggregate modifier or a wildcard requires a function call instead.
+priv fn st_precision_literal(t: Vec<Token>, a: u64, b: u64, dialect: str) -> bool {
+    if a + 4 > b || !t[a].ident() || t[b - 2].text != ")" { return false }
+    if t[b - 1].kind != "string" && !(dialect_family(dialect) == "mssql" &&
+        (st_literal(t, b - 1, b, dialect) || al_rf_parameter(t[b - 1], dialect))) { return false }
+    let open = qualified_end(t, a)
+    if open > a + 3 || open >= b - 2 || t[open].text != "(" || matching_paren(t, open) != b - 2 { return false }
+    if dialect_family(dialect) == "mssql" && st_reserved(t[open - 1], dialect) &&
+        !val_builtin_type(t, open - 1, dialect) { return false }
+    for i in open + 1..b - 2 {
+        if !(dialect_family(dialect) is "mssql" | "teradata") {
+            if t[i].text == "," || st_literal(t, i, i + 1, dialect) { continue }
+            if (t[i].text is "+" | "-") && (t[i - 1].text is "(" | ",") && t[i + 1].kind == "number" { continue }
+            return false
+        }
+        if t[i].depth != t[open].depth + 1 { continue }
+        if t[i].text == "*" && (t[i - 1].text is "(" | "." | ",") { return false }
+        if (t[i].upper is "ALL" | "DISTINCT" | "AS") && t[i - 1].text != "." { return false }
+    }
+    true
+}
+
+// A postfix cast inherits the band of its first expression segment.
+// Function-like values, bindings and split type prefixes are calculations,
+// even if our lexer gives the whole spelling a single token.
+priv fn st_complex_atom(t: Vec<Token>, a: u64, b: u64, dialect: str) -> bool {
+    let token = t[a]
+    if st_special_value(token, dialect) { return true }
+    if dialect == "generic" { return false }
+    let family = dialect_family(dialect)
+    if dialect == "snowflake" && st_snow_variable(t, a) { return true }
+    if token.text.starts_with("?") && (dialect is "athena" | "bigquery") { return true }
+    if family == "trino" && val_unicode_token(token, dialect) && token.kind == "string" { return true }
+    if st_split_prefix(token, dialect) && !(family is "bigquery" | "databricks" | "trino" | "exasol" | "snowflake") {
+        return family != "mssql" || a + 1 < b
+    }
+    st_mysql_variable(token, dialect) && !st_literal(t, a, a + 1, dialect)
+}
+
+priv fn st_item_band(t: Vec<Token>, start: u64, end: u64, target_end: u64, dialect: str) -> u64 {
+    let groups = if dialect == "generic" { st_outer_groups(t, start, end) } else { 0 }
+    let a = start + groups
+    let b = end - groups
+    if a >= b { return 2 }
+    if dialect == "redshift" && st_redshift_array(t[a]) { return 2 }
+    if t[a].text == "*" { return if lint_wildcard_target(t, a, target_end, dialect) { 0 } else { 2 } }
+    let name_end = st_reference_end(t, a, b, dialect)
+    if dialect_family(dialect) == "mssql" && name_end + 1 == b && t[name_end].text == "." { return 1 }
+    let row = name_end + 1 < b && t[name_end].text == "." && t[name_end + 1].text == "*"
+    if row && lint_wildcard_target(t, a, target_end, dialect) { return 0 }
+    // Oracle exposes the path and star as separate expression parts.
+    // The receiver of a cast is therefore a calculation in this grammar.
+    if row && dialect == "oracle" { return 2 }
+    let family = dialect_family(dialect)
+    // Snowflake makes a hierarchy prefix part of a direct column.
+    // The ANSI expression instead wraps the operator and its operand.
+    if dialect == "snowflake" && a + 1 < b && (t[a].upper is "PRIOR" | "CONNECT_BY_ROOT") &&
+        t[a + 1].ident() && !st_bare_function(t[a + 1], dialect) && !t[a + 1].word("NULL") &&
+        st_reference_end(t, a + 1, b, dialect) == b { return 1 }
+    if (a + 1 == b || t[a + 1].text == "::") && st_complex_atom(t, a, b, dialect) { return 2 }
+    if family == "mssql" && (st_mssql_typed_target(t, a, b, dialect) || st_precision_literal(t, a, b, dialect)) {
+        return if al_rf_parameter(t[b - 1], dialect) { 2 } else { 1 }
+    }
+    if t[a].text.starts_with("@") {
+        if (family is "mysql" | "bigquery") || (family == "mssql" && name_end <= a + 1) { return 2 }
+        if dialect == "snowflake" && (name_end == b || name_end < b && t[name_end].text == "::") { return 1 }
+    }
+    if dialect == "sqlite" && (am_parameter_reference(t, a, a + 1, dialect) || t[a].text.starts_with("#")) {
+        return 2
+    }
+    // Redshift reads adjacent B'...' as a bit string, including in casts.
+    if dialect == "redshift" && a + 1 < b && t[a].word("B") && t[a + 1].kind == "string" &&
+        t[a].end == t[a + 1].start && (a + 2 == b || t[a + 2].text == "::") { a += 1 }
+    if a + 2 == b && t[a + 1].kind == "string" && dialect != "generic" {
+        if dialect == "databricks" && t[a + 1].text.starts_with("X'") &&
+            val_lint_literal_datatype(t[a].upper, dialect, false) { return 1 }
+        if t[a].word("NOT") || al_rf_prior(t, a, a, b, dialect) { return 2 }
+        if t[a].kind == "string" && !(dialect is "sqlite" | "clickhouse") { return 1 }
+        if t[a].ident() && !st_quoted_alias_type(t[a].upper, dialect) && !st_special_value(t[a], dialect) { return 1 }
+    }
+    if a + 3 <= b && st_unicode_literal(t, a, a + 3, dialect) &&
+        (a + 3 == b || t[a + 3].text == "::") { a += 2 }
+    if dialect == "clickhouse" && name_end > a && name_end < b {
+        // A tuple's numeric fields must touch the preceding path.
+        // Across whitespace the decimal starts a new expression,
+        // as in a typed literal or TOP .2 followed by a target.
+        let path = name_end
+        while path < b {
+            if t[path - 1].end != t[path].start { break }
+            if t[path].text == "." { path += 1 }
+            else if !t[path].text.starts_with(".") { break }
+            if path >= b || t[path].kind != "number" || t[path - 1].end != t[path].start { break }
+            path += 1
+        }
+        if path == b { return 1 }
+    }
+    if family == "mssql" && al_rf_accessor(t, a, name_end, b, dialect) is .Some((_, stop)) && stop == b {
+        return 1
+    }
+    if name_end == b {
+        if al_rf_reference_end(t, a, b, dialect) != b { return 2 }
+        return 1
+    }
+    if st_literal(t, a, b, dialect) || st_date_constructor(t, a, b, dialect) { return 1 }
+    if name_end > a && name_end + 2 == b && val_unicode_token(t[name_end - 1], dialect) &&
+        t[name_end].word("UESCAPE") && t[name_end + 1].kind == "string" { return 1 }
+    if name_end == a + 1 && name_end < b && t[name_end].text == "(" &&
+        t[a].word("CAST") && matching_paren(t, name_end) == b - 1 {
+        return 1
+    }
+    // A postfix cast binds tighter than arithmetic. An operator outside the
+    // cast keeps the entire target in the calculations band.
+    let cast = false
+    let type_end = a
+    for i in a..b {
+        if i < type_end || t[i].depth != t[a].depth { continue }
+        if row && i == name_end + 1 { continue }
+        if t[i].text == "::" {
+            // The direct date constructor's first segment is its type,
+            // unlike the literal at the start of an ordinary string cast.
+            if !cast && dialect != "generic" && i > a + 1 && t[a].kind == "word" &&
+                ((t[a + 1].kind is "string" | "number") || st_db2_register(t, a, i, dialect)) { return 2 }
+            cast = true
+            type_end = fmt_type_end(t, i + 1, b, dialect)
+        }
+        else if !cast && ((t[i].text == "(" && (i != a + 1 || !t[a].word("CAST"))) ||
+            (t[i].text == "[" && (i == a || (t[a].word("ARRAY") && (dialect == "generic" || st_typed_array(dialect)))))) {
+            // A cast of an aggregate or calculation is still complex.
+            return 2
+        }
+        else if cast && t[i].word("AT") && i + 2 < b && t[i + 1].word("TIME") && t[i + 2].word("ZONE") {
+            // The time-zone suffix is part of the PostgreSQL cast.
+            return 1
+        }
+        else if (t[i].kind == "operator" && (t[i].text != ":" || (i == a && dialect != "generic"))) ||
+            st_comparison_delimiter(t[i]) ||
+            t[i].word("COLLATE") { return 2 }
+    }
+    if cast { 1 } else { 2 }
+}

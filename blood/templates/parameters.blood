@@ -1,0 +1,195 @@
+namespace flowscope
+
+priv struct TmplParameters {
+    style: str
+    values: Map<str, str> = []
+    digits: buf<regex.Chars> = std.buf.new()
+}
+
+priv fn tmpl_parameter_values(mut params: TmplParameters, context: std.json.Value) fails { TmplError } {
+    let .Object { keys, values } = context else { fail tmpl_invalid(1, "expected a parameter map") }
+    let size: u64 = 0
+    if keys.len() != values.len() || keys.len() > TMPL_ITEM_LIMIT { fail tmpl_limit(1) }
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        if params.style != "python" && (key is "param_style" | "param_regex") { continue }
+        let text = match values.get(i) {
+            .Str(value) => value.clone()
+            .Number(value) => value.text.clone()
+            .Bool(value) => if value { "True" } else { "False" }
+            .Null => "None"
+            _ => fail tmpl_invalid(1, "parameters must be scalar values")
+        }
+        size += key.len() + text.len()
+        if size > TMPL_OUTPUT_LIMIT { fail tmpl_limit(1) }
+        params.values.insert(key.clone(), move text)
+    }
+}
+
+priv fn tmpl_parameters(mode: str, config: std.json.Value) -> TmplParameters fails { TmplError } {
+    let .Some(rules) = config.get_view("ruleConfigs") else { fail tmpl_invalid(1, "missing rule configs") }
+    let .Some(templater) = rules.get_view("templater") else { fail tmpl_invalid(1, "missing templater settings") }
+    let .Some(options) = templater.get_view(mode) else { fail tmpl_invalid(1, "missing $mode settings") }
+    if mode == "python" {
+        let params = TmplParameters { style: "python" }
+        if options.get_view("context") is .Some(context) { tmpl_parameter_values(mut params, context)? }
+        return params
+    }
+    if options.get_view("param_regex") is .Some(pattern) && !pattern.is_null() {
+        fail tmpl_invalid(1, "custom placeholder regular expressions are unsupported")
+    }
+    let .Some(value) = options.get_view("param_style") else { fail tmpl_invalid(1, "missing placeholder style") }
+    let style = value.as_str() ?? ""
+    if !(style is "colon" | "colon_optional_quotes" | "colon_nospaces" | "numeric_colon" |
+        "dollar" | "numeric_dollar" | "dollar_surround" | "flyway_var" | "databricks" |
+        "question_mark" | "percent" | "pyformat" | "ampersand") {
+        fail tmpl_invalid(1, "unknown placeholder style")
+    }
+    let params = TmplParameters { style }
+    if params.style is "numeric_colon" | "numeric_dollar" { params.digits = regex.ucd.digit_ranges() }
+    tmpl_parameter_values(mut params, options)?
+    params
+}
+
+@derive(Copy)
+priv struct TmplParameter {
+    name: Span
+    end: u64
+    quoted: bool = false
+    escaped: bool = false
+}
+
+priv fn tmpl_parameter_end(sql: str, start: u64, params: TmplParameters, braced: bool) -> u64 {
+    let i = start
+    while i < sql.len() {
+        let ch = std.text.decode_char(sql, i)
+        let b = sql.byte(i)
+        let valid = match params.style {
+            "numeric_colon" | "numeric_dollar" => {
+                let cp = ch.c.to_u64()
+                let digits = params.digits.view_of()
+                let index = digits.partition_point { range => range.hi <= cp }
+                index < digits.len() && digits[index].lo <= cp
+            }
+            "dollar_surround" => b == '-' || regex.ucd.is_word(ch.c)
+            "flyway_var" => (b == ':' && i > start) || regex.ucd.is_word(ch.c)
+            "databricks" => b == '_' || std.text.is_ascii_alpha(b) ||
+                (i > start && (std.text.is_ascii_digit(b) || (braced && b == '.')))
+            "python" => b == '.' || regex.ucd.is_word(ch.c)
+            _ => regex.ucd.is_word(ch.c)
+        }
+        if !valid { break }
+        i += ch.len
+    }
+    i
+}
+
+// The scanner advances over one field at a time. No user regular expression,
+// Python expression, conversion, format specification or attribute is executed.
+priv fn tmpl_parameter_at(sql: str, at: u64, params: TmplParameters, line: u64) -> Option<TmplParameter> fails { TmplError } {
+    let style = params.style
+    let b = sql.byte(at)
+    let prefix = match b {
+        ':' => style is "colon" | "colon_optional_quotes" | "colon_nospaces" | "numeric_colon"
+        '$' => style is "dollar" | "numeric_dollar" | "dollar_surround" | "flyway_var" | "databricks"
+        '?' => style == "question_mark"
+        '%' => (style == "percent" && sql.matches_at(at, "%s")) || (style == "pyformat" && sql.matches_at(at, "%("))
+        '&' => style == "ampersand"
+        '{' => style == "python" || (style == "databricks" && sql.matches_at(at, "{{"))
+        '}' => style == "python"
+        _ => false
+    }
+    if !prefix { return .None }
+    if style == "python" {
+        if at + 1 < sql.len() && sql.byte(at + 1) == b {
+            return .Some(TmplParameter { name: Span { start: at, end: at + 1 }, end: at + 2, escaped: true })
+        }
+        if b == '}' { fail tmpl_invalid(line, "unmatched closing brace") }
+    } else if at > 0 && style != "flyway_var" {
+        let prev = sql.byte(at - 1)
+        if style == "ampersand" {
+            if prev == '&' { return .None }
+        } else if prev == ':' || (style != "colon_nospaces" &&
+            (prev == '\\' || regex.ucd.is_word(std.text.decode_char(sql, sql.char_start_before(at)).c))) {
+            return .None
+        }
+    }
+    if style is "question_mark" | "percent" {
+        let end = at + if b == '%' { 2 } else { 1 }
+        return .Some(TmplParameter { name: Span { start: at, end: at }, end })
+    }
+    let start = at + 1
+    let dashboard = style == "databricks" && b == '{'
+    let quoted = style == "colon_optional_quotes" && start < sql.len() &&
+        (sql.byte(start) == '\'' || sql.byte(start) == '"')
+    let braced = (b == '$' || b == '&') && style != "dollar_surround" && sql.matches_at(start, "{")
+    if style == "flyway_var" && !braced { return .None }
+    if dashboard { start = tmpl_skip_space(sql, start + 1) }
+    else if quoted || braced || style == "pyformat" { start += 1 }
+    let end = tmpl_parameter_end(sql, start, params, braced || dashboard)
+    let name = Span { start, end }
+    if style == "python" {
+        if end == start || !sql.matches_at(end, "}") { fail tmpl_invalid(line, "expected a named format field") }
+        return .Some(TmplParameter { name, end: end + 1 })
+    }
+    if start == end && !(style == "databricks" && braced) { return .None }
+    // Flyway requires a word character and at least one more name character.
+    if style == "flyway_var" && start + std.text.decode_char(sql, start).len == end { return .None }
+    if dashboard { end = tmpl_skip_space(sql, end) }
+    let suffix = if quoted { sql[start - 1..start].clone() }
+        else if style is "dollar" | "numeric_dollar" | "ampersand" {
+            // SQLFluff treats each brace as independently optional.
+            if sql.matches_at(end, "}") { "}" } else { "" }
+        }
+        else if braced { "}" }
+        else if dashboard { "}}" }
+        else if style == "dollar_surround" { "$" }
+        else if style == "pyformat" { ")s" }
+        else { "" }
+    if !sql.matches_at(end, suffix) { return .None }
+    .Some(TmplParameter { name, end: end + suffix.len(), quoted })
+}
+
+priv fn tmpl_substitute(sql: str, mode: str, config: std.json.Value,
+                        mut mapping: TemplateSourceMap) -> str fails { TmplError } {
+    let params = tmpl_parameters(mode, config)?
+    mapping.parameters = true
+    let out = ""
+    let at: u64 = 0
+    let literal: u64 = 0
+    let count: u64 = 0
+    let position: u64 = 0
+    let line: u64 = 1
+    while at < sql.len() {
+        let .Some(field) = tmpl_parameter_at(sql, at, params, line)? else {
+            if sql.byte(at) == '\n' { line += 1 }
+            at += 1
+            continue
+        }
+        count += 1
+        if count > TMPL_ITEM_LIMIT { fail tmpl_limit(line) }
+        let before = out.len()
+        tmpl_append(mut out, sql[literal..at], line)?
+        tmpl_record(mut mapping, before, out.len(), literal)
+        if mapping.track && at == literal && at > 0 {
+            mapping.parameter_boundaries.push((out.len(), at))
+        }
+        let key = field.name
+        let name = if key.start == key.end {
+            position += 1
+            "$position"
+        } else { sql[key.start..key.end].clone() }
+        if field.quoted { tmpl_append(mut out, sql[key.start - 1..key.start], line)? }
+        if !field.escaped && params.values.get_view(name) is .Some(text) { tmpl_append(mut out, text, line)? }
+        else if !field.escaped && mode == "python" { fail tmpl_invalid(line, "unknown format field $name") }
+        else { tmpl_append(mut out, name, line)? }
+        if field.quoted { tmpl_append(mut out, sql[key.end..key.end + 1], line)? }
+        line = tmpl_next_line(line, sql[at..field.end])
+        literal = field.end
+        at = field.end
+    }
+    let before = out.len()
+    tmpl_append(mut out, sql[literal..], line)?
+    tmpl_record(mut mapping, before, out.len(), literal)
+    out
+}

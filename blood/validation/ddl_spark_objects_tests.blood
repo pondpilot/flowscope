@@ -1,0 +1,151 @@
+namespace flowscope
+
+test "Spark drops distinguish session variables, functions, tables and schemas" {
+    check_val_accept("DROP TEMPORARY VARIABLE IF EXISTS system.session.counter", "sparksql")
+    check_val_accept("DROP TEMP VAR session.current_user", "sparksql")
+    check_val_accept("DROP TEMPORARY VARIABLE IDENTIFIER('v_' || suffix)", "sparksql")
+    check_val_accept("DROP TEMPORARY VARIABLE IDENTIFIER(:var)", "databricks")
+    check_val_accept("DROP TEMP FUNCTION IF EXISTS system.session.f", "sparksql")
+    check_val_accept("DROP FUNCTION IDENTIFIER('functions.' || fn)", "sparksql")
+    check_val_accept("DROP INDEX IF EXISTS i ON TABLE IDENTIFIER('t')", "sparksql")
+    check_val_accept("DROP TABLE IF EXISTS IDENTIFIER('ta' || 'b') PURGE", "sparksql")
+    check_val_accept("DROP VIEW cat.IDENTIFIER(:name)", "databricks")
+    check_val_accept("DROP NAMESPACE IDENTIFIER('app') RESTRICT", "sparksql")
+    check_val_error("DROP VARIABLE v", "sparksql", "after DROP, found: VARIABLE")
+    check_val_error("DROP TEMPORARY VARIABLE IF EXISTS", "sparksql", "identifier, found: EOF")
+    check_val_error("DROP TEMP VARIABLE v, w", "sparksql", "end of statement, found: ,")
+    check_val_error("DROP TEMPORARY VAR IDENTIFIER()", "sparksql", "an expression, found: )")
+    check_val_error("DROP TEMPORARY VARIABLE 'name'", "sparksql", "identifier, found: 'name'")
+    check_val_error("DROP TEMP FUNCTION db.fn", "sparksql", "SESSION qualifier, found: .")
+    check_val_error("DROP FUNCTION fn(INT)", "sparksql", "end of statement, found: (")
+    check_val_error("DROP INDEX idx", "sparksql", "ON, found: EOF")
+    check_val_error("DROP VIEW v PURGE", "sparksql", "end of statement, found: PURGE")
+    check_val_error("DROP SCHEMA IF EXISTS db RESTRICT CASCADE", "sparksql", "end of statement, found: CASCADE")
+    check_val_error("DROP TEMPORARY VARIABLE v", "postgres", "after DROP, found: TEMPORARY")
+}
+
+test "Spark namespaces and table properties accept the native literal forms" {
+    check_utility("CREATE NAMESPACE IF NOT EXISTS a.b WITH PROPERTIES ('env' 'dev') COMMENT 'reports' LOCATION 's3://reports/'", "sparksql")?
+    check_val_accept("CREATE SCHEMA IDENTIFIER('id' || 'ent')", "sparksql")
+    check_utility("ALTER NAMESPACE a.b.c SET LOCATION 's3://warehouse/'", "sparksql")?
+    check_utility("ALTER SCHEMA IDENTIFIER('d') SET PROPERTIES (k='v')", "sparksql")?
+    check_utility("ALTER DATABASE a.b UNSET PROPERTIES ('env', 'region')", "sparksql")?
+    check_val_accept("CREATE TABLE t (x int) USING parquet TBLPROPERTIES (t 'test', flag TRUE, n 2)", "sparksql")
+    check_val_error("CREATE DATABASE d COMMENT 'a' COMMENT 'b'", "sparksql", "end of statement, found: COMMENT")
+    check_val_error("CREATE SCHEMA IDENTIFIER() COMMENT 'a'", "sparksql", "an expression, found: )")
+    check_val_error("ALTER NAMESPACE ns SET PROPERTIES (k=)", "sparksql", "a property value, found: )")
+    check_val_error("ALTER SCHEMA d UNSET PROPERTIES (a=1)", "sparksql", "Expected: ), found: =")
+}
+
+test "Spark property keys preserve case and reject duplicate decoded names" {
+    check_val_accept("CREATE TABLE t USING csv TBLPROPERTIES (k==.5, K FALSE, 'label' 'hello' ' world')", "sparksql")
+    check_utility("CREATE NAMESPACE reports WITH DBPROPERTIES (a.b=1, a.B=2)", "sparksql")?
+    check_val_accept("ALTER TABLE t UNSET TBLPROPERTIES IF EXISTS (a.b, 'a.B')", "sparksql")
+    check_val_error("CREATE TABLE t TBLPROPERTIES (a.b=1, 'a.b'=2)", "sparksql", "Duplicate property key")
+    check_val_error("CREATE TABLE t TBLPROPERTIES ('a' 'b'=1, ab=2)", "sparksql", "Duplicate property key")
+    check_val_error("ALTER TABLE t SET TBLPROPERTIES (a=1, a=2)", "sparksql", "Duplicate property key")
+    check_val_error("ALTER VIEW v UNSET TBLPROPERTIES (a, 'a')", "sparksql", "Duplicate property key")
+    check_val_error("ALTER SCHEMA d UNSET PROPERTIES (a, a)", "sparksql", "Duplicate property key")
+    check_val_error("CREATE NAMESPACE reports WITH PROPERTIES (a=1, 'a'=2)", "sparksql", "Duplicate property key")
+    check_val_error("CREATE TABLE t TBLPROPERTIES (k=-1)", "sparksql", "a property value, found: -")
+    check_val_error("CREATE TABLE t TBLPROPERTIES (k=1e3)", "sparksql", "an unsigned integer or decimal")
+    check_val_error("CREATE TABLE t TBLPROPERTIES (k=NULL)", "sparksql", "a property value, found: NULL")
+    check_val_error("CREATE TABLE t TBLPROPERTIES (k=1+2)", "sparksql", "Expected: ), found: +")
+    check_val_error("ALTER NAMESPACE reports SET PROPERTIES (k=foo)", "sparksql", "a property value, found: foo")
+}
+
+test "Spark table options allow expressions while temporary views take literal properties" {
+    check_val_accept("CREATE TABLE t USING csv OPTIONS (header TRUE, header=FALSE, max CAST(1 AS INT))", "sparksql")
+    check_val_accept("CREATE TABLE t USING csv OPTIONS (k -2, k==1 + 2, IDENTIFIER('x')=:value, path='/warehouse')", "sparksql")
+    check_val_accept("CREATE TEMP VIEW v USING csv OPTIONS (header TRUE, sep=',')", "sparksql")
+    check_val_error("CREATE TABLE t USING csv OPTIONS (k)", "sparksql", "an expression, found: )")
+    check_val_error("CREATE TABLE t OPTIONS (k=1) USING csv", "sparksql", "end of statement, found: USING")
+    check_val_error("CREATE TABLE t LIKE src USING csv OPTIONS (k=1)", "sparksql", "end of statement, found: OPTIONS")
+    check_val_error("CREATE TEMP VIEW v USING csv OPTIONS (k=1, k=2)", "sparksql", "Duplicate property key")
+    check_val_error("CREATE TEMP VIEW v USING csv OPTIONS (k=1+2)", "sparksql", "Expected: ), found: +")
+    check_val_error("CREATE TEMP VIEW v USING csv TBLPROPERTIES (k=1)", "sparksql", "end of statement, found: TBLPROPERTIES")
+    check_val_error("CREATE TEMP VIEW v OPTIONS (k=1) USING csv", "sparksql", "AS, found: OPTIONS")
+}
+
+test "Spark SerDe properties accompany a serializer and require literal values" {
+    check_val_accept("CREATE TABLE t (x INT) ROW FORMAT SERDE 'codec' WITH SERDEPROPERTIES ('key' 'value') STORED AS TEXTFILE", "sparksql")
+    check_val_accept("ALTER TABLE t SET SERDEPROPERTIES (caseSensitive FALSE, limit==10)", "sparksql")
+    check_val_error("CREATE TABLE t (x INT) ROW FORMAT SERDE 'codec' WITH SERDEPROPERTIES (k=foo)", "sparksql", "a property value, found: foo")
+    check_val_error("CREATE TABLE t (x INT) WITH SERDEPROPERTIES (k=1)", "sparksql", "end of statement, found: WITH")
+    check_val_error("ALTER TABLE t SET SERDE 'codec' WITH SERDEPROPERTIES (k=1, k=2)", "sparksql", "Duplicate property key")
+}
+
+test "Spark data source view schemas are separate from alias lists" {
+    check_val_accept("CREATE OR REPLACE TEMPORARY VIEW v (i INT NOT NULL, text STRING COMMENT 'name') USING parquet", "sparksql")
+    check_val_accept("CREATE TEMP VIEW v (i, label COMMENT 'tag') AS SELECT id, name FROM src", "sparksql")
+    check_val_accept("CREATE TEMP VIEW session.v USING csv OPTIONS (header TRUE)", "sparksql")
+    check_val_accept("CREATE OR REPLACE VIEW v (IDENTIFIER('k')) AS SELECT id FROM src", "sparksql")
+    check_val_error("CREATE TEMP VIEW v (k INT) AS SELECT 1", "sparksql", "USING after typed view columns")
+    check_val_error("CREATE TEMP VIEW v (k INT, label) USING parquet", "sparksql", "a data type name, found: )")
+    check_val_error("CREATE TEMP VIEW v (k) USING delta", "sparksql", "a type for each USING column")
+    check_val_error("CREATE VIEW v (k INT) USING parquet", "sparksql", "Expected: ), found: INT")
+    check_val_error("CREATE VIEW v USING parquet", "sparksql", "AS after a permanent view name")
+    check_val_error("CREATE TEMP VIEW db.v AS SELECT 1", "sparksql", "SESSION qualifier, found: .")
+}
+
+test "Spark SQL functions support identifier arguments and typed results" {
+    check_val_accept("CREATE TEMP FUNCTION IDENTIFIER('my' || 'Fn') AS 'example.MyFn'", "sparksql")
+    check_val_accept("CREATE FUNCTION f(IDENTIFIER('n') INT NOT NULL, label STRING COMMENT 'tag' DEFAULT 'n') RETURNS TABLE(IDENTIFIER('k') INT, v STRING COMMENT 'text') RETURN SELECT n, label", "sparksql")
+    check_val_accept("CREATE TABLE t (IDENTIFIER('key') INT, name STRING) USING parquet", "sparksql")
+    check_val_error("CREATE TEMPORARY FUNCTION app.f() RETURNS INT RETURN 1", "sparksql", "SESSION qualifier, found: .")
+    check_val_error("CREATE OR REPLACE FUNCTION IF NOT EXISTS f() RETURNS INT RETURN 1", "sparksql", "without IF NOT EXISTS")
+    check_val_error("CREATE FUNCTION f() RETURNS TABLE() RETURN SELECT 1", "sparksql", "identifier, found: )")
+    check_val_error("CREATE FUNCTION f() RETURNS TABLE(c1 INT DEFAULT 5) RETURN SELECT 1", "sparksql", "Expected: ), found: DEFAULT")
+    check_val_error("CREATE FUNCTION f(x INT NOT NULL NOT NULL) RETURN x", "sparksql", "Expected: ), found: NOT")
+}
+
+test "Spark column paths distinguish static identifier components from computed targets" {
+    check_val_accept("ALTER TABLE IDENTIFIER('tab_' || suffix) RENAME COLUMN IDENTIFIER('a.c') TO IDENTIFIER('col1')", "sparksql")
+    check_val_accept("ALTER TABLE t ADD COLUMN x.y.z INT COMMENT 'doc', a.b STRING FIRST", "sparksql")
+    check_val_accept("ALTER TABLE t ADD COLUMN b STRING DEFAULT 'v' NOT NULL AFTER IDENTIFIER('x')", "sparksql")
+    check_val_accept("ALTER TABLE t DROP COLUMN IDENTIFIER('a').b, c.d", "sparksql")
+    check_val_accept("ALTER TABLE t REPLACE COLUMNS (i INT COMMENT 'key', b STRING)", "sparksql")
+    check_val_error("ALTER TABLE t RENAME COLUMN IDENTIFIER('a.' || c) TO x", "sparksql", "a literal identifier")
+    check_val_error("ALTER TABLE t RENAME COLUMN a TO IDENTIFIER('b.c')", "sparksql", "a single identifier")
+    check_val_error("ALTER TABLE t REPLACE COLUMNS (i INT NOT NULL)", "sparksql", "Expected: ), found: NOT")
+    check_val_error("ALTER TABLE t REPLACE COLUMNS (i INT) RESTRICT", "sparksql", "end of statement, found: RESTRICT")
+    check_val_error("ALTER TABLE t ADD COLUMN a INT FIRST AFTER b", "sparksql", "end of statement, found: AFTER")
+    check_val_error("ALTER TABLE t ADD COLUMN a INT NOT NULL DEFAULT 1 NOT NULL", "sparksql", "end of statement, found: NOT")
+}
+
+test "Spark adds partitions with their locations and drops a comma list together" {
+    check_val_accept("ALTER TABLE t ADD IF NOT EXISTS PARTITION (dt='2008') LOCATION 'loc1' PARTITION (dt='2009')", "sparksql")
+    check_val_accept("ALTER TABLE t DROP IF EXISTS PARTITION (p=1), PARTITION (p=2) PURGE", "sparksql")
+    check_val_accept("ALTER TABLE t PARTITION (p=3) SET FILEFORMAT PARQUET", "sparksql")
+    check_val_error("ALTER TABLE t SET FILEFORMAT INPUTFORMAT 'a' OUTPUTFORMAT 'b'", "sparksql", "end of statement, found: 'a'")
+    check_val_error("ALTER TABLE t EXCHANGE PARTITION (p=1) WITH TABLE other", "sparksql", "found: EXCHANGE")
+    check_val_error("ALTER TABLE t ADD PARTITION (p=1) LOCATION", "sparksql", "string literal, found: EOF")
+    check_val_error("ALTER TABLE t DROP PARTITION (p=1), (p=2)", "sparksql", "PARTITION, found: (")
+    check_val_error("ALTER TABLE t PARTITION (p=1) ADD COLUMN a INT", "sparksql", "SET partition storage")
+    check_val_error("ALTER TABLE t DROP PARTITION (p=) PURGE", "sparksql", "found: )")
+    check_val_error("ALTER TABLE t PARTITION (p=1,P=2) SET LOCATION 'a'", "sparksql", "Duplicate partition key")
+    check_val_error("ALTER TABLE t PARTITION (p=1) RENAME TO PARTITION (p)", "sparksql", "Expected: =, found: )")
+    check_val_error("ALTER TABLE t PARTITION (p) SET LOCATION 'a'", "sparksql", "Expected: =, found: )")
+    check_val_error("ALTER TABLE t PARTITION (p=1) RENAME TO PARTITION (p=2+3)", "sparksql", "Expected: ), found: +")
+}
+
+test "Spark ALTER and CHANGE take one descriptor per column" {
+    check_val_accept("ALTER TABLE t ALTER c TYPE bigint, d COMMENT 'tag', e SET NOT NULL", "sparksql")
+    check_val_accept("ALTER TABLE t ALTER c FIRST, e AFTER c", "sparksql")
+    check_val_accept("ALTER TABLE t CHANGE COLUMN x.c C INT COMMENT 'field' AFTER z", "sparksql")
+    check_val_accept("ALTER TABLE t CHANGE IDENTIFIER('x.c') IDENTIFIER('C') STRING", "sparksql")
+    check_val_error("ALTER TABLE t ALTER c", "sparksql", "column modification, found: EOF")
+    check_val_error("ALTER TABLE t ALTER COLUMN c TYPE bigint COMMENT 'tag'", "sparksql", "end of statement, found: COMMENT")
+    check_val_error("ALTER TABLE t CHANGE c TYPE int AFTER d", "sparksql", "end of statement, found: AFTER")
+    check_val_error("ALTER TABLE t ALTER c COMMENT 'field' FIRST", "sparksql", "end of statement, found: FIRST")
+    check_val_error("ALTER TABLE t CHANGE COLUMN x.c other INT", "sparksql", "the same column name in CHANGE COLUMN")
+    check_val_error("ALTER TABLE t ALTER c TYPE int, ADD COLUMN d INT", "sparksql", "column modification, found: COLUMN")
+}
+
+test "Spark namespace properties exclude table and catalog metadata" {
+    check_val_accept("CREATE SCHEMA s DEFAULT COLLATION UTF8_LCASE", "sparksql")
+    check_utility("ALTER NAMESPACE s SET DBPROPERTIES (x=1)", "sparksql")?
+    check_val_error("CREATE SCHEMA s MANAGEDLOCATION '/db'", "sparksql", "end of statement, found: MANAGEDLOCATION")
+    check_val_error("ALTER DATABASE d SET TBLPROPERTIES (k=1)", "sparksql", "namespace properties")
+    check_val_error("ALTER DATABASE d RENAME TO other", "sparksql", "namespace properties")
+}

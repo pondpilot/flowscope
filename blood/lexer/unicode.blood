@@ -1,0 +1,153 @@
+namespace flowscope
+
+// SQL Unicode escapes use a four-digit code unit, or + and six hex digits.
+// Preserve the source token and decode only the name used for resolution.
+pub fn unicode_identifier(text: str, marker: str = "\\") -> str {
+    if !(text.starts_with("U&\"") || text.starts_with("u&\"")) || !text.ends_with("\"") || text.len() < 4 {
+        return text.clone()
+    }
+    let name = text[3..text.len() - 1]
+    let result = ""
+    let i: u64 = 0
+    while i < name.len() {
+        if !marker.is_empty() && name[i..].starts_with(marker) {
+            let start = i
+            i += marker.len()
+            if name[i..].starts_with(marker) {
+                result.push(marker)
+                i += marker.len()
+                continue
+            }
+            if lex_unicode_value(name, mut i, marker) is .Some(scalar) {
+                result.push_scalar(scalar)
+                continue
+            }
+            i = start
+        }
+        let ch = std.text.decode_char(name, i)
+        result.push_char(ch.c)
+        i += ch.len
+        if ch.c == '"' && i < name.len() && name.byte(i) == '"' { i += 1 }
+    }
+    move result
+}
+
+priv fn lex_unicode_value(text: str, mut i: u64, marker: str) -> Option<u32> {
+    let wide = i < text.len() && text.byte(i) == '+'
+    if wide { i += 1 }
+    let limit = i + if wide { 6 } else { 4 }
+    let value: u32 = 0
+    while i < limit && i < text.len() {
+        let digit = std.num.digit_value(text.byte(i))
+        if digit >= 16 { return .None }
+        value = value * 16 + digit.to_u32()
+        i += 1
+    }
+    if i != limit || value > 0x10ffff { return .None }
+    if value >= 0xd800 && value <= 0xdfff { return lex_unicode_pair(text, mut i, marker, value, false) }
+    .Some(value)
+}
+
+// PostgreSQL accepts adjacent escaped UTF-16 code units. Advance the
+// cursor only when the second escape completes the pair.
+priv fn lex_unicode_pair(text: str, mut i: u64, marker: str, high: u32, encoded: bool) -> Option<u32> {
+    if high < 0xd800 || high > 0xdbff || !text[i..].starts_with(marker) { return .None }
+    let next = i + marker.len()
+    if next == text.len() { return .None }
+    let width: u64 = 4
+    if encoded {
+        if text.byte(next) == 'U' { width = 8 }
+        else if text.byte(next) != 'u' { return .None }
+        next += 1
+    } else if text.byte(next) == '+' {
+        next += 1
+        width = 6
+    }
+    if next + width > text.len() { return .None }
+    let low: u32 = 0
+    for j in next..next + width {
+        let digit = std.num.digit_value(text.byte(j))
+        if digit >= 16 { return .None }
+        low = low * 16 + digit.to_u32()
+    }
+    if low < 0xdc00 || low > 0xdfff { return .None }
+    i = next + width
+    .Some(0x10000 + (high - 0xd800) * 1024 + low - 0xdc00)
+}
+
+// PostgreSQL permits a continued string for the escape character itself.
+// Its optional E prefix applies to all segments.
+priv fn lex_unicode_marker(t: [Token], start: u64, dialect: str) -> (str, u64) {
+    if start >= t.len() { return ("", start) }
+    let escaped = dialect_family(dialect) == "postgres" && t[start].upper.starts_with("E'")
+    let marker = ""
+    let i = start
+    while i < t.len() && t[i].kind == "string" && (i == start || t[i].newline_before) {
+        let raw = t[i].text
+        let first: u64 = if escaped && i == start { 2 } else { 1 }
+        if raw.len() <= first || raw.byte(first - 1) != '\'' || !raw.ends_with("'") { break }
+        let end = raw.len() - 1
+        if first < end {
+            if !marker.is_empty() { return ("", start) }
+            let ch = raw.decode_char(first)
+            let next = first + ch.len
+            let c: u32 = ch.c
+            if escaped && c == '\\' && next < end {
+                c = lex_literal_escape(raw, mut next, end, "E", dialect)
+            }
+            if next != end || c == 0 || std.text.is_whitespace(std.text.Char(c)) || (c is '+' | '\'' | '"') ||
+                (c < 128 && std.text.is_ascii_hexdigit(c.to_u8())) { return ("", start) }
+            marker.push_scalar(c)
+        }
+        i += 1
+    }
+    if marker.is_empty() { return ("", start) }
+    (move marker, i)
+}
+
+priv fn lex_literal_escape(s: str, mut i: u64, end: u64, prefix: str, dialect: str) -> u32 {
+    let next = std.text.decode_char(s, i)
+    let c = next.c
+    if dialect == "mysql" && (c == '%' || c == '_') { return '\\' }
+    i += next.len
+    let digits: u64 = 0
+    let radix: u8 = 16
+    if prefix == "U&" && c != '\\' {
+        digits = if c == '+' { 6 } else { 4 }
+        if c != '+' { i -= next.len }
+    } else if prefix == "E" {
+        if c == 'u' { digits = 4 }
+        else if c == 'U' { digits = 8 }
+        else if c == 'x' { digits = 2 }
+        else if c >= '0' && c <= '7' {
+            digits = 3
+            radix = 8
+            i -= 1
+        }
+    }
+    if digits > 0 {
+        let start = i
+        while i < end && i - start < digits && std.num.digit_value(s.byte(i)) < radix { i += 1 }
+        if i > start {
+            let n = std.num.parse_u64_radix(s[start..i], radix) ?? 0
+            if radix == 8 { return (n & 255).to_u32() }
+            if n >= 0xd800 && n <= 0xdbff && i - start == digits {
+                if lex_unicode_pair(s[..end], mut i, "\\", n.to_u32(), prefix == "E") is .Some(scalar) {
+                    return scalar
+                }
+            }
+            if n <= 0x10ffff && !(n >= 0xd800 && n <= 0xdfff) { return n.to_u32() }
+        }
+    }
+    match c {
+        '0' => 0,
+        'a' if prefix != "E" => 7,
+        'b' => 8,
+        'f' => 12,
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        'Z' if prefix != "E" => 26,
+        _ => c,
+    }
+}

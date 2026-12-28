@@ -1,0 +1,536 @@
+namespace flowscope
+
+// Only a break in this CASE can open a branch. Parentheses and
+// nested CASE expressions own the margins inside their own range.
+priv fn indent_case_break(plan: IndentLayout, first: u64, close: u64) -> u64 {
+    let i = first
+    while i < close && !indent_broken(plan, i) { i = indent_after(plan, i, close) }
+    i
+}
+
+// The analytic call contributes a separate opening before OVER. A
+// WHEN starting below the window closes that margin and exposes CASE.
+priv fn indent_selector_window(plan: IndentLayout, first: u64, branch: u64) -> u64 {
+    let over = indent_next_word(plan, first, branch, ["OVER"])
+    if over + 1 < branch && indent_window_call(plan, first, over + 1) { over } else { branch }
+}
+
+// When the result shares THEN's margin, its first explicit break
+// can open an earlier window clause at the same depth as the condition.
+priv fn indent_case_window_result(plan: IndentLayout, branch: u64, close: u64) -> bool {
+    if !plan.opts.indented_then || plan.opts.indented_then_contents ||
+        !(plan.opts.implicit is .Forbid) || indent_broken(plan, branch) || indent_broken(plan, close) { return false }
+    let value = indent_case_break(plan, branch + 1, close)
+    value < close && plan.t[value - 1].word("THEN") && !indent_comment_break(plan, value) &&
+        plan.points[value].row == plan.points[close].row
+}
+
+priv fn indent_case_selector_break(plan: IndentLayout, first: u64, close: u64) -> IndentQueryBreak {
+    let branch = indent_next_word(plan, first + 1, close, ["WHEN"])
+    if branch >= close { return .Hanging }
+    let over = indent_selector_window(plan, first + 1, branch)
+    if over < branch {
+        if plan.points[first].row == plan.points[branch - 1].row {
+            if indent_broken(plan, branch) ||
+                (indent_broken(plan, close) && plan.points[close - 1].row == plan.points[first].row) { return .Open }
+            if indent_case_window_result(plan, branch, close) &&
+                !(over + 3 < branch && plan.points[over + 1].close == branch - 1) { return .Deferred }
+            let at = indent_case_break(plan, branch + 1, close)
+            if plan.opts.implicit is .Forbid && at < close &&
+                (indent_broken(plan, close) || plan.t[at - 1].word("ELSE")) { return .Deferred }
+        }
+        if indent_broken(plan, over) { return .Hanging }
+    }
+    if indent_multiline(plan, first + 1, branch) { .Open } else { .Hanging }
+}
+
+// With a single CASE argument, breaks inside its branches do not
+// open the argument list. A separate END can release that opening.
+priv fn indent_case_argument(plan: IndentLayout, open: u64, close: u64) -> Option<IndentQueryBreak> {
+    if open + 2 >= close || plan.t[open].text != "(" || !plan.t[open + 1].word("CASE") ||
+        plan.points[open + 1].close != close - 1 || plan.points[open].row == plan.points[close - 1].row {
+        return .None
+    }
+    if indent_broken(plan, close - 1) && plan.points[open].row == plan.points[close - 2].row {
+        return .Some(.Open)
+    }
+    .Some(indent_case_selector_break(plan, open + 1, close - 1))
+}
+
+// A comment ending the selector separates the implicit CASE
+// opening from WHEN. The comment stays beside the selector.
+priv fn indent_selector_comment(plan: IndentLayout, branch: u64) -> bool {
+    let gap = plan.sql[plan.t[branch - 1].end..plan.t[branch].start]
+    !lt_newline(gap) && gap.trim_end_view().ends_with("*/") && !indent_marker(gap)
+}
+
+// An explicit CASE arm, a continued condition or a final ELSE
+// value can supply the first margin without opening the projection.
+// A THEN result also needs a following arm to release that margin.
+priv fn indent_case_carries_alias(plan: IndentLayout, first: u64, close: u64) -> bool {
+    let at = indent_case_break(plan, first + 1, close)
+    let implicit = !(plan.opts.implicit is .Forbid)
+    if !plan.t[first + 1].word("WHEN") {
+        let branch = indent_next_word(plan, first + 1, close, ["WHEN"])
+        if branch < close {
+            let over = indent_selector_window(plan, first + 1, branch)
+            if over < branch {
+                if indent_broken(plan, over) { return true }
+                if over + 2 < branch && indent_broken(plan, branch - 1) {
+                    return indent_broken(plan, over + 2) && !indent_broken(plan, branch)
+                }
+            }
+            if at >= close && indent_broken(plan, branch - 1) { return true }
+            if implicit && indent_selector_comment(plan, branch) && at < close && !plan.t[at - 1].word("THEN") {
+                implicit = false
+            }
+            let group = indent_selector_group(plan, first + 1, branch)
+            if group < branch && indent_broken(plan, group + 1) { return true }
+        }
+    }
+    if at >= close { return false }
+    if implicit || plan.t[at - 1].word("ELSE") { return true }
+    if plan.t[at].word("WHEN") { return indent_next_word(plan, first + 1, at, ["WHEN"]) == at }
+    let branch = indent_next_word(plan, at, close, ["THEN", "WHEN", "ELSE"])
+    if branch > at && branch < close && plan.t[branch].word("THEN") { return true }
+    if !plan.t[at - 1].word("THEN") || (!plan.opts.indented_then && !plan.opts.indented_then_contents) {
+        return false
+    }
+    branch >= close || !plan.opts.indented_then ||
+        (!plan.opts.indented_then_contents && !indent_broken(plan, branch)) ||
+        (plan.t[branch].word("ELSE") && branch + 1 < close && indent_broken(plan, branch + 1))
+}
+
+// Opening WHEN or closing END can expose a surrounding projection
+// or argument. Attach its later breaks to the visible CASE edit.
+priv fn indent_defer_case(mut plan: IndentLayout, projection: u64, first: u64, close: u64, end: u64) {
+    let trigger = if indent_broken(plan, close) { indent_next_word(plan, first + 1, close, ["WHEN"]) } else { close }
+    let hidden = IndentSource { level: 0, trigger, visible: false }
+    plan.source.insert(projection, hidden)
+    if first != projection { plan.source.insert(first, hidden) }
+    if end < plan.t.len() && plan.points[end].mode == .Split { plan.source.insert(end, hidden) }
+}
+
+// A split inside an aliased CASE can expose the break before FROM
+// before it opens the projection. A result still below its inline
+// THEN instead exposes the next branch first, then both outer breaks.
+priv fn indent_projection_case(mut plan: IndentLayout, projection: u64, end: u64) {
+    let body = projection
+    while body < end && !((body == projection || plan.t[body - 1].text == ",") && plan.t[body].word("CASE")) {
+        body = indent_after(plan, body, end)
+    }
+    if body >= end || plan.points[body].row != plan.points[projection].row { return }
+    let close = plan.points[body].close
+    if close <= body + 1 || close + 1 >= end || indent_broken(plan, close) ||
+        indent_multiline(plan, close + 1, end) { return }
+    let branch = indent_next_word(plan, body + 1, close, ["WHEN"])
+    if branch >= close || indent_case_selector_break(plan, body, close) != .Hanging { return }
+    let at = indent_case_break(plan, branch, close)
+    if at >= close { return }
+    let trigger = end
+    if plan.t[at - 1].word("THEN") && (plan.opts.indented_then || plan.opts.indented_then_contents) {
+        let next = indent_next_word(plan, at, close, ["WHEN", "ELSE"])
+        trigger = if next < close && plan.points[next].mode == .Split { next } else { at - 1 }
+    }
+    if plan.points[trigger].mode != .Split { return }
+    let hidden = IndentSource { level: 0, trigger, visible: false }
+    plan.source.insert(projection, hidden)
+    if trigger != end {
+        plan.source.insert(end, hidden)
+    } else {
+        let origin = plan.source.lookup(branch)
+        let deferred = origin is .Some(old) && !old.visible
+        if plan.points[branch].mode == .Split {
+            let first = if origin is .Some(old) && old.trigger > body && old.trigger < branch {
+                old.trigger
+            } else { branch }
+            let level = if deferred { plan.points[body].level } else { plan.points[first].level }
+            plan.source.insert(first, IndentSource { level, trigger: first })
+        }
+        if plan.points[close].mode == .Split && (plan.opts.implicit is .Forbid ||
+            indent_selector_comment(plan, branch)) {
+            plan.source.insert(close, IndentSource { level: plan.points[end].level, trigger: close })
+        }
+        if deferred {
+            // A CASE following an earlier inline target did not own
+            // the projection break when its branches were measured.
+            if projection != body {
+                indent_source_margin(mut plan, body + 1, branch, end, false)
+                indent_source_margin(mut plan, branch + 1, close, end, false, true)
+            }
+            return
+        }
+    }
+    indent_source_margin(mut plan, body + 1, close + 1, trigger, false, true)
+}
+
+// A wrapped condition can supply the first visible indent inside an
+// inline CASE. If it opens on its own line or a separate final branch
+// closes it, the outer CASE can stay inline at both ends.
+priv fn indent_case_hangs(plan: IndentLayout, branch: u64, close: u64) -> bool {
+    if branch + 1 >= close || indent_broken(plan, branch) || indent_broken(plan, close) ||
+        !(plan.opts.implicit is .Forbid) { return false }
+    if !plan.opts.indented_then && plan.opts.indented_then_contents {
+        let value = indent_case_break(plan, branch + 1, close)
+        if value < close && plan.t[value - 1].word("THEN") {
+            let next = indent_next_word(plan, value, close, ["WHEN", "ELSE"])
+            if next < close && plan.points[next].row == plan.points[close].row { return true }
+        }
+    }
+    let next = indent_next_word(plan, branch + 1, close, ["WHEN", "ELSE"])
+    let then = indent_next_word(plan, branch + 1, next, ["THEN"])
+    if then >= next || !indent_multiline(plan, branch + 1, then) { return false }
+    indent_broken(plan, branch + 1) || (next < close && indent_broken(plan, next) &&
+        plan.points[next].row == plan.points[close].row)
+}
+
+// The first group in a selector and the first WHEN can open at
+// the same depth. The earlier one receives the source break.
+// Subqueries and template frames own both of their bracket margins.
+priv fn indent_selector_group(plan: IndentLayout, first: u64, branch: u64) -> u64 {
+    let i = first
+    let last = branch
+    while i < branch {
+        let next = indent_after(plan, i, branch)
+        if next > i + 2 && plan.points[i].frame == .None && !indent_broken(plan, next - 1) {
+            if plan.t[i].word("CASE") && plan.t[i + 1].word("WHEN") && plan.opts.implicit is .Forbid { return i }
+            if plan.t[i].text == "(" && !(plan.t[i + 1].upper is "SELECT" | "WITH" | "FROM" | "VALUES") {
+                if plan.opts.implicit is .Forbid || indent_broken(plan, i + 1) { return i }
+                // While implicit indents are allowed the last eligible
+                // sibling remains available at the opening of WHEN.
+                last = i
+            }
+        }
+        i = next
+    }
+    last
+}
+
+priv fn indent_selector_break(mut plan: IndentLayout, group: u64, over: u64, branch: u64, close: u64) {
+    let implicit = !(plan.opts.implicit is .Forbid) && plan.points[branch].mode != .Split
+    let child = if over < branch && (over < group || implicit) { over } else { group + 1 }
+    if indent_broken(plan, child) || indent_broken(plan, branch) || plan.points[branch + 1].mode == .Split {
+        return
+    }
+    if implicit {
+        // A second bracket can carry the implicit opening itself.
+        if plan.t[child].text == "(" { return }
+    } else {
+        if plan.points[branch].mode != .Split || indent_broken(plan, close) { return }
+        let at = indent_case_break(plan, branch + 1, close)
+        if at < close && (plan.t[at - 1].word("ELSE") ||
+            (!(plan.opts.implicit is .Forbid) && plan.t[at - 1].word("THEN"))) { return }
+    }
+    indent_line_break(mut plan, child, .Split)
+    if plan.points[child].mode != .Split { return }
+    let level = plan.points[branch].level
+    plan.points[child].level = level
+    if child == over && indent_window_tail(plan, over, branch) && implicit {
+        indent_source_margin(mut plan, branch, close, child, true, true)
+        if plan.points[close].mode == .Split { plan.source.insert(close, IndentSource { level, trigger: close }) }
+        return
+    }
+    if implicit {
+        if plan.points[close].mode == .Split {
+            plan.source.insert(child, IndentSource { level, trigger: close, visible: false })
+        } else { indent_source_margin(mut plan, branch, close, child, true, over < branch) }
+        return
+    }
+    if plan.source.lookup(branch) is .Some(source) { plan.source.insert(child, source) }
+    plan.source.insert(branch, IndentSource { level, trigger: child, visible: false })
+}
+
+priv fn indent_case(mut plan: IndentLayout, first: u64, end: u64, base: u64, depth: u64) {
+    let close = end - 1
+    let opening = indent_next_word(plan, first + 1, close, ["WHEN"])
+    let multiline = opening < close && indent_multiline(plan, opening, end)
+    // With result indentation disabled, a comment can interrupt
+    // the only continuation. A separate END still opens the CASE.
+    let interrupted = false
+    if multiline && !plan.opts.indented_then_contents {
+        let value = indent_case_break(plan, first + 2, close)
+        interrupted = value < close && plan.t[value - 1].word("THEN") &&
+            plan.points[value].row == plan.points[close - 1].row && indent_comment_break(plan, value)
+        if interrupted && !indent_broken(plan, close) { multiline = false }
+    }
+    if !multiline {
+        // A multiline child can open inside an otherwise inline CASE.
+        // Its indentation belongs to that child alone.
+        plan.points[first].level = base
+        plan.points[close].level = base
+        indent_expr(mut plan, first + 1, close, base, depth + 1)
+        return
+    }
+    let over = indent_selector_window(plan, first + 1, opening)
+    let over_body = over + 2 < opening && plan.t[over + 1].text == "(" && indent_broken(plan, over + 2)
+    if plan.points[opening - 1].row == plan.points[close - 1].row {
+        if over_body && !(plan.opts.implicit is .Forbid) { indent_line_break(mut plan, over, .Split) }
+        // A lone END does not also open the WHEN arms.
+        indent_expr(mut plan, first + 1, opening, base, depth + 1)
+        indent_levels(mut plan, opening, end, base)
+        plan.points[first].level = base
+        return
+    }
+    plan.points[first].level = base
+    plan.points[close].level = base
+    let branch = opening
+    let group = indent_selector_group(plan, first + 1, opening)
+    let explicit = !indent_broken(plan, opening) && !indent_broken(plan, close) && plan.opts.implicit is .Forbid
+    let carried = explicit && group < opening && plan.t[group].text == "(" && indent_broken(plan, group + 1)
+    if over < opening {
+        let value = indent_case_break(plan, opening + 1, close)
+        let result = value < close && plan.opts.indented_then_contents &&
+            (plan.t[value - 1].word("THEN") || (plan.t[value].word("THEN") && value + 1 < close &&
+                indent_broken(plan, value + 1)))
+        carried = explicit && value < close && (plan.t[value].word("ELSE") || result) &&
+            (carried || over_body || indent_broken(plan, over))
+        if over_body && !carried { indent_line_break(mut plan, over, .Split) }
+    }
+    let window_result = over + 3 < opening && plan.points[over + 1].close == opening - 1 &&
+        plan.points[over].row == plan.points[opening].row && indent_case_window_result(plan, opening, close)
+    if window_result {
+        indent_line_break(mut plan, over, .Split)
+        plan.points[over + 1].frame = .Block
+    }
+    let hanging = carried || indent_case_hangs(plan, opening, close)
+    if !hanging { indent_line_break(mut plan, close, .Split) }
+    if branch > first + 1 {
+        indent_expr(mut plan, first + 1, branch, base, depth + 1)
+    }
+    if !hanging {
+        if opening > first + 1 && indent_selector_comment(plan, opening) {
+            indent_line_break(mut plan, opening, .Split)
+        } else if plan.opts.implicit is .Require && !plan.opts.skip_case {
+            indent_line_break(mut plan, branch, .Join)
+        } else if plan.opts.implicit is .Forbid {
+            indent_line_break(mut plan, branch, .Split)
+        }
+    }
+    while branch < close {
+        let next = indent_next_word(plan, branch + 1, close, ["WHEN", "ELSE"])
+        let then = indent_next_word(plan, branch + 1, next, ["THEN"])
+        let level = if hanging { base } else { base + 1 }
+        plan.points[branch].level = level
+        // A closing END on the value line also closes every indentation
+        // still implicit on that line (THEN and/or its result expression).
+        if next == close && plan.points[close].mode == .Split {
+            let hidden: u64 = 0
+            if then < next {
+                if plan.opts.indented_then && !indent_broken(plan, then) { hidden += 1 }
+                if plan.opts.indented_then_contents && then + 1 < next && !indent_broken(plan, then + 1) { hidden += 1 }
+            } else if branch + 1 < next && !indent_broken(plan, branch + 1) &&
+                plan.opts.implicit is .Forbid { hidden += 1 }
+            indent_closing_source(mut plan, close, hidden)
+        }
+        if plan.t[branch].word("ELSE") {
+            let body = indent_operand(mut plan, branch + 1, next, level, true, true)
+            indent_expr(mut plan, branch + 1, next, body, depth + 1)
+        } else {
+            let split_result = !interrupted && (plan.opts.indented_then || plan.opts.indented_then_contents) &&
+                then + 1 < next && indent_broken(plan, then + 1)
+            let follows = next < close && indent_broken(plan, next)
+            let force = !(window_result && branch == opening) && split_result && !follows && !plan.opts.indented_then_contents && !indent_broken(plan, then)
+            let condition = indent_operand(mut plan, branch + 1, then, level, true, true, force)
+            indent_expr(mut plan, branch + 1, then, condition, depth + 1)
+            if then < next {
+                // A final result can hang below an inline THEN. A following
+                // branch closes that level and makes the THEN explicit.
+                let split_condition = plan.points[branch + 1].mode == .Split
+                let inherited = split_condition && plan.points[branch].mode == .Split &&
+                    indent_broken(plan, close) && !indent_broken(plan, then)
+                let nested = then + 1 < next && plan.t[then + 1].word("CASE") &&
+                    plan.points[then + 1].row != plan.points[next - 1].row
+                let wrapped = then + 1 < next && plan.points[then + 1].row != plan.points[next - 1].row &&
+                    !nested && !split_result && !indent_broken(plan, then) && plan.opts.implicit is .Forbid
+                let opened = indent_broken(plan, then) && plan.opts.indented_then
+                let expression = wrapped && plan.t[then + 1].text != "("
+                let continuation = expression && indent_multiline(plan, then + 1, next)
+                if next < close && (split_result || opened || split_condition || continuation) {
+                    indent_line_break(mut plan, next, .Split)
+                }
+                let following = follows || (next < close && plan.points[next].mode == .Split)
+                let promote = following || (next == close && plan.points[branch].mode == .Split)
+                if plan.opts.indented_then && promote && (nested || split_result || wrapped) {
+                    indent_line_break(mut plan, then, .Split)
+                }
+                if plan.points[then].mode == .Split && !indent_broken(plan, branch + 1) &&
+                    plan.opts.implicit is .Forbid {
+                    plan.source.insert(then, IndentSource { level, trigger: then })
+                }
+                let separate = indent_broken(plan, then) || plan.points[then].mode == .Split
+                let then_level = if plan.opts.indented_then && separate { level + 1 } else { level }
+                plan.points[then].level = then_level
+                let body = if plan.opts.indented_then_contents {
+                    indent_operand(mut plan, then + 1, next, then_level, true, true, (nested || expression) && promote && !opened)
+                } else { then_level }
+                indent_expr(mut plan, then + 1, next, body, depth + 1)
+                // A following branch exposes THEN before the first
+                // break of a function or bracketed result is visible.
+                if wrapped && plan.points[then].mode == .Split {
+                    let trigger = if plan.points[then + 1].mode == .Split { then + 1 } else { then }
+                    indent_hanging_calls(mut plan, trigger, next, true)
+                }
+                // A nested THEN on a later line is measured before
+                // the parent THEN and its result have moved down.
+                if nested && plan.points[then].mode == .Split {
+                    indent_child_breaks(mut plan, then, next)
+                    indent_child_breaks(mut plan, then + 1, next)
+                }
+                let inline_case = nested && !split_result
+                if inherited {
+                    // The explicit END exposes WHEN first. Breaking
+                    // before the condition is a dependent correction.
+                    plan.source.insert(branch + 1, IndentSource { level: 0, trigger: branch, visible: false })
+                    indent_source_margin(mut plan, branch + 2, then + 1, branch, false, true)
+                } else if split_condition && !(inline_case && next < close && plan.points[next].mode == .Split) {
+                    indent_source_margin(mut plan, then, next, branch + 1, true)
+                }
+                if next < close && plan.points[next].mode == .Split {
+                    // If breaking before the next branch exposes THEN,
+                    // attach its new break and margins to the branch fix.
+                    let hidden = plan.opts.indented_then && (!opened ||
+                        (!split_result && plan.opts.indented_then_contents && plan.opts.implicit is .Forbid))
+                    let margin = if hidden && level > 0 { level - 1 } else { level }
+                    plan.source.insert(next, IndentSource {
+                        level: if split_condition && !inline_case && !inherited { margin + 1 } else { margin }, trigger: next,
+                    })
+                    if inherited && (!split_result || !plan.opts.indented_then_contents) && !nested {
+                        plan.source.insert(next, IndentSource { level: 0, trigger: branch, visible: false })
+                    }
+                    if plan.points[then].mode == .Split {
+                        plan.source.insert(then, IndentSource { level: 0, trigger: next, visible: false })
+                        if continuation && plan.points[then + 1].mode == .Split {
+                            plan.source.insert(then + 1, IndentSource { level: level + 1, trigger: next })
+                        }
+                        if nested && plan.points[then + 1].mode == .Split {
+                            plan.source.insert(then + 1, IndentSource { level: 0, trigger: next, visible: false })
+                        }
+                        indent_source_margin(mut plan, then + 1, next, next, false)
+                    }
+                }
+            }
+        }
+        branch = next
+    }
+    if plan.points[opening].mode == .Split {
+        if plan.points[close].mode == .Split { indent_case_source(mut plan, first, opening, close) }
+        else if plan.points[first].mode == .Split && plan.points[opening].row != plan.points[first].row {
+            plan.source.insert(opening, IndentSource { level: base, trigger: opening })
+        }
+    }
+    // A selector or its window can inherit the opening of a preceding
+    // argument. Its closing bracket stays beside the last argument.
+    if group < opening && plan.points[group].frame == .None {
+        let right = plan.points[group].close
+        if plan.points[right].mode == .Split { plan.points[right].mode = .Keep }
+    }
+    if window_result && plan.points[over + 2].mode == .Split {
+        let child = over + 2
+        let hidden = IndentSource { level: 0, trigger: child, visible: false }
+        if !indent_broken(plan, over) { plan.source.insert(over, hidden) }
+        let level = if indent_broken(plan, over) { base + 2 } else { base + 1 }
+        plan.source.insert(child, IndentSource { level, trigger: child })
+        let value = indent_case_break(plan, opening + 1, close)
+        plan.source.insert(value, IndentSource { level: base + 1, trigger: child })
+        plan.source.insert(opening - 1, hidden)
+        plan.source.insert(close, IndentSource { level: base, trigger: close })
+    } else if group < opening || over < opening {
+        indent_selector_break(mut plan, group, over, opening, close)
+    }
+    if over < opening && plan.points[opening].mode == .Split && indent_broken(plan, close) &&
+        !indent_broken(plan, over) {
+        let level = if plan.points[first].mode == .Split && plan.points[first].row != plan.points[opening].row &&
+            base > 0 { base - 1 } else { base }
+        plan.source.insert(opening, IndentSource { level, trigger: opening })
+    }
+    if over < opening && plan.points[over].mode == .Split && indent_broken(plan, close) &&
+        plan.points[first].mode == .Split && plan.points[first].row != plan.points[over].row {
+        plan.source.insert(over, IndentSource { level: base, trigger: over })
+    }
+    if over < opening && plan.points[over].mode == .Split &&
+        plan.points[over].row != plan.points[opening - 1].row {
+        if over_body && !indent_broken(plan, opening) &&
+            (plan.points[opening].mode == .Split || plan.points[close].mode == .Split) {
+            // The arm must open (or END must close) before OVER moves.
+            let trigger = if plan.points[close].mode == .Split { close } else { opening }
+            plan.source.insert(over, IndentSource { level: 0, trigger, visible: false })
+            indent_source_margin(mut plan, over + 1, opening, trigger, false, true)
+        } else if indent_broken(plan, opening) {
+            indent_source_margin(mut plan, opening, close, over, true)
+            if plan.points[close].mode == .Split {
+                let level = if plan.opts.implicit is .Forbid { base } else { base + 1 }
+                plan.source.insert(close, IndentSource { level, trigger: close })
+            }
+        } else if !over_body && plan.points[opening].mode == .Split {
+            let at = indent_case_break(plan, opening + 1, close)
+            if at < close && !plan.t[at].word("ELSE") {
+                indent_source_margin(mut plan, opening + 1, close, over, true, true)
+            }
+        }
+    }
+    // The first WHEN or the closing END can expose the window's
+    // projection on a later pass. Report its original arm margins.
+    if over < opening && plan.source.lookup(first) is .Some(entry) && !entry.visible &&
+        (entry.trigger == opening || entry.trigger == close) {
+        indent_source_margin(mut plan, opening, end, entry.trigger, false, true)
+    }
+    // A forced first WHEN is still inline while later branches are
+    // measured. A deferred WHEN was already accounted for above.
+    if !plan.source.contains(opening) {
+        indent_child_breaks(mut plan, opening, close)
+    }
+}
+
+// CASE WHEN can stay inline on the first pass when a projection or
+// THEN result opens across the same break. The first visible break
+// also owns the later edits that expose WHEN and END.
+priv fn indent_case_source(mut plan: IndentLayout, first: u64, branch: u64, close: u64) {
+    let value = indent_case_break(plan, branch + 1, close)
+    let result = value < close && plan.t[value - 1].word("THEN")
+    let next = indent_next_word(plan, if result { value } else { branch + 1 }, close, ["WHEN", "ELSE"])
+    let then = if result { value - 1 } else { indent_next_word(plan, branch + 1, next, ["THEN"]) }
+    let condition = branch + 1 < then && plan.points[branch + 1].mode == .Split
+    // If the result does not own a separate indent and the whole
+    // projection opens first, its initial margin belongs to CASE.
+    if condition && result && !plan.opts.indented_then_contents && plan.points[first].mode == .Split &&
+        !plan.source.contains(first) &&
+        plan.points[first].row == plan.points[branch].row && plan.points[value].row == plan.points[close].row {
+        let source = IndentSource { level: plan.points[first].level, trigger: first }
+        plan.source.insert(value, source)
+        for i in branch..close + 1 {
+            if plan.points[i].mode == .Split {
+                plan.source.insert(i, IndentSource { level: 0, trigger: first, visible: false })
+            }
+        }
+        return
+    }
+    let trigger = if condition { close } else { first }
+    if then < next && (plan.points[then].mode == .Split || (then + 1 < next && indent_broken(plan, then + 1))) {
+        trigger = if plan.points[next].mode == .Split { next } else { then }
+    }
+    // An inline ELSE can open the first explicit body indent. When
+    // END closes that body on the same line, it exposes the earlier
+    // WHEN only after reflow, just as for a condition before THEN.
+    let last = if value < close && plan.t[value - 1].word("ELSE") { value - 1 } else { value }
+    let final_result = last + 1 < close && plan.t[last].word("ELSE") && indent_broken(plan, last + 1)
+    if final_result && !indent_split_name(plan, close + 1, plan.t.len()) &&
+        (value != last || plan.points[first].mode == .Split) {
+        trigger = close
+        indent_closing_source(mut plan, close, 1)
+    }
+    if plan.points[trigger].mode != .Split { return }
+    if trigger == first && plan.points[branch].row != plan.points[first].row {
+        // The projection opened on an earlier line. Its first arm can
+        // now be reported independently at the original source level.
+        plan.source.insert(branch, IndentSource { level: plan.points[first].level, trigger: branch })
+        return
+    }
+    let hidden = IndentSource { level: 0, trigger, visible: false }
+    plan.source.insert(branch, hidden)
+    if trigger != close && !condition && plan.opts.implicit is .Forbid { plan.source.insert(close, hidden) }
+    if trigger == close && then < next && plan.points[then].mode == .Split {
+        plan.source.insert(then, hidden)
+        indent_source_margin(mut plan, then + 1, close, trigger, false)
+    }
+    indent_source_margin(mut plan, branch + 1, close, trigger, false, true)
+}

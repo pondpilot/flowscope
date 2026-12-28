@@ -1,0 +1,244 @@
+namespace flowscope
+
+// PostgreSQL definition parameters accept flags, literals, and names such
+// as a schema-qualified text search template. They aren't SQL expressions.
+priv fn val_pg_definition_options(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    loop {
+        val_pg_ident(mut p, true)?
+        if val_take(mut p, "=") {
+            if val_kind(p, "number") || (val_key(p) is "+" | "-") { val_ddl_number(mut p)? }
+            else if val_kind(p, "string") { val_value(mut p)? }
+            else { val_pg_name(mut p, true)? }
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_standalone_type(mut p: ValParser) fails { ValError } {
+    if val_in_family(p, "postgres") && val_pg_reserved(p) {
+        fail val_expected(p, "a data type name")
+    }
+    if p.dialect == "postgres" {
+        // A column keyword may name a built-in type, but not a generic
+        // type. Function keywords have the opposite rule to columns.
+        if val_take(mut p, "NATIONAL") && !(val_key(p) is "CHAR" | "CHARACTER") {
+            fail val_expected(p, "CHAR or CHARACTER")
+        }
+        if (val_pg_column_word(p) && !val_builtin_type(p.t, p.i, p.dialect) && !val_matches(p, "NCHAR")) ||
+            (val_kind(p, "quoted") && p.t[p.i].text == "\"\"") {
+            fail val_expected(p, "a data type name")
+        }
+    }
+    let start = p.i
+    val_type(mut p)?
+    val_type_labels(mut p, start)?
+}
+
+// A type modifier can contain literals, but a qualified type name
+// cannot use a string as its final identifier.
+priv fn val_type_labels(mut p: ValParser, start: u64) fails { ValError } {
+    for i in start + 1..p.i {
+        if p.t[i - 1].text == "." && (p.t[i].kind == "string" ||
+            (p.dialect == "postgres" && p.t[i].text == "\"\"")) {
+            p.i = i
+            fail val_expected(p, "identifier")
+        }
+    }
+}
+
+// Casts and transforms reference a function by its signature. Modes and
+// named parameters are allowed, but a reference cannot define defaults.
+priv fn val_pg_conversion_function(mut p: ValParser) fails { ValError } {
+    val_pg_name(mut p)?
+    if !val_matches(p, "(") { return }
+    let open = p.i
+    val_function_params(mut p, false)?
+    val_type_labels(mut p, open)?
+    for i in open + 1..p.i - 1 {
+        if p.t[i].depth == p.t[open].depth + 1 && (p.t[i].upper is "DEFAULT" | "=") && p.t[i - 1].text != "." {
+            p.i = i
+            fail val_expected(p, "a function signature without defaults")
+        }
+    }
+}
+
+// CAST declarations share the source and target type syntax with DROP.
+// ANSI permits a specific routine or method. PostgreSQL instead offers
+// binary-compatible casts and conversions through the types' I/O routines.
+priv fn val_cast_signature(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    val_standalone_type(mut p)?
+    val_need(mut p, "AS")?
+    val_standalone_type(mut p)?
+    val_need(mut p, ")")?
+}
+
+priv fn val_create_cast(mut p: ValParser) fails { ValError } {
+    val_cast_signature(mut p)?
+    if p.dialect == "ansi" {
+        val_need(mut p, "WITH")?
+        let _ = val_take(mut p, "SPECIFIC")
+        if val_key(p) is "ROUTINE" | "FUNCTION" | "PROCEDURE" { p.i += 1 }
+        else {
+            if val_key(p) is "INSTANCE" | "STATIC" | "CONSTRUCTOR" { p.i += 1 }
+            val_need(mut p, "METHOD")?
+        }
+        val_function_desc(mut p)?
+        if val_take(mut p, "FOR") { val_name(mut p)? }
+        if val_take(mut p, "AS") { val_need(mut p, "ASSIGNMENT")? }
+    } else {
+        if val_take(mut p, "WITHOUT") { val_need(mut p, "FUNCTION")? }
+        else {
+            val_need(mut p, "WITH")?
+            if !val_take(mut p, "INOUT") {
+                val_need(mut p, "FUNCTION")?
+                val_pg_conversion_function(mut p)?
+            }
+        }
+        if val_take(mut p, "AS") && !val_take(mut p, "IMPLICIT") { val_need(mut p, "ASSIGNMENT")? }
+    }
+}
+
+priv fn val_create_standalone(mut p: ValParser, replace: bool) -> bool fails { ValError } {
+    if !replace && val_take(mut p, "CAST") {
+        val_create_cast(mut p)?
+        return true
+    }
+    if p.dialect == "ansi" { return false }
+    if val_take(mut p, "RULE") { val_pg_rule(mut p)? }
+    else if val_take(mut p, "TRANSFORM") { val_pg_transform(mut p, true)? }
+    else if val_key(p) is "TRUSTED" | "PROCEDURAL" | "LANGUAGE" { val_pg_language(mut p)? }
+    else if replace {
+        if val_key(p) is "USER" | "ROLE" | "DOMAIN" { fail val_expected(p, "a replaceable object") }
+        return false
+    } else if val_take(mut p, "PUBLICATION") { val_pg_publication(mut p, false)? }
+    else if val_pair(mut p, "TEXT", "SEARCH") { val_pg_create_search(mut p)? }
+    else if val_take(mut p, "GROUP") || (!val_next_is(p, "MAPPING") && val_take(mut p, "USER")) {
+        val_create_role(mut p)?
+    } else if val_pair(mut p, "ACCESS", "METHOD") {
+        val_pg_ident(mut p)?
+        val_need(mut p, "TYPE")?
+        if !val_take(mut p, "TABLE") { val_need(mut p, "INDEX")? }
+        val_need(mut p, "HANDLER")?
+        val_pg_name(mut p)?
+    } else if val_take(mut p, "COLLATION") {
+        val_if_not_exists(mut p)
+        val_pg_name(mut p)?
+        if val_take(mut p, "FROM") { val_pg_name(mut p)? }
+        else { val_pg_definition_options(mut p)? }
+    } else if val_pair(mut p, "DEFAULT", "CONVERSION") || val_take(mut p, "CONVERSION") {
+        val_pg_name(mut p)?
+        val_need(mut p, "FOR")?
+        val_pg_string(mut p)?
+        val_need(mut p, "TO")?
+        val_pg_string(mut p)?
+        val_need(mut p, "FROM")?
+        val_pg_name(mut p)?
+    } else if val_take(mut p, "TABLESPACE") {
+        val_pg_ident(mut p)?
+        if val_take(mut p, "OWNER") { val_pg_role_spec(mut p)? }
+        val_need(mut p, "LOCATION")?
+        val_pg_string(mut p)?
+        if val_take(mut p, "WITH") { val_pg_definition_options(mut p)? }
+    } else { return false }
+    true
+}
+
+priv fn val_pg_alter_standalone(mut p: ValParser) -> bool fails { ValError } {
+    if val_take(mut p, "PUBLICATION") { val_pg_publication(mut p, true)? }
+    else if val_pair(mut p, "TEXT", "SEARCH") { val_pg_alter_search(mut p)? }
+    else if val_take(mut p, "RULE") {
+        val_pg_ident(mut p)?
+        val_need(mut p, "ON")?
+        val_pg_name(mut p)?
+        val_need(mut p, "RENAME")?
+        val_need(mut p, "TO")?
+        val_pg_ident(mut p)?
+    } else if val_take(mut p, "GROUP") {
+        if val_next_is(p, "RENAME") { val_pg_role_id(mut p)? }
+        else { val_pg_role_spec(mut p)? }
+        if val_pair(mut p, "RENAME", "TO") { val_pg_role_id(mut p)? }
+        else {
+            if !val_take(mut p, "ADD") { val_need(mut p, "DROP")? }
+            val_need(mut p, "USER")?
+            val_pg_role_specs(mut p)?
+        }
+    } else if !val_next_is(p, "MAPPING") && val_take(mut p, "USER") {
+        val_alter_role(mut p)?
+    } else if val_take(mut p, "SYSTEM") {
+        if !val_pg_config_action(mut p, true)? { fail val_expected(p, "SET or RESET") }
+    } else if val_take(mut p, "DOMAIN") { val_pg_alter_domain(mut p)? }
+    else if val_pair(mut p, "LARGE", "OBJECT") {
+        if !val_take(mut p, "+") { let _ = val_take(mut p, "-") }
+        val_uint(mut p)?
+        val_need(mut p, "OWNER")?
+        val_need(mut p, "TO")?
+        val_pg_role_spec(mut p)?
+    } else if val_take(mut p, "COLLATION") || val_take(mut p, "CONVERSION") {
+        let collation = p.t[p.i - 1].word("COLLATION")
+        val_pg_name(mut p)?
+        if collation && val_pair(mut p, "REFRESH", "VERSION") { return true }
+        if !val_pg_rename_owner(mut p)? { fail val_expected(p, "RENAME TO, OWNER TO or SET SCHEMA") }
+    } else if val_pair(mut p, "PROCEDURAL", "LANGUAGE") || val_take(mut p, "LANGUAGE") || val_take(mut p, "TABLESPACE") {
+        let tablespace = p.t[p.i - 1].word("TABLESPACE")
+        val_pg_ident(mut p)?
+        if tablespace && (val_take(mut p, "SET") || val_take(mut p, "RESET")) {
+            val_pg_definition_options(mut p)?
+            return true
+        }
+        if !val_pg_rename_owner(mut p, false)? { fail val_expected(p, "RENAME TO or OWNER TO") }
+    } else { return false }
+    true
+}
+
+priv fn val_drop_standalone(mut p: ValParser) -> bool fails { ValError } {
+    if val_take(mut p, "CAST") {
+        if p.dialect != "ansi" && val_take(mut p, "IF") { val_need(mut p, "EXISTS")? }
+        val_cast_signature(mut p)?
+    } else if p.dialect == "ansi" { return false }
+    else if p.dialect == "postgres" && (val_take(mut p, "TYPE") || val_take(mut p, "DOMAIN")) {
+        // DROP references type names (including arrays and modifiers),
+        // whereas CREATE and ALTER take ordinary object names.
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        loop {
+            if !val_kind(p, "word") && !val_kind(p, "quoted") { fail val_expected(p, "identifier") }
+            let _ = val_take(mut p, "SETOF")
+            val_standalone_type(mut p)?
+            if !val_take(mut p, ",") { break }
+        }
+    }
+    else if val_take(mut p, "OWNED") {
+        val_need(mut p, "BY")?
+        val_pg_role_specs(mut p)?
+    } else {
+        // Resolve multi-word object kinds before their optional IF EXISTS.
+        // Derivatives retain their own DROP ROLE/USER modifiers.
+        let kind = p.i
+        match val_key(p) {
+            "ROLE" | "USER" if p.dialect != "postgres" => return false,
+            "ACCESS" => { p.i += 1; val_need(mut p, "METHOD")? },
+            "PROCEDURAL" => { p.i += 1; val_need(mut p, "LANGUAGE")? },
+            "TEXT" => { p.i += 1; val_need(mut p, "SEARCH")?; val_pg_search_kind(mut p)? },
+            "ROLE" | "USER" | "GROUP" | "TABLESPACE" | "RULE" | "TRANSFORM" | "PUBLICATION" |
+            "LANGUAGE" | "COLLATION" | "CONVERSION" | "DOMAIN" => p.i += 1,
+            _ => return false,
+        }
+        if val_take(mut p, "IF") { val_need(mut p, "EXISTS")? }
+        match p.t[kind].upper {
+            "TABLESPACE" => { val_pg_ident(mut p)?; return true },
+            "ROLE" | "USER" | "GROUP" => { val_pg_role_specs(mut p)?; return true },
+            "RULE" => {
+                val_pg_ident(mut p)?
+                val_need(mut p, "ON")?
+                val_pg_name(mut p)?
+            },
+            "TRANSFORM" => val_pg_transform(mut p, false)?,
+            "PUBLICATION" | "ACCESS" | "PROCEDURAL" | "LANGUAGE" => val_pg_names(mut p, false)?,
+            _ => val_pg_names(mut p)?,
+        }
+    }
+    if !val_take(mut p, "CASCADE") { let _ = val_take(mut p, "RESTRICT") }
+    true
+}

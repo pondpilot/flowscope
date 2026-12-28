@@ -71,16 +71,20 @@ priv fn wildcard_walk(mut ctx: Context, groups: Map<str, Vec<PendingWildcard>>, 
     if completed.lookup(key) is .Some(previous) && previous <= depth { return true }
     let complete = true
     for star in stars.view_of() {
+        if !star.generated.is_empty() && star.generated.contains(normalize_identifier(ctx.reg, column.name)) { continue }
         let pair = (column.owner.clone(), star.source_name.clone())
         if !active.insert(pair.clone()) {
             complete = false
             continue
         }
         let id = wildcard_infer_column(mut ctx, star, column)
-        // Self-joined CTEs have distinct source IDs but share the definition.
-        if groups.contains(star.source_name) {
+        // Follow the definition visible when the star was projected, even
+        // if a sibling WITH later declared the same name.
+        let source = if ctx.reg.dialect == "generic" { star.source_name.clone() }
+            else { star.source_definition.clone() ?? star.source_id.clone() }
+        if groups.contains(source) {
             let next = WildcardColumn {
-                owner: star.source_name.clone(), node_id: id
+                owner: move source, node_id: id
                 name: column.name.clone(), data_type: column.data_type.clone()
             }
             if !wildcard_walk(mut ctx, groups, next, mut active, mut completed) { complete = false }
@@ -99,17 +103,20 @@ pub fn propagate_wildcards(mut ctx: Context) {
     let targets: Map<str, str> = Map.new()
     let unique: Set<(str, str, str)> = []
     for star in move pending {
-        // A derived alias may shadow a WITH item. Rust groups stars by name
-        // and prefers the WITH definition when looking up owned columns.
+        // Keep the existing preference for a WITH definition over a derived
+        // alias of the same name. Distinct nested WITH definitions have
+        // different owners even when their labels match.
         let target = star.target_id
         let name = if ctx.node_index.lookup(target) is .Some(n) { ctx.nodes[n].label.clone() }
             else { target.clone() }
+        let owner = if (ctx.reg.dialect == "generic" || target.starts_with("derived_")) &&
+            ctx.ctes.get_view(name) is .Some(cte) { cte.id.clone() } else { target.clone() }
+        let key = if ctx.reg.dialect == "generic" { name } else { owner.clone() }
         // Repeated stars report separately but should not multiply the same
         // recursive path. Distinct self-join instances must both survive.
-        if !unique.insert((name.clone(), star.source_name.clone(), star.source_id.clone())) { continue }
-        let owner = if ctx.ctes.get_view(name) is .Some(cte) { cte.id.clone() } else { target.clone() }
-        targets.insert(owner, name.clone())
-        groups.push_entry(name, move star)
+        if !unique.insert((key.clone(), star.source_name.clone(), star.source_id.clone())) { continue }
+        targets.insert(owner, key.clone())
+        groups.push_entry(key, move star)
     }
     let columns = wildcard_owned_columns(ctx, targets)
     let active: Set<(str, str)> = []

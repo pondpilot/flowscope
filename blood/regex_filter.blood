@@ -1,0 +1,127 @@
+namespace flowscope
+
+// Python's regex module accepts long Unicode category names and uses
+// Script for bare script properties. PCRE expects short category codes
+// and treats an unqualified script as Script_Extensions.
+priv fn filter_property(name: str, duckdb: bool) -> str {
+    let mask = if duckdb { 0 } else { regex.ucd.gc_mask_long(name) }
+    if mask != 0 {
+        for code in ["L", "Ll", "Lu", "Lt", "Lm", "Lo", "LC", "M", "Mn", "Mc", "Me",
+                "N", "Nd", "Nl", "No", "P", "Pc", "Pd", "Ps", "Pe", "Pi", "Pf", "Po",
+                "S", "Sm", "Sc", "Sk", "So", "Z", "Zs", "Zl", "Zp", "C", "Cc", "Cf", "Cs", "Co", "Cn"] {
+            if regex.ucd.gc_mask(code) == mask { return code.clone() }
+        }
+    }
+    if regex.ucd.has_script("sc=$name") { return "sc=$name" }
+    name.clone()
+}
+
+// Python includes all combining marks and join controls in \w.
+// PCRE's word set instead includes non-decimal numbers such as ½.
+priv const FILTER_WORD: str = r"\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\p{Join_Control}"
+
+// RE2 uses ASCII shorthand and POSIX classes even in Unicode mode.
+// Keep the surrounding pattern in Unicode mode so '.' consumes a
+// whole scalar and case-insensitive ranges still use Unicode folding.
+priv fn filter_ascii(name: str) -> str {
+    match name {
+        "alnum" => "A-Za-z0-9",
+        "alpha" => "A-Za-z",
+        "ascii" => r"\x00-\x7f",
+        "blank" => r" \t",
+        "cntrl" => r"\x00-\x1f\x7f",
+        "digit" => "0-9",
+        "graph" => r"\x21-\x7e",
+        "lower" => "a-z",
+        "print" => r"\x20-\x7e",
+        "punct" => r"\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e",
+        "space" => r"\x09-\x0d ",
+        "upper" => "A-Z",
+        "word" => "A-Za-z0-9_",
+        "xdigit" => "A-Fa-f0-9",
+        _ => "",
+    }
+}
+
+priv fn filter_class(escape: u8, duckdb: bool) -> str {
+    if !duckdb { return if escape is 'w' | 'W' { FILTER_WORD } else { "" } }
+    match escape {
+        'w' | 'W' => filter_ascii("word"),
+        'd' | 'D' => filter_ascii("digit"),
+        's' | 'S' => r" \t\n\f\r",
+        _ => "",
+    }
+}
+
+priv fn filter_source(source: str, duckdb: bool = false) -> str {
+    let result = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    let in_class = false
+    let unicode = !source.contains("(?-u")
+    while i + 1 < source.len() {
+        if source.byte(i) != '\\' {
+            if in_class && source.byte(i) == '[' && source.byte(i + 1) == ':' {
+                let end = i + 2
+                let negate = end < source.len() && source.byte(end) == '^'
+                if negate { end += 1 }
+                let word = end
+                while end < source.len() && source.byte(end) >= 'a' && source.byte(end) <= 'z' { end += 1 }
+                if end + 1 < source.len() && source.byte(end) == ':' && source.byte(end + 1) == ']' {
+                    let group = filter_ascii(source[word..end].clone())
+                    let sole = i > 0 && source.byte(i - 1) == '[' && end + 2 < source.len() && source.byte(end + 2) == ']'
+                    if duckdb && !group.is_empty() && (!negate || sole) {
+                        result.push(source[start..i])
+                        if negate { result.push("^") }
+                        result.push(group)
+                        start = end + 2
+                    }
+                    i = end + 2
+                    continue
+                }
+            }
+            if source.byte(i) == '[' { in_class = true }
+            if source.byte(i) == ']' { in_class = false }
+            i += 1
+            continue
+        }
+        let escape = source.byte(i + 1)
+        i += 2
+        let group = filter_class(escape, duckdb)
+        let negate = escape is 'W' | 'S' | 'D'
+        if escape == 'Q' {
+            while i + 1 < source.len() && !(source.byte(i) == '\\' && source.byte(i + 1) == 'E') { i += 1 }
+            i += 2
+        } else if unicode && !group.is_empty() && (!negate || !in_class) {
+            result.push(source[start..i - 2])
+            if !in_class { result.push(if negate { "[^" } else { "[" }) }
+            result.push(group)
+            if !in_class { result.push("]") }
+            start = i
+        } else if duckdb && !in_class && (escape is 'b' | 'B') {
+            result.push(source[start..i - 2])
+            result.push(if escape == 'b' { r"(?-u:\b)" } else { r"(?-u:\B)" })
+            start = i
+        } else if escape == 'v' {
+            result.push(source[start..i - 2])
+            result.push(r"\x0b")
+            start = i
+        } else if (escape is 'p' | 'P') && i < source.len() && source.byte(i) == '{' {
+            let end = std.bytes.find_byte(source, i + 1, source.len(), '}')
+            if end == source.len() { break }
+            result.push(source[start..i + 1])
+            result.push(filter_property(source[i + 1..end].clone(), duckdb))
+            start = end
+            i = end + 1
+        }
+    }
+    if start == 0 { return source.clone() }
+    result.push(source[start..])
+    result
+}
+
+// Keep native and browser matching on one budgeted VM. These callers
+// need a yes/no answer, so capture slots are unnecessary.
+priv fn compile_filter(source: str, duckdb: bool = false) -> regex.PcreMatcher fails { regex.Refused } {
+    regex.compile_pcre_with(filter_source(source, duckdb), regex.PcreOptions { need_captures: false })?
+}

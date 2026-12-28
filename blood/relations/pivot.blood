@@ -1,0 +1,106 @@
+namespace flowscope
+
+// After a join predicate a PIVOT may wrap a completed inner join while
+// an outer join still awaits its ON. The grammar identifies the left
+// input. Keep the outermost transformation at each starting position.
+priv fn rel_join_pivots(t: Vec<Token>, start: u64, end: u64, dialect: str) -> Map<u64, Span> {
+    if start + 8 >= end || end > t.len() ||
+        !(dialect is "duckdb" | "oracle" || dialect_family(dialect) == "mssql") { return Map.new() }
+    let found = for i in start + 1..end {
+        if t[i].depth == t[start].depth && t[i].upper is "PIVOT" | "UNPIVOT" { break true }
+    } else { false }
+    if !found { return Map.new() }
+    let pivots: Map<u64, Span> = Map.new()
+    let p = ValParser { t: t.view_of()[..end], i: start, sql: "", dialect }
+    let visited = try val_walk_table_pivots(mut p, { _, _ => () }) { left, suffix =>
+        pivots.insert(left, suffix)
+    }
+    if visited.is_ok() && p.i == end { move pivots } else { Map.new() }
+}
+
+priv fn rel_join_output(mut ctx: Context, t: Vec<Token>, start: u64, suffix: Span,
+                        target: Option<str>, nesting: u64) {
+    if nesting >= 100 { rel_best_effort_issue(mut ctx, t[suffix.start].upper); return }
+    push_scope(mut ctx)
+    rel_visit_from(mut ctx, t, start, suffix.start, target, nesting + 1)
+    let result = rel_pivot_output(mut ctx, t, suffix.start, suffix.end)
+    pop_scope(mut ctx)
+    let named = result.alias.is_some()
+    rel_register(mut ctx, move result, named)
+}
+
+priv fn rel_pivot_bounds(t: Vec<Token>, start: u64, end: u64) -> (u64, u64) {
+    let open = start + 1
+    if open < end && t[open].word("XML") { open += 1 }
+    if open < end && t[open].upper is "INCLUDE" | "EXCLUDE" { open += 2 }
+    if open >= end || t[open].text != "(" { return (end, end) }
+    (open, std.num.min(end, matching_paren(t, open)))
+}
+
+// An IN subquery enumerates pivot values. It is a separate input to
+// the transform and its SELECT list does not become an output projection.
+priv fn rel_pivot_query(t: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
+    start < end && (t[start].upper is "SELECT" | "WITH" ||
+        dialect == "duckdb" && start + 1 < end && (t[start].upper is "FROM" | "TABLE" | "VALUES") &&
+        t[start + 1].text != ",")
+}
+
+priv fn rel_pivot_queries(t: Vec<Token>, start: u64, end: u64, dialect: str) -> Vec<Span> {
+    let queries: Vec<Span> = []
+    let i = start
+    while i + 2 < end {
+        if t[i].word("IN") && t[i + 1].text == "(" {
+            let close = matching_paren(t, i + 1)
+            if close < end && rel_pivot_query(t, i + 2, close, dialect) {
+                queries.push(Span { start: i + 2, end: close })
+            }
+        }
+        i = infer_step(t, i, end)
+    }
+    queries
+}
+
+priv fn rel_pivot_sources(mut ctx: Context, t: Vec<Token>, first: u64, end: u64, sink: Option<str>) {
+    // Redshift permits scalar queries in a measure, but never in
+    // its IN values. Column analysis binds these per measure below.
+    if ctx.reg.dialect == "redshift" && !ctx.column_lineage {
+        query_clause_queries(mut ctx, t, QueryRange { start: first, end }, sink)
+    }
+    for query in rel_pivot_queries(t, first, end, ctx.reg.dialect) {
+        if ctx.reg.dialect == "duckdb" && query_duck_pivot_labels(t, query.start, query.end).is_some() { continue }
+        let relation = rel_derived_query(mut ctx, t, query.start, query.end, .None)
+        if sink is .Some(id) { column_flow(mut ctx, relation.id, id, .None, false) }
+    }
+}
+
+// A wrapped factor has its own schema. Resolve the transform inside its
+// input scope, then expose only its grouping keys and generated columns.
+priv fn rel_pivot_output(mut ctx: Context, t: Vec<Token>, start: u64, end: u64) -> Relation {
+    let (open, close) = rel_pivot_bounds(t, start, end)
+    let alias = rel_alias_at(t, close + 1, end, ctx.reg.dialect)
+    let relation = rel_derived_owner(mut ctx, t, start, alias, t[start].upper)
+    let sink: Option<str> = .Some(relation.id.clone())
+    let last = ctx.scopes.len() - 1
+    for i in column_instances(ctx.scopes[last]) {
+        let id = ctx.scopes[last].relations[i].id.clone()
+        column_flow(mut ctx, id, relation.id, .None, false)
+    }
+    let pivot = t[start].word("PIVOT")
+    if pivot { rel_pivot_sources(mut ctx, t, open + 1, close, sink) }
+    if !ctx.column_lineage || open >= close { return relation }
+    let checkpoint = ctx.query_columns.len()
+    let complete = if pivot {
+        query_standard_pivot(mut ctx, t, open + 1, close, sink)
+    } else {
+        query_standard_unpivot(mut ctx, t, open + 1, close, sink)
+    }
+    if !complete { rel_best_effort_issue(mut ctx, t[start].upper) }
+    relation.columns = ctx.query_columns.slice(checkpoint, ctx.query_columns.len())
+    ctx.query_columns.truncate(checkpoint)
+    if alias is .Some(index) {
+        let after = expr_identifier_end(t, index, end, ctx.reg.dialect, true)
+        let names = rel_alias_columns(t, after, end, ctx.reg.dialect)
+        rel_name_outputs(mut ctx, relation.id, names, mut relation.columns)
+    }
+    relation
+}

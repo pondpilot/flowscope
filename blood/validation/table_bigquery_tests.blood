@@ -1,0 +1,58 @@
+namespace flowscope
+
+test "BigQuery table paths allow numeric and reserved components after the first dot" {
+    for (source, table) in [
+        ("project.select", "project.select"), ("`group`.from", "`group`.from"),
+        ("project.2e3.t", "project.2e3.t"), ("p.5.6b.16c", "p.5.6b.16c"),
+        ("p . 25abc", "p.25abc"), ("p. 3.5", "p.3.5"),
+        ("p.1.2alias", "p.1.2alias"), ("p. 2. foo", "p.2.foo"),
+    ] {
+        let sql = "SELECT t.x FROM $source AS t"
+        let parsed = parse_sql_with_dialect(sql, "bigquery")?
+        assert extract_tables(parsed) == [table.clone()]
+    }
+    check_val_accept("INSERT INTO d.123 VALUES (1)", "bigquery")
+    check_val_accept("CREATE TABLE ds.25abc (x INT64)", "bigquery")
+    check_val_accept("SELECT x AS offset FROM `select` AS value", "bigquery")
+    check_val_accept("SELECT * FROM t JOIN u USING (`order`)", "bigquery")
+}
+
+test "BigQuery identifier paths and mutation targets have distinct dash rules" {
+    for (name, object, table) in [
+        ("project.data.19events", true, true), ("proj.1.2.abc", true, true),
+        ("project-123.data.t", false, true), ("p.ds.t-1", false, false),
+        ("t.1E+2", false, false), ("t.3.", false, false), ("t.@x", false, false),
+        ("t.3-param", false, false), ("p.t*", false, false),
+    ] {
+        let tokens = lex(name, "bigquery")
+        let p = ValParser { sql: name, t: tokens.view_of(), dialect: "bigquery" }
+        assert ((try val_bigquery_path(mut p)).is_ok() && p.i == tokens.len()) == object
+        p.i = 0
+        assert ((try val_bigquery_path(mut p, .Table)).is_ok() && p.i == tokens.len()) == table
+    }
+}
+
+test "BigQuery values and parameters cannot replace table names or aliases" {
+    for sql in [
+        "SELECT * FROM @t", "SELECT * FROM p.@t", "SELECT * FROM p.2@x",
+        "SELECT * FROM @@t", "SELECT * FROM 'tab'", "SELECT * FROM \"tab\"",
+        "SELECT * FROM ``", "SELECT * FROM hash", "SELECT * FROM t-@x",
+        "SELECT * FROM t-1@p", "SELECT * FROM d.2e-3", "SELECT * FROM p..12",
+        "SELECT * FROM t AS select", "SELECT * FROM t AS @v", "SELECT * FROM t AS \"alias\"",
+        "SELECT 1 AS hash", "SELECT 1 AS at", "SELECT 1 AS @x", "SELECT 1 AS ``",
+        "SELECT * FROM a JOIN b USING (a.id)", "SELECT * FROM a JOIN b USING (@id)",
+    ] {
+        assert (try parse_sql_with_dialect(sql, "bigquery")).is_err()
+        assert (try parse_sql_input(sql, "bigquery", true)).is_err()
+    }
+}
+
+test "BigQuery standalone lint accepts SQLFluff name extensions without widening extraction" {
+    for sql in [
+        "SELECT * FROM t AS x(a,b)", "SELECT * FROM t-select",
+        "SELECT x AS qualify FROM t", "SELECT * FROM t AS graph_table",
+    ] {
+        assert (try parse_sql_with_dialect(sql, "bigquery")).is_err()
+        assert parse_sql_input(sql, "bigquery", true)?.len() == 1
+    }
+}

@@ -1,0 +1,24 @@
+namespace flowscope
+
+test "Snowflake Iceberg maintenance distinguishes snapshots, policies and column actions" {
+    for action in [
+        "REFRESH", "REFRESH 'metadata/v1.json'", "OPTIMIZE (REMOVE_POSITION_DELETES)",
+        "CONVERT TO MANAGED BASE_LOCATION='path' DROP_FROM_SOURCE_CATALOG=TRUE STORAGE_SERIALIZATION_POLICY=OPTIMIZED",
+        "SET MATCH_BY_COLUMN_NAME=CASE_SENSITIVE LOG_EVENT_LEVEL=WARN TIME_TRAVEL_TIMESTAMP_SOURCE='ICEBERG_METADATA'",
+        "CREATE VERSION_TAG nightly", "CREATE VERSION_TAG IF NOT EXISTS v1 AS OF VERSION 123 RETAIN 3 HOURS",
+        "CREATE OR REPLACE VERSION_TAG audit AS OF TIMESTAMP 1234 RETAIN 7 DAYS",
+        "ALTER VERSION_TAG nightly AS OF VERSION 47", "REPLACE VERSION_TAG nightly AS OF VERSION 42 RETAIN 7 MINUTES",
+        "DROP VERSION_TAG IF EXISTS nightly", "DROP COLUMN obsolete", "ALTER COLUMN id SET NOT NULL",
+    ] { check_val_accept("ALTER ICEBERG TABLE IF EXISTS db.t $action", "snowflake") }
+    let sql = "SELECT x FROM events AT(VERSION_TAG => 'daily') e JOIN dim BEFORE(VERSION_TAG => 'weekly') d ON e.id=d.id"
+    assert extract_tables(parse_sql_with_dialect(sql, "snowflake")?) == ["events", "dim"]
+    for action in [
+        "REFRESH 123", "CONVERT TO MANAGED FILE_PATH = TRUE", "OPTIMIZE ()", "SET LOG_EVENT_LEVEL = VERBOSE",
+        "SET MATCH_BY_COLUMN_NAME = YES", "SET TIME_TRAVEL_TIMESTAMP_SOURCE = 'other'",
+        "CREATE VERSION_TAG AS OF VERSION 2", "ALTER VERSION_TAG t", "REPLACE VERSION_TAG t AS OF VERSION",
+        "CREATE VERSION_TAG t AS OF TIMESTAMP 5 RETAIN 4 SECONDS", "DROP VERSION_TAG IF EXISTS",
+        "CREATE OR REPLACE VERSION_TAG IF NOT EXISTS v2", "ALTER VERSION_TAG v2 AS OF VERSION 34 RETAIN 1 DAYS",
+        "DROP VERSION_TAG IF", "CREATE VERSION_TAG IF NOT EXISTS", "CREATE VERSION_TAG v2 RETAIN 8 HOURS",
+    ] { assert (try parse_sql_with_dialect("ALTER ICEBERG TABLE t $action", "snowflake")).is_err() }
+    assert (try parse_sql_with_dialect("SELECT * FROM t AT(VERSION_TAG => 1)", "snowflake")).is_err()
+}

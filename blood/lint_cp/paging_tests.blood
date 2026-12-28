@@ -1,0 +1,69 @@
+namespace flowscope
+
+test "LIMIT and OFFSET expressions keep type and function spellings as column names" {
+    let sql = "select id from tbl limit max + 1 offset date"
+    for dialect in ["ansi", "postgres", "duckdb"] {
+        assert cp_test_upper(sql, dialect)? == "select ID from TBL limit MAX + 1 offset DATE"
+        assert cp_test_upper_aliases(sql, dialect)?.is_empty()
+    }
+    let all = "select id from tbl limit all offset nulls"
+    assert cp_test_upper(all, "ansi")? == "select ID from TBL limit ALL offset NULLS"
+    assert cp_test_upper(all, "postgres")? == "select ID from TBL limit all offset NULLS"
+}
+
+test "FETCH FIRST with a parenthesized expression does not call a function named FIRST" {
+    let sql = "select id from tbl fetch first (min + 1) rows only"
+    for dialect in ["ansi", "oracle", "postgres"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") == "SELECT id FROM tbl FETCH FIRST (min + 1) ROWS ONLY"
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") == "select ID from TBL fetch first (MIN + 1) rows only"
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql
+    }
+}
+
+test "Unreserved paging aliases own an output list only in an alias slot" {
+    let table = "select id from tbl offset (y)"
+    for dialect in ["databricks", "sparksql", "sqlite"] {
+        assert cp_test_fixed(table, cp_test_upper_aliases(table, dialect)?, "LINT_CP_002") ==
+            "select id from tbl OFFSET (y)"
+    }
+    let column = "select x limit (y)"
+    for dialect in ["databricks", "sparksql"] {
+        assert cp_test_fixed(column, cp_test_upper_aliases(column, dialect)?, "LINT_CP_002") == "select x LIMIT (y)"
+    }
+    assert cp_test_upper("select id from tbl limit 1 offset (y)", "sqlite")? ==
+        "select ID from TBL limit 1 offset (Y)"
+}
+
+test "Paging terms can name an operand or label without changing the query clause" {
+    let sql = "select x + first as y, nulls label from t last where n = next"
+    assert cp_test_upper(sql, "ansi")? == "select X + FIRST as Y, NULLS LABEL from T LAST where N = NEXT"
+    assert cp_test_alias_scope(sql, "ansi", "column_aliases")? ==
+        "select x + first as Y, nulls LABEL from t last where n = next"
+    assert cp_test_alias_scope(sql, "ansi", "table_aliases")? ==
+        "select x + first as y, nulls label from t LAST where n = next"
+    let ordered = "select x from t order by x nulls last limit 2 offset 1"
+    assert cp_test_upper(ordered, "ansi")? == "select X from T order by X nulls last limit 2 offset 1"
+    let distinct = "select distinct nulls first from t order by x, all nulls last"
+    assert cp_test_upper(distinct, "ansi")? == "select distinct NULLS FIRST from T order by X, ALL nulls last"
+}
+
+test "Paging terms preserve CTE, type and qualified name roles" {
+    let cte = "with fetch as (select 1 as x) select * from fetch"
+    for dialect in ["redshift", "sqlite"] {
+        assert cp_test_upper(cte, dialect)? == "with FETCH as (select 1 as X) select * from FETCH"
+    }
+    let typed = "select offset 1 from t"
+    assert cp_test_fixed(typed, cp_object_issues(typed, "sqlite")?, "LINT_CP_005") == "select OFFSET 1 from t"
+    let count = "select id from tbl fetch first first.n rows only"
+    assert cp_test_upper(count, "oracle")? == "select ID from TBL fetch first FIRST.N rows only"
+}
+
+test "Sort operators and WITH options do not introduce a new expression" {
+    let order = "select * from t order by a using < nulls first, b using > nulls last"
+    assert cp_test_upper(order, "postgres")? == "select * from T order by A using < nulls first, B using > nulls last"
+    let index = "create index ix on tbl (a) with (data_compression = row)"
+    assert cp_test_upper(index, "mssql")? == "create index IX on TBL (A) with (data_compression = row)"
+    let query = "select row from t where data_compression = row"
+    assert cp_test_upper(query, "mssql")? == "select ROW from T where DATA_COMPRESSION = ROW"
+}

@@ -1,0 +1,215 @@
+namespace flowscope
+
+@derive(Copy, Eq)
+priv enum ValMssqlPeriodColumn { Other, RowStart, RowEnd, User }
+
+// Local table variables, table types and physical tables differ in
+// which constraints can be named and how their indexes can be built.
+priv fn val_mssql_columns(mut p: ValParser, context: ValMssqlIndex) fails { ValError } {
+    val_need(mut p, "(")?
+    let period = false
+    let start = false
+    let end = false
+    let user = false
+    loop {
+        if val_has_pair(p, "PERIOD", "FOR") { period = true }
+        if !val_mssql_constraint(mut p, context)? {
+            match val_mssql_column(mut p, context)? {
+                .RowStart => start = true,
+                .RowEnd => end = true,
+                .User => user = true,
+                .Other => (),
+            }
+        }
+        if val_take(mut p, ")") { break }
+        if !val_take(mut p, ",") { fail val_expected(p, "',' or ')' after column definition") }
+        if context == .Constraint && val_take(mut p, ")") { break }
+    }
+    // Only a complete CREATE TABLE definition must supply its own
+    // system-time period. Ledger transaction and sequence IDs are independent.
+    if context == .Constraint && !p.lint_extensions {
+        if period && (!start || !end) { fail val_expected(p, "generated row start and end columns") }
+        if !period && (start || end || user) { fail val_expected(p, "PERIOD FOR SYSTEM_TIME") }
+    }
+}
+
+priv fn val_mssql_external_columns(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    loop {
+        val_mssql_source_ident(mut p)?
+        val_type(mut p)?
+        if val_take(mut p, "COLLATE") { val_mssql_collation(mut p)? }
+        if !val_pair(mut p, "NOT", "NULL") { let _ = val_take(mut p, "NULL") }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_mssql_column(mut p: ValParser, context: ValMssqlIndex) -> ValMssqlPeriodColumn fails { ValError } {
+    if p.lint_extensions { val_ident(mut p)? }
+    else { val_mssql_source_ident(mut p)? }
+    let computed = val_take(mut p, "AS")
+    let persisted = false
+    let boundary: ValMssqlPeriodColumn = if computed {
+        val_stored_column_expr(mut p)?
+        persisted = val_take(mut p, "PERSISTED")
+        .Other
+    } else {
+        let (_, kind) = val_mssql_typed_column(mut p, false, context == .TableType)?
+        kind
+    }
+    let table = context is .Constraint | .Add
+    let identity = false
+    let guid = false
+    let defaulted = false
+    loop {
+        let named = table && val_take(mut p, "CONSTRAINT")
+        if named { val_mssql_source_ident(mut p)? }
+        if !computed && !named && !identity && val_take(mut p, "IDENTITY") {
+            identity = true
+            // Fabric manages the seed and increment and has no
+            // IDENTITY replication modifier.
+            if p.dialect == "fabric" && !p.lint_extensions { continue }
+            if val_take(mut p, "(") {
+                for i in 0..2 {
+                    if i == 1 { val_need(mut p, ",")? }
+                    val_mssql_seed(mut p)?
+                }
+                val_need(mut p, ")")?
+            }
+            if table { val_mssql_no_replication(mut p)? }
+        } else if !computed && !named && !guid && val_take(mut p, "ROWGUIDCOL") {
+            guid = true
+        } else if !computed && !named && val_take(mut p, "INDEX") {
+            val_mssql_inline_index(mut p, false, true)?
+        } else if !computed && !defaulted && val_take(mut p, "DEFAULT") {
+            defaulted = true
+            val_stored_column_expr(mut p)?
+            if context == .Add { let _ = val_pair(mut p, "WITH", "VALUES") }
+        } else if !computed && val_take(mut p, "NULL") { continue }
+        else if (!computed || persisted) && val_pair(mut p, "NOT", "NULL") { continue }
+        else if !named && p.lint_extensions && val_has_pair(p, "NOT", "FOR") {
+            val_mssql_no_replication(mut p)?
+        } else if !val_mssql_column_constraint(mut p, context, computed && !persisted)? {
+            if named { fail val_expected(p, "a column constraint") }
+            break
+        }
+    }
+    boundary
+}
+
+priv fn val_mssql_column_constraint(mut p: ValParser, context: ValMssqlIndex, key_only: bool) -> bool fails { ValError } {
+    let table = context is .Constraint | .Add
+    if val_pair(mut p, "PRIMARY", "KEY") || val_take(mut p, "UNIQUE") {
+        val_mssql_inline_index(mut p, false, false, context)?
+    } else if key_only { return false }
+    else if table && (val_pair(mut p, "FOREIGN", "KEY") || val_matches(p, "REFERENCES")) {
+        val_mssql_foreign_key(mut p)?
+    } else if val_take(mut p, "CHECK") {
+        if table { val_mssql_no_replication(mut p)? }
+        val_stored_column_expr(mut p, true)?
+    } else { return false }
+    true
+}
+
+// Return the end of the declared type for schema extraction. Leave the
+// cursor after storage attributes, before nullability and constraints.
+priv fn val_mssql_column_type(mut p: ValParser, alter: bool = false) -> u64 fails { ValError } {
+    let (end, _) = val_mssql_typed_column(mut p, alter, false)?
+    end
+}
+
+priv fn val_mssql_typed_column(mut p: ValParser, alter: bool, table_type: bool) -> (u64, ValMssqlPeriodColumn) fails { ValError } {
+    if !alter && val_mssql_implicit_timestamp(p) { return (p.i, .Other) }
+    let start = p.i
+    val_type(mut p)?
+    let end = p.i
+    if val_take(mut p, "COLLATE") { val_mssql_collation(mut p)? }
+    let boundary: ValMssqlPeriodColumn = if val_take(mut p, "GENERATED") { val_mssql_generated(mut p, alter)? } else { .Other }
+    if val_take(mut p, "MASKED") { val_mssql_mask(mut p)? }
+    if val_take(mut p, "ENCRYPTED") { val_mssql_encryption(mut p)? }
+    if !table_type && val_take(mut p, "SPARSE") {
+        if !val_take(mut p, "FILESTREAM") && !alter && val_take(mut p, "ENCRYPTED") {
+            val_mssql_encryption(mut p)?
+        }
+    } else if !table_type && val_take(mut p, "FILESTREAM") { let _ = val_take(mut p, "SPARSE") }
+    else if !table_type && val_matches(p, "COLUMN_SET") {
+        let local = end == start + 1 || (end == start + 3 && val_mssql_type_word(p.t, start) == "SYS" &&
+            val_at(p.t, start + 1) == ".")
+        if !local || val_mssql_type_word(p.t, end - 1) != "XML" {
+            fail val_expected(p, "an untyped XML column for COLUMN_SET")
+        }
+        val_mssql_column_set(mut p)?
+    }
+    // CREATE and ADD also allow MASKED after the storage clause.
+    if !alter && val_take(mut p, "MASKED") { val_mssql_mask(mut p)? }
+    let _ = val_take(mut p, "HIDDEN")
+    (end, boundary)
+}
+
+priv fn val_mssql_generated(mut p: ValParser, alter: bool = false) -> ValMssqlPeriodColumn fails { ValError } {
+    val_need(mut p, "ALWAYS")?
+    val_need(mut p, "AS")?
+    let user = val_key(p) is "SUSER_SID" | "SUSER_SNAME"
+    let row = val_matches(p, "ROW")
+    if !user && (alter || !row && !(val_key(p) is "TRANSACTION_ID" | "SEQUENCE_NUMBER")) {
+        fail val_expected(p, "a generated column kind")
+    }
+    p.i += 1
+    let start = val_take(mut p, "START")
+    if !start { val_need(mut p, "END")? }
+    if user { return .User }
+    if !row { return .Other }
+    if start { .RowStart } else { .RowEnd }
+}
+
+priv fn val_mssql_column_set(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    val_need(mut p, "FOR")?
+    val_need(mut p, "ALL_SPARSE_COLUMNS")?
+}
+
+priv fn val_mssql_mask(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "WITH")?
+    val_need(mut p, "(")?
+    val_need(mut p, "FUNCTION")?
+    val_need(mut p, "=")?
+    val_mssql_text(mut p)?
+    val_need(mut p, ")")?
+}
+
+priv fn val_mssql_encryption(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "WITH")?
+    val_need(mut p, "(")?
+    let seen = Set.new<str>()
+    for i in 0..3 {
+        if i > 0 { val_need(mut p, ",")? }
+        if !seen.insert(val_key(p).to_owned()) { fail val_expected(p, "a distinct encryption option") }
+        if val_take(mut p, "COLUMN_ENCRYPTION_KEY") {
+            val_need(mut p, "=")?
+            val_mssql_source_ident(mut p)?
+        } else if val_take(mut p, "ALGORITHM") {
+            val_need(mut p, "=")?
+            val_mssql_text(mut p)?
+        } else {
+            val_need(mut p, "ENCRYPTION_TYPE")?
+            val_need(mut p, "=")?
+            if !val_take(mut p, "DETERMINISTIC") { val_need(mut p, "RANDOMIZED")? }
+        }
+    }
+    val_need(mut p, ")")?
+}
+
+// Lint and extraction may visit a single attribute in isolation, while
+// validation has already parsed the full, ordered column type above.
+priv fn val_mssql_column_option(mut p: ValParser) -> bool fails { ValError } {
+    if val_take(mut p, "MASKED") { val_mssql_mask(mut p)? }
+    else if val_take(mut p, "ENCRYPTED") { val_mssql_encryption(mut p)? }
+    else if val_take(mut p, "GENERATED") { let _ = val_mssql_generated(mut p)? }
+    else if val_key(p) is "ROWGUIDCOL" | "FILESTREAM" | "SPARSE" | "HIDDEN" { p.i += 1 }
+    else if val_matches(p, "COLUMN_SET") { val_mssql_column_set(mut p)? }
+    else if val_has_pair(p, "NOT", "FOR") { val_mssql_no_replication(mut p)? }
+    else if val_take(mut p, "INDEX") { val_mssql_inline_index(mut p, false, true)? }
+    else { return val_mssql_column_constraint(mut p, .Constraint, false)? }
+    true
+}

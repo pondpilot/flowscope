@@ -1,0 +1,60 @@
+namespace flowscope
+
+test "Spark declarations resolve dynamic variable names separately from cursor names" {
+    for sql in [
+        "DECLARE IDENTIFIER('my_var') = 'value'", "DECLARE VAR IDENTIFIER(:new_name) INT",
+        "DECLARE VAR IDENTIFIER('x' || :suffix) STRING DEFAULT NULL",
+        "DECLARE OR REPLACE VARIABLE session.x, IDENTIFIER('y') == 2",
+        "DECLARE var DECIMAL(5,2) DEFAULT 1.5", "DECLARE var DEFAULT 1", "DECLARE var = 1",
+        "DECLARE VAR DEFAULT INT DEFAULT 2", "DECLARE VAR DEFAULT DECIMAL(5,2) = 1.2",
+        "DECLARE VAR DEFAULT x + 1", "DECLARE VAR DEFAULT DATE '2024-12-01'",
+        "DECLARE VAR STRING COLLATE UTF8_BINARY", "DECLARE VAR INTERVAL DAY TO HOUR",
+        "DECLARE VAR TIMESTAMP WITH LOCAL TIME ZONE", "DECLARE var MAP<STRING,STRING>",
+        "DECLARE VAR GEOMETRY(4326)", "DECLARE VAR STRUCT<x: INT>",
+        "DECLARE EXIT INT; DECLARE CONTINUE STRING", "DECLARE IDENTIFIER('c') CURSOR FOR SELECT 1",
+    ] { check_utility(sql, "sparksql")? }
+    for sql in [
+        "DECLARE VAR INT", "DECLARE IDENTIFIER(:v)", "DECLARE IDENTIFIER(:db).x = 1",
+        "DECLARE VAR DEFAULT x", "DECLARE VAR DEFAULT x(3)", "DECLARE unknown_var bogus = 1",
+        "DECLARE 'v' INT", "DECLARE c CURSOR FOR DELETE FROM t",
+        "DECLARE IDENTIFIER(:cursor) CURSOR FOR SELECT 1", "DECLARE IDENTIFIER('s.c') CURSOR FOR SELECT 1",
+        "DECLARE EXIT HANDLER FOR DIVIDE_BY_ZERO SELECT 1", "DECLARE name CONDITION",
+    ] { assert (try check_utility(sql, "sparksql")).is_err() }
+    check_utility("DECLARE var INT; DECLARE OR REPLACE VARIABLE x DOUBLE", "databricks")?
+}
+
+test "Spark EXECUTE IMMEDIATE parses scalar queries and distinct named arguments" {
+    let command = "EXECUTE IMMEDIATE 'SELECT ?'"
+    for params in [
+        "(SELECT 1)", "(SELECT id FROM src) AS v, (SELECT 2) AS b",
+        "(VALUES 1)", "((VALUES 1))",
+        "(1 AS first, 2 AS FIRST)", "(1 + 2, length('s') AS v)", "1 AS (a,b), 2 AS b",
+        "1 AS IDENTIFIER('arg'), :value AS `next`", "x, x, y AS x", "((SELECT 1))",
+    ] { check_utility("$command INTO session.x, IDENTIFIER('session.y') USING $params", "sparksql")? }
+    for params in [
+        "1 AS a, 2 AS a", "(1 a, 2 `a`)", "1 AS IDENTIFIER('x'), 2 AS x",
+        "(SELECT 1) x, (SELECT 2) x",
+    ] { check_val_error("$command USING $params", "sparksql", "Duplicate EXECUTE IMMEDIATE argument alias") }
+    for suffix in [
+        "INTO IDENTIFIER(:v)", "INTO x,", "USING 1 AS foo.x", "USING 1 AS 'arg'",
+        "USING 1 AS IDENTIFIER(:v)", "USING ()", "USING (1 AS a,)", "USING 1 INTO x",
+    ] { assert (try check_utility("$command $suffix", "sparksql")).is_err() }
+}
+
+test "Spark cursor operations allow a single optional qualifier and static fetch targets" {
+    for sql in [
+        "OPEN c USING 1 AS a, 2 AS a; CLOSE c",
+        "OPEN c USING (VALUES 1)",
+        "OPEN scope.c USING (SELECT 1); FETCH NEXT FROM scope.c INTO session.v; CLOSE scope.c",
+        "OPEN IDENTIFIER('scope.c') USING (1 AS a,2 AS b)",
+        "FETCH c INTO IDENTIFIER('session.v'), v; FETCH FROM c INTO system.session.x",
+        "FETCH next INTO x; FETCH from INTO y",
+    ] { check_utility(sql, "sparksql")? }
+    for name in ["a.b.c", "IDENTIFIER('a.b.c')", "a.IDENTIFIER('b.c')"] {
+        check_val_error("OPEN $name", "sparksql", "at most one cursor qualifier")
+    }
+    for sql in [
+        "OPEN c USING", "OPEN IDENTIFIER(:c)", "CLOSE c USING 1",
+        "FETCH NEXT c INTO x", "FETCH c INTO IDENTIFIER(:v)", "FETCH c", "FETCH c INTO x,",
+    ] { assert (try check_utility(sql, "sparksql")).is_err() }
+}

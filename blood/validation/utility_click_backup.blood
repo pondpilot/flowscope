@@ -1,0 +1,159 @@
+namespace flowscope
+
+// Snapshot and backup destinations are identifiers or calls. A dotted
+// name must refer to a function, never a bare object.
+priv fn val_click_backup_name(mut p: ValParser) fails { ValError } {
+    let qualified = val_next_is(p, ".")
+    while val_next_is(p, ".") {
+        val_clickhouse_ident(mut p)?
+        p.i += 1
+    }
+    if qualified && !val_next_is(p, "(") { fail val_expected(p, "a backup function") }
+    val_clickhouse_call(mut p)?
+}
+
+// Exclusions are scoped to the original object even when AS renames it.
+// With an unqualified source, an explicit database is resolved later but
+// two different explicit databases can never name the same object.
+priv struct ValClickBackupObject {
+    priv database: str = ""
+    priv table: str = ""
+    priv temporary: bool = false
+}
+
+priv fn val_click_backup_ident(mut p: ValParser) -> str fails { ValError } {
+    let i = p.i
+    val_clickhouse_ident(mut p)?
+    let name = unquote(p.t[i].text)
+    if name.is_empty() { fail val_expected(p, "a nonempty identifier") }
+    name
+}
+
+priv fn val_click_backup_table(mut p: ValParser, temporary: bool = false) -> ValClickBackupObject fails { ValError } {
+    let first = val_click_backup_ident(mut p)?
+    if !temporary && val_take(mut p, ".") {
+        return ValClickBackupObject { database: first, table: val_click_backup_ident(mut p)? }
+    }
+    ValClickBackupObject { table: first, temporary }
+}
+
+priv fn val_click_backup_next(p: ValParser) -> bool {
+    (val_next(p) is "TABLE" | "DICTIONARY" | "VIEW" | "DATABASE" | "ALL") ||
+        val_next_is(p, "TEMPORARY") && val_at(p.t, p.i + 2) == "TABLE"
+}
+
+priv fn val_click_backup_exclusions(mut p: ValParser, source: ValClickBackupObject, data: bool) fails { ValError } {
+    let database = source.database.clone()
+    loop {
+        let at = p.i
+        let name = val_click_backup_table(mut p)?
+        if !source.table.is_empty() && source.table != name.table || !name.database.is_empty() &&
+            (source.temporary || !database.is_empty() && database != name.database) {
+            fail ValError { text: "EXCEPT must refer to the source of this backup element", offset: .Some(p.t[at].start) }
+        }
+        if !source.table.is_empty() && database.is_empty() { database = name.database }
+        // In EXCEPT DATA a comma can also introduce the next element.
+        if !val_matches(p, ",") || data && val_click_backup_next(p) { return }
+        p.i += 1
+    }
+}
+
+priv fn val_click_backup_element(mut p: ValParser, backup: bool) fails { ValError } {
+    let source = ValClickBackupObject {}
+    if val_key(p) is "TABLE" | "DICTIONARY" | "VIEW" | "TEMPORARY" {
+        let temporary = val_matches(p, "TEMPORARY")
+        p.i += 1
+        if temporary { val_need(mut p, "TABLE")? }
+        source = val_click_backup_table(mut p, temporary)?
+        if val_take(mut p, "AS") { let _ = val_click_backup_table(mut p, temporary)? }
+        if !temporary && (val_take(mut p, "PARTITION") || val_take(mut p, "PARTITIONS")) {
+            val_clickhouse_partition(mut p)?
+            // ALL also names a partition and belongs to this list.
+            while val_matches(p, ",") && (val_next_is(p, "ALL") || !val_click_backup_next(p)) {
+                p.i += 1
+                val_clickhouse_partition(mut p)?
+            }
+        }
+    } else {
+        if val_take(mut p, "DATABASE") {
+            source.database = val_click_backup_ident(mut p)?
+            if val_take(mut p, "AS") { let _ = val_click_backup_ident(mut p)? }
+        } else if val_take(mut p, "ALL") {
+            if val_pair(mut p, "EXCEPT", "DATABASES") || val_pair(mut p, "EXCEPT", "DATABASE") {
+                let _ = val_click_backup_ident(mut p)?
+                while val_take(mut p, ",") { let _ = val_click_backup_ident(mut p)? }
+            }
+        } else { fail val_expected(p, "a backup object or ALL") }
+        if val_pair(mut p, "EXCEPT", "TABLES") || val_pair(mut p, "EXCEPT", "TABLE") {
+            val_click_backup_exclusions(mut p, source, false)?
+        }
+    }
+    if backup && val_triple(mut p, "EXCEPT", "DATA", "FROM") {
+        if !val_take(mut p, "TABLES") { val_need(mut p, "TABLE")? }
+        val_click_backup_exclusions(mut p, source, true)?
+    }
+}
+
+// BACKUP has its own settings list before SYNC or ASYNC. A separate
+// statement-level SETTINGS can follow, including after FORMAT. Leave that
+// clause to val_click_output if the first item cannot be a backup setting.
+priv fn val_click_backup_settings(mut p: ValParser, mut outer: bool) fails { ValError } {
+    let first = p.i
+    let base = false
+    let hosts = false
+    let uses_default = false
+    let parameter = false
+    loop {
+        let i = p.i
+        if !val_kind(p, "word") && !val_kind(p, "quoted") { fail val_expected(p, "a setting name") }
+        let simple = val_next_is(p, "=")
+        val_name(mut p)?
+        val_need(mut p, "=")?
+        if val_take(mut p, "DEFAULT") {
+            uses_default = true
+        } else if simple && !base && p.t[i].word("BASE_BACKUP") && (val_kind(p, "word") || val_kind(p, "quoted")) {
+            val_click_backup_name(mut p)?
+            base = true
+        } else if simple && !hosts && p.t[i].word("CLUSTER_HOST_IDS") &&
+            (val_matches(p, "[") || val_matches(p, "ARRAY") && p.t[p.i].text == "array" && val_next_is(p, "(")) {
+            if val_matches(p, "[") { val_array(mut p, false)? } else { val_clickhouse_call(mut p)? }
+            hosts = true
+        } else {
+            if val_matches(p, "{") && p.i + 1 < p.t.len() && p.t[p.i + 1].kind == "word" {
+                fail val_expected(p, "a backup setting value")
+            }
+            val_click_setting_value(mut p, false, false)?
+        }
+        // The plain list takes param_* as ordinary settings. The form
+        // that resets a setting to DEFAULT cannot reinterpret parameters.
+        if p.t[i].text.starts_with("param_") { parameter = true }
+        if parameter && uses_default { fail val_expected(p, "a literal setting value") }
+        if first == i && !uses_default { outer = false }
+        if !val_take(mut p, ",") { return }
+    }
+}
+
+priv fn val_click_backup(mut p: ValParser) fails { ValError } {
+    let backup = val_matches(p, "BACKUP")
+    p.i += 1
+    if backup && val_pair(mut p, "FROM", "SNAPSHOT") { val_click_backup_name(mut p)? }
+    else {
+        val_click_backup_element(mut p, backup)?
+        while val_take(mut p, ",") { val_click_backup_element(mut p, backup)? }
+    }
+    val_click_cluster(mut p)?
+    val_need(mut p, val_choice(backup, "TO", "FROM"))?
+    val_click_backup_name(mut p)?
+    if val_take(mut p, "SETTINGS") {
+        let start = p.i - 1
+        let level = p.level
+        let outer = true
+        if (try val_click_backup_settings(mut p, mut outer)) is .Err(error) {
+            if !outer || error.text == "recursion limit exceeded" { fail error }
+            val_rewind_expr(mut p, start)
+            p.level = level
+        }
+    }
+    if val_key(p) is "SYNC" | "ASYNC" { p.i += 1 }
+    val_click_output(mut p)?
+}

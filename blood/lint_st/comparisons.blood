@@ -1,8 +1,7 @@
 namespace flowscope
 
-// Both ST09 and ST10 inspect comparison operands, with different rules for
-// wrappers: casts and parentheses keep an expression's kind for ST10 but
-// expose the qualified identifier within them for ST09.
+// Both ST09 and ST10 inspect comparisons. ST10 also visits comparisons
+// within expressions, including function arguments and truth tests.
 @derive(Copy)
 priv struct StComparison {
     priv start: u64
@@ -16,7 +15,8 @@ priv fn st_comparison_op(token: Token) -> bool {
 
 priv fn st_comparison_delimiter(token: Token) -> bool {
     token.upper is "," | "AND" | "OR" | "XOR" | "CASE" | "WHEN" | "THEN" | "ELSE" | "END" |
-        "AS" | "IS" | "BETWEEN" | "LIKE" | "ILIKE" | "IN" | "NOT" | "WHERE" | "HAVING" | "QUALIFY"
+        "AS" | "IS" | "BETWEEN" | "LIKE" | "ILIKE" | "RLIKE" | "REGEXP" | "IN" | "NOT" |
+        "WHERE" | "HAVING" | "QUALIFY" | "ON"
 }
 
 priv fn st_truth_test(t: Vec<Token>, at: u64, end: u64) -> bool {
@@ -25,30 +25,125 @@ priv fn st_truth_test(t: Vec<Token>, at: u64, end: u64) -> bool {
     value < end && (t[value].upper is "TRUE" | "FALSE" | "UNKNOWN")
 }
 
-priv fn st_comparisons(t: Vec<Token>, start: u64, end: u64) -> Vec<StComparison> {
-    let pairs: Vec<StComparison> = []
-    let groups: Vec<u64> = []
+// A JSON path operator in MySQL or SQLite is a sibling of its operands.
+// The same arrow is a binary operator in PostgreSQL. DuckDB and Trino
+// use lambda syntax in a comma-delimited argument list.
+priv fn st_comparison_arrow(t: Vec<Token>, first: u64, arrow: u64, end: u64, dialect: str) -> bool {
+    if dialect_family(dialect) is "mysql" | "sqlite" { return true }
+    if t[arrow].text != "->" { return false }
+    if dialect is "snowflake" | "clickhouse" { return true }
+    if !(dialect is "duckdb" | "trino") || arrow <= first { return false }
+    let name = arrow - 1
+    if t[name].text == ")" {
+        while name > first && (t[name].depth != t[arrow].depth || t[name].text != "(") { name -= 1 }
+    }
+    if name <= first || val_identifier_lambda_arrow(t.view_of()[..end], name) != arrow { return false }
+    if t[name - 1].text == "," { return true }
+    if t[name - 1].text != "(" { return false }
+    if dialect == "duckdb" && name >= 2 && t[name - 2].word("COLUMNS") { return true }
+    for i in arrow + 1..end {
+        if t[i].depth < t[arrow].depth { break }
+        if t[i].depth == t[arrow].depth && t[i].text == "," { return true }
+    }
+    false
+}
+
+priv fn st_comparison_tail(t: Vec<Token>, i: u64, end: u64) -> bool {
+    if i + 1 >= end || t[i - 1].text == "." { return false }
+    match t[i].upper {
+        "ORDER" | "GROUP" => t[i + 1].word("BY"),
+        "PIVOT" | "UNPIVOT" | "MATCH_RECOGNIZE" => lint_transform_at(t, i, end),
+        "ROWS" | "RANGE" | "GROUPS" => t[i + 1].kind == "number" ||
+            (t[i + 1].upper is "BETWEEN" | "UNBOUNDED" | "CURRENT"),
+        _ => false,
+    }
+}
+
+// Array and type brackets do not change Token.depth. Remember both
+// edges so a comparison outside the group can skip its commas and
+// operators while comparisons inside it still get visited.
+priv fn st_comparison_groups(t: Vec<Token>, start: u64, end: u64, dialect: str) -> Map<u64, u64> {
+    let pairs: Map<u64, u64> = []
+    let stack: Vec<u64> = []
     let i = start
     while i < end {
+        if t[i].text is "[" | "{" {
+            stack.push(i)
+        } else if (t[i].text is "]" | "}") && stack.try_pop() is .Some(open) {
+            pairs.insert(i, open)
+            pairs.insert(open, i)
+        } else if i + 1 < end && t[i + 1].text == "<" {
+            let next = lint_angle_type_end(t, i, end, dialect)
+            if next > i + 2 {
+                pairs.insert(i + 1, next - 1)
+                pairs.insert(next - 1, i + 1)
+                i = next
+                continue
+            }
+        }
+        i += 1
+    }
+    move pairs
+}
+
+// Regex matches and dialect comparisons are adjacent expression
+// children, unlike arithmetic operators binding a larger operand.
+priv fn st_comparison_separator(token: Token, dialect: str) -> bool {
+    lt_like_symbol(token.text) || lt_comparison(token.text, dialect_family(dialect))
+}
+
+priv fn st_at_time_zone(t: Vec<Token>, at: u64, end: u64) -> bool {
+    at + 3 < end && t[at].word("AT") && t[at + 1].word("TIME") && t[at + 2].word("ZONE")
+}
+
+// A comment between an arithmetic operator and the adjacent operand
+// interrupts the binary-operator check. Internal comments remain part of
+// a call, cast or qualified name and are compared with that operand.
+priv fn st_separated_binary(sql: str, op: Token, start: u64, end: u64) -> bool {
+    (lt_binary(op.text) || op.text == "*") && st_gap_comment(sql, start, end)
+}
+
+priv fn st_comparisons(
+    t: Vec<Token>, start: u64, end: u64, dialect: str, constant_sql: str = ""
+) -> Vec<StComparison> {
+    let children = dialect != "generic"
+    let constant = !constant_sql.is_empty()
+    let constants = constant && children
+    let units: Map<u64, u64> = if constants { st_comparison_groups(t, start, end, dialect) } else { [] }
+    let pairs: Vec<StComparison> = []
+    let groups: Vec<(u64, u64)> = []
+    let case_depth: u64 = 0
+    let i = start
+    while i < end {
+        if i == start || t[i - 1].text != "." {
+            if t[i].word("CASE") { case_depth += 1 }
+            else if case_depth > 0 && t[i].word("END") { case_depth -= 1 }
+        }
         if t[i].text == "(" && i + 1 < end {
-            let subquery = t[i + 1].upper is "SELECT" | "WITH" | "VALUES"
+            let subquery = st_query_start(t, i + 1, end, dialect)
             let call = i > start && t[i - 1].ident() && !st_comparison_delimiter(t[i - 1]) &&
                 !(t[i - 1].upper is "CAST" | "TRY_CAST" | "SAFE_CAST" | "BY" | "ON")
-            if subquery || call {
+            if subquery || (call && !children) {
                 i = matching_paren(t, i) + 1
                 continue
             }
-            groups.push(pairs.len())
+            let list = children && i > start && t[i - 1].word("IN") && !(constant && dialect == "clickhouse")
+            groups.push((pairs.len(), if list { case_depth } else { std.u64.MAX }))
         } else if t[i].text == ")" {
             // A truth test hides the comparisons in its operand. Recording
             // the first pair in each group avoids rescanning nested groups.
-            if groups.try_pop() is .Some(first) && st_truth_test(t, i + 1, end) {
+            if groups.try_pop() is .Some((first, _)) && !children && st_truth_test(t, i + 1, end) {
                 pairs.truncate(first)
             }
         }
         let op = i
         i += 1
-        if !st_comparison_op(t[op]) { continue }
+        if constants {
+            if !(t[op].text is "=" | "!=" | "<>") { continue }
+        } else if !st_comparison_op(t[op]) { continue }
+        // Direct IN-list items are children of the list grammar. A
+        // nested parenthesis or CASE exposes an independent expression.
+        if !groups.is_empty() && groups[groups.len() - 1].1 == case_depth { continue }
         let depth = t[op].depth
         // A comparison within a CASE stops at the current branch. A CASE
         // used as an operand of the comparison is one complete expression.
@@ -59,31 +154,86 @@ priv fn st_comparisons(t: Vec<Token>, start: u64, end: u64) -> Vec<StComparison>
             let token = t[a - 1]
             if token.depth < depth { break }
             if token.depth == depth {
+                if children && token.ident() &&
+                    ((a > start + 1 && t[a - 2].text == ".") || (a < op && t[a].text == ".")) {
+                    a -= 1
+                    continue
+                }
+                if !units.is_empty() && units.lookup(a - 1) is .Some(open) && open < a - 1 {
+                    a = open
+                    continue
+                }
                 if token.word("END") { cases += 1 }
                 else if cases > 0 && token.word("CASE") { cases -= 1 }
+                else if constants && cases == 0 && (st_comparison_separator(token, dialect) ||
+                    (a < op && st_separated_binary(constant_sql, token, token.end, t[a].start)) ||
+                    (token.word("ZONE") && a >= start + 3 && st_at_time_zone(t, a - 3, op)) ||
+                    // An unsigned value may be preceded by an independent
+                    // unary operator. A signed number is one segment.
+                    ((token.text is "+" | "-") && a < op && !(a + 1 == op && t[a].kind == "number") &&
+                        (a - 1 == start || lt_prefix_sign(t.view_of(), a - 1) ||
+                            (t[a - 2].text == "?" && (dialect_family(dialect) is "postgres" | "redshift")))) ||
+                    (token.text == "!" && dialect_family(dialect) == "databricks") ||
+                    (token.text == "@" && dialect == "duckdb")) { break }
                 else if cases == 0 && st_comparison_op(token) {
                     chained = true
                     break
                 }
-                else if cases == 0 && st_comparison_delimiter(token) { break }
+                else if cases == 0 && (st_comparison_delimiter(token) ||
+                    (children && (token.upper is "[" | "]" | "BY" | "COLLATE" | "=>" | ":="))) { break }
+                else if cases == 0 && children &&
+                    ((token.word("FROM") && a >= start + 3 && t[a - 2].word("DISTINCT")) ||
+                    (dialect == "duckdb" && token.text == ":" && a - 1 > start &&
+                        !lt_operand_position(t.view_of(), a - 1)) ||
+                    (constant && (token.text is "->" | "->>") && st_comparison_arrow(t, start, a - 1, end, dialect)) ||
+                    (token.word("PRIOR") && (dialect is "snowflake" | "oracle") && a < op) ||
+                    ((token.text is "!" | "~") && dialect_family(dialect) == "mysql" && a < op) ||
+                    (token.word("BINARY") && dialect_family(dialect) == "mysql" && a < op && t[a].text != "(")) {
+                    break
+                }
             }
             a -= 1
         }
-        // Comparison chains are left-associative. Only the first operation
-        // can have two operands that do not themselves contain comparisons.
-        if chained { continue }
+        // The generic AST treats chains as left-associative. When walking
+        // expression children, inspect the immediate operands of each link.
+        if chained && !children { continue }
         cases = 0
         let b = op + 1
+        let accessor = end
+        let cast = false
         while b < end {
             if t[b].depth < depth { break }
             if t[b].depth == depth {
+                if children && t[b].ident() &&
+                    ((b > op + 1 && t[b - 1].text == ".") || (b + 1 < end && t[b + 1].text == ".")) {
+                    b += 1
+                    continue
+                }
+                // A path follows the immediate right operand unless
+                // the path and its base belong to one postfix cast.
+                if constants && cases == 0 && accessor == end && st_operand_accessor(t, op + 1, b, end, dialect) {
+                    accessor = b
+                }
+                if !units.is_empty() && units.lookup(b) is .Some(close) && close > b {
+                    b = close + 1
+                    continue
+                }
+                if cases == 0 && t[b].text == "::" { cast = true }
                 if t[b].word("CASE") { cases += 1 }
                 else if cases > 0 && t[b].word("END") { cases -= 1 }
-                else if cases == 0 && (st_comparison_delimiter(t[b]) || st_comparison_op(t[b])) { break }
+                else if cases == 0 && (st_comparison_delimiter(t[b]) || st_comparison_op(t[b]) ||
+                    (constants && (st_comparison_separator(t[b], dialect) ||
+                        (b > op + 1 && st_separated_binary(constant_sql, t[b], t[b - 1].end, t[b].start)) ||
+                        (st_at_time_zone(t, b, end) && st_cast_end(t, op + 1, b) == b))) ||
+                    (children && ((t[b].upper is "[" | "]" | "ASC" | "DESC" | "NULLS" | "COLLATE") ||
+                        st_comparison_tail(t, b, end))) ||
+                    (constant && children && (t[b].text is "->" | "->>") &&
+                        st_comparison_arrow(t, start, b, end, dialect))) { break }
             }
             b += 1
         }
-        if a < op && op + 1 < b && !st_truth_test(t, b, end) {
+        if !cast && accessor < b { b = accessor }
+        if a < op && op + 1 < b && (children || !st_truth_test(t, b, end)) {
             pairs.push(StComparison { start: a, op, end: b })
         }
     }
@@ -129,117 +279,212 @@ priv fn st_unwrap(t: Vec<Token>, start: u64, end: u64) -> (u64, u64) {
     (a, b)
 }
 
+// PostgreSQL's datetime literals are single, typed expression nodes. Other
+// type prefixes are siblings of the string literal. Only the latter expose
+// that string as the immediate operand to the left of a comparison.
+priv fn st_split_literal(t: Vec<Token>, a: u64, b: u64, dialect: str) -> bool {
+    if dialect == "generic" || a + 2 != b || t[a + 1].kind != "string" || !val_builtin_type(t, a, dialect) {
+        return false
+    }
+    if dialect_family(dialect) == "postgres" || (dialect is "duckdb" | "redshift") {
+        if t[a].upper is "DATE" | "TIME" | "TIMESTAMP" | "INTERVAL" { return false }
+        if dialect == "redshift" && t[a].word("DATETIME") { return false }
+    }
+    !(dialect == "clickhouse" && t[a].word("INTERVAL"))
+}
+
+priv fn st_boolean(token: Token) -> bool {
+    token.word("TRUE") || token.word("FALSE")
+}
+
 priv fn st_literal(t: Vec<Token>, a: u64, b: u64, dialect: str) -> bool {
+    // Only the dialect grammar can say which adjacent strings continue
+    // an operand and where a Unicode escape clause ends.
+    if a + 1 < b && t[a].kind == "string" && (dialect_family(dialect) is "postgres" | "mysql") {
+        let p = ValParser { t: t.view_of()[..b], i: a + 1, sql: "", dialect }
+        val_concat_literals(mut p)
+        return (try val_uescape(mut p)).is_ok() && p.i == b
+    }
     if a + 2 == b {
-        if (t[a].text == ":" || (t[a].text == "@" && dialect == "sqlite")) &&
-            (t[a + 1].ident() || t[a + 1].kind == "number") { return true }
+        if t[a].text == ":" && dialect == "generic" && (t[a + 1].ident() || t[a + 1].kind == "number") {
+            return true
+        }
         return dialect == "bigquery" && (t[a].upper is "RB" | "BR") && t[a + 1].kind == "string" &&
             t[a].end == t[a + 1].start
     }
     if a + 1 != b { return false }
-    (t[a].kind is "number" | "string") || t[a].word("NULL") || t[a].text.starts_with("?") ||
-        (!(dialect is "mssql" | "oracle") && (t[a].upper is "TRUE" | "FALSE"))
+    // SQLite lexes named parameters as one string token. Literal rules
+    // must not equate different bindings, or a binding and a literal.
+    if dialect == "sqlite" && (am_parameter_reference(t, a, b, dialect) || t[a].text.starts_with("#")) {
+        return false
+    }
+    if dialect == "athena" && t[a].kind == "quoted" && t[a].text.starts_with("\"") { return true }
+    (t[a].kind is "number" | "string") || t[a].word("NULL") || t[a].text.starts_with("?") || st_boolean(t[a])
 }
 
-priv fn st_expr_kind(t: Vec<Token>, a: u64, b: u64) -> str {
-    if t[a].text == "(" && matching_paren(t, a) == b - 1 { return "nested" }
-    if t[a].text is "+" | "-" | "~" | "!" { return "unary" }
-    if st_cast_end(t, a, b) < b || (t[a].upper is "CAST" | "TRY_CAST" | "SAFE_CAST") { return "cast" }
-    if qualified_end(t, a) == b { return "name" }
-    "expression"
-}
-
-priv fn st_compare_text(t: Vec<Token>, a: u64, b: u64) -> str {
-    let key = ""
-    for i in a..b {
-        if t[i].text == "!=" { key.push("<>") }
-        else { key.push(t[i].upper) }
-    }
-    key.replace(" ", "").replace("\t", "").replace("\n", "").replace("\r", "")
-}
-
-priv fn st_constant_pair(t: Vec<Token>, pair: StComparison, dialect: str) -> bool {
-    let op = pair.op
-    if t[op].text == "<=>" { return false }
-    for i in pair.start..pair.end {
-        if i != op && st_comparison_op(t[i]) { return false }
-    }
-    let (a, b) = st_unwrap(t, pair.start, op)
-    let (x, y) = st_unwrap(t, op + 1, pair.end)
-    if a >= b || x >= y { return false }
-    if st_literal(t, a, b, dialect) && st_literal(t, x, y, dialect) {
-        if !(t[op].text is "=" | "==" | "!=" | "<>") { return false }
-        // These two generator idioms are deliberately exempt.
-        return !((t[op].text is "=" | "==") && t[a].text == "1" && (t[x].text is "0" | "1"))
-    }
-    if st_expr_kind(t, pair.start, op) != st_expr_kind(t, op + 1, pair.end) { return false }
-    if qualified_end(t, a) == b && qualified_end(t, x) == y && b - a == y - x {
-        for offset in 0..b - a {
-            if st_key(t[a + offset]) != st_key(t[x + offset]) { return false }
-        }
-        return true
-    }
-    st_compare_text(t, pair.start, op) == st_compare_text(t, op + 1, pair.end)
+// PostgreSQL lexes custom operators as one token. SQLFluff separates
+// the trailing unary sign of a known operator, e.g. k!=-1 or a&&-b=b.
+// ST10 is diagnostic-only. Keep both source ranges and leave the parser
+// and ST09's editable tokens untouched.
+priv fn st_signed_operator(token: Token) -> bool {
+    let raw = token.text
+    if token.kind != "operator" || raw.len() < 2 || token.start + raw.len() != token.end ||
+        !(raw.ends_with("-") || raw.ends_with("+")) { return false }
+    let op = raw[..raw.len() - 1]
+    lt_like_symbol(op) || lt_comparison(op, "postgres") || lt_arrow(op) || lt_binary(op) || op == "?"
 }
 
 priv fn st_constant_range(
     doc: LintInput, start: u64, end: u64, index: u64, mut issues: Vec<Issue>
 ) {
     if start >= end { return }
-    for pair in st_comparisons(doc.tokens, start, end) {
-        if st_constant_pair(doc.tokens, pair, doc.dialect) {
-            issues.push(st_issue(index, "LINT_ST_010", "Constant boolean expression detected in predicate."))
+    let t = doc.tokens
+    let compare = doc.dialect == "generic"
+    let postgres = dialect_family(doc.dialect) is "postgres" | "redshift"
+    let normalized: Vec<Token> = []
+    let from = start
+    for i in start..end {
+        if t[i].text is "=" | "!=" | "<>" {
+            compare = true
+            if !postgres { break }
+        }
+        if !postgres { continue }
+        // Redshift keeps [field] in one token for t.[field]. In an
+        // expression an unqualified bracket group is an array. Expose
+        // the group and its own comparisons with absolute byte ranges.
+        let array = doc.dialect == "redshift" && st_redshift_array(t[i]) && (i == start || t[i - 1].text != ".")
+        if !array && !st_signed_operator(t[i]) { continue }
+        for j in from..i { normalized.push(t[j].clone()) }
+        from = i + 1
+        if array {
+            if st_array_elements(t[i], mut normalized) { compare = true }
+        } else {
+            let op = t[i].clone()
+            let sign = op.text[op.text.len() - 1..].clone()
+            op.text = op.text[..op.text.len() - 1].clone()
+            op.upper = op.text.clone()
+            op.end -= 1
+            if op.text is "=" | "!=" | "<>" { compare = true }
+            normalized.push(move op)
+            normalized.push(Token {
+                text: sign.clone(), upper: move sign, kind: "operator",
+                start: t[i].end - 1, end: t[i].end, depth: t[i].depth,
+            })
+        }
+    }
+    if !compare { return }
+    if normalized.is_empty() { st_constant_tokens(doc, t, start, end, index, mut issues) }
+    else {
+        for j in from..end { normalized.push(t[j].clone()) }
+        st_constant_tokens(doc, normalized, 0, normalized.len(), index, mut issues)
+    }
+}
+
+priv fn st_constant_tokens(
+    doc: LintInput, t: Vec<Token>, start: u64, end: u64, index: u64, mut issues: Vec<Issue>
+) {
+    for pair in st_comparisons(t, start, end, doc.dialect, doc.sql) {
+        // In the RHS of a T-SQL capture, += and its siblings are
+        // binary operators, even when lexed as two adjacent tokens.
+        // The following value is only part of the left operand.
+        if pair.start >= start + 2 && t[pair.start - 1].text == "=" && dialect_family(doc.dialect) == "mssql" {
+            let p = ValParser { t: t.view_of()[..pair.start], i: pair.start - 2, dialect: doc.dialect, sql: doc.sql }
+            if val_mssql_compound_assignment(mut p) { continue }
+        }
+        if !lint_is_literal(doc, st_span(t, pair.start, pair.op)) ||
+            !lint_is_literal(doc, st_span(t, pair.op + 1, pair.end)) { continue }
+        if st_constant_pair(doc, t, pair) {
+            let issue = st_issue(doc, index, "LINT_ST_010")
+            issue.span = .Some(t[pair.op].span())
+            issues.push(move issue)
         }
     }
 }
 
 priv fn st_constant_predicates(
-    doc: LintInput, start: u64, end: u64, scopes: StScopes, index: u64, mut issues: Vec<Issue>
+    doc: LintInput, scopes: StScopes, index: u64, mut issues: Vec<Issue>
 ) {
-    if doc.tokens[start].upper is "UPDATE" | "DELETE" | "MERGE" {
+    let generic = doc.dialect == "generic"
+    for stage in scopes.pipe_stages { st_pipe_predicates(doc, stage, index, mut issues) }
+    for (start, end) in scopes.dml {
+        if !generic {
+            st_mutation_predicates(doc, start, end, index, mut issues)
+            continue
+        }
         let merge = doc.tokens[start].word("MERGE")
+        let insert = doc.tokens[start].word("INSERT")
         let begin = end
         for i in start + 1..end {
             if doc.tokens[i].depth != doc.tokens[start].depth { continue }
-            if begin == end && ((merge && doc.tokens[i].word("ON")) || (!merge && doc.tokens[i].word("WHERE"))) {
-                begin = i + 1
-            } else if begin < end && ((merge && doc.tokens[i].word("WHEN")) ||
-                (doc.tokens[i].upper is "RETURNING" | "ORDER" | "LIMIT")) {
-                st_constant_range(doc, begin, i, index, mut issues)
-                begin = end
-                break
+            let clause = doc.tokens[i].upper
+            if insert && clause != "RETURNING" { continue }
+            if !(clause is "RETURNING" | "ORDER" | "LIMIT") &&
+                !(merge && (clause is "ON" | "WHEN")) && !(!merge && clause == "WHERE") { continue }
+            st_constant_range(doc, begin, i, index, mut issues)
+            begin = match clause {
+                "ON" | "WHERE" => i + 1,
+                _ => end,
             }
         }
         st_constant_range(doc, begin, end, index, mut issues)
     }
     for query in scopes.selects {
-        let before = issues.len()
-        for item in query.items {
-            st_constant_range(doc, item.expr_start, item.expr_end, index, mut issues)
-        }
         for source in query.sources {
-            if !source.nested && source.constraint < source.limit && doc.tokens[source.constraint].word("ON") {
-                st_constant_range(doc, source.constraint + 1, source.limit, index, mut issues)
+            if st_match_condition(doc.tokens, source) is .Some(range) {
+                st_constant_range(doc, range.start, range.end, index, mut issues)
             }
         }
-        let begin = query.end
-        for i in query.tail..query.end {
-            if doc.tokens[i].depth != doc.tokens[query.at].depth || !st_tail_word(doc.tokens, i, query.end) { continue }
-            st_constant_range(doc, begin, i, index, mut issues)
-            begin = match doc.tokens[i].upper {
-                "WHERE" | "HAVING" | "PREWHERE" | "QUALIFY" => i + 1,
-                "GROUP" | "SORT" => i + 2,
-                _ => query.end,
-            }
-        }
-        st_constant_range(doc, begin, query.end, index, mut issues)
-        // The semantic visitor enters each ON subquery once through the
-        // joined table and once through the select's expression list.
-        if query.context == .JoinCondition {
-            let after = issues.len()
-            for _ in before..after {
-                issues.push(st_issue(index, "LINT_ST_010", "Constant boolean expression detected in predicate."))
-            }
+        for (a, b) in st_query_expressions(doc.tokens, query, doc.dialect) {
+            st_constant_range(doc, a, b, index, mut issues)
         }
     }
+}
+
+// In a T-SQL SELECT target only the right hand side of a variable
+// assignment is an expression. A quoted @name is an ordinary label.
+priv fn st_mssql_assignment(t: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
+    if start + 2 >= end || !al_rf_parameter(t[start], dialect) { return start }
+    let p = ValParser { t: t.view_of()[..end], i: start + 1, dialect, sql: "" }
+    if val_take(mut p, "=") || val_mssql_compound_assignment(mut p) { p.i } else { start }
+}
+
+// A comparison ends at its containing expression's boundary. In particular
+// don't include a projection alias or the next clause in its right operand.
+priv fn st_query_expressions(t: Vec<Token>, query: StSelect, dialect: str) -> Vec<(u64, u64)> {
+    let generic = dialect == "generic"
+    let ranges: Vec<(u64, u64)> = if generic { [] } else { st_modifier_exprs(t, query, dialect) }
+    for item in query.items {
+        // Hive transform syntax can contain key/value pairs for a SerDe.
+        // They configure the script and are not boolean comparisons.
+        if t[item.expr_start].word("TRANSFORM") && val_transform_start(ValParser {
+                t: t.view_of()[..item.expr_end], i: item.expr_start, dialect, sql: ""
+            }) { continue }
+        let first = if dialect_family(dialect) == "mssql" {
+            st_mssql_assignment(t, item.expr_start, item.expr_end, dialect)
+        } else { item.expr_start }
+        ranges.push((first, item.expr_end))
+    }
+    for source in query.sources {
+        if !generic && st_table_arguments(t, source) is .Some(range) { ranges.push(range) }
+        if (!generic || !source.nested) && source.constraint + 1 < source.limit && t[source.constraint].word("ON") {
+            ranges.push((source.constraint + 1, source.limit))
+        }
+    }
+    let begin = query.end
+    for i in query.tail..query.end {
+        if t[i].depth != t[query.at].depth { continue }
+        if generic {
+            if !st_tail_word(t, i, query.end) { continue }
+        } else if !st_tail_clause(t, i, query, dialect) { continue }
+        if begin < i { ranges.push((begin, i)) }
+        begin = match t[i].upper {
+            "WHERE" | "HAVING" | "PREWHERE" | "QUALIFY" => i + 1,
+            "GROUP" | "SORT" => i + 2,
+            "ORDER" | "CONNECT" | "START" if !generic => i + 2,
+            "LIMIT" | "OFFSET" | "WINDOW" if !generic => i + 1,
+            _ => query.end,
+        }
+    }
+    if begin < query.end { ranges.push((begin, query.end)) }
+    move ranges
 }

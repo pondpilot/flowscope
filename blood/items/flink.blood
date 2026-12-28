@@ -1,0 +1,82 @@
+namespace flowscope
+
+@derive(Copy)
+priv struct ItemFlinkArgument {
+    priv name: u64
+    priv index: u64
+    priv named: bool
+    priv input: Option<RelInput>
+}
+
+// Find an argument boundary in a FROM call. Skip the optional TABLE(...)
+// around a TVF, but never interpret the scalar TUMBLE(time, size) this way.
+priv fn items_flink_argument(t: Vec<Token>, before: u64) -> Option<ItemFlinkArgument> {
+    let named = before >= 2 && t[before - 1].text == "=>"
+    let first = if named { before - 2 } else { before }
+    let .Some(open) = items_argument_open(t, first) else { return .None }
+    if open < 2 || !t[open - 1].ident() { return .None }
+    let name = open - 1
+    let start = name
+    while start >= 2 && t[start - 1].text == "." && t[start - 2].ident() { start -= 2 }
+    if start >= 2 && t[start - 1].text == "(" && t[start - 2].word("TABLE") { start -= 2 }
+    if start > 0 && t[start - 1].word("LATERAL") { start -= 1 }
+    if start == 0 || !(t[start - 1].upper is "FROM" | "JOIN" | ",") { return .None }
+    if t[start - 1].text == "," {
+        let prev = start - 1
+        while prev > 0 {
+            prev -= 1
+            if t[prev].depth != t[start].depth { continue }
+            if t[prev].upper is "SELECT" | "WHERE" | "ON" | "BY" | "HAVING" { return .None }
+            if t[prev].word("FROM") { break }
+        }
+        if !t[prev].word("FROM") { return .None }
+    }
+    let i = open + 1
+    let input: Option<RelInput> = .None
+    let index: u64 = 0
+    while i < first {
+        let end = projection_item_end(t, i, first, "flink")
+        if end == first { return .None }
+        if rel_flink_data(t, i, end) is .Some(data) {
+            if input.is_some() { return .None }
+            input = .Some(data)
+        }
+        i = end + 1
+        index += 1
+    }
+    .Some(ItemFlinkArgument { name, index, named, input })
+}
+
+priv fn items_flink_descriptor(t: Vec<Token>, before: u64) -> Option<(RelInput, u64)> {
+    let .Some(open) = items_argument_open(t, before) else { return .None }
+    if open == 0 || !t[open - 1].word("DESCRIPTOR") { return .None }
+    let .Some(arg) = items_flink_argument(t, open - 1) else { return .None }
+    let .Some(input) = arg.input else { return .None }
+    .Some((input, open))
+}
+
+// A descriptor may still be unclosed. Bind only completed CTEs and the
+// explicit TABLE argument, without exposing joins or generated fields.
+priv fn completion_flink_descriptor(t: Vec<Token>, input: RelInput, request: CompletionRequest,
+                                   reg: Registry) -> (Vec<CompletionTable>, Vec<CompletionColumn>) {
+    let defs = CompletionDefinitions { reg }
+    let starts = items_enclosing_with(t, input.start)
+    while starts.try_pop() is .Some(i) {
+        let (_, declarations) = query_with_ranges(t, i, input.start, "flink")
+        for cte in declarations {
+            if cte.query.end < input.start { completion_cte(t, cte, request, false, 0, mut defs) }
+        }
+    }
+    if input.query {
+        let span = Span { start: input.start, end: input.end }
+        return ([], completion_binding_columns(t, span, "", request, false, 0, mut defs))
+    }
+    let name = rel_table_name(t, input.start, input.end, "flink")
+    if defs.ctes.get_view(normalize_identifier(reg, name)) is .Some(cte) {
+        return ([CompletionTable { name: name.clone(), canonical: name }], cte.columns.clone())
+    }
+    let resolution = resolve_table(reg, name)
+    let tables: Vec<CompletionTable> = [CompletionTable { name, canonical: resolution.canonical, matched_schema: resolution.matched }]
+    let columns = completion_columns(tables, reg)
+    (move tables, move columns)
+}

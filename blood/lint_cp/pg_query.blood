@@ -1,0 +1,139 @@
+namespace flowscope
+
+priv fn cp_pg_frame(t: [Token], i: u64, mut words: Map<u64, CpWord>) {
+    if i == 0 || t[i].depth == 0 { return }
+    let key = t[i].upper
+    let prev = t[i - 1].upper
+    let next = val_at(t, i + 1)
+    if key == "INTERVAL" && (prev is "RANGE" | "BETWEEN" | "AND") &&
+        (val_at(t, i + 2) is "PRECEDING" | "FOLLOWING") { words.insert(t[i].start, .Keyword) }
+    if key == "GROUPS" && ((next is "UNBOUNDED" | "BETWEEN" | "CURRENT") ||
+        (val_at(t, i + 2) is "PRECEDING" | "FOLLOWING")) { words.insert(t[i].start, .Keyword) }
+    if key == "EXCLUDE" && (prev is "PRECEDING" | "FOLLOWING" | "ROW") {
+        if (next == "NO" && val_at(t, i + 2) == "OTHERS") || (next == "CURRENT" && val_at(t, i + 2) == "ROW") {
+            cp_mark_words(t[i..i + 3], .Keyword, mut words)
+        } else if next is "GROUP" | "TIES" {
+            cp_mark_words(t[i..i + 2], .Keyword, mut words)
+        }
+    }
+}
+
+priv fn cp_pg_after_operator(t: [Token], i: u64) -> bool {
+    if i == 0 || t[i - 1].text != ")" { return false }
+    let j = i - 1
+    while j > 0 && t[j - 1].depth > t[i - 1].depth { j -= 1 }
+    if j < 2 || t[j - 1].text != "(" || !t[j - 2].word("OPERATOR") { return false }
+    let p = ValParser { t, sql: "", dialect: "postgres", i: j }
+    (try val_ddl_operator_name(mut p)).is_ok() && p.i == i - 1
+}
+
+// Table functions can declare an anonymous record after AS, with or
+// without a table alias. A plain alias column list has no type fields.
+priv fn cp_pg_record_columns(t: [Token], open: u64, mut words: Map<u64, CpWord>) {
+    if open < 2 || open + 2 >= t.len() || !t[open + 1].ident() || !t[open + 2].ident() { return }
+    let alias = open - 1
+    if !t[alias].ident() { return }
+    // A function's OVER clause can resemble a record definition when
+    // PARTITION BY is followed by a parenthesized value.
+    if t[alias].word("OVER") && t[alias - 1].text == ")" {
+        let window = ValParser { t, sql: "", dialect: "postgres", i: open }
+        if (try val_window(mut window)).is_ok() { return }
+    }
+    if alias > 0 && t[alias - 1].word("AS") { alias -= 1 }
+    if alias == 0 || !(t[alias - 1].upper is ")" | "ORDINALITY") { return }
+    let p = ValParser { t, sql: "", dialect: "postgres", i: open }
+    if (try val_record_columns(mut p)).is_ok() {
+        let _ = cp_signature(t, open, "postgres", mut words, true)
+    }
+}
+
+priv fn cp_pg_cte_order(t: [Token], at: u64, mut words: Map<u64, CpWord>) {
+    let p = ValParser { t, sql: "", dialect: "postgres", i: at }
+    if (try val_cte_search(mut p)).is_err() { return }
+    for i in at..p.i {
+        if t[i].kind != "word" { continue }
+        let key = t[i].upper
+        if key is "TRUE" | "FALSE" | "NULL" { continue }
+        let syntax = key is "SEARCH" | "DEPTH" | "BREADTH" | "FIRST" | "BY" | "SET" | "CYCLE" |
+            "TO" | "DEFAULT" | "USING"
+        words.insert(t[i].start, if syntax { .Keyword } else { .Identifier })
+    }
+}
+
+priv fn cp_pg_expression(t: [Token], i: u64, mut words: Map<u64, CpWord>) {
+    let key = t[i].upper
+    let prev = if i > 0 { t[i - 1].upper } else { "" }
+    let next = val_at(t, i + 1)
+    if key == "OPERATOR" && next == "(" {
+        let p = ValParser { t, sql: "", dialect: "postgres", i: i + 2 }
+        if (try val_ddl_operator_name(mut p)).is_ok() && val_key(p) == ")" {
+            words.insert(t[i].start, .Keyword)
+            cp_mark_words(t[i + 2..p.i], .Identifier, mut words)
+        }
+    } else if key == "TABLE" && prev == "(" && i >= 2 && (t[i - 2].upper is "FROM" | ",") &&
+        val_at(t, i + 2) == ")" && t[i + 1].ident() && (val_at(t, i + 3) is "" | ";" | "," | ")" | "WHERE" |
+        "GROUP" | "HAVING" | "ORDER" | "WINDOW" | "LIMIT" | "OFFSET" | "FETCH" | "UNION" | "INTERSECT" | "EXCEPT") {
+        // A standalone parenthesized FROM item can resolve to a relation
+        // plus implicit alias. An outer alias or join instead selects
+        // the TABLE subquery production.
+        words.insert(t[i].start, .Identifier)
+        words.insert(t[i + 1].start, .TableAlias)
+    } else if key == "UESCAPE" && val_unicode_prefix(t, i, "postgres") {
+        // The lexer in SQLFluff joins a Unicode token and its escape
+        // clause, except when there are intervening continuation strings.
+        let joined = val_unicode_token(t[i - 1], "postgres")
+        words.insert(t[i].start, if joined { .Protected } else { .Keyword })
+    }
+}
+
+priv fn cp_pg_query(t: [Token], mut words: Map<u64, CpWord>) {
+    let query = t[0].upper is "SELECT" | "WITH" | "VALUES" | "TABLE" | "EXPLAIN" | "COPY" | "("
+    let dml = cp_dml(t[0].upper)
+    for i in 0..t.len() {
+        if query && t[i].text == "(" { cp_pg_record_columns(t, i, mut words) }
+        if (query || dml) && t[i].kind == "string" { cp_pg_literal(t, i, mut words) }
+        if t[i].kind != "word" { continue }
+        let key = t[i].upper
+        let prev = if i > 0 { t[i - 1].upper } else { "" }
+        let next = val_at(t, i + 1)
+        if prev == "." {
+            // Dotted storage parameters inside DDL option groups retain
+            // identifier segments even if a component is reserved.
+            if (query || dml || t[i].depth == 0) && words.lookup(t[i].start) == .Some(CpWord.Identifier) &&
+                (rf_keyword_mask(RF_KEYWORDS, key) & (rf_dialect_bit("postgres") << 32)) != 0 {
+                words.insert(t[i].start, .Protected)
+            }
+            continue
+        }
+        if key == "SELECT" { query = true }
+        if key == "DELETE" && next == "FROM" && prev == "(" { words.insert(t[i].start, .Keyword) }
+        if cp_dml(key) && (prev is "(" | ")" | "EXPLAIN" | "AS" | "INSTEAD" | "ATOMIC" | ";") { dml = true }
+        if !query && !dml { continue }
+        cp_pg_builtin_literal(t, i, mut words)
+        cp_pg_expression(t, i, mut words)
+        if key == "NOT" && prev == "AS" && next == "MATERIALIZED" {
+            cp_mark_words(t[i..i + 2], .Keyword, mut words)
+        } else if (key is "SEARCH" | "CYCLE") && prev == ")" {
+            cp_pg_cte_order(t, i, mut words)
+        } else if dml && key == "OVERRIDING" && (next is "SYSTEM" | "USER") && val_at(t, i + 2) == "VALUE" {
+            cp_mark_words(t[i..i + 3], .Keyword, mut words)
+        } else if dml && key == "CURRENT" && prev == "WHERE" && next == "OF" {
+            cp_mark_words(t[i..i + 2], .Keyword, mut words)
+            let _ = cp_object_name(t, i + 2, .Identifier, mut words)
+        } else if dml && key == "CONSTRAINT" && prev == "ON" && i >= 2 && t[i - 2].word("CONFLICT") {
+            words.insert(t[i].start, .Keyword)
+            let _ = cp_object_name(t, i + 1, .Protected, mut words)
+        } else if dml && key == "MATCHED" && next == "BY" && (val_at(t, i + 2) is "SOURCE" | "TARGET") {
+            cp_mark_words(t[i..i + 3], .Keyword, mut words)
+        } else if dml && key == "INSERT" && prev == "THEN" && next == "(" {
+            cp_mark_words(t[i + 1..cp_group_end(t, i + 1)], .Identifier, mut words)
+        } else if dml && ((key == "MATCHED" && (prev is "WHEN" | "NOT")) ||
+            (key == "MERGE" && next == "INTO") || key == "RETURNING") {
+            words.insert(t[i].start, .Keyword)
+        } else if dml && key == "MERGE_ACTION" && next == "(" {
+            words.insert(t[i].start, .Function)
+        } else if t[0].word("TABLE") && key == "BY" && prev == "ORDER" {
+            let _ = cp_name_list(t, i + 1, mut words)
+        }
+    }
+}

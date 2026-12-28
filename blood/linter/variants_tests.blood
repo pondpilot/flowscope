@@ -1,0 +1,125 @@
+namespace flowscope
+
+test "lint checks conditional branches without moving terminators across control tags" {
+    let config = lint_test_selection("LINT_CV_006", r#"{"CV06":{"require_final_semicolon":true}}"#)?
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let sql = "{% if True %}\nSELECT 1\n{% else %}\nSELECT 2\n{% endif %}\n;\n"
+    let issues = lint_source(sql, "ansi", config, template)
+    assert issues.len() == 2
+    for i in 0..issues.len() {
+        let at = sql.find(if i == 0 { "1\n" } else { "2\n" })? + 1
+        assert issues[i].code == "LINT_CV_006"
+        assert issues[i].span == .Some(Span { start: at, end: at })
+        assert issues[i].message == "Semi-colon should be immediately after the statement."
+        assert issues[i].autofix.is_none()
+    }
+    assert !fix_sql(sql, "ansi", config, FixOptions { include_unsafe: true }, template).changed
+    let analysis = analyze_at(AnalyzeRequest {
+        sql, dialect: "ansi", template_config: template.clone(), options: .Some(AnalysisOptions { lint: .Some(config) })
+    }, 0)
+    assert analysis.statements.len() == 1
+    assert analysis.statements[0].resolved_sql == .Some("SELECT 1")
+    assert analysis.issues.filter { issue => issue.code == "LINT_CV_006" }.len() == 2
+}
+
+test "branch rendering covers nested elif, retains shared fixes and never edits alternate SQL" {
+    let config = lint_test_selection("LINT_CV_004")?
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let sql = "SELECT COUNT(1), {% if false %}COUNT(1){% elif false %}{% if true %}COUNT(1){% else %}COUNT(1){% endif %}{% else %}COUNT(1){% endif %} FROM t"
+    let issues = lint_source(sql, "ansi", config, template)
+    assert issues.len() == 5
+    let from: u64 = 0
+    for i in 0..issues.len() {
+        let start = sql.find_from("COUNT(1)", from)?
+        assert issues[i].span == .Some(Span { start, end: start + 8 })
+        assert issues[i].autofix.is_some() == (i == 0 || i == 4)
+        from = start + 8
+    }
+    let expected = "SELECT COUNT(*), {% if false %}COUNT(1){% elif false %}{% if true %}COUNT(1){% else %}COUNT(1){% endif %}{% else %}COUNT(*){% endif %} FROM t"
+    for unsafe in [false, true] {
+        let options = FixOptions { include_unsafe: unsafe }
+        assert fix_sql(sql, "ansi", config, options, template).sql == expected
+        assert !fix_sql(expected, "ansi", config, options, template).changed
+    }
+    let same = "SELECT {% if true %}COUNT{% else %}COUNT{% endif %}"
+    assert fix_sql("$same(1)", "ansi", config, FixOptions {}, template).sql == "$same(*)"
+    let conflicting = "SELECT {% if true %}COUNT{% else %}SUM{% endif %}(1)"
+    let count = lint_source(conflicting, "ansi", config, template)
+    assert count.len() == 1 && count[0].autofix.is_none()
+    assert !fix_sql(conflicting, "ansi", config, FixOptions { include_unsafe: true }, template).changed
+}
+
+test "render variant limits count the primary, rank uncovered source, and cap the work" {
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let sql = "SELECT 1"
+    for _ in 0..12 { sql.push("{% if false %}, COUNT(1){% endif %}") }
+    for (limit, expected) in [(0u64, 0u64), (1u64, 0u64), (2u64, 1u64), (5u64, 4u64), (30u64, 9u64)] {
+        let config = lint_test_selection("LINT_CV_004", "{\"core\":{\"render_variant_limit\":$limit}}")?
+        let issues = lint_source(sql, "ansi", config, template)
+        assert issues.len() == expected
+        for issue in issues { assert issue.autofix.is_none() }
+    }
+    let defaults = lint_test_selection("LINT_CV_004")?
+    let found = lint_source(sql, "ansi", defaults, template)
+    assert found.len() == 4
+    assert found[0].span is .Some(first) && first.start == sql.find("COUNT(")?
+    let two = lint_test_selection("LINT_CV_004", r#"{"core":{"render_variant_limit":2}}"#)?
+    let ranked = "SELECT 1{% if false %}, COUNT(1){% endif %}{% if false %}, COUNT(1) AS longer{% endif %}"
+    let selected = lint_source(ranked, "ansi", two, template)
+    assert selected.len() == 1 && selected[0].span is .Some(at) && at.start == ranked.find("COUNT(1) AS")?
+    let disabled = std.json.Value.parse(r#"{"enabled":false,"enabledRules":["CV04"]}"#)?
+    assert lint_source(sql, "ansi", disabled, template).is_empty()
+}
+
+test "failed and suppressed alternates leave primary lint and lineage intact" {
+    let config = lint_test_selection("LINT_CV_004")?
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    for other in ["SELECT COUNT(1) FROM {{ missing }}", "SELECT COUNT(1) FROM", "SELECT COUNT(1) -- noqa: CV04\n"] {
+        let sql = "{% if true %}SELECT COUNT(1) FROM orders{% else %}$other{% endif %}"
+        let issues = lint_source(sql, "ansi", config, template)
+        assert issues.len() == 1 && issues[0].code == "LINT_CV_004" && issues[0].autofix.is_some()
+        assert fix_sql(sql, "ansi", config, FixOptions {}, template).sql ==
+            "{% if true %}SELECT COUNT(*) FROM orders{% else %}$other{% endif %}"
+    }
+    let sql = "{% if false %}SELECT COUNT(1) FROM other{% endif %}"
+    let findings = lint_source(sql, "ansi", config, template)
+    assert findings.len() == 1 && findings[0].autofix.is_none()
+    assert !fix_sql(sql, "ansi", config, FixOptions { include_unsafe: true }, template).changed
+    let analysis = analyze_at(AnalyzeRequest {
+        sql, dialect: "ansi", template_config: template.clone(), options: .Some(AnalysisOptions { lint: .Some(config) })
+    }, 0)
+    assert analysis.statements.is_empty() && analysis.nodes.is_empty()
+    for (dialect, separator, code) in [("mssql", "GO", "LINT_TQ_003"), ("oracle", "/", "LINT_OR_001")] {
+        let batches = lint_test_selection(code)?
+        let hidden = "{% if false %}\n$separator\n$separator\n{% endif %}"
+        let issues = lint_source(hidden, dialect, batches, template)
+        assert issues.len() == 2 && issues[0].autofix.is_none() && issues[1].autofix.is_none()
+        assert !fix_sql(hidden, dialect, batches, FixOptions { include_unsafe: true }, template).changed
+    }
+}
+
+test "inactive conditional commas are reported once without moving the source delimiter" {
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let sql = "SELECT 1{% if false %}\n, x{% endif %}"
+    let config = lint_test_selection("LINT_LT_004")?
+    let issues = lint_source(sql, "ansi", config, template)
+    let at = sql.find(",")?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: at, end: at + 1 })
+    assert issues[0].autofix.is_none()
+    assert !fix_sql(sql, "ansi", config, FixOptions { include_unsafe: true }, template).changed
+    let primary = lint_test_selection("LINT_LT_004", r#"{"core":{"render_variant_limit":1}}"#)?
+    assert lint_source(sql, "ansi", primary, template).is_empty()
+}
+
+test "only primary directives can suppress other branches on the same physical line" {
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let config = lint_test_selection("LINT_CV_004")?
+    let same = "{% if false %}SELECT COUNT(1){% else %}SELECT COUNT(1) -- noqa: CV04\n{% endif %}"
+    assert lint_source(same, "ansi", config, template).is_empty()
+    let alternate = same.replace("false", "true")
+    let issues = lint_source(alternate, "ansi", config, template)
+    assert issues.len() == 1 && issues[0].autofix.is_some()
+    let separate = same.replace("{% else %}", "\n{% else %}\n")
+    let other = lint_source(separate, "ansi", config, template)
+    assert other.len() == 1 && other[0].autofix.is_none()
+}

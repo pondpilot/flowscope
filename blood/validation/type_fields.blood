@@ -6,30 +6,104 @@ priv fn val_close_angle(mut p: ValParser, pending: bool) -> bool fails { ValErro
     fail val_expected(p, ">")
 }
 
-priv fn val_struct_field(mut p: ValParser) -> bool fails { ValError } {
-    // Two consecutive words identify a named field. A single word is
-    // the data type of an anonymous field.
-    if p.i + 1 < p.t.len() && p.t[p.i].ident() && p.t[p.i + 1].ident() { p.i += 1 }
-    let (extra, _) = val_type_inner(mut p)?
-    if val_take(mut p, "OPTIONS") { val_sql_options(mut p)? }
-    extra
+// A field's options belong to that field, while ARRAY and MAP allow
+// element type modifiers without a field declaration. A pending '>'
+// already closed the enclosing type.
+priv fn val_nested_type(mut p: ValParser, field: bool = false, column_schema: bool = false) -> bool fails { ValError } {
+    let (extra, _) = val_type_inner(mut p, column_schema)?
+    if extra { return true }
+    if p.dialect == "bigquery" {
+        // COLLATE is part of the type. NOT NULL and OPTIONS belong to
+        // column schemas, even inside another ARRAY or STRUCT. SQLFluff
+        // also accepts these qualifiers on STRUCT fields in casts.
+        if val_take(mut p, "COLLATE") { val_bigquery_text_or_parameter(mut p)? }
+        if column_schema || field && p.lint_extensions {
+            if val_take(mut p, "NOT") { val_need(mut p, "NULL")? }
+            if !field && val_take(mut p, "OPTIONS") { val_sql_options(mut p)? }
+        }
+        return false
+    }
+    let collate = p.dialect == "databricks"
+    let collated = collate && val_take(mut p, "COLLATE")
+    if collated { val_name(mut p)? }
+    if (p.dialect == "flink" || field && (p.dialect == "dremio" || collate)) && val_take(mut p, "NOT") {
+        val_need(mut p, "NULL")?
+        if collate && !collated && val_take(mut p, "COLLATE") { val_name(mut p)? }
+    }
+    false
 }
 
-priv fn val_struct_fields(mut p: ValParser) -> bool fails { ValError } {
-    if !val_take(mut p, "<") { return false }
+// Two consecutive words identify a named field unless they form
+// a multiword type such as TIMESTAMP WITH TIME ZONE.
+priv fn val_named_type_field(p: ValParser) -> bool {
+    if p.i + 1 >= p.t.len() || !p.t[p.i].ident() || !p.t[p.i + 1].ident() { return false }
+    if p.dialect == "bigquery" {
+        if p.lint_extensions && val_next_is(p, "OPTIONS") && val_at(p.t, p.i + 2) == "(" { return false }
+        return !(val_next(p) is "NOT" | "COLLATE")
+    }
+    if p.dialect == "clickhouse" && val_click_type_words(p.t, p.i) > p.i + 1 { return false }
+    if p.dialect == "trino" && val_next_is(p, "ARRAY") && !(val_at(p.t, p.i + 2) is "(" | "<") { return false }
+    !((val_has_pair(p, "DOUBLE", "PRECISION")) ||
+        ((val_key(p) is "TIMESTAMP" | "TIME") && (val_next(p) is "WITH" | "WITHOUT")) ||
+        (val_matches(p, "INTERVAL") && (val_next(p) is "YEAR" | "MONTH" | "DAY" | "HOUR" | "MINUTE" | "SECOND")))
+}
+
+priv fn val_struct_field(mut p: ValParser, named: bool = false, column_schema: bool = false) -> bool fails { ValError } {
+    let family = dialect_family(p.dialect)
+    let start = p.i
+    if named {
+        if p.i >= p.t.len() || !p.t[p.i].ident() { fail val_expected(p, "a field name") }
+        p.i += 1
+    } else if p.i < p.t.len() && p.t[p.i].ident() && val_next_is(p, ":") &&
+        ((family is "hive" | "databricks" | "generic") || (p.dialect is "athena" | "doris" | "starrocks" | "dremio")) {
+        p.i += 2
+    } else if val_named_type_field(p) {
+        if p.dialect == "bigquery" { val_bigquery_identifier(mut p, p.lint_extensions)? }
+        else { p.i += 1 }
+    }
+    let options = p.dialect != "bigquery" || p.lint_extensions || column_schema && p.i > start
+    if val_nested_type(mut p, true, column_schema)? { return true }
+    if options && val_take(mut p, "OPTIONS") { val_sql_options(mut p)? }
+    if (dialect_family(p.dialect) is "hive" | "databricks" | "flink") && val_take(mut p, "COMMENT") {
+        if !val_kind(p, "string") { fail val_expected(p, "a string") }
+        p.i += 1
+    } else if p.dialect == "flink" && val_kind(p, "string") { p.i += 1 }
+    false
+}
+
+priv fn val_struct_fields(mut p: ValParser, structured: bool = false, column_schema: bool = false) -> bool fails { ValError } {
+    if structured {
+        // A Flink structured type starts with its implementation class.
+        val_need(mut p, "<")?
+        if !val_kind(p, "string") { fail val_expected(p, "a class name string") }
+        p.i += 1
+        if !val_take(mut p, ",") { return val_close_angle(mut p, false)? }
+    } else {
+        if p.dialect == "bigquery" && val_take(mut p, "<>") { return false }
+        if !val_take(mut p, "<") { return false }
+        if p.dialect == "bigquery" && (val_key(p) is ">" | ">>") { return val_close_angle(mut p, false)? }
+    }
     loop {
-        let extra = val_struct_field(mut p)?
+        let extra = val_struct_field(mut p, structured, column_schema)?
         if extra || !val_take(mut p, ",") { return val_close_angle(mut p, extra)? }
     }
 }
 
 priv fn val_struct_literal(mut p: ValParser) fails { ValError } {
-    let typed = val_key(p) == "<"
+    let typed = val_matches(p, "<") || p.dialect == "bigquery" && val_matches(p, "<>")
     if val_struct_fields(mut p)? { fail val_error(p, "unmatched > in STRUCT literal") }
     val_need(mut p, "(")?
+    if (p.dialect == "bigquery" || !typed && (p.dialect is "sparksql" | "hive")) && val_take(mut p, ")") { return }
+    if p.dialect == "sparksql" {
+        val_spark_fields(mut p, false)?
+        val_need(mut p, ")")?
+        return
+    }
     loop {
-        val_expr(mut p)?
-        if typed && val_key(p) == "AS" { fail val_error(p, "Typed syntax does not allow AS") }
+        if !typed && (val_in_family(p, "databricks") || p.dialect == "hive") {
+            let _ = val_argument_expr(mut p)?
+        } else { val_expr(mut p)? }
+        if typed && val_matches(p, "AS") { fail val_error(p, "Typed syntax does not allow AS") }
         if val_take(mut p, "AS") { val_ident(mut p)? }
         if !val_take(mut p, ",") { break }
     }
@@ -37,12 +111,15 @@ priv fn val_struct_literal(mut p: ValParser) fails { ValError } {
 }
 
 priv fn val_type_fields(mut p: ValParser, start: u64) fails { ValError } {
-    if p.t[start].word("TABLE") && val_key(p) != "(" { return }
+    if p.t[start].word("TABLE") && !val_matches(p, "(") { return }
+    let tuple = p.dialect == "clickhouse" && (p.t[start].upper is "TUPLE" | "NESTED")
+    if tuple && !val_matches(p, "(") { return }
     val_need(mut p, "(")?
+    if tuple && val_take(mut p, ")") { return }
     if (try val_type_field_list(mut p, start)) is .Err(e) {
         // DuckDB's STRUCT checks for the closing delimiter even when
         // reading the fields failed. UNION propagates that failure first.
-        if p.t[start].word("STRUCT") && e.text != "recursion limit exceeded" {
+        if p.dialect == "duckdb" && p.t[start].word("STRUCT") && e.text != "recursion limit exceeded" {
             val_need(mut p, ")")?
         }
         fail e
@@ -53,23 +130,71 @@ priv fn val_type_fields(mut p: ValParser, start: u64) fails { ValError } {
 priv fn val_type_field_list(mut p: ValParser, start: u64) fails { ValError } {
     loop {
         match p.t[start].upper {
-            "TABLE" | "NESTED" => val_column(mut p)?,
-            "TUPLE" => { let _ = val_struct_field(mut p)? },
+            "NESTED" if p.dialect == "clickhouse" => {
+                val_ident(mut p)?
+                val_type(mut p)?
+            },
+            "TABLE" | "NESTED" => {
+                val_column(mut p)?
+                if p.t[start].word("TABLE") && val_in_family(p, "postgres") && val_take(mut p, "%") {
+                    val_need(mut p, "TYPE")?
+                }
+            },
+            // DuckDB stores positional types in TUPLE. The other
+            // compound types require a name before every field.
+            "TUPLE" | "ROW" | "STRUCT" | "UNION" if p.dialect == "duckdb" => {
+                if !p.t[start].word("TUPLE") { val_duck_command_name(mut p)? }
+                val_type(mut p)?
+            },
+            "TUPLE" | "ROW" => {
+                if val_struct_field(mut p)? { fail val_error(p, "unmatched > in field type") }
+            },
             _ => {
                 if !val_ident_at(p) { fail val_read_expected(mut p, "identifier") }
                 p.i += 1
+                if p.dialect == "generic" && p.t[start].word("STRUCT") { val_need(mut p, ":")? }
                 val_type(mut p)?
+                if p.t[start].word("OBJECT") { let _ = val_pair(mut p, "NOT", "NULL") }
             },
         }
         if !val_take(mut p, ",") { break }
+        if p.dialect == "clickhouse" && (p.t[start].upper is "TUPLE" | "NESTED") && val_matches(p, ")") { break }
         if p.dialect == "duckdb" && val_list_end(p) { break }
     }
+}
+
+// ClickHouse JSON declarations can pin the type of a path, exclude
+// paths, or bound the dynamic storage allocated to the remaining keys.
+priv fn val_json_type(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    while !val_matches(p, ")") {
+        if val_take(mut p, "SKIP") {
+            if val_take(mut p, "REGEXP") {
+                if !val_kind(p, "string") { fail val_expected(p, "a regular expression") }
+                p.i += 1
+            } else { val_name(mut p)? }
+        } else if (val_key(p) is "MAX_DYNAMIC_PATHS" | "MAX_DYNAMIC_TYPES") && val_next_is(p, "=") {
+            p.i += 2
+            val_uint(mut p)?
+        } else {
+            // In JSON(shared String) the path itself is named shared.
+            // JSON(SHARED path String) instead marks that path as shared.
+            if val_matches(p, "SHARED") && p.i + 2 < p.t.len() && p.t[p.i + 1].ident() &&
+                (val_at(p.t, p.i + 2) == "." || (p.t[p.i + 2].ident() &&
+                    val_click_type_words(p.t, p.i + 1) == p.i + 2)) { p.i += 1 }
+            val_name(mut p)?
+            val_type(mut p)?
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
 }
 
 priv fn val_enum_values(mut p: ValParser) fails { ValError } {
     val_need(mut p, "(")?
     loop {
-        val_type_parameter(mut p, true)?
+        if p.dialect == "clickhouse" && val_matches(p, ")") { break }
+        if p.dialect != "clickhouse" || !val_take(mut p, "NULL") { val_type_parameter(mut p, true)? }
         if val_take(mut p, "=") { val_ddl_number(mut p)? }
         if !val_take(mut p, ",") { break }
         if p.dialect == "duckdb" && val_list_end(p) { break }

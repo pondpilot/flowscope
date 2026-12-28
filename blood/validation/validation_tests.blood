@@ -101,17 +101,26 @@ test "query validation handles predicates, windows, CTEs and nested set expressi
 test "table names apply BigQuery hyphen rules and Snowflake identifier functions" {
     check_val_accept("SELECT * FROM proj-123.ds.some-table AS t", "bigquery")
     check_val_error("SELECT * FROM foo-1a.ds.tbl", "bigquery", "whitespace following hyphenated identifier, found: a")
-    check_val_error("SELECT * FROM tbl-1 t", "bigquery", "whitespace following hyphenated identifier, found: t")
-    check_val_error("INSERT INTO my-project.ds.tbl SELECT * FROM s", "bigquery", "subquery in the query body, found: -")
+    check_val_accept("SELECT * FROM tbl-1 t", "bigquery")
+    check_val_error("SELECT * FROM tbl-1t", "bigquery", "whitespace following hyphenated identifier, found: t")
+    check_val_error("SELECT * FROM tbl-1.2 t", "bigquery", "an integer in a hyphenated identifier")
+    check_val_error("SELECT * FROM tbl-1e2 t", "bigquery", "an integer in a hyphenated identifier")
+    check_val_accept("SELECT * FROM t-1/* boundary */alias JOIN u-2 ON alias.x = u.x", "bigquery")
+    check_val_accept("SELECT * FROM t-1, t-2 WHERE true;", "bigquery")
+    check_val_accept("SELECT * FROM proj.25events.logs a JOIN proj.25.3 b ON a.x = b.x", "bigquery")
+    check_val_accept("INSERT INTO my-project.ds.tbl SELECT * FROM s", "bigquery")
+    check_val_error("INSERT INTO my-.ds.tbl SELECT * FROM s", "bigquery", "continuation of hyphenated identifier")
     check_val_accept("SELECT * FROM db..identifier(:tbl)", "snowflake")
     check_val_error("SELECT * FROM (identifier)", "snowflake", "Expected: (, found: )")
 }
 
 test "table aliases and CTEs accept column definitions with optional types" {
     check_val_accept("CREATE TABLE t AS SELECT a.id AS x FROM src a (foo STRING)", "snowflake")
-    check_val_accept("SELECT * FROM f() AS r (x BIGINT, y, z NUMERIC(12, 2))", "postgres")
+    check_val_accept("SELECT * FROM f() AS r (x BIGINT, y, z NUMERIC(12, 2))", "generic")
+    check_val_accept("SELECT * FROM f() AS r (x BIGINT, y TEXT, z NUMERIC(12, 2))", "postgres")
+    check_val_error("SELECT * FROM f() AS r (x BIGINT, y, z NUMERIC(12, 2))", "postgres", "a data type name, found: ,")
     check_val_accept("WITH c (x INT, y) AS (SELECT 1, 2) SELECT x FROM c", "generic")
-    check_val_error("SELECT * FROM t a (x INT,)", "postgres", "Expected: identifier, found: )")
+    check_val_error("SELECT * FROM f() a (x INT,)", "postgres", "Expected: identifier, found: )")
 }
 
 test "table visitor reports immediate factors without join constraints" {
@@ -250,7 +259,9 @@ test "completion checks the primary dialect without analysis retries" {
 
 test "interval units and array type brackets follow dialect rules" {
     for dialect in ["ansi", "bigquery", "clickhouse", "databricks", "hive", "mysql"] {
-        check_val_error("SELECT INTERVAL '1 day'", dialect, "INTERVAL requires a unit after the literal value")
+        if dialect is "clickhouse" | "databricks" { check_val_accept("SELECT INTERVAL '1 day'", dialect) }
+        else { check_val_error("SELECT INTERVAL '1 day'", dialect, "INTERVAL requires a unit after the literal value") }
+        check_val_error("SELECT INTERVAL '1'", dialect, "INTERVAL requires a unit after the literal value")
         check_val_accept("SELECT INTERVAL 1 + 1 DAYS", dialect)
     }
     check_val_accept("SELECT INTERVAL '1 day'", "postgres")
@@ -271,7 +282,7 @@ test "SQL Server projection assignment and named arguments" {
 test "literal prefixes differ from string aliases and diagnostics use decoded values" {
     check_val_error("SELECT id X'01' FROM t", "generic", "end of statement, found: X'01'")
     check_val_error("SELECT id N'foo' FROM t", "generic", "end of statement, found: N'foo'")
-    check_val_error("SELECT E'b' T FROM t", "bigquery", "end of statement, found: T")
+    check_val_error("SELECT E'b' T FROM t", "bigquery", "end of statement, found: 'b'")
     check_val_accept("SELECT E'b' T FROM t", "postgres")
     check_val_accept("SELECT 'a' 'b' AS x", "mysql")
     check_val_accept("SELECT quantile(0.9)(x) FROM t", "generic")
@@ -290,13 +301,14 @@ test "hierarchical projections and qualified legacy outer joins" {
     check_val_error("SELECT a.x FROM a, b WHERE a.id(+) = b.id", "generic", "end of statement, found: (")
 }
 
-test "Snowflake joins can defer outer constraints until inner joins finish" {
+test "nested joins can defer outer constraints until inner joins finish" {
     let joins = "src s JOIN extra e JOIN logs l ON e.id=l.id ON s.id=e.id"
     check_val_accept("DELETE FROM $joins WHERE s.id=1", "snowflake")
     check_val_accept("UPDATE dst d SET d.v=s.v FROM $joins WHERE d.id=s.id", "snowflake")
     check_val_accept("SELECT * FROM a JOIN b JOIN c JOIN d ON 1 ON 2 USING (id)", "snowflake")
     check_val_error("SELECT * FROM a JOIN b JOIN c ON 1 ON 2 ON 3", "snowflake", "end of statement, found: ON")
-    check_val_error("SELECT * FROM $joins", "generic", "end of statement, found: ON")
+    check_val_accept("SELECT * FROM $joins", "generic")
+    check_val_error("SELECT * FROM $joins ON 3", "generic", "end of statement, found: ON")
 }
 
 test "value tables and interleaved select modifiers are dialect-specific" {
@@ -313,18 +325,26 @@ test "procedure delimiters distinguish complete bodies from partial statements" 
     let tokens = lex(sql, "mssql")
     let issues: Vec<Issue> = []
     assert validate_statement(sql, tokens.slice(0, tokens.len() - 1), "mssql", mut issues)
-    check_val_error("CREATE PROCEDURE p AS SELECT 1", "mssql", "Expected: ;, found: EOF")
-    check_val_accept("CREATE PROCEDURE p() LANGUAGE SQL AS BEGIN SELECT 1; RETURN 1; END", "snowflake")
+    check_val_accept("CREATE PROCEDURE p AS SELECT 1", "mssql")
+    check_val_error("CREATE PROCEDURE p AS SELECT * FROM", "mssql", "identifier, found: EOF")
+    check_val_accept("CREATE PROCEDURE p() RETURNS INT LANGUAGE SQL AS BEGIN SELECT 1; RETURN 1; END", "snowflake")
+    check_val_error("CREATE PROCEDURE p() LANGUAGE SQL AS BEGIN SELECT 1; RETURN 1; END", "snowflake",
+        "RETURNS, found: LANGUAGE")
 }
 
-test "Snowflake stage paths are accepted only in copy and staging contexts" {
+test "Snowflake stages require a name and retain the boundary before options" {
     check_val_accept("COPY INTO analytics.orders FROM @my_stage/orders/ FILE_FORMAT = (TYPE = 'CSV')", "snowflake")
     check_val_accept("COPY INTO @db.schema.store/export/ FROM (SELECT x FROM t)", "snowflake")
     check_val_accept("COPY INTO dest FROM (SELECT $1, $2, CURRENT_TIMESTAMP() FROM @~/data/)", "snowflake")
     check_val_accept("COPY INTO t FROM @%t/file_01.csv", "snowflake")
-    check_val_error("SELECT * FROM @stage", "snowflake", "Expected: identifier, found: @")
+    check_val_accept("SELECT * FROM @stage", "snowflake")
+    check_val_error("SELECT * FROM @", "snowflake", "stage name identifier, found: EOF")
+    check_val_error("COPY INTO t FROM @%", "snowflake", "table stage name, found: EOF")
+    check_val_error("LIST @; SELECT 1", "snowflake", "stage name identifier, found: ;")
     check_val_accept("COPY t FROM STDIN;\n1\t'abc'\n\\.", "postgres")
-    check_val_error("COPY t FROM STDIN", "postgres", "Expected: ;, found: EOF")
+    check_val_accept("COPY t FROM STDIN", "postgres")
+    check_val_error("COPY t FROM STDIN", "generic", "Expected: ;, found: EOF")
+    check_val_error("COPY t FROM STDIN unexpected", "postgres", "Expected: ;, found: unexpected")
 }
 
 test "recursion is bounded while long flat expressions parse iteratively" {
@@ -349,9 +369,10 @@ test "dictionary, reserved function and struct grammar stay dialect specific" {
     assert parser_fallback_used(sql, lex(sql, "generic"), "generic")
 }
 
-test "COPY consumes exactly one internal delimiter or the STDIN payload" {
-    check_val_error("COPY INTO t FROM @stage; SELECT 1", "snowflake", "Expected: =, found: 1")
-    check_val_error("COPY INTO t FROM @stage ; SELECT 1", "snowflake", "Expected: end of statement, found: SELECT")
+test "COPY leaves statement boundaries intact unless followed by a STDIN payload" {
+    check_val_accept("COPY INTO t FROM @stage; SELECT 1", "snowflake")
+    check_val_accept("COPY INTO t FROM @stage ; SELECT 1", "snowflake")
+    check_val_error("COPY INTO t FROM @stage VALIDATION_MODE = ; SELECT 1", "snowflake", "validation mode, found: ;")
     check_val_accept("COPY t FROM STDIN;\n1\ta\n2\tb\n\\.", "generic")
     check_val_error("COPY t FROM STDIN;\n1\tabc\n\\.\nSELECT 1", "generic", "Expected: end of statement, found: SELECT")
 }

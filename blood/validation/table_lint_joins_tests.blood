@@ -1,0 +1,196 @@
+namespace flowscope
+
+test "AM08 sees complete inputs while native joins retain their predicates" {
+    let config = fix_config(["LINT_AM_008"])
+    for dialect in ["postgres", "trino", "duckdb"] {
+        for tail in ["b", "b WHERE a.k > 1", "b ORDER BY a.k", "(SELECT k FROM b) x", "b LIMIT 1"] {
+            let sql = "SELECT a.k FROM a JOIN $tail"
+            check_query_lint_only(sql, dialect)
+            let missing = lint_source(sql, dialect, config, .None).any { issue => issue.code == "LINT_AM_008" }
+            assert missing == !tail.contains("WHERE")
+        }
+        for tail in ["", "ON a.k=b.k", "USING(k)", "b ON", "b ON a.k =", "b USING", "b USING()",
+            "b USING (k,,q)", "b USING (,k)", "(SELECT k FROM)", "b JOIN", "b JOIN c"] {
+            let sql = "SELECT a.k FROM a JOIN $tail"
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+            assert fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+        }
+        let trailing = "SELECT a.k FROM a JOIN b USING (k,)"
+        if dialect == "duckdb" { check_val_accept(trailing, dialect) }
+        else {
+            assert (try parse_sql_with_dialect(trailing, dialect)).is_err()
+            assert fix_errors(lint_source(trailing, dialect, config, .None), "PARSE_ERROR")
+        }
+        check_val_accept("SELECT a.k FROM a JOIN b USING(k)", dialect)
+        check_val_accept("SELECT a.k FROM a JOIN b JOIN c ON b.k=c.k ON a.k=b.k", dialect)
+    }
+}
+
+test "DuckDB stored queries keep their JOIN condition on lint retries" {
+    let config = fix_config(["LINT_AM_005", "LINT_AM_008"])
+    for prefix in ["CREATE VIEW v AS", "CREATE MACRO f() AS TABLE"] {
+        for body in ["SELECT a.k FROM a JOIN b", "SELECT * FROM (SELECT a.k FROM a JOIN b) x"] {
+            let sql = "$prefix $body"
+            assert fix_errors(lint_source(sql, "duckdb", config, .None), "PARSE_ERROR")
+            assert !fix_sql(sql, "duckdb", config, FixOptions { include_unsafe: true }).changed
+            let parsed = parse_sql_with_dialect(sql.replace("JOIN b", "JOIN b ON a.k=b.k"), "duckdb")?
+            assert parsed.len() == 1
+            assert parsed[0].kind == if prefix.starts_with("CREATE VIEW") { "CREATE_VIEW" } else { "UNKNOWN" }
+        }
+    }
+}
+
+test "SQLFluff accepts optional Snowflake MATCH_CONDITION only on a complete ASOF join" {
+    let config = fix_config(["LINT_AM_008"])
+    let prefix = "SELECT a.k FROM a ASOF JOIN"
+    for tail in ["b", "b ON a.k=b.k", "b USING(k)"] {
+        check_query_lint_only("$prefix $tail", "snowflake")
+    }
+    for tail in ["", "ON a.k=b.k", "USING(k)", "b MATCH_CONDITION", "b MATCH_CONDITION ()",
+        "b MATCH_CONDITION (a.ts >)", "b ON", "b USING()"] {
+        assert fix_errors(lint_source("$prefix $tail", "snowflake", config, .None), "PARSE_ERROR")
+    }
+    check_val_accept("$prefix b MATCH_CONDITION (a.ts > b.ts) ON a.k=b.k", "snowflake")
+}
+
+test "SQLFluff names at join boundaries keep the complete join introducer" {
+    let config = fix_config(["LINT_LT_001"])
+    for (dialect, source) in [("databricks", "(SELECT 1) order CROSS JOIN (SELECT 2)"),
+        ("materialize", "t OUTER LEFT JOIN b ON t.k=b.k"), ("ansi", "t ASOF JOIN b ON t.k=b.k"),
+        ("postgres", "VALUES (1) x SEMI JOIN b ON x.k=b.k"), ("trino", "VALUES SEMI ASOF JOIN b USING(k)"),
+        ("db2", "VALUES ANTI NATURAL JOIN b ON b.k=1"), ("duckdb", "VALUES SEMI ASOF JOIN b USING(k)")] {
+        assert !fix_errors(lint_source("SELECT 1 FROM $source", dialect, config, .None), "PARSE_ERROR")
+    }
+    for dialect in ["materialize", "postgres", "trino", "databricks", "db2", "duckdb"] {
+        for tail in ["ASOF JOIN", "ASOF JOIN ON k=1", "ASOF JOIN b ON", "ASOF JOIN b USING()"] {
+            assert fix_errors(lint_source("SELECT 1 FROM t $tail", dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+}
+
+test "Inline row operands that resemble a join prefix survive a bounded source range" {
+    for (dialect, item) in [("db2", "NATURAL"), ("trino", "SEMI"), ("athena", "ANTI"),
+        ("sparksql", "LEFT"), ("databricks", "RIGHT"), ("oracle", "ASOF"), ("exasol", "POSITIONAL"),
+        ("db2", "GLOBAL"), ("databricks", "OUTER")] {
+        let sql = "VALUES $item ASOF JOIN b"
+        let t = lex_primary(sql, dialect)
+        assert val_lint_value_operand(t, 1, dialect)
+        assert val_lint_value_operand(t[0..2], 1, dialect)
+        assert !val_lint_value_operand(t[0..1], 1, dialect)
+        assert !val_lint_value_operand(t, 1, "postgres")
+    }
+}
+
+test "SQLFluff join aliases keep keyword pairs and broken sources distinct" {
+    let config = fix_config(["LINT_AM_008"])
+    for dialect in ["db2", "athena", "oracle", "materialize", "databricks", "snowflake", "exasol"] {
+        for tail in ["JOIN c ON a.k=c.k", "USING(k)", "ON a.k=b.k"] {
+            assert fix_errors(lint_source("SELECT 1 FROM a ASOF JOIN $tail", dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+    for (dialect, source) in [("db2", "VALUES (1) ASOF NATURAL JOIN b"), ("hive", "VALUES ASOF JOIN b ON 1=1"),
+        ("trino", "VALUES (1) x SEMI JOIN b ON 1=1"), ("duckdb", "VALUES LEFT ANTI JOIN b"),
+        ("materialize", "VALUES (1) x AS OUTER JOIN b ON"), ("databricks", "VALUES (1) x ASOF OUTER JOIN b")] {
+        assert fix_errors(lint_source("SELECT 1 FROM $source", dialect, config, .None), "PARSE_ERROR")
+    }
+    for (dialect, source) in [("materialize", "VALUES (1) x AS OUTER JOIN b"),
+        ("duckdb", "VALUES SEMI NATURAL LEFT JOIN b"), ("db2", "VALUES ASOF NATURAL JOIN b"),
+        ("materialize", "VALUES (1) ANTI OUTER JOIN b"), ("databricks", "VALUES (1) ASOF OUTER JOIN b")] {
+        assert !fix_errors(lint_source("SELECT 1 FROM $source", dialect, config, .None), "PARSE_ERROR")
+    }
+    for join in ["ASOF RIGHT", "ASOF FULL", "SEMI INNER", "ANTI FULL"] {
+        check_query_lint_only("SELECT 1 FROM a $join JOIN b USING(k)", "clickhouse")
+    }
+}
+
+test "A CROSS JOIN condition belongs to the nearest pending join" {
+    let config = fix_config(["LINT_AM_008"])
+    for dialect in ["trino", "athena", "snowflake", "hive", "impala", "vertica", "exasol"] {
+        for condition in ["ON a.k=b.k", "USING(k)"] {
+            check_query_lint_only("SELECT 1 FROM a CROSS JOIN b $condition", dialect)
+        }
+        assert fix_errors(lint_source("SELECT 1 FROM a CROSS JOIN JOIN c ON a.k=c.k", dialect, config, .None), "PARSE_ERROR")
+        for bad in ["ON", "ON a.k =", "USING()", "USING(k,)"] {
+            assert fix_errors(lint_source("SELECT 1 FROM a CROSS JOIN b $bad", dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+    check_val_accept("SELECT 1 FROM a JOIN b CROSS JOIN c ON a.k=b.k", "trino")
+    for dialect in ["postgres", "duckdb", "bigquery", "generic"] {
+        assert fix_errors(lint_source("SELECT 1 FROM a CROSS JOIN b ON a.k=b.k", dialect, config, .None), "PARSE_ERROR")
+    }
+}
+
+test "Databricks OUTER before a join can fill a VALUES row" {
+    let sql = "SELECT * FROM (VALUES OUTER JOIN b USING(k)) UNION ALL SELECT 1"
+    let config = fix_config(["LINT_LT_001"])
+    assert !fix_errors(lint_source(sql, "databricks", config, .None), "PARSE_ERROR")
+    for dialect in ["sparksql", "oracle", "exasol", "db2", "trino", "athena"] {
+        let t = lex_primary("VALUES OUTER JOIN b USING(k)", dialect)
+        assert !val_lint_value_operand(t, 1, dialect)
+        assert !val_lint_value_operand(t[0..2], 1, dialect)
+    }
+}
+
+test "SQLFluff sampling follows aliases without taking a second Hive sample" {
+    let config = fix_config(["LINT_AL_001"])
+    for dialect in ["hive", "impala"] {
+        for size in ["1 ROWS", "2.5 PERCENT", "BUCKET 1 OUT OF 3 ON key_col", "1K"] {
+            check_query_lint_only("SELECT q.id FROM t AS q TABLESAMPLE ($size)", dialect)
+        }
+        for sample in ["()", "(name ROWS)", "(BUCKET 1 OUT OF)", "(BUCKET 1 OUT OF 2 ON)", "(2 ROWS) TABLESAMPLE (1 ROWS)"] {
+            let sql = "SELECT * FROM t q TABLESAMPLE $sample"
+            assert fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+    for dialect in ["mysql", "mariadb"] {
+        check_query_lint_only("SELECT * FROM t TABLESAMPLE SYSTEM (1)", dialect)
+        check_query_lint_only("SELECT q.k FROM t q TABLESAMPLE BERNOULLI (2.5) REPEATABLE (4)", dialect)
+        check_query_lint_only("SELECT * FROM (SELECT 1) q TABLESAMPLE SYSTEM (1)", dialect)
+        for sample in ["SYSTEM ()", "BERNOULLI (n)", "SYSTEM (1+2)", "SYSTEM (2) REPEATABLE ()"] {
+            let sql = "SELECT * FROM t AS q TABLESAMPLE $sample"
+            assert fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+}
+
+test "SQLFluff joins keep modifiers after row and table labels" {
+    let config = fix_config(["LINT_LT_001"])
+    for (d, source, label, join) in [
+        ("duckdb", "VALUES (1) ASOF LEFT JOIN b", "ASOF", "LEFT"),
+        ("duckdb", "VALUES (1) r ASOF LEFT OUTER JOIN b", "r", "ASOF"),
+        ("duckdb", "VALUES (1) r ASOF SEMI JOIN b", "r", "ASOF"),
+        ("duckdb", "VALUES (1) r AS ASOF LEFT JOIN b", "ASOF", "LEFT"),
+        ("databricks", "t AS JOIN b", "AS", "JOIN"),
+        ("databricks", "VALUES (1) AS LEFT OUTER JOIN b", "AS", "LEFT"),
+        ("databricks", "VALUES (1) r AS ANTI JOIN b", "AS", "ANTI"),
+        ("databricks", "VALUES (1) r GLOBAL LEFT ANTI JOIN b", "GLOBAL", "LEFT"),
+        ("sparksql", "VALUES (1) r GLOBAL LEFT SEMI JOIN b", "GLOBAL", "LEFT"),
+        ("clickhouse", "t ASOF LEFT ANTI JOIN b", "ASOF", "LEFT"),
+        ("clickhouse", "t SEMI RIGHT ANTI JOIN b", "SEMI", "RIGHT"),
+        ("materialize", "VALUES (1) GLOBAL SEMI JOIN b", "SEMI", "JOIN"),
+        ("materialize", "VALUES (1) OUTER ASOF JOIN b", "ASOF", "JOIN"),
+        ("sparksql", "VALUES (1) GLOBAL ASOF JOIN b", "ASOF", "JOIN")] {
+        let t = lex_primary(source, d)
+        let p = ValParser { t: t.view_of(), sql: source, dialect: d, lint_extensions: true }
+        let info = val_factor(mut p)?
+        let .Some(alias) = info.alias else { assert false; continue }
+        assert t[alias.end - 1].text == label
+        assert val_key(p) == join
+        assert !fix_errors(lint_source("SELECT 1 FROM $source USING(k)", d, config, .None), "PARSE_ERROR")
+    }
+    for (d, head) in [("duckdb", "VALUES (1) r ASOF LEFT"), ("databricks", "VALUES (1) AS LEFT OUTER"),
+        ("sparksql", "VALUES (1) r GLOBAL LEFT SEMI"), ("clickhouse", "t ASOF LEFT ANTI")] {
+        for tail in ["JOIN", "JOIN ON", "JOIN b USING()", "JOIN b ON b.k ="] {
+            assert fix_errors(lint_source("SELECT 1 FROM $head $tail", d, config, .None), "PARSE_ERROR")
+        }
+    }
+}
+
+test "A PostgreSQL record label on VALUES can precede another typed table alias" {
+    let sql = "VALUES (1) x(id INT) y(k ns.typ) JOIN b"
+    let t = lex_primary(sql, "postgres")
+    let p = ValParser { t: t.view_of(), sql, dialect: "postgres", lint_extensions: true }
+    let info = val_factor(mut p)?
+    assert info.alias == .Some(Span { start: 9, end: 16 })
+    assert val_key(p) == "JOIN"
+}

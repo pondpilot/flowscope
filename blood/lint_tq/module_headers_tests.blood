@@ -1,0 +1,22 @@
+namespace flowscope
+
+test "TQ01 and TQ02 recover the final name and direct body after an extended header" {
+    let head = "CREATE OR ALTER PROC [db].dbo.[sp_report] @id UNIQUEIDENTIFIER=NEWID() WITH EXEC AS OWNER AS "
+    let sql = "${head}SELECT @id; SELECT 2"
+    assert (try parse_sql_with_dialect(sql, "mssql")).is_err()
+    let _ = parse_sql_input(sql, "mssql", true)?
+    let issues = lint_test_findings(sql, "mssql", "LINT_TQ_001")?
+    let start = sql.find("[sp_report]")?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + "[sp_report]".len() })
+    let body = lint_test_findings(sql, "mssql", "LINT_TQ_002")?
+    assert body.len() == 1 && al_test_fix(sql, body[0]) == "${head}BEGIN\nSELECT @id; SELECT 2\nEND"
+}
+
+test "TQ reads a procedure with an omitted database qualifier" {
+    let sql = "CREATE PROC .dbo.sp_one AS SELECT 1; SELECT 2"
+    let _ = parse_sql_with_dialect(sql, "mssql")?
+    let issues = lint_test_findings(sql, "mssql", "LINT_TQ_001")?
+    let start = sql.find("sp_one")?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + "sp_one".len() })
+    assert lint_test_findings(sql, "mssql", "LINT_TQ_002")?.len() == 1
+}

@@ -1,0 +1,44 @@
+namespace flowscope
+
+test "Snowflake TOP and FETCH use their own counts without capturing stage paths" {
+    for count in ["0", "42", "?10", ":n", r"$n"] {
+        check_val_accept("SELECT DISTINCT TOP $count id FROM src", "snowflake")
+        check_val_accept("SELECT id FROM src ORDER BY id OFFSET $count ROWS FETCH NEXT $count ROWS ONLY", "snowflake")
+    }
+    for count in ["NULL", "''", r"$$$$", r"$tag$$tag$"] {
+        check_val_accept("SELECT id FROM src LIMIT $count OFFSET $count", "snowflake")
+    }
+    check_val_accept(r"SELECT $1:n FROM @stage/path:n LIMIT :limit_value", "snowflake")
+    check_val_accept(r"SELECT t.$1:n FROM @stage/input t LIMIT :n OFFSET :m", "snowflake")
+    check_val_accept("SELECT top:field, limit:field, offset:field FROM src LIMIT :count", "snowflake")
+    check_val_accept("SELECT TOP 1 1 AS k UNION ALL SELECT TOP 1 2 AS k ORDER BY k LIMIT 1", "snowflake")
+    check_val_accept("SELECT * FROM (SELECT TOP 1 id FROM t) u FETCH NEXT 1 ROW ONLY", "snowflake")
+    for suffix in ["LIMIT -1", "LIMIT 1.5", "LIMIT 3+1", "LIMIT x", "LIMIT ALL", "OFFSET 2 LIMIT 1",
+        "LIMIT 1 FETCH FIRST 2 ROWS ONLY", "FETCH FIRST ROWS ONLY", "FETCH first 2 rows with ties", "FETCH NEXT 1 OFFSET 2"] {
+        assert (try parse_sql_with_dialect("SELECT id FROM src s $suffix", "snowflake")).is_err()
+    }
+}
+
+test "Snowflake FOR UPDATE locks one outer SELECT and keeps the wait option last" {
+    for clause in ["FOR UPDATE", "FOR UPDATE NOWAIT", "FOR UPDATE WAIT 60"] {
+        check_val_accept("SELECT * FROM ht ORDER BY c1 LIMIT 3 $clause", "snowflake")
+        check_val_accept("SELECT k FROM ht WHERE id IN (SELECT id FROM u) $clause", "snowflake")
+        check_val_accept("SELECT COALESCE((SELECT MAX(x) FROM u), v) FROM ht $clause", "snowflake")
+        check_val_accept("SELECT util.sum(v), seq FROM ht $clause", "snowflake")
+    }
+    for query in ["SELECT 1", "SELECT DISTINCT k FROM ht", "SELECT SUM(v) FROM ht", "SELECT k FROM ht GROUP BY k",
+        "SELECT * FROM t, u", "SELECT * FROM t JOIN u ON t.id=u.id", "SELECT * FROM t UNION SELECT * FROM u",
+        "SELECT * FROM (a JOIN b ON a.x=b.x)", "SELECT COALESCE(SUM(v),1) FROM t", "SELECT (seq.NEXTVAL) FROM t",
+        "SELECT 1 IS DISTINCT FROM 2",
+        "CREATE TABLE v AS SELECT * FROM ht", "CREATE VIEW v AS SELECT * FROM ht", "INSERT INTO t SELECT * FROM ht"] {
+        assert (try parse_sql_with_dialect("$query FOR UPDATE", "snowflake")).is_err()
+    }
+    for suffix in ["WAIT", "WAIT n", "WAIT -1", "WAIT 1.5", "WAIT 3 NOWAIT", "NOWAIT WAIT 3", "SKIP LOCKED",
+        "OF ht", "ORDER BY k", "LIMIT 1", "FOR UPDATE"] {
+        assert (try parse_sql_with_dialect("SELECT * FROM ht FOR UPDATE $suffix", "snowflake")).is_err()
+    }
+    for sql in ["SELECT * FROM (SELECT * FROM ht FOR UPDATE) s", "WITH s AS (SELECT k FROM ht FOR UPDATE) SELECT * FROM s",
+        "SELECT * FROM t WHERE EXISTS (SELECT * FROM ht FOR UPDATE)"] {
+        assert (try parse_sql_with_dialect(sql, "snowflake")).is_err()
+    }
+}

@@ -1,0 +1,168 @@
+namespace flowscope
+
+test "Spark's inline VALUES count as sources but do not expose the mapping as a table alias" {
+    let cfg = r#"{"RF01":{"force_enable":true},"RF03":{"force_enable":true,"single_table_references":"qualified"},"RF06":{"prefer_quoted_identifiers":true}}"#
+    for rows in ["1, 2", "(1), (2)", "ROW(1), ROW(2)"] {
+        let sql = "SELECT a FROM VALUES $rows AS v(a)"
+        let issues = rf_test(sql, "sparksql", cfg)?
+        assert rf_test_count(issues, "LINT_RF_006") == 3
+        assert rf_test_count(issues, "LINT_RF_003") == 0
+        let qualified = sql.replace("SELECT a", "SELECT v.a")
+        let refs = rf_test(qualified, "sparksql", cfg)?
+        assert rf_test_count(refs, "LINT_RF_001") == 1
+        let joined = "$sql JOIN q ON v.a=q.id"
+        let other = rf_test(joined, "sparksql", cfg)?
+        assert rf_test_count(other, "LINT_RF_001") == 1 && rf_test_count(other, "LINT_RF_002") == 1
+    }
+    let mapped = "SELECT a FROM (VALUES (1),(2)) AS v(a)"
+    let mapped_refs = rf_test(mapped, "sparksql", cfg)?
+    assert rf_test_fix(mapped, mapped_refs, "LINT_RF_003") == mapped.replace("SELECT a", "SELECT v.a")
+    let comma = "SELECT id FROM VALUES 1, VALUES 2"
+    assert rf_test_count(rf_test(comma, "sparksql", cfg)?, "LINT_RF_002") == 1
+    let named = "SELECT id FROM db.values AS v"
+    assert rf_test_fix(named, rf_test(named, "sparksql", cfg)?, "LINT_RF_003") == named.replace("id", "v.id")
+}
+
+test "Spark binds an alias after TABLESAMPLE while Hive preserves its separate sample namespace" {
+    let cfg = r#"{"RF01":{"force_enable":true},"RF03":{"force_enable":true,"single_table_references":"qualified"},"RF06":{"prefer_quoted_identifiers":true}}"#
+    for sample in ["TABLESAMPLE(10 PERCENT)", "TABLESAMPLE(5 ROWS)", "TABLESAMPLE(BUCKET 1 OUT OF 2)"] {
+        let sql = "SELECT a.id FROM tab $sample AS a"
+        for d in ["sparksql", "databricks", "hive", "impala"] {
+            let issues = rf_test(sql, d, cfg)?
+            let count: u64 = if d is "hive" | "impala" { 1 } else { 0 }
+            assert rf_test_count(issues, "LINT_RF_001") == count
+            assert rf_test_count(issues, "LINT_RF_006") == 4
+            assert rf_test_fix(sql, issues, "LINT_RF_003") == sql
+            let implicit = sql.replace(" AS a", " a")
+            assert al_test(implicit, d, "LINT_AL_001").is_empty() == (count == 1)
+        }
+    }
+    let bucket = "SELECT p.id FROM tab TABLESAMPLE (BUCKET 1 OUT OF 2 ON id) AS p"
+    for d in ["hive", "impala"] {
+        let refs = rf_test(bucket, d, cfg)?
+        assert rf_test_count(refs, "LINT_RF_006") == 5
+        let random = bucket.replace("ON id", "ON rand()")
+        assert rf_test_count(rf_test(random, d, cfg)?, "LINT_RF_006") == 4
+    }
+    let timed = bucket.replace("ON id) AS p", "ON id, region) FOR SYSTEM_VERSION AS OF 1 AS p")
+    let timed_refs = rf_test(timed, "hive", cfg)?
+    assert rf_test_count(timed_refs, "LINT_RF_001") == 0
+    assert rf_test_count(timed_refs, "LINT_RF_006") == 6
+    assert rf_test_fix(timed, timed_refs, "LINT_RF_003") == timed
+    let order = "SELECT id FROM tab AS p ORDER BY id DISTRIBUTE BY city SORT BY income"
+    assert rf_test_fix(order, rf_test(order, "hive", cfg)?, "LINT_RF_003") ==
+        "SELECT p.id FROM tab AS p ORDER BY p.id DISTRIBUTE BY city SORT BY income"
+}
+
+test "Snowflake semantic fields, expressions and internal metrics have separate scopes" {
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"},"RF06":{"prefer_quoted_identifiers":true}}"#
+    let sql = "SELECT id FROM SEMANTIC_VIEW(db.sv METRICS sum(price) AS total DIMENSIONS orders.id WHERE status = 1) AS v"
+    let refs = rf_test(sql, "snowflake", cfg)?
+    assert rf_test_count(refs, "LINT_RF_006") == 9
+    assert rf_test_count(refs, "LINT_RF_003") == 3
+    assert rf_test_fix(sql, refs, "LINT_RF_003") == sql.replace("SELECT id", "SELECT v.id")
+    let simple = "SELECT v.id FROM SEMANTIC_VIEW(db.sv FACTS units, orders.cost DIMENSIONS day) AS v"
+    assert rf_test_count(rf_test(simple, "snowflake", cfg)?, "LINT_RF_003") == 0
+    let joined = "$sql JOIN targets t ON v.id=t.id"
+    assert rf_test_count(rf_test(joined, "snowflake", cfg)?, "LINT_RF_002") == 3
+    let nested = "SELECT * FROM SEMANTIC_VIEW(sv METRICS t.price WHERE t.id IN (SELECT id FROM catalog)) AS v"
+    let child = rf_test(nested, "snowflake", cfg)?
+    assert rf_test_count(child, "LINT_RF_002") == 0
+    assert rf_test_fix(nested, child, "LINT_RF_003") == nested.replace("SELECT id", "SELECT catalog.id")
+}
+
+test "RF04 and RF06 distinguish reserved path components from quoted names and ordinary identifiers" {
+    let cfg = r#"{"RF04":{"unquoted_identifiers_policy":"all","quoted_identifiers_policy":"all"},"RF06":{"prefer_quoted_identifiers":true}}"#
+    for d in ["duckdb", "postgres", "greenplum", "redshift", "bigquery"] {
+        let sql = "SELECT t.when, t.kind, t.then FROM tab AS t"
+        let names = rf_test(sql, d, cfg)?
+        assert rf_test_count(names, "LINT_RF_006") == 6
+        assert rf_test_count(names, "LINT_RF_001") == 0
+    }
+    let quoted = r#"SELECT t."when" FROM tab AS t"#
+    let refs = rf_test(quoted, "duckdb", cfg)?
+    assert rf_test_count(refs, "LINT_RF_004") == 1
+    let table = "SELECT id FROM db.order"
+    assert rf_test_count(rf_test(table, "postgres", cfg)?, "LINT_RF_006") == 2
+    let brackets = "SELECT [day] AS [month] FROM [order]"
+    let escaped = rf_test(brackets, "exasol", cfg)?
+    assert rf_test_count(escaped, "LINT_RF_004") == 0 && rf_test_count(escaped, "LINT_RF_006") == 0
+    let style = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let q = "SELECT id FROM [sales]"
+    let findings = rf_test(q, "exasol", style)?
+    assert rf_test_count(findings, "LINT_RF_003") == 1 && rf_test_fix(q, findings, "LINT_RF_003") == q
+}
+
+test "AL03 sees a semi-structured accessor separately from a quoted field" {
+    for d in ["snowflake", "sparksql"] {
+        let sql = "SELECT t.when, t.price FROM tab AS t"
+        assert al_test(sql, d, "LINT_AL_003").len() == 1
+        let name = if d == "snowflake" { "\"when\"" } else { "`when`" }
+        assert al_test(sql.replace("when", name), d, "LINT_AL_003").is_empty()
+    }
+}
+
+
+test "Spark distinguishes explicit table aliases on VALUES from ambiguous row expressions" {
+    let cfg = r#"{"RF01":{"force_enable":true},"RF03":{"force_enable":true,"single_table_references":"qualified"},"RF06":{"prefer_quoted_identifiers":true}}"#
+    for name in ["values AS x", "values AS x(id)"] {
+        let sql = "SELECT id FROM $name"
+        let issues = rf_test(sql, "sparksql", cfg)?
+        assert rf_test_fix(sql, issues, "LINT_RF_003") == sql.replace("SELECT id", "SELECT x.id")
+        assert rf_test_count(rf_test(sql.replace("SELECT id", "SELECT x.id"), "sparksql", cfg)?, "LINT_RF_001") == 0
+    }
+    for name in ["values x", "values x(id)", "values x, y AS v(k)"] {
+        let sql = "SELECT id FROM $name"
+        assert al_test(sql, "sparksql", "LINT_AL_005").is_empty()
+        assert rf_test_count(rf_test(sql, "sparksql", cfg)?, "LINT_RF_003") == 0
+    }
+    let joined = "SELECT id FROM VALUES (1),(2) AS (a) JOIN q ON q.id=v.id"
+    for d in ["sparksql", "databricks"] {
+        let result = rf_test(joined, d, cfg)?
+        assert rf_test_count(result, "LINT_RF_002") == 1 && rf_test_count(result, "LINT_RF_001") == 1
+    }
+    let rows = "SELECT id FROM VALUES 1, 2 AS v(id)"
+    let spark = rf_test(rows, "databricks", cfg)?
+    assert rf_test_count(spark, "LINT_RF_006") == 3 && rf_test_count(spark, "LINT_RF_003") == 0
+    let db2 = rf_test(rows, "db2", cfg)?
+    assert rf_test_fix(rows, db2, "LINT_RF_003") == rows.replace("SELECT id", "SELECT v.id")
+}
+
+test "RF03 protects the Redshift UNNEST outputs while editing unrelated columns" {
+    let rule = "LINT_RF_003"
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let source = "FROM orders AS o, UNNEST(o.arr)"
+    for (tail, columns) in [
+        ("WITH OFFSET AS up(product,idx)", "product, idx"),
+        ("WITH OFFSET AS up(product)", "product, offset_col"),
+        ("WITH OFFSET AS up(\"Product\")", "product, offset_col"),
+        ("AS up(product)", "product.name, product"),
+    ] {
+        let sql = "SELECT $columns, other $source $tail"
+        assert (try parse_sql_with_dialect(sql, "redshift")).is_ok()
+        let issues = lint_test_findings(sql, "redshift", rule, cfg)?
+        assert issues.len() == 3
+        assert rf_test_fix(sql, issues, rule) == "SELECT $columns, o.other $source $tail"
+    }
+    let unqualified = r#"{"RF03":{"force_enable":true,"single_table_references":"unqualified"}}"#
+    let sql = "SELECT o.id, o.product, o.* $source WITH OFFSET AS up(product, idx)"
+    let findings = lint_test_findings(sql, "redshift", rule, unqualified)?
+    assert findings.len() == 4
+    assert rf_test_fix(sql, findings, rule) == "SELECT id, o.product, o.* FROM orders AS o, UNNEST(arr) WITH OFFSET AS up(product, idx)"
+}
+
+test "Redshift PartiQL subscripts visit scalar dependencies independently of field names" {
+    let sql = "SELECT v.id FROM orders AS o, o.arr[ix].items[indexer.k] AS v"
+    assert (try parse_sql_with_dialect(sql, "redshift")).is_ok()
+    rf_write_names(sql, "redshift", "v id orders o o arr ix items indexer k v")?
+    assert lint_test_findings(sql, "redshift", "LINT_RF_002")?.len() == 1
+    let cfg = r#"{"RF01":{"force_enable":true}}"#
+    let missing = lint_test_findings(sql, "redshift", "LINT_RF_001", cfg)?
+    let at = sql.find("indexer")?
+    assert missing.len() == 1 && missing[0].span == .Some(Span { start: at, end: at + 7 })
+    let bound = "SELECT v.id FROM cfg AS c, orders AS o, o.arr[c.idx] AS v"
+    assert lint_test_findings(bound, "redshift", "LINT_RF_001", cfg)?.is_empty()
+    assert lint_test_findings(bound, "redshift", "LINT_AL_005")?.is_empty()
+    let unpivot = "SELECT v.id FROM orders AS o, UNPIVOT (missing.arr) AS v"
+    assert lint_test_findings(unpivot, "redshift", "LINT_RF_001", cfg)?.len() == 1
+}

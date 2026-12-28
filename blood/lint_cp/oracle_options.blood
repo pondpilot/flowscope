@@ -1,0 +1,77 @@
+namespace flowscope
+
+// In SET, ordinary parameter names are neither keywords nor identifiers.
+// The grammar gives isolation, constraints and time zone their own clauses.
+priv fn cp_oracle_session(t: [Token], mut words: Map<u64, CpWord>) {
+    if t.is_empty() { return }
+    if !t[0].word("SET") {
+        cp_mark_words(t, .Keyword, mut words)
+        if t[0].word("CLOSE") { let _ = cp_object_name(t, 3, .Identifier, mut words) }
+        return
+    }
+    let i: u64 = 1
+    let syntax = false
+    while i < t.len() {
+        let at = i
+        i += 1
+        if t[at].kind != "word" { continue }
+        let key = t[at].upper
+        if val_at(t, i) == "=" {
+            syntax = key is "ISOLATION_LEVEL" | "CONSTRAINT" | "CONSTRAINTS" | "TIME_ZONE" | "VISIBILITY"
+            let keyword = syntax || (key is "CONTAINER" | "SERVICE")
+            words.insert(t[at].start, if keyword { .Keyword } else { .Protected })
+        } else if syntax || (key is "ROW" | "ARCHIVAL" | "DEFAULT") {
+            words.insert(t[at].start, .Keyword)
+        } else if t[at - 1].text == "=" && val_at(t, i) != "(" && !(key is "TRUE" | "FALSE" | "NULL") {
+            i = cp_object_name(t, at, .Identifier, mut words)
+        }
+    }
+}
+
+// The parser knows which attributes belong to this table or index. Only
+// the named tablespace, service or archive can be an identifier inside it.
+priv fn cp_oracle_physical(t: [Token], start: u64, index: bool, mut words: Map<u64, CpWord>) -> u64 {
+    let p = ValParser { t, i: start, dialect: "oracle", sql: "" }
+    if !(val_oracle_physical(mut p, index) ?? false) { return start }
+    for i in start..p.i {
+        if t[i].kind != "word" { continue }
+        let prev = if i > start { t[i - 1].upper } else { "" }
+        let archive = i >= start + 2 && prev == "ARCHIVE" && t[i - 2].word("FLASHBACK") &&
+            !(t[i].upper is "ROWDEPENDENCIES" | "NOROWDEPENDENCIES")
+        let role: CpWord = if prev == "TABLESPACE" || (prev == "SERVICE" && !t[i].word("DEFAULT")) || archive { .Identifier }
+            else if i > start && t[i - 1].kind == "number" && (t[i].upper is "K" | "M" | "G" | "T" | "P" | "E") {
+                .Protected
+            } else { .Keyword }
+        words.insert(t[i].start, role)
+    }
+    p.i
+}
+
+priv fn cp_oracle_index(t: [Token], mut words: Map<u64, CpWord>) {
+    if val_at(t, 0) != "ON" { return }
+    words.insert(t[0].start, .Keyword)
+    let open = cp_object_name(t, 1, .Identifier, mut words)
+    if val_at(t, open) != "(" { return }
+    let end = cp_constraint_group(t, open, "oracle", mut words)
+    let _ = cp_oracle_physical(t, end, true, mut words)
+}
+
+// USING INDEX can embed CREATE INDEX, name one, or introduce attributes
+// directly. A parenthesized CREATE is still inside its table declaration.
+priv fn cp_using_index(t: [Token], start: u64, mut words: Map<u64, CpWord>) -> u64 {
+    let p = ValParser { t, i: start, dialect: "oracle", sql: "" }
+    if (try val_oracle_using_index(mut p)).is_err() { return start }
+    let first = start + 2
+    cp_mark_words(t[start..first], .Keyword, mut words)
+    if first == p.i { return p.i }
+    if t[first].text == "(" {
+        let i = first + 2
+        if val_at(t, i) is "UNIQUE" | "BITMAP" { i += 1 }
+        cp_mark_words(t[first..i + 1], .Keyword, mut words)
+        let on = cp_object_name(t, i + 1, .Identifier, mut words)
+        cp_oracle_index(t[on..p.i - 1], mut words)
+    } else if cp_oracle_physical(t, first, true, mut words) == first {
+        cp_mark_words(t[first..p.i], .Identifier, mut words)
+    }
+    p.i
+}

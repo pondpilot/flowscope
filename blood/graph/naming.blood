@@ -2,7 +2,7 @@ namespace flowscope
 
 /// Split a display name without losing delimiters or splitting quoted dots.
 /// The source may also contain escaped quote pairs and non-ASCII identifiers.
-pub fn split_qualified_identifiers(name: str) -> Vec<str> {
+pub fn split_qualified_identifiers(name: str, keep_empty: bool = false) -> Vec<str> {
     let parts: Vec<str> = []
     let start: u64 = 0
     let quote: u8 = 0
@@ -11,7 +11,7 @@ pub fn split_qualified_identifiers(name: str) -> Vec<str> {
         let c = name.byte(i)
         if quote != 0 {
             if c == quote {
-                if quote != ']' && i + 1 < name.len() && name.byte(i + 1) == quote {
+                if i + 1 < name.len() && name.byte(i + 1) == quote {
                     i += 1
                 } else {
                     quote = 0
@@ -21,8 +21,14 @@ pub fn split_qualified_identifiers(name: str) -> Vec<str> {
             quote = c
         } else if c == '[' {
             quote = ']'
+        } else if c == 0xe2 {
+            let literal = lex_curved_quote(name, i)
+            if literal.end > i {
+                i = literal.end
+                continue
+            }
         } else if c == '.' {
-            if start < i { parts.push(graph_component(name[start..i])) }
+            if keep_empty || start < i { parts.push(graph_component(name[start..i])) }
             start = i + 1
         }
         i += 1
@@ -50,13 +56,18 @@ priv fn graph_component(name: str) -> str {
 }
 
 pub fn parse_canonical_name(name: str) -> CanonicalName {
-    let parts = split_qualified_identifiers(name)
+    // A retained empty component records a position in a T-SQL name.
+    // For db..t the database must not become the schema of t.
+    let parts = split_qualified_identifiers(name, !name.ends_with("."))
     match parts.len() {
         1 => CanonicalName { name: parts[0].clone() },
-        2 => CanonicalName { schema: .Some(parts[0].clone()), name: parts[1].clone() },
+        2 => CanonicalName {
+            schema: if parts[0].is_empty() { .None } else { .Some(parts[0].clone()) }
+            name: parts[1].clone()
+        },
         3 => CanonicalName {
-            catalog: .Some(parts[0].clone())
-            schema: .Some(parts[1].clone())
+            catalog: if parts[0].is_empty() { .None } else { .Some(parts[0].clone()) }
+            schema: if parts[1].is_empty() { .None } else { .Some(parts[1].clone()) }
             name: parts[2].clone()
         },
         // Keep server.database.schema.table whole rather than dropping its leading qualifier.

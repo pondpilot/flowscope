@@ -1,0 +1,37 @@
+namespace flowscope
+
+test "LT05 measures the source slices of rendered template segments" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT05"],"ruleConfigs":{"core":{"max_line_length":12}}}"#)?
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    for (sql, width) in [
+        ("SELECT {{ 123456789 }}   \n", 22u64),
+        ("SELECT x FROM tbl -- a{% if true %}b{% endif %}c\n", 72u64),
+        ("SELECT x FROM tbl -- a{% set x = 1 %}c\n", 53u64),
+        ("SELECT {% if true %}1{% else %}22222{% endif %}\n", 42u64),
+        ("SELECT {% if false %}1{% else %}22222{% endif %}\n", 47u64),
+        ("SELECT {% for i in [1,2] %}{{ i }}, {% endfor %}3\n", 58u64),
+        ("SELECT '{{ \"a', 'b\" }}'\n", 51u64),
+        ("SELECT 'x{{ \"abc\" }}'\n", 21u64),
+        ("SELECT {{ '1 + 3' }}\n", 20u64),
+        ("SELECT {% if true -%} 123 {%- endif %}\n", 36u64),
+        ("SELECT x FROM tbl -- λ{% if true %}b{% endif %}🙂  \n", 74u64),
+        ("SELECT x FROM tbl -- a{# c #}d\n", 37u64),
+    ] {
+        let issues = lint_source(sql, "ansi", config, template)
+        assert issues.len() == 1
+        assert issues[0].span == .Some(Span { start: 0, end: 6 })
+        assert issues[0].message == "Line is too long ($width > 12)."
+    }
+}
+
+test "LT05 uses the measured width at the limit and preserves source and comments" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT05"],"ruleConfigs":{"core":{"max_line_length":50}}}"#)?
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let line = "SELECT x FROM tbl -- a{% if true %}b{% endif %}c\r\n"
+    let issues = lint_source(line, "ansi", config, template)
+    assert issues.len() == 1 && issues[0].message == "Line is too long (72 > 50)."
+    assert issues[0].autofix.is_none()
+    assert !fix_sql(line, "ansi", config, FixOptions {}, template).changed
+    let hidden = "SELECT {% if true %}1{% else %}unused_identifier{% endif %}\n"
+    assert lint_source(hidden, "ansi", config, template).is_empty()
+}

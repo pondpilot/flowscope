@@ -1,0 +1,297 @@
+namespace flowscope
+
+test "AM03 and AM06 stop at BigQuery pipe boundaries and ignore the combined aggregate modifier" {
+    let config = fix_config(["LINT_AM_003"])
+    let sql = "FROM a |> ORDER BY id DESC, k /* comment */ |> LIMIT 1"
+    let hits = lint_test_findings(sql, "bigquery", "LINT_AM_003")?
+    assert hits.len() == 1 && hits[0].span == .Some(Span { start: 10, end: 29 })
+    let fixed = fix_sql(sql, "bigquery", config, FixOptions {})
+    assert fixed.sql == sql.replace("k /*", "k ASC /*")
+    assert !fix_sql(fixed.sql, "bigquery", config, FixOptions {}).changed
+    let mixed = "FROM a |> ORDER BY 1, k DESC |> SELECT *"
+    let refs = lint_test_findings(mixed, "bigquery", "LINT_AM_006")?
+    assert refs.len() == 1 && refs[0].span == .Some(Span { start: 10, end: 28 })
+    let aggregate = "FROM a |> AGGREGATE SUM(k) AS total GROUP AND ORDER BY 1, k DESC"
+    assert lint_source(aggregate, "bigquery", fix_config(["LINT_AM_003", "LINT_AM_006"]), .None).is_empty()
+}
+
+test "AM08 uses the enclosing SELECT and WHERE for BigQuery FROM and pipe JOINs" {
+    let config = fix_config(["LINT_AM_008"])
+    for body in ["FROM a JOIN b", "FROM a |> JOIN b", "SELECT * FROM a |> JOIN b"] {
+        assert lint_source(body, "bigquery", config, .None).is_empty()
+        let sql = "SELECT q.id FROM ($body) q"
+        let found = lint_test_findings(sql, "bigquery", "LINT_AM_008")?
+        let start = sql.find("JOIN")?
+        assert found.len() == 1 && found[0].span == .Some(Span { start, end: start + 6 })
+        assert lint_source("$sql WHERE q.id>1", "bigquery", config, .None).is_empty()
+        assert lint_source(sql.replace("JOIN b", "JOIN b USING(id)"), "bigquery", config, .None).is_empty()
+    }
+}
+
+test "AM04 and AM07 resolve the first visible BigQuery stream source" {
+    let config = fix_config(["LINT_AM_004", "LINT_AM_007"])
+    for body in ["FROM (SELECT 1 k) a |> SELECT *", "FROM b |> JOIN x USING(k)",
+        "FROM fn(t.k) u |> EXTEND (SELECT 1 k) AS c", "FROM UNNEST([1,2]) a |> JOIN b ON b.k=a.k"] {
+        let head = "WITH b AS (SELECT 1 k) "
+        let sql = "${head}SELECT * FROM ($body) q UNION ALL SELECT 1"
+        assert lint_source(sql, "bigquery", config, .None).is_empty()
+        let hits = lint_test_findings("$sql,2", "bigquery", "LINT_AM_007")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: head.len(), end: sql.len() + 2 })
+    }
+    let external = "SELECT * FROM (FROM a |> JOIN (SELECT 1 id) b ON b.id=a.id) q UNION ALL SELECT 1,2"
+    let unresolved = lint_test_findings(external, "bigquery", "LINT_AM_004")?
+    assert unresolved.len() == 1 && unresolved[0].span == .Some(Span { start: 7, end: 8 })
+    assert lint_test_findings(external, "bigquery", "LINT_AM_007")?.is_empty()
+}
+
+test "AM05 and AM09 find clauses following MySQL projection keywords" {
+    let sql = "SELECT DISTINCT RETURNING AS k FROM t JOIN u ON u.k=t.k"
+    assert lint_test_findings(sql, "mysql", "LINT_AM_005")?.len() == 1
+    let fixed = fix_sql(sql, "mysql", fix_config(["LINT_ST_009"]), FixOptions {})
+    assert fixed.sql == sql.replace("u.k=t.k", "t.k=u.k")
+    let limit = lint_test_findings("SELECT NOT LIMIT 1", "mysql", "LINT_AM_009")?
+    assert limit.len() == 1 && limit[0].span == .Some(Span { start: 11, end: 18 })
+    let order = "SELECT BETWEEN ORDER BY x DESC, k"
+    assert fix_sql(order, "mysql", fix_config(["LINT_AM_003"]), FixOptions {}).sql == "$order ASC"
+}
+
+test "AM04 visits the independent queries of a BigQuery FROM input but respects a containing WITH" {
+    let config = fix_config(["LINT_AM_004"])
+    let body = "FROM (SELECT * FROM z) q JOIN (SELECT * FROM b) p ON p.id=q.id"
+    for prefix in ["", "INSERT dst ", "WITH b AS (SELECT 1 k) DELETE t "] {
+        let sql = "$prefix$body"
+        let hits = lint_test_findings(sql, "bigquery", "LINT_AM_004")?
+        let first = sql.find("*")?
+        let last = sql.rfind("*")?
+        assert hits.len() == 2 && hits[0].span == .Some(Span { start: first, end: first + 1 })
+        assert hits[1].span == .Some(Span { start: last, end: last + 1 })
+        assert !fix_sql(sql, "bigquery", config, FixOptions { include_unsafe: true }).changed
+    }
+    let head = "WITH b AS (SELECT 1 k) "
+    let source = "FROM (SELECT * FROM b) q"
+    for sql in ["$head$source", "${head}UPDATE t SET k=1 $source", "SELECT q.k FROM ($source) q"] {
+        assert lint_source(sql, "bigquery", config, .None).is_empty()
+    }
+    let pipe = "$head$source |> INTERSECT DISTINCT (SELECT * FROM b), (SELECT * FROM v)"
+    let found = lint_test_findings(pipe, "bigquery", "LINT_AM_004")?
+    let at = pipe.find("* FROM b),")?
+    assert found.len() == 1 && found[0].span == .Some(Span { start: at, end: at + 1 })
+}
+
+test "AM07 resolves set operands under BigQuery FROM and AM08 requires a containing SELECT" {
+    let body = "SELECT * FROM b UNION ALL SELECT 1,2"
+    let prefix = "WITH b AS (SELECT 1 k) FROM ("
+    let sql = "$prefix$body) s"
+    let hits = lint_test_findings(sql, "bigquery", "LINT_AM_007")?
+    assert hits.len() == 1 && hits[0].span == .Some(Span { start: prefix.len(), end: prefix.len() + body.len() })
+    assert lint_test_findings(sql.replace("1,2", "1"), "bigquery", "LINT_AM_007")?.is_empty()
+    assert lint_source("FROM a JOIN b", "bigquery", fix_config(["LINT_AM_008"]), .None).is_empty()
+    assert lint_test_findings("SELECT * FROM (FROM a JOIN b) q", "bigquery", "LINT_AM_008")?.len() == 1
+}
+
+test "AM04 checks each outer query in a command without descending into scalar SELECTs" {
+    for (dialect, sql) in [
+        ("postgres", "UPDATE dst SET x=(SELECT * FROM s), y=(SELECT * FROM t)"),
+        ("flink", "EXECUTE STATEMENT SET BEGIN INSERT INTO s SELECT * FROM a; INSERT INTO t SELECT * FROM b; END"),
+        ("bigquery", "FROM a |> INTERSECT DISTINCT (SELECT * FROM u), (SELECT * FROM v)"),
+    ] {
+        let issues = lint_test_findings(sql, dialect, "LINT_AM_004")?
+        assert issues.len() == 2
+        let first = sql.find("*")?
+        let last = sql.rfind("*")?
+        assert issues[0].span == .Some(Span { start: first, end: first + 1 })
+        assert issues[1].span == .Some(Span { start: last, end: last + 1 })
+        assert lint_test_findings(sql.replace("*", "id"), dialect, "LINT_AM_004")?.is_empty()
+    }
+    let filtered = "SELECT id FROM (SELECT * FROM a) q WHERE id IN (SELECT * FROM b)"
+    assert lint_test_findings(filtered, "postgres", "LINT_AM_004")?.is_empty()
+    let option = "WITH s AS (SELECT id FROM t) UPDATE dst SET x=(SELECT * FROM s)"
+    assert lint_test_findings(option, "postgres", "LINT_AM_004")?.is_empty()
+}
+
+test "AM04 recognizes utility and multi-insert query boundaries" {
+    for (dialect, sql) in [
+        ("duckdb", "COPY (SELECT * FROM tbl) TO 'data.parquet' (FORMAT parquet)"),
+        ("duckdb", "SUMMARIZE SELECT * FROM tbl"),
+        ("trino", "EXPLAIN (TYPE DISTRIBUTED) SELECT * FROM orders"),
+        ("postgres", "PREPARE src AS SELECT * FROM orders"),
+        ("hive", "FROM (SELECT * FROM src) in1 INSERT INTO tbl1 SELECT id INSERT INTO tbl2 SELECT id"),
+        ("mssql", "IF EXISTS (SELECT * FROM items) SELECT id FROM items"),
+    ] {
+        let issues = lint_test_findings(sql, dialect, "LINT_AM_004")?
+        let start = sql.find("*")?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + 1 })
+        assert issues[0].autofix.is_none()
+        assert lint_test_findings(sql.replace("*", "id"), dialect, "LINT_AM_004")?.is_empty()
+    }
+    for (dialect, sql) in [
+        ("materialize", "DECLARE c CURSOR FOR SUBSCRIBE (SELECT * FROM t)"),
+        ("databricks", "CACHE SELECT * FROM t"),
+        ("postgres", "CREATE FUNCTION f() RETURNS void AS 'SELECT * FROM t' LANGUAGE SQL"),
+    ] { assert lint_test_findings(sql, dialect, "LINT_AM_004")?.is_empty() }
+}
+
+test "AM04 and AM07 resolve projections independently of alias column lists" {
+    for sql in [
+        "SELECT * FROM t AS x(a,b)", "SELECT * FROM unnest(array[1,2]) AS x(k)",
+        "WITH q(a,b) AS (SELECT * FROM t) SELECT q.* FROM q", "SELECT x.* FROM t",
+        "WITH q AS (SELECT n FROM t) SELECT * FROM other.q",
+    ] {
+        let issues = lint_test_findings(sql, "postgres", "LINT_AM_004")?
+        let start = sql.rfind("*")?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + 1 })
+        assert lint_test_findings("$sql UNION ALL SELECT 1", "postgres", "LINT_AM_007")?.is_empty()
+    }
+    for sql in [
+        "WITH q AS (SELECT n FROM t) SELECT q.* FROM other",
+        "WITH q AS (UPDATE t SET n=1 RETURNING *) SELECT * FROM q",
+        "SELECT * FROM (VALUES (1,2)) AS q(a,b)",
+    ] { assert lint_test_findings(sql, "postgres", "LINT_AM_004")?.is_empty() }
+    let declared = "WITH c(a,b) AS (SELECT n FROM t) SELECT * FROM c UNION ALL SELECT 1"
+    assert lint_test_findings(declared, "postgres", "LINT_AM_007")?.is_empty()
+    assert lint_test_findings(declared.replace("SELECT n", "SELECT n,k"), "postgres", "LINT_AM_007")?.len() == 1
+    let projected = "SELECT * FROM (SELECT 1,2) q(a) UNION ALL SELECT 1"
+    assert lint_test_findings(projected, "postgres", "LINT_AM_007")?.len() == 1
+}
+
+test "AM04 follows the subquery of a table function and distinguishes row sources from sampling" {
+    for (dialect, sql) in [
+        ("bigquery", "SELECT * FROM ML.PREDICT(MODEL m, (SELECT id FROM t))"),
+        ("sparksql", "SELECT * FROM f(TABLE(SELECT id FROM t))"),
+    ] {
+        assert lint_test_findings(sql, dialect, "LINT_AM_004")?.is_empty()
+        let unknown = lint_test_findings(sql.replace("SELECT id", "SELECT *"), dialect, "LINT_AM_004")?
+        assert unknown.len() == 1 && unknown[0].span == .Some(Span { start: 7, end: 8 })
+    }
+    assert lint_test_findings("SELECT * FROM VALUES 1,2, VALUES 3,4", "sparksql", "LINT_AM_004")?.is_empty()
+    assert lint_test_findings("SELECT * FROM VALUES BETWEEN 1 AND 15 WITH STEP 4", "exasol", "LINT_AM_004")?.len() == 1
+    let sample = "WITH c AS (SELECT 1 x) SELECT * FROM c SAMPLE (10)"
+    assert lint_test_findings(sample, "snowflake", "LINT_AM_004")?.len() == 1
+    assert lint_test_findings(sample.replace("*", "c.*"), "snowflake", "LINT_AM_004")?.is_empty()
+    assert lint_test_findings(sample.replace("c SAMPLE", "c AS s SAMPLE"), "snowflake", "LINT_AM_004")?.is_empty()
+}
+
+test "AM04 and AM07 distinguish VALUES sources from qualified functions and grouped expressions" {
+    for dialect in ["ansi", "bigquery", "mysql", "mssql"] {
+        for keyword in ["VALUE", "VALUES"] {
+            let sql = "SELECT t.* FROM $keyword (1) AS t"
+            assert lint_test_findings(sql, dialect, "LINT_AM_004")?.is_empty()
+            let mixed = "SELECT * FROM $keyword (1) UNION ALL SELECT 1, 2"
+            let hits = lint_test_findings(mixed, dialect, "LINT_AM_007")?
+            assert hits.len() == 1 && hits[0].span == .Some(Span { start: 0, end: mixed.len() })
+        }
+    }
+    let qualified = "SELECT * FROM app.values(1) AS t"
+    assert lint_test_findings(qualified, "ansi", "LINT_AM_004")?.len() == 1
+    let arg = "SELECT * FROM value(1) AS t"
+    assert lint_test_findings(arg, "postgres", "LINT_AM_004")?.len() == 1
+    assert lint_test_findings(arg, "ansi", "LINT_AM_004")?.is_empty()
+    let alias = "SELECT t.* FROM VALUES (1) AS t"
+    assert lint_test_findings(alias, "sparksql", "LINT_AM_004")?.len() == 1
+    assert lint_test_findings(alias.replace("VALUES (1)", "(VALUES (1))"), "sparksql", "LINT_AM_004")?.is_empty()
+}
+
+test "AM04 and AM07 distinguish scalar rows from physical tables before a join" {
+    for (dialect, keyword) in [("oracle", "VALUE"), ("oracle", "VALUES"), ("exasol", "VALUES"),
+        ("athena", "VALUES"), ("trino", "VALUES")] {
+        let sql = "SELECT * FROM $keyword x"
+        assert lint_test_findings(sql, dialect, "LINT_AM_004")?.is_empty()
+        assert lint_test_findings("$sql UNION ALL SELECT 1", dialect, "LINT_AM_007")?.len() == 1
+    }
+    for input in ["VALUE x", "VALUES x", "value AS x"] {
+        let sql = "SELECT * FROM ($input JOIN (SELECT k FROM q) ON 1=1)"
+        let issues = lint_test_findings(sql, "oracle", "LINT_AM_005")?
+        let start = sql.find("JOIN")?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + 4 })
+        let t = lex(sql, "oracle")
+        assert am_values_join(t, 4, t.len() - 1, "oracle")
+    }
+    assert lint_test_findings("SELECT * FROM value AS x", "oracle", "LINT_AM_004")?.len() == 1
+    for source in ["values()", "values.some_func(1) z", "values.k AS x"] {
+        let sql = "SELECT * FROM ($source JOIN (SELECT k FROM q) ON 1=1)"
+        assert lint_test_findings(sql, "ansi", "LINT_AM_005")?.len() == 1
+    }
+}
+
+test "AM04 treats DuckDB trailing row commas as part of the VALUES source" {
+    let source = "FROM VALUES (1), b"
+    assert lint_test_findings("SELECT * $source", "duckdb", "LINT_AM_004")?.is_empty()
+    assert lint_test_findings("SELECT * $source, c", "duckdb", "LINT_AM_004")?.len() == 1
+    assert lint_test_findings("SELECT b.* $source", "duckdb", "LINT_AM_004")?.len() == 1
+}
+
+test "AM04 and AM07 inspect the SELECTs of a bracketed WITH set operand" {
+    let arm = "(WITH q AS (SELECT 1) SELECT * FROM q)"
+    let query = "SELECT 0 UNION ALL $arm"
+    assert lint_test_findings(arm, "ansi", "LINT_AM_004")?.is_empty()
+    let issues = lint_test_findings(query, "ansi", "LINT_AM_004")?
+    let start = query.find("*")?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + 1 })
+    let explicit = "SELECT 1 UNION ALL (WITH q AS (SELECT x,y FROM u) SELECT x FROM q)"
+    assert lint_test_findings(explicit, "ansi", "LINT_AM_007")?.len() == 1
+    assert lint_test_findings(explicit.replace("x,y", "x"), "ansi", "LINT_AM_007")?.is_empty()
+    assert lint_test_findings("SELECT 1 UNION ALL VALUES (2,3)", "postgres", "LINT_AM_007")?.is_empty()
+}
+
+test "AM07 resolves nested WITH sets locally and forwards their SELECT widths to the outer set" {
+    let cte = "SELECT 1 UNION ALL SELECT 2,3"
+    let sql = "SELECT 1 UNION ALL (WITH c AS ($cte) SELECT 1)"
+    let outer = lint_test_findings(sql, "postgres", "LINT_AM_007")?
+    assert outer.len() == 1 && outer[0].span == .Some(Span { start: 0, end: sql.len() })
+    assert lint_test_findings(sql.replace("2,3", "2"), "postgres", "LINT_AM_007")?.is_empty()
+    assert lint_test_findings("WITH z AS (SELECT 1) $sql", "postgres", "LINT_AM_007")?.is_empty()
+    let both = "SELECT 1 UNION ALL (WITH c AS ($cte) $cte)"
+    let hits = lint_test_findings(both, "postgres", "LINT_AM_007")?
+    assert hits.len() == 3 && hits[0].span == .Some(Span { start: 0, end: both.len() })
+    let first = both.find(cte)?
+    let last = both.rfind(cte)?
+    assert hits[1].span == .Some(Span { start: first, end: first + cte.len() })
+    assert hits[2].span == .Some(Span { start: last, end: last + cte.len() })
+    let body = "SELECT * FROM c UNION ALL SELECT 2"
+    let private = "SELECT 1 UNION ALL (WITH c AS (SELECT 1,2) $body)"
+    let local = lint_test_findings(private, "postgres", "LINT_AM_007")?
+    assert local.len() == 1 && local[0].span == .Some(Span { start: private.find(body)?, end: private.len() - 1 })
+    assert lint_test_findings(private.replace("1,2", "1"), "postgres", "LINT_AM_007")?.is_empty()
+}
+
+test "AM04 consumes direct CTE names while AM07 can expand repeated selections" {
+    let head = "WITH q AS (SELECT x FROM t)"
+    for body in [
+        "SELECT * FROM q UNION ALL SELECT * FROM q",
+        "SELECT * FROM q UNION ALL SELECT * FROM q AS a",
+        "SELECT q.*, q.* FROM q", "SELECT * FROM \"q\"", "SELECT \"q\".* FROM q",
+        "SELECT a.* FROM q AS A",
+    ] {
+        let sql = "$head $body"
+        let issues = lint_test_findings(sql, "postgres", "LINT_AM_004")?
+        let start = sql.rfind("*")?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + 1 })
+        assert lint_test_findings(sql, "postgres", "LINT_AM_007")?.is_empty()
+    }
+    for body in [
+        "SELECT * FROM q AS a UNION ALL SELECT * FROM q",
+        "SELECT a.*, a.* FROM q AS a", "SELECT * FROM q AS a JOIN q AS b ON a.x=b.x",
+        "SELECT * FROM (b JOIN q ON b.x=q.x)", "SELECT * FROM ((SELECT x FROM q) a JOIN b ON a.x=b.x)",
+    ] { assert lint_test_findings("$head $body", "postgres", "LINT_AM_004")?.is_empty() }
+    let unequal = "$head SELECT * FROM q UNION ALL SELECT *, 2 FROM q"
+    let widths = lint_test_findings(unequal, "postgres", "LINT_AM_007")?
+    assert widths.len() == 1 && widths[0].span == .Some(Span { start: head.len() + 1, end: unequal.len() })
+}
+
+test "AM04 and AM07 resolve wildcards from their complete target including modifiers" {
+    let cte = "WITH a AS (SELECT 1 AS id, 2 AS val)"
+    for (dialect, target) in [
+        ("bigquery", "* REPLACE(a.id AS val)"), ("bigquery", "a.* REPLACE(1.2 AS val)"),
+        ("sparksql", "* EXCEPT(id.field)"), ("databricks", "a.* EXCEPT(id.field)"),
+        ("duckdb", "* EXCLUDE (a.id)"), ("snowflake", "a.* REPLACE (a.id + 1 AS val)"),
+    ] {
+        let sql = "$cte SELECT $target FROM a UNION ALL SELECT 3"
+        let star = sql.find("*")?
+        let found = lint_test_findings(sql, dialect, "LINT_AM_004")?
+        assert found.len() == 1 && found[0].span == .Some(Span { start: star, end: star + 1 })
+        assert lint_test_findings(sql, dialect, "LINT_AM_007")?.is_empty()
+    }
+    let local = "$cte SELECT a.* REPLACE (1 AS val) FROM a UNION ALL SELECT 3"
+    assert lint_test_findings(local, "bigquery", "LINT_AM_004")?.is_empty()
+    assert lint_test_findings(local, "bigquery", "LINT_AM_007")?.len() == 1
+}

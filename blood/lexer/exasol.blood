@@ -1,0 +1,60 @@
+namespace flowscope
+
+// Exasol scripts contain a foreign language. Recognize the opening words
+// here, so that the splitter, parser and linter all see the same SQL tokens.
+// Parameter, result and language requirements are checked by the parser.
+@derive(Copy, Eq)
+priv enum LexExasol {
+    Start, Created, Or, Replaced, Lua, Language, ScriptKind, Header(u64), Body, Sql,
+}
+
+priv fn lex_exasol_scan(sql: str, at: u64, prev: u8, primary: bool, mut stage: LexExasol) -> (u64, str) {
+    if stage == .Body && !lex_ascii_space(sql.byte(at)) && sql.byte(at) != ';' {
+        stage = .Sql
+        let end = lex_exasol_body_end(sql, at)
+        if end > at { return (end, "script") }
+    }
+    let (end, kind) = lex_scan(sql, at, "exasol", prev, primary)
+    if kind == "space" || kind == "comment" { return (end, move kind) }
+    if sql.byte(at) == ';' { stage = .Start }
+    else if stage != .Sql {
+        stage = lex_exasol_next(stage, sql[at..end], kind)
+    }
+    (end, move kind)
+}
+
+priv fn lex_exasol_next(stage: LexExasol, text: str, kind: str) -> LexExasol {
+    if stage is .Header(depth) {
+        if text == "(" { return .Header(depth + 1) }
+        if text == ")" && depth > 0 { return .Header(depth - 1) }
+        if depth == 0 && kind == "word" && std.text.eq_ignore_ascii_case(text, "AS") { return .Body }
+        return stage
+    }
+    let word = if kind == "word" && text.len() <= 7 { upper(text) } else { "" }
+    match stage {
+        .Start if word == "CREATE" => .Created,
+        .Created if word == "OR" => .Or,
+        .Or if word == "REPLACE" => .Replaced,
+        .Created | .Replaced if word == "SCRIPT" => .Header(0),
+        .Created | .Replaced if word == "LUA" => .Lua,
+        .Created | .Replaced if word == "SCALAR" || word == "SET" => .ScriptKind,
+        .Created | .Replaced if kind == "word" || kind == "quoted" => .Language,
+        .Language | .Lua if word == "ADAPTER" || word == "SCALAR" || word == "SET" => .ScriptKind,
+        .Lua | .ScriptKind if word == "SCRIPT" => .Header(0),
+        _ => .Sql,
+    }
+}
+
+// A delimiter is an unindented slash on a line by itself. A standalone
+// indented slash can still be a division operator in the script.
+priv fn lex_exasol_body_end(sql: str, at: u64) -> u64 {
+    let stop = at
+    while stop < sql.len() {
+        stop = std.bytes.find_byte(sql, stop, sql.len(), '/')
+        if stop == sql.len() || ((stop == 0 || (sql.byte(stop - 1) is '\r' | '\n')) &&
+            (stop + 1 == sql.len() || (sql.byte(stop + 1) is '\r' | '\n'))) { break }
+        stop += 1
+    }
+    while stop > at && lex_trim_byte(sql.byte(stop - 1)) { stop -= 1 }
+    stop
+}

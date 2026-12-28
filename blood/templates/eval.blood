@@ -2,7 +2,7 @@ namespace flowscope
 
 // MiniJinja evaluates all keyword expressions before validating ** expansions.
 // The final map, including relation-valued fields, is visible to dbt macros.
-priv fn tmpl_kwargs(mut env: TmplEnv, expr: TmplExpr, parent: Option<view TmplFrame>) -> (u64, u64) fails { TmplError } {
+priv fn tmpl_kwargs(mut env: TmplEnv, expr: TmplExpr, parent: TmplContext) -> (u64, u64) fails { TmplError } {
     let line = env.line
     let values: Vec<u64> = []
     let literal = true
@@ -66,7 +66,7 @@ priv fn tmpl_unpack_args(mut env: TmplEnv, args: Vec<u64>, splats: Vec<u64>, lim
 
 // Positional expressions run first. Unpacking *args happens after the
 // keyword map is built, so a bad argument cannot mask a later lookup error.
-priv fn tmpl_args(mut env: TmplEnv, expr: TmplExpr, parent: Option<view TmplFrame>) -> Vec<u64> fails { TmplError } {
+priv fn tmpl_args(mut env: TmplEnv, expr: TmplExpr, parent: TmplContext) -> (Vec<u64>, bool) fails { TmplError } {
     let args: Vec<u64> = []
     let splats: Vec<u64> = []
     let kwargs = false
@@ -86,12 +86,18 @@ priv fn tmpl_args(mut env: TmplEnv, expr: TmplExpr, parent: Option<view TmplFram
     if !splats.is_empty() { args = tmpl_unpack_args(mut env, args, splats, limit)? }
     if args.len() > limit { fail tmpl_limit(env.line) }
     if kwargs { args.push(map) }
-    args
+    (args, kwargs)
 }
 
-priv fn tmpl_method(mut env: TmplEnv, id: u64, name: str, args: Vec<u64>, line: u64) -> u64 fails { TmplError } {
+priv fn tmpl_method(mut env: TmplEnv, id: u64, name: str, args: Vec<u64>, line: u64,
+                    kwargs: bool, parent: TmplContext) -> u64 fails { TmplError } {
+    if env.values[id].kind == "string" && name == "join" {
+        if kwargs { fail tmpl_invalid(line, "join() takes one positional argument") }
+        tmpl_arity(args, 1, line)?
+        return tmpl_join(mut env, args[0], .Some(id), true, line)?
+    }
     if env.values[id].kind == "map" && tmpl_field(env, id, name) is .Some(value) {
-        return tmpl_invoke(mut env, value, args, line)?
+        return tmpl_invoke(mut env, value, args, line, kwargs, parent)?
     }
     if env.values[id].kind == "relation" {
         if name == "render" {
@@ -125,9 +131,14 @@ priv fn tmpl_method(mut env: TmplEnv, id: u64, name: str, args: Vec<u64>, line: 
     fail tmpl_error(line, "unknown method: ${tmpl_kind(env.values[id])} has no method named $name")
 }
 
-priv fn tmpl_invoke(mut env: TmplEnv, id: u64, args: Vec<u64>, line: u64) -> u64 fails { TmplError } {
+priv fn tmpl_invoke(mut env: TmplEnv, id: u64, args: Vec<u64>, line: u64,
+                    kwargs: bool, parent: TmplContext) -> u64 fails { TmplError } {
+    if env.values[id].definition is .Some(binding) {
+        return tmpl_macro(mut env, binding, args, line, kwargs, parent)?
+    }
     if env.values[id].kind == "function" {
         let name = env.values[id].text.clone()
+        if name == "range" { return tmpl_range(mut env, args, line)? }
         return tmpl_dbt_call(mut env, name, args, line)?
     }
     if env.values[id].kind == "loop" { fail tmpl_invalid(line, "loop recursion cannot be called this way") }
@@ -135,9 +146,8 @@ priv fn tmpl_invoke(mut env: TmplEnv, id: u64, args: Vec<u64>, line: u64) -> u64
     fail tmpl_invalid(line, "value of type ${tmpl_kind(env.values[id])} is not callable")
 }
 
-// FlowScope builds MiniJinja without its optional builtins. Only safe,
-// escape/e and the base tests are registered by that environment.
-priv fn tmpl_filter(mut env: TmplEnv, expr: TmplExpr, id: u64, args: Vec<u64>) -> u64 fails { TmplError } {
+// Only registered filters and tests can run inside the renderer.
+priv fn tmpl_filter(mut env: TmplEnv, expr: TmplExpr, id: u64, args: Vec<u64>, kwargs: bool) -> u64 fails { TmplError } {
     let name = expr.text
     let line = env.line
     if expr.op == "test" {
@@ -151,6 +161,7 @@ priv fn tmpl_filter(mut env: TmplEnv, expr: TmplExpr, id: u64, args: Vec<u64>) -
         tmpl_arity(args, 0, line)?
         return tmpl_bool(result)
     }
+    if name == "join" { return tmpl_join_filter(mut env, id, args, kwargs, line)? }
     if name != "safe" && name != "escape" && name != "e" {
         fail tmpl_error(line, "unknown filter: filter $name is unknown")
     }
@@ -161,21 +172,21 @@ priv fn tmpl_filter(mut env: TmplEnv, expr: TmplExpr, id: u64, args: Vec<u64>) -
     tmpl_store(mut env, TmplValue { kind: "string", text, safe: true })?
 }
 
-priv fn tmpl_call(mut env: TmplEnv, expr: TmplExpr, parent: Option<view TmplFrame>) -> u64 fails { TmplError } {
+priv fn tmpl_call(mut env: TmplEnv, expr: TmplExpr, parent: TmplContext) -> u64 fails { TmplError } {
     let target = expr.args[0]
     if expr.op == "test" || expr.op == "filter" {
         let id = tmpl_eval(mut env, target, parent)?
-        let args = tmpl_args(mut env, expr, parent)?
-        return tmpl_filter(mut env, expr, id, args)?
+        let (args, kwargs) = tmpl_args(mut env, expr, parent)?
+        return tmpl_filter(mut env, expr, id, args, kwargs)?
     }
     if target.op == "attr" {
         let owner = tmpl_eval(mut env, target.args[0], parent)?
-        let args = tmpl_args(mut env, expr, parent)?
-        return tmpl_method(mut env, owner, target.text, args, env.line)?
+        let (args, kwargs) = tmpl_args(mut env, expr, parent)?
+        return tmpl_method(mut env, owner, target.text, args, env.line, kwargs, parent)?
     }
     let callee: Option<u64> = if target.op == "var" { tmpl_lookup(env, target.text) }
         else { .Some(tmpl_eval(mut env, target, parent)?) }
-    let args = tmpl_args(mut env, expr, parent)?
+    let (args, kwargs) = tmpl_args(mut env, expr, parent)?
     let line = env.line
     if target.op == "var" && target.text == "super" {
         if !args.is_empty() { fail tmpl_invalid(line, "super() takes no arguments") }
@@ -190,10 +201,13 @@ priv fn tmpl_call(mut env: TmplEnv, expr: TmplExpr, parent: Option<view TmplFram
     if target.op == "var" && env.values[id].kind == "loop" {
         if args.len() != 1 { fail tmpl_invalid(line, "loop() takes one argument") }
         let text = ""
-        let cursor = parent
+        let cursor = parent.frame
         while cursor is .Some(frame) {
             if frame.loop_id == env.values[id].loop_id {
+                let track = env.mapping.track
+                env.mapping.track = false
                 tmpl_recurse(mut env, frame.step, .Some(args[0]), parent, mut text)?
+                env.mapping.track = track
                 let safe = env.escape
                 return tmpl_store(mut env, TmplValue { kind: "string", text, safe })?
             }
@@ -201,7 +215,7 @@ priv fn tmpl_call(mut env: TmplEnv, expr: TmplExpr, parent: Option<view TmplFram
         }
         fail tmpl_invalid(line, "cannot recurse outside of recursive loop")
     }
-    tmpl_invoke(mut env, id, args, line)?
+    tmpl_invoke(mut env, id, args, line, kwargs, parent)?
 }
 
 priv fn tmpl_scalar(expr: TmplExpr) -> bool {
@@ -225,7 +239,7 @@ priv fn tmpl_literal(expr: TmplExpr) -> bool {
     }
 }
 
-priv fn tmpl_eval(mut env: TmplEnv, expr: TmplExpr, parent: Option<view TmplFrame>) -> u64 fails { TmplError } {
+priv fn tmpl_eval(mut env: TmplEnv, expr: TmplExpr, parent: TmplContext) -> u64 fails { TmplError } {
     tmpl_enter(mut env, expr.line)?
     defer { env.frames -= 1 }
     // A folded 'and' returns false for any falsey argument. If either side
@@ -247,7 +261,7 @@ priv fn tmpl_eval(mut env: TmplEnv, expr: TmplExpr, parent: Option<view TmplFram
     result
 }
 
-priv fn tmpl_compute(mut env: TmplEnv, expr: TmplExpr, parent: Option<view TmplFrame>) -> u64 fails { TmplError } {
+priv fn tmpl_compute(mut env: TmplEnv, expr: TmplExpr, parent: TmplContext) -> u64 fails { TmplError } {
     let line = expr.line
     if expr.op != "empty" { env.line = line }
     tmpl_spend(mut env, 1)?

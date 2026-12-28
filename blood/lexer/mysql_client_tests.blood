@@ -1,0 +1,31 @@
+namespace flowscope
+
+test "MySQL client delimiters terminate dash comments without swallowing the following statement" {
+    let sql = r#"\d $$ SELECT 1 --$$ SELECT 2 --\g
+SELECT 3 --\G
+DELIMITER ;
+SELECT 4 --; SELECT 5 --"#
+    for d in ["mysql", "mariadb"] {
+        let t = lex_primary(sql, d)
+        assert t[0].text == r"\d $$" && t[0].kind == "batch"
+        assert t[3].kind == "comment" && t[3].text == "--"
+        assert t[4].kind == "batch" && t[4].text == r"$$"
+        let stmts = parse_sql_with_dialect(sql, d)?
+        assert stmts.len() == 5
+        for stmt in stmts { assert stmt.tokens.len() == 2 }
+        lex_assert_split(sql, d, ["SELECT 1 --", "SELECT 2 --", "SELECT 3 --", "SELECT 4 --", "SELECT 5 --"])
+        assert lex("SELECT 1--1", d).len() == 5
+        assert lex("SELECT 1--name", d).len() == 5
+        assert lex("SELECT '--;' --", d).len() == 2
+    }
+}
+
+test "only MariaDB allows --text as a comment at a statement boundary" {
+    let sql = "--note\nSELECT 1; --line two\nSELECT a--b FROM t;"
+    let statements = parse_sql_with_dialect(sql, "mariadb")?
+    assert statements.len() == 2 && statements[1].tokens.len() == 7
+    lex_assert_split(sql, "mariadb", ["SELECT 1", "SELECT a--b FROM t"])
+    assert lex_primary(sql, "mysql")[0].text == "-"
+    assert lex_primary(sql, "mariadb")[0].kind == "comment"
+    assert lex_primary("SELECT a--b", "mariadb")[2].text == "-"
+}

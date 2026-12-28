@@ -1,0 +1,115 @@
+namespace flowscope
+
+priv fn val_mssql_check(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    val_search_condition(mut p)?
+    val_need(mut p, ")")?
+}
+
+// Preserve boolean ON shorthands in joins and MERGE. A following
+// operator still makes TRUE or FALSE a column reference.
+priv fn val_join_condition(mut p: ValParser, merge: bool = false) fails { ValError } {
+    if (p.dialect is "mssql" | "fabric") && (val_key(p) is "TRUE" | "FALSE") &&
+        (val_next(p) is "ON" | "WHEN" | ")" | ";" | "") { p.i += 1 }
+    else { val_search_condition(mut p, merge)? }
+}
+
+// Only WHERE and MERGE ON permit graph patterns. Other predicates,
+// including a CASE or IIF nested in either clause, start a new context.
+priv fn val_search_condition(mut p: ValParser, graph: bool = false) fails { ValError } {
+    if (p.dialect is "mssql" | "fabric") && !p.lint_extensions {
+        val_mssql_condition(mut p, graph)?
+    } else if p.lint_extensions && (p.dialect is "ansi" | "clickhouse" | "databricks" | "db2" | "soql" | "teradata") {
+        // A word operator can label a projection, but a predicate has
+        // no alias slot. Retain its operand even when it names a clause.
+        let predicate = p.lint_predicate
+        p.lint_predicate = true
+        defer { p.lint_predicate = predicate }
+        val_expr(mut p)?
+    } else { val_expr(mut p)? }
+}
+
+priv fn val_mssql_condition(mut p: ValParser, graph: bool = false) fails { ValError } {
+    val_enter(mut p)?
+    loop {
+        while val_take(mut p, "NOT") {}
+        val_mssql_predicate(mut p, graph)?
+        if !(val_key(p) is "AND" | "OR") { break }
+        p.i += 1
+    }
+    p.level -= 1
+}
+
+// A scalar can start with the same parentheses as a grouped condition.
+// If the next operator needs a value, parse a scalar from the first
+// parenthesis, including any method calls and further arithmetic.
+priv fn val_mssql_boolean_group(p: ValParser) -> bool {
+    if !val_matches(p, "(") || (val_next(p) is "SELECT" | "WITH") ||
+        val_scalar_relation(p.t, p.i + 1, p.dialect) { return false }
+    let key = val_after_group(p)
+    !val_scalar_comparison(key, p.dialect) && !(key is "." | "::" | "COLLATE" | "AT" |
+        "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "||" | "<<" | ">>" |
+        "!" | "IS" | "IN" | "NOT" | "BETWEEN" | "LIKE")
+}
+
+priv fn val_mssql_predicate(mut p: ValParser, graph: bool) fails { ValError } {
+    if val_mssql_boolean_group(p) {
+        p.i += 1
+        val_mssql_condition(mut p, graph)?
+        val_need(mut p, ")")?
+        return
+    }
+    if val_next_is(p, "(") {
+        match val_key(p) {
+            "MATCH" if graph => { p.i += 2; val_mssql_graph_pattern(mut p)?; return },
+            "EXISTS" => { p.i += 2; val_derived(mut p)?; return },
+            "CONTAINS" | "FREETEXT" => { p.i += 2; val_mssql_search(mut p, true)?; return },
+            "UPDATE" => {
+                p.i += 2
+                val_mssql_source_ident(mut p)?
+                val_need(mut p, ")")?
+                return
+            },
+            "TSEQUAL" | "REGEXP_LIKE" if p.dialect == "mssql" || val_matches(p, "TSEQUAL") => {
+                let regexp = val_matches(p, "REGEXP_LIKE")
+                p.i += 2
+                val_mssql_scalar(mut p)?
+                val_need(mut p, ",")?
+                val_mssql_scalar(mut p)?
+                if regexp && val_take(mut p, ",") { val_mssql_scalar(mut p)? }
+                val_need(mut p, ")")?
+                return
+            },
+            _ => (),
+        }
+    }
+    val_mssql_scalar(mut p)?
+    if !val_split_comparison(val_key(p), val_next(p), p.dialect).is_empty() {
+        p.i += 2
+        val_mssql_comparison_rhs(mut p)?
+    } else if val_scalar_comparison(val_key(p), p.dialect) {
+        p.i += 1
+        val_mssql_comparison_rhs(mut p)?
+    } else if val_take(mut p, "IS") {
+        let _ = val_take(mut p, "NOT")
+        if val_pair(mut p, "DISTINCT", "FROM") { val_mssql_comparison_rhs(mut p)? }
+        else { val_need(mut p, "NULL")? }
+    } else {
+        let _ = val_take(mut p, "NOT")
+        if val_take(mut p, "BETWEEN") {
+            val_mssql_scalar(mut p)?
+            val_need(mut p, "AND")?
+            val_mssql_scalar(mut p)?
+        } else if val_take(mut p, "LIKE") { val_mssql_like(mut p)? }
+        else if val_take(mut p, "IN") {
+            val_need(mut p, "(")?
+            if val_matches(p, "SELECT") || val_scalar_relation(p.t, p.i, p.dialect) {
+                val_derived(mut p)?
+            } else {
+                val_mssql_scalar(mut p)?
+                while val_take(mut p, ",") { val_mssql_scalar(mut p)? }
+                val_need(mut p, ")")?
+            }
+        } else { fail val_expected(p, "a predicate") }
+    }
+}

@@ -1,0 +1,61 @@
+namespace flowscope
+
+test "MariaDB SHOW CREATE USER defaults to the current account and USE takes one database name" {
+    check_utility("SHOW CREATE USER; SHOW CREATE USER CURRENT_USER(); SHOW CREATE USER", "mariadb")?
+    for dialect in ["mysql", "mariadb"] {
+        check_utility("USE db; USE `my-db`", dialect)?
+        for sql in ["USE select", "USE a.b", "USE 'db'", "USE \"db\"", "SHOW CREATE USER IF EXISTS"] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        }
+    }
+}
+
+test "MySQL replication filters distinguish database names, table names, patterns and rewrite pairs" {
+    check_utility("CHANGE REPLICATION FILTER REPLICATE_DO_DB=(d,e), REPLICATE_IGNORE_TABLE=(db.t,db.s) FOR CHANNEL 'main'", "mysql")?
+    check_utility("CHANGE REPLICATION FILTER REPLICATE_WILD_DO_TABLE=('db.%'), REPLICATE_REWRITE_DB=((old_db,new_db),(x,y))", "mysql")?
+    check_utility("CHANGE REPLICATION FILTER REPLICATE_DO_TABLE=(), REPLICATE_IGNORE_DB=()", "mysql")?
+    for option in ["REPLICATE_DO_DB=('db')", "REPLICATE_DO_TABLE=(t)", "REPLICATE_IGNORE_TABLE=(db.*)",
+        "REPLICATE_WILD_DO_TABLE=('a')", "REPLICATE_REWRITE_DB=(a,b)", "REPLICATE_REWRITE_DB=((a,b),)",
+        "REPLICATE_IGNORE_DB=(d) FOR CHANNEL x", "NOT_A_FILTER=()"] {
+        assert (try parse_sql_with_dialect("CHANGE REPLICATION FILTER $option", "mysql")).is_err()
+    }
+    check_val_error("CHANGE REPLICATION FILTER REPLICATE_DO_DB=()", "mariadb", "MASTER, found: REPLICATION")
+}
+
+test "MySQL and MariaDB CHANGE MASTER options have distinct types and dialects" {
+    check_utility("CHANGE REPLICATION SOURCE TO SOURCE_HOST='a', SOURCE_PORT=3306, SOURCE_LOG_POS=5, SOURCE_SSL=1 FOR CHANNEL 'c'", "mysql")?
+    check_utility("CHANGE MASTER TO MASTER_AUTO_POSITION=1, SOURCE_TLS_CIPHERSUITES=NULL, IGNORE_SERVER_IDS=(1,2)", "mysql")?
+    check_utility("CHANGE MASTER TO PRIVILEGE_CHECKS_USER='app'@'localhost', REQUIRE_ROW_FORMAT=1, REQUIRE_TABLE_PRIMARY_KEY_CHECK=STREAM", "mysql")?
+    check_utility("CHANGE MASTER 'c' TO MASTER_HOST='a', MASTER_USE_GTID=replica_pos, MASTER_DEMOTE_TO_REPLICA=1, DO_DOMAIN_IDS=(1,2)", "mariadb")?
+    check_utility("CHANGE MASTER TO MASTER_HEARTBEAT_PERIOD=0.1, IGNORE_DOMAIN_IDS=() FOR CHANNEL 'main'", "mariadb")?
+    for dialect in ["mysql", "mariadb"] {
+        for option in ["MASTER_PORT='x'", "MASTER_HOST=1", "MASTER_HOST=CONCAT('a','b')",
+            "MASTER_LOG_POS=0x12", "IGNORE_SERVER_IDS=(1,)", "MASTER_DELAY=2147483648", "MASTER_X=0"] {
+            assert (try parse_sql_with_dialect("CHANGE MASTER TO $option", dialect)).is_err()
+        }
+    }
+    check_val_error("CHANGE MASTER TO MASTER_USE_GTID=NO", "mysql", "replication source option")
+    check_val_error("CHANGE MASTER TO SOURCE_HOST='h'", "mariadb", "replication source option")
+    check_val_error("CHANGE MASTER 'c' TO MASTER_PORT=1 FOR CHANNEL 'd'", "mariadb", "end of statement, found: FOR")
+    check_val_error("CHANGE REPLICATION SOURCE TO GTID_ONLY=2", "mysql", "integer within limits")
+}
+
+test "Replication threads and log positions preserve source, channel and reset boundaries" {
+    for dialect in ["mysql", "mariadb"] {
+        check_utility("START REPLICA UNTIL RELAY_LOG_POS=4, RELAY_LOG_FILE='bin.1'; STOP SLAVE SQL_THREAD, RELAY_THREAD", dialect)?
+        assert (try parse_sql_with_dialect("START REPLICA UNTIL MASTER_LOG_POS=1", dialect)).is_err()
+    }
+    check_utility("START REPLICA UNTIL MASTER_LOG_POS=4, SOURCE_LOG_FILE='bin.1' USER='app' PLUGIN_DIR='d'", "mysql")?
+    check_utility("RESET MASTER TO X'FF', REPLICA ALL FOR CHANNEL 'app'; RESET PERSIST IF EXISTS DEFAULT.key_buffer_size", "mysql")?
+    check_utility("START SLAVE 'west' SQL_THREAD UNTIL MASTER_GTID_POS='0-1-4'; STOP ALL REPLICAS RELAY_THREAD, SQL_THREAD", "mariadb")?
+    check_utility("RESET MASTER TO +3, SLAVE 'west' ALL, QUERY CACHE; FLUSH BINARY LOGS DELETE_DOMAIN_ID=(1,2)", "mariadb")?
+    for sql in ["START REPLICA PLUGIN_DIR='d' USER='a'", "START SLAVE 'west'", "RESET PERSIST @@x",
+        "RESET MASTER TO 0", "RESET QUERY CACHE", "RESET PERSIST x.y.z", "FLUSH BINARY LOGS DELETE_DOMAIN_ID=(1)"] {
+        assert (try parse_sql_with_dialect(sql, "mysql")).is_err()
+    }
+    for sql in ["START ALL SLAVES UNTIL SQL_AFTER_GTIDS='0-1-4'", "START SLAVE USER='u'",
+        "START REPLICA UNTIL SQL_AFTER_MTS_GAPS", "STOP GROUP_REPLICATION", "RESET PERSIST",
+        "RESET REPLICA 'x' ALL FOR CHANNEL 'ch'", "FLUSH BINARY LOGS DELETE_DOMAIN_ID=(1,)"] {
+        assert (try parse_sql_with_dialect(sql, "mariadb")).is_err()
+    }
+}

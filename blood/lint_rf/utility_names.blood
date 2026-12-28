@@ -1,0 +1,122 @@
+namespace flowscope
+
+// Virtual table arguments are module-specific. SQLite FTS accepts
+// string literals as column names only when followed by UNINDEXED.
+priv fn rf_sqlite_virtual(t: Vec<Token>, start: u64, end: u64, rules: RfOptions, mut out: RfFindings) {
+    let name = rf_exists_name(t, start, end)
+    let after = rf_relation_path(t, name, end, rules, mut out)
+    if after + 2 >= end || !t[after].word("USING") { return }
+    let open = rf_relation_path(t, after + 1, end, rules, mut out)
+    for (item, stop) in ddl_items(t, open, rules.dialect) {
+        if item >= stop || stop > end { continue }
+        if item + 1 < stop && t[item + 1].word("UNINDEXED") {
+            rf_delimited_name(t[item], rules, mut out)
+        } else if item + 1 < stop && t[item + 1].text == "=" {
+            let _ = rf_relation_path(t, item + 2, stop, rules, mut out)
+        } else {
+            let _ = rf_relation_path(t, item, stop, rules, mut out)
+        }
+    }
+}
+
+// SHOW lists metadata about a catalog, schema, or object. A pattern
+// after LIKE is always a value. SHOW STATS FOR (query) is walked separately.
+priv fn rf_trino_show(t: Vec<Token>, start: u64, end: u64, rules: RfOptions, mut out: RfFindings) {
+    if start + 1 >= end { return }
+    let name = start + 2
+    match t[start + 1].upper {
+        "CREATE" => {
+            if name < end && t[name].word("MATERIALIZED") { name += 1 }
+            name += 1
+        },
+        "PARTITIONS" | "TBLPROPERTIES" if rules.dialect == "athena" => (),
+        _ => {
+            while name < end && !(t[name].upper is "IN" | "FROM" | "FOR" | "ON" | "LIKE") { name += 1 }
+            if name >= end || t[name].word("LIKE") { return }
+            if t[name].word("ON") && name + 1 < end && t[name + 1].word("TABLE") { name += 1 }
+            name += 1
+        },
+    }
+    let _ = rf_relation_path(t, name, end, rules, mut out)
+}
+
+priv fn rf_flink_object(doc: LintInput, at: u64, end: u64, rules: RfOptions, mut out: RfFindings) -> bool {
+    let t = doc.tokens
+    let kind = at
+    if kind < end && t[kind].word("TEMPORARY") { kind += 1 }
+    if kind < end && t[kind].word("SYSTEM") { kind += 1 }
+    if kind >= end || !(t[kind].upper is "MODEL" | "CATALOG" | "FUNCTION") { return false }
+    let name = rf_exists_name(t, kind + 1, end)
+    let i = rf_relation_path(t, name, end, rules, mut out)
+    if t[kind].word("MODEL") {
+        while i + 1 < end && (t[i].upper is "INPUT" | "OUTPUT") && t[i + 1].text == "(" {
+            let close = rf_close(t, i + 1, end)
+            rf_table_layout(doc, i + 1, i + 1, std.num.min(close + 1, end), rules, mut out)
+            i = close + 1
+        }
+        let query = rf_next_keyword(t, i, end, t[kind].depth, "AS")
+        if query + 1 < end && rf_query_at(t, query + 1, end, rules.dialect) {
+            out.pending.push(RfTask { start: query + 1, end, scope: RfScope {} })
+        }
+    }
+    true
+}
+
+// In LOAD DATA the target has a regular table schema and storage
+// clauses. FROM FILES contains options, followed by partition names
+// (not column declarations) and an optional connection.
+priv fn rf_bigquery_load(doc: LintInput, start: u64, end: u64, rules: RfOptions, mut out: RfFindings) {
+    let t = doc.tokens
+    let name = start
+    if name + 1 < end && (t[name].upper is "TEMP" | "TEMPORARY") && t[name + 1].word("TABLE") { name += 2 }
+    let i = rf_relation_path(t, name, end, rules, mut out)
+    let depth = t[start].depth
+    let files = rf_next_keyword(t, i, end, depth, "FROM")
+    let open = if i < files && t[i].text == "(" { i } else { files }
+    rf_table_layout(doc, i, open, files, rules, mut out)
+    let suffix = rf_next_keyword(t, files + 1, end, depth, "WITH")
+    if suffix + 2 < end && t[suffix + 1].word("PARTITION") && t[suffix + 2].word("COLUMNS") {
+        let _ = rf_name_list(t, suffix + 3, end, rules, mut out)
+    }
+    rf_bigquery_connection(t, suffix, end, rules, mut out)
+}
+
+// CONNECTION is an object name, so BigQuery's exception for dotted and
+// wildcard table paths does not apply. Stop before the AS query.
+priv fn rf_bigquery_connection(t: Vec<Token>, start: u64, end: u64, rules: RfOptions, mut out: RfFindings) {
+    for i in start..end {
+        if t[i].depth != t[start].depth { continue }
+        if t[i].word("AS") || t[i].word("SELECT") { return }
+        if t[i].word("WITH") && i + 2 < end && t[i + 1].word("CONNECTION") {
+            let _ = rf_relation_path(t, i + 2, end, rules, mut out, .Other)
+            return
+        }
+    }
+}
+
+// ML.<function>(MODEL name [, (query)]) is a dedicated FROM item
+// without a relation alias. An aliased call or extra arguments use
+// the dialect's ordinary table-function grammar instead.
+priv fn rf_ml_table(
+    doc: LintInput, start: u64, end: u64, candidates: bool, rules: RfOptions,
+    mut block: RfBlock, mut out: RfFindings
+) -> Option<u64> {
+    let t = doc.tokens
+    if start + 6 >= end || t[start + 1].text != "." || !t[start + 2].ident() ||
+        t[start + 3].text != "(" || !t[start + 4].word("MODEL") || !t[start + 5].ident() { return .None }
+    let close = rf_close(t, start + 3, end)
+    if close >= end || close + 1 < end && !rf_table_boundary(t[close + 1]) { return .None }
+    let after = al_object_end(t, start + 5, close, doc.dialect)
+    if after < close {
+        if after + 3 >= close || t[after].text != "," || t[after + 1].text != "(" ||
+            rf_close(t, after + 1, close) != close - 1 || !al_rf_derived_query(doc, after + 2, close - 1) {
+            return .None
+        }
+        rf_add(mut block, after + 2, close - 1, .Derived)
+    }
+    if candidates {
+        rf_candidate(t[start + 2], .Other, rules, mut out)
+        rf_relation_parts(t, start + 5, after, rules, mut out, .Other)
+    }
+    .Some(close + 1)
+}

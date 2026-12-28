@@ -1,0 +1,140 @@
+namespace flowscope
+
+// DEFAULT can be the name in DECLARE VAR DEFAULT INT, or the start of
+// the initializer in DECLARE VAR DEFAULT x + 1. Spark commits to a type
+// before resolving its name, including unsupported types such as x(3).
+priv fn val_spark_default_name(p: ValParser) -> bool {
+    let start = p.i + 2
+    if val_at(p.t, start) is "=" | "==" | "DEFAULT" | "," | "." { return true }
+    if start >= p.t.len() || !p.t[start].ident() { return false }
+    let probe = ValParser { t: p.t, i: start, sql: p.sql, dialect: p.dialect, level: p.level }
+    if val_next(probe) is "" | ";" | "=" | "==" | "DEFAULT" { return true }
+    if (try val_type(mut probe)).is_ok() && (val_key(probe) is "" | ";" | "=" | "==" | "DEFAULT") { return true }
+    if val_at(p.t, start + 1) != "(" { return false }
+    probe.i = start + 1
+    if p.t[start].word("IDENTIFIER") { return val_after_group(probe) is "" | ";" | "=" | "==" | "DEFAULT" }
+    probe.i += 1
+    loop {
+        if !val_kind(probe, "number") { return false }
+        let width: Option<u64> = try std.num.parse_u64(probe.t[probe.i].text)
+        if width.is_none() { return false }
+        probe.i += 1
+        if !val_take(mut probe, ",") { break }
+    }
+    if !val_take(mut probe, ")") { return false }
+    val_key(probe) is "" | ";" | "=" | "==" | "DEFAULT"
+}
+
+// VAR is optional. It can itself name a variable before a default
+// expression or a type with parameters, as in VAR DECIMAL(5,2).
+priv fn val_spark_variable_keyword(p: ValParser) -> bool {
+    if !(val_key(p) is "VAR" | "VARIABLE") || p.i + 1 >= p.t.len() || !p.t[p.i + 1].ident() { return false }
+    if p.dialect == "databricks" { return !val_next_is(p, "DEFAULT") && !val_builtin_type(p.t, p.i + 1, p.dialect) }
+    if val_next_is(p, "IDENTIFIER") { return true }
+    if val_next_is(p, "DEFAULT") { return val_spark_default_name(p) }
+    let after = val_at(p.t, p.i + 2)
+    !(after is "(" | "<" | "<>" | "COLLATE" | "WITH" | "WITHOUT") &&
+        !(val_next_is(p, "INTERVAL") && infer_interval_field(after))
+}
+
+priv fn val_spark_after_name(p: ValParser, start: u64) -> u64 {
+    let close = val_spark_literal_end(p.t, start)
+    if close == p.t.len() { start + 1 } else { close + 1 }
+}
+
+@derive(Copy, Eq)
+priv enum ValSparkDeclaration { Variable, Condition, Cursor, Handler }
+
+// Match the same declaration both when ordering a script and when
+// parsing the statement. CURSOR and CONDITION can follow VAR as names.
+priv fn val_spark_declaration_kind(p: ValParser, start: u64) -> ValSparkDeclaration {
+    let at = val_spark_after_name(p, start)
+    let next = val_at(p.t, at + 1)
+    let variable = p.dialect == "sparksql" && (val_at(p.t, start) is "VAR" | "VARIABLE")
+    match val_at(p.t, at) {
+        "HANDLER" if val_at(p.t, start) is "EXIT" | "CONTINUE" => .Handler,
+        "CONDITION" if !variable || (next is "FOR" | ";" | "") => .Condition,
+        "CURSOR" if !variable || next == "FOR" => .Cursor,
+        "ASENSITIVE" | "INSENSITIVE" if !variable || next == "CURSOR" => .Cursor,
+        _ => .Variable,
+    }
+}
+
+priv fn val_spark_declaration(mut p: ValParser) fails { ValError } {
+    let replace = val_pair(mut p, "OR", "REPLACE")
+    if !replace {
+        let kind = val_spark_declaration_kind(p, p.i)
+        if kind == .Handler {
+            if p.dialect == "sparksql" { val_spark_handler(mut p)? }
+            else { val_script_handler(mut p)? }
+            return
+        }
+        if kind == .Condition {
+            if p.dialect == "sparksql" { val_spark_condition(mut p)?; return }
+            val_spark_static_identifier(mut p)?
+            p.i += 1
+            if val_take(mut p, "FOR") { val_script_sqlstate(mut p)? }
+            return
+        }
+        if kind == .Cursor {
+            val_spark_static_identifier(mut p)?
+            if !val_take(mut p, "ASENSITIVE") { let _ = val_take(mut p, "INSENSITIVE") }
+            val_need(mut p, "CURSOR")?
+            val_need(mut p, "FOR")?
+            val_query(mut p, .ReadOnly)?
+            if val_take(mut p, "FOR") {
+                val_need(mut p, "READ")?
+                val_need(mut p, "ONLY")?
+            }
+            return
+        }
+    }
+    if val_spark_variable_keyword(p) { p.i += 1 }
+    val_spark_relation_name(mut p)?
+    while val_take(mut p, ",") { val_spark_relation_name(mut p)? }
+    if p.dialect == "databricks" && p.lint_extensions && (val_key(p) is "" | ";") { return }
+    if !(val_key(p) is "DEFAULT" | "=" | "==") { val_type(mut p)? }
+    if val_take(mut p, "DEFAULT") || val_take(mut p, "=") || val_take(mut p, "==") { val_spark_stored_expression(mut p)? }
+}
+
+// A colon can also be a path operator or separate a STRUCT field
+// from its type. Reject parameters only when parsing operands.
+priv fn val_spark_stored_expression(mut p: ValParser, generated: bool = false) fails { ValError } {
+    let previous = p.spark_no_parameters
+    p.spark_no_parameters = p.dialect == "sparksql"
+    defer { p.spark_no_parameters = previous }
+    if generated { let _ = val_generated_column(mut p)? }
+    else { val_expr(mut p)? }
+}
+
+priv fn val_spark_signal(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    let state = val_matches(p, "SQLSTATE")
+    if state { val_script_sqlstate(mut p)? }
+    else if val_matches(p, "SET") { fail val_expected(p, "condition name or SQLSTATE") }
+    else { val_ident(mut p)? }
+    if val_take(mut p, "SET") {
+        if state || !val_take(mut p, "MESSAGE_ARGUMENTS") { val_need(mut p, "MESSAGE_TEXT")? }
+        val_need(mut p, "=")?
+        val_expr(mut p)?
+    }
+}
+
+priv fn val_spark_diagnostics(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    val_need(mut p, "DIAGNOSTICS")?
+    let condition = val_take(mut p, "CONDITION")
+    if condition { val_uint(mut p)? }
+    loop {
+        val_ident(mut p)?
+        val_need(mut p, "=")?
+        if condition {
+            if !(val_key(p) is "MESSAGE_TEXT" | "RETURNED_SQLSTATE" | "MESSAGE_ARGUMENTS" |
+                "CONDITION_IDENTIFIER" | "LINE_NUMBER") { fail val_expected(p, "condition information item") }
+        } else if !(val_key(p) is "ROW_COUNT" | "TRANSACTION_ACTIVE") {
+            fail val_expected(p, "ROW_COUNT or TRANSACTION_ACTIVE")
+        }
+        p.i += 1
+        if !val_take(mut p, ",") { break }
+    }
+}

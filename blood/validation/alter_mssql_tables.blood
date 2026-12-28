@@ -1,0 +1,117 @@
+namespace flowscope
+
+// SQL Server permits one action per ALTER TABLE. ADD and DROP each
+// own a comma-separated list of elements within that action.
+priv fn val_mssql_table_action(mut p: ValParser) -> bool fails { ValError } {
+    let checked = val_pair(mut p, "WITH", "CHECK") || val_pair(mut p, "WITH", "NOCHECK")
+    if val_take(mut p, "ADD") {
+        loop {
+            if val_matches(p, "COLUMN") { fail val_expected(p, "a column name or constraint") }
+            if !val_mssql_constraint(mut p, .Add)? { let _ = val_mssql_column(mut p, .Add)? }
+            if !val_take(mut p, ",") { break }
+        }
+    } else if val_take(mut p, "CHECK") || val_take(mut p, "NOCHECK") {
+        val_need(mut p, "CONSTRAINT")?
+        val_mssql_targets(mut p)?
+    } else if checked { fail val_expected(p, "ADD, CHECK or NOCHECK") }
+    else if p.dialect == "fabric" && val_pair(mut p, "WITH", "(") {
+        val_need(mut p, "CLUSTER")?
+        val_need(mut p, "BY")?
+        val_mssql_name_list(mut p)?
+        val_need(mut p, ")")?
+    }
+    else if val_take(mut p, "ENABLE") || val_take(mut p, "DISABLE") {
+        let enable = p.t[p.i - 1].word("ENABLE")
+        if val_take(mut p, "CHANGE_TRACKING") {
+            if enable && val_take(mut p, "WITH") {
+                val_need(mut p, "(")?
+                val_need(mut p, "TRACK_COLUMNS_UPDATED")?
+                val_need(mut p, "=")?
+                val_mssql_ddl_switch(mut p)?
+                val_need(mut p, ")")?
+            }
+        } else if !val_take(mut p, "FILETABLE_NAMESPACE") {
+            val_need(mut p, "TRIGGER")?
+            val_mssql_targets(mut p)?
+        }
+    } else if val_take(mut p, "DROP") {
+        loop {
+            if val_has_pair(p, "PERIOD", "FOR") {
+                p.i += 1
+                val_mssql_period(mut p, true)?
+            } else if val_take(mut p, "INDEX") { val_mssql_source_ident(mut p)? }
+            else {
+                let column = val_take(mut p, "COLUMN")
+                if column || val_take(mut p, "CONSTRAINT") { let _ = val_pair(mut p, "IF", "EXISTS") }
+                val_mssql_source_ident(mut p)?
+                if !column && val_take(mut p, "WITH") { val_mssql_drop_options(mut p, false)? }
+            }
+            if !val_take(mut p, ",") { break }
+        }
+    } else if val_pair(mut p, "ALTER", "COLUMN") {
+        val_mssql_source_ident(mut p)?
+        val_mssql_change_column(mut p)?
+    } else if val_pair(mut p, "ALTER", "INDEX") {
+        val_mssql_source_ident(mut p)?
+        val_need(mut p, "REBUILD")?
+        val_mssql_bucket_count(mut p)?
+    } else if val_take(mut p, "SPLIT") || val_take(mut p, "MERGE") {
+        val_need(mut p, "RANGE")?
+        val_check_expr(mut p)?
+    } else if val_take(mut p, "SET") {
+        val_mssql_table_options(mut p, .Alter)?
+    } else if val_take(mut p, "SWITCH") {
+        if val_take(mut p, "PARTITION") { val_expr(mut p)? }
+        val_need(mut p, "TO")?
+        val_mssql_object_name(mut p)?
+        if val_take(mut p, "PARTITION") { val_expr(mut p)? }
+        if val_take(mut p, "WITH") {
+            val_need(mut p, "(")?
+            loop {
+                if val_take(mut p, "TRUNCATE_TARGET") {
+                    val_need(mut p, "=")?
+                    val_mssql_ddl_switch(mut p)?
+                } else { val_mssql_wait_priority(mut p)? }
+                if !val_take(mut p, ",") { break }
+            }
+            val_need(mut p, ")")?
+        }
+    } else if val_take(mut p, "REBUILD") {
+        let partition = val_mssql_index_partition(mut p)?
+        if val_take(mut p, "WITH") {
+            val_mssql_index_options(mut p, if partition { .RebuildTablePartition } else { .RebuildTable })?
+        }
+    } else { return false }
+    true
+}
+
+priv fn val_mssql_targets(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "ALL") { return }
+    val_mssql_source_ident(mut p)?
+    while val_take(mut p, ",") { val_mssql_source_ident(mut p)? }
+}
+
+priv fn val_mssql_change_column(mut p: ValParser) fails { ValError } {
+    let add = val_take(mut p, "ADD")
+    if add || val_take(mut p, "DROP") {
+        if val_take(mut p, "MASKED") {
+            // SQLFluff also accepts ADD MASKED without the masking function.
+            if add && (!p.lint_extensions || val_matches(p, "WITH")) { val_mssql_mask(mut p)? }
+        } else if val_key(p) is "ROWGUIDCOL" | "PERSISTED" | "SPARSE" | "HIDDEN" { p.i += 1 }
+        else if val_has_pair(p, "NOT", "FOR") { val_mssql_no_replication(mut p)? }
+        else { fail val_expected(p, "a column property") }
+    } else {
+        let _ = val_mssql_column_type(mut p, true)?
+        if !val_pair(mut p, "NOT", "NULL") { let _ = val_take(mut p, "NULL") }
+    }
+    if val_take(mut p, "WITH") {
+        val_need(mut p, "(")?
+        loop {
+            val_need(mut p, "ONLINE")?
+            val_need(mut p, "=")?
+            val_mssql_ddl_switch(mut p)?
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+    }
+}

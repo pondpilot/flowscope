@@ -1,0 +1,25 @@
+namespace flowscope
+
+test "AL and RF recognize a leading VALUE set operand without consuming a grouped table called value" {
+    let q = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    for dialect in ["ansi", "clickhouse", "mysql"] {
+        for word in ["VALUE", "VALUES"] {
+            let sql = "SELECT x FROM ($word (1) UNION ALL SELECT y FROM sales s) v"
+            let t = lex(sql, dialect)
+            let .Some(factor) = al_factor(t, 3, t.len(), dialect) else { fail NotFound {} }
+            assert factor.kind == .Values && factor.alias == .Some(t.len() - 1)
+            let unused = al_test(sql, dialect, "LINT_AL_005")
+            assert unused.len() == 1 && al_test_fix(sql, unused[0]) == sql.replace("sales s", "sales")
+            let refs = rf_test(sql, dialect, q)?
+            assert rf_test_fix(sql, refs, "LINT_RF_003") ==
+                "SELECT v.x FROM ($word (1) UNION ALL SELECT s.y FROM sales s) v"
+        }
+        for source in ["(value)", "(value AS name)"] {
+            let t = lex(source, dialect)
+            let .Some(group) = al_factor(t, 0, t.len(), dialect) else { fail NotFound {} }
+            assert group.kind == .Table
+        }
+        let expr = "SELECT (value(col)) FROM t"
+        assert rf_test_fix(expr, rf_test(expr, dialect, q)?, "LINT_RF_003") == "SELECT (value(t.col)) FROM t"
+    }
+}

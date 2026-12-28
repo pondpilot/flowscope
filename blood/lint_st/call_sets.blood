@@ -1,0 +1,42 @@
+namespace flowscope
+
+// Only a SELECT in an enclosing argument list admits this ambiguity.
+// Ordinary parenthesized arms, CTEs and IN subqueries remain sets.
+priv fn st_grouped_argument(t: [Token], group: u64, dialect: str) -> ValLintSetRole {
+    if group < 4 || group + 1 >= t.len() || !lint_set_operator(t[group - 1]) ||
+        !t[group + 1].word("SELECT") || t[group].depth == 0 { return .Operator }
+    let outer = group - 1
+    let select = group
+    while outer > 0 && t[outer].depth >= t[group].depth {
+        outer -= 1
+        if t[outer].depth == t[group].depth && t[outer].word("SELECT") && select == group { select = outer }
+    }
+    if outer == 0 || select + 2 >= group || !(t[select - 1].text is "(" | ",") ||
+        t[outer - 1].word("IN") || lint_set_operator(t[outer - 1]) ||
+        !st_argument_call(t, outer, dialect) { return .Operator }
+    val_lint_set_role(t, group, dialect)
+}
+
+priv fn st_call_query_end(t: Vec<Token>, at: u64, open: u64, end: u64, dialect: str) -> u64 {
+    let stop = val_lint_call_query_end(t.view_of(), at, end, dialect)
+    // A DuckDB FROM-first argument can continue as a set. Its final
+    // ORDER BY then takes the full list up to the call's closing paren.
+    if dialect == "duckdb" && t[at].word("FROM") && stop < end && t[stop].text == "," {
+        for i in at + 1..stop {
+            if t[i].depth == t[at].depth && st_set_at(t, i, stop, dialect) {
+                return std.num.min(end, matching_paren(t, open))
+            }
+        }
+    }
+    if open == 0 || t[open - 1].word("IN") || !t[at].word("SELECT") { return stop }
+    for i in at + 2..stop {
+        if t[i].depth != t[at].depth || !lint_set_operator(t[i]) || t[i - 1].text == "." ||
+            i + 2 >= stop || t[i + 1].text != "(" { continue }
+        match val_lint_set_role(t.view_of(), i + 1, dialect) {
+            .Operator => return stop,
+            .Alias => return i + 1,
+            .Column | .Function => return i,
+        }
+    }
+    stop
+}

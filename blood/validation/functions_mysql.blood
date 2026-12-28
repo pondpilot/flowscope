@@ -1,0 +1,337 @@
+namespace flowscope
+
+// These function tokens are legal before '(' in object definitions too,
+// so the identifier check alone cannot distinguish them from routines.
+priv fn val_mysql_adjacent_function(key: str, dialect: str) -> bool {
+    (mysql_word_flags(key, dialect) & 4) != 0 ||
+        (key is "ADDDATE" | "SUBDATE" | "SESSION_USER" | "SYSTEM_USER") ||
+        key == if dialect == "mysql" { "ST_COLLECT" } else { "TRIM_ORACLE" }
+}
+
+// The scanner recognizes some built-ins only with an adjacent opening
+// parenthesis. Quoting or qualifying a name always selects a routine.
+// Return false to share a keyword production with the other dialects.
+priv fn val_mysql_invocation(mut p: ValParser, name: u64) -> bool fails { ValError } {
+    let token = p.t[name]
+    let qualified = name > 0 && p.t[name - 1].text == "."
+    // MariaDB also exposes the FROM forms through its built-in schemas.
+    // A regular qualified call still takes an ordinary argument list.
+    if qualified && p.dialect == "mariadb" && token.kind == "word" && token.end == p.t[p.i].start &&
+        (token.upper is "TRIM" | "SUBSTR" | "SUBSTRING") && val_first_argument_word(p, "FROM") {
+        if token.word("TRIM") { val_trim(mut p)? }
+        else { val_mysql_keyword_args(mut p, "SUBSTRING")? }
+        return true
+    }
+    let key = if qualified || token.kind != "word" ||
+        token.end != p.t[p.i].start && val_mysql_adjacent_function(token.upper, p.dialect) {
+        ""
+    } else { token.upper }
+    let maria = p.dialect == "mariadb"
+    match key {
+        "ARRAY" | "TRY_CAST" | "SAFE_CAST" | "CHAR" | "CHARACTER" | "TRIM" | "CEIL" | "FLOOR" => return false,
+        "JSON_VALUE" if !maria => return false,
+        "TRIM_ORACLE" if maria => val_trim(mut p)?,
+        "WEIGHT_STRING" => val_mysql_weight_string(mut p)?,
+        "CAST" | "CONVERT" => val_mysql_conversion(mut p, key == "CAST")?,
+        "COLUMN_ADD" | "COLUMN_CREATE" | "COLUMN_DELETE" | "COLUMN_GET" if maria => return false,
+        "NEXTVAL" | "LASTVAL" | "SETVAL" if maria => val_mariadb_sequence_call(mut p, key == "SETVAL")?,
+        "CURRENT_TIME" | "CURRENT_TIMESTAMP" | "LOCALTIME" | "LOCALTIMESTAMP" | "CURTIME" |
+        "NOW" | "SYSDATE" | "UTC_TIME" | "UTC_TIMESTAMP" => val_mysql_time_precision(mut p)?,
+        "DATE_ADD" | "DATE_SUB" | "GET_FORMAT" | "TIMESTAMPADD" | "TIMESTAMPDIFF" |
+        "EXTRACT" | "POSITION" | "SUBSTR" | "SUBSTRING" | "MID" => val_mysql_keyword_args(mut p, key)?,
+        "RANK" | "DENSE_RANK" | "CUME_DIST" | "PERCENT_RANK" | "ROW_NUMBER" | "LEAD" | "LAG" |
+        "FIRST_VALUE" | "LAST_VALUE" | "NTILE" | "NTH_VALUE" => val_mysql_window_func(mut p, key)?,
+        "PERCENTILE_CONT" | "PERCENTILE_DISC" | "MEDIAN" if maria => val_mariadb_percentile(mut p, key)?,
+        "GROUP_CONCAT" | "JSON_ARRAYAGG" | "JSON_OBJECTAGG" | "COUNT" | "AVG" | "MIN" | "MAX" |
+        "SUM" | "BIT_AND" | "BIT_OR" | "BIT_XOR" | "STD" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" |
+        "VARIANCE" | "VAR_POP" | "VAR_SAMP" => val_mysql_aggregate(mut p, key)?,
+        "ST_COLLECT" if !maria => val_mysql_aggregate(mut p, key)?,
+        _ => val_mysql_scalar_call(mut p, key, qualified)?,
+    }
+    true
+}
+
+priv fn val_mariadb_sequence_call(mut p: ValParser, set: bool) fails { ValError } {
+    p.i += 1
+    val_mysql_table_name(mut p)?
+    if set {
+        val_need(mut p, ",")?
+        val_mariadb_longlong(mut p)?
+        if val_take(mut p, ",") {
+            if !val_take(mut p, "TRUE") && !val_take(mut p, "FALSE") { let _ = val_mysql_ulong(mut p)? }
+            if val_take(mut p, ",") {
+                if val_mysql_hex_literal(p) { fail val_expected(p, "an unsigned number") }
+                let _ = val_mysql_ulong(mut p)?
+            }
+        }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_mysql_keyword_args(mut p: ValParser, key: str) fails { ValError } {
+    p.i += 1
+    match key {
+        "SUBSTR" | "SUBSTRING" | "MID" => {
+            val_expr(mut p)?
+            let from = val_take(mut p, "FROM")
+            if !from && !val_take(mut p, ",") {
+                fail val_expected(p, if val_matches(p, ")") { "a substring position" } else { ")" })
+            }
+            val_expr(mut p)?
+            if val_take(mut p, val_choice(from, "FOR", ",")) { val_expr(mut p)? }
+        },
+        "POSITION" => {
+            val_subexpr(mut p, 20)?
+            val_need(mut p, "IN")?
+            val_expr(mut p)?
+        },
+        "DATE_ADD" | "DATE_SUB" => {
+            val_expr(mut p)?
+            val_need(mut p, ",")?
+            if val_key(p) == "" { fail val_expected(p, "an expression") }
+            val_need(mut p, "INTERVAL")?
+            val_expr(mut p)?
+            if !val_mysql_interval_unit(val_key(p)) { fail val_expected(p, "an interval unit") }
+            p.i += 1
+        },
+        _ => {
+            let field = val_key(p)
+            if key == "GET_FORMAT" {
+                if !(field is "DATE" | "TIME" | "DATETIME" | "TIMESTAMP") {
+                    fail val_expected(p, "a date or time type")
+                }
+            } else if !val_mysql_interval_unit(field) ||
+                key != "EXTRACT" && field.contains("_") && !field.starts_with("SQL_TSI_") {
+                fail val_expected(p, "date/time field")
+            }
+            p.i += 1
+            val_need(mut p, val_choice(key == "EXTRACT", "FROM", ","))?
+            val_expr(mut p)?
+            if key == "TIMESTAMPADD" || key == "TIMESTAMPDIFF" {
+                val_need(mut p, ",")?
+                val_expr(mut p)?
+            }
+        },
+    }
+    val_need(mut p, ")")?
+}
+
+// Only calls recognized in the grammar have a fixed number of arguments.
+// Stored functions and plugin functions are resolved later by the server.
+priv fn val_mysql_scalar_call(mut p: ValParser, key: str, qualified: bool) fails { ValError } {
+    let mysql = p.dialect == "mysql"
+    let generic = false
+    let arity: (u64, u64) = match key {
+        "CURRENT_USER" | "USER" | "SESSION_USER" | "SYSTEM_USER" | "CURRENT_DATE" | "UTC_DATE" | "CURDATE" => (0, 0),
+        "CURRENT_ROLE" | "ROWNUM" if !mysql => (0, 0),
+        "SCHEMA" | "DATABASE" | "ROW_COUNT" if mysql => (0, 0),
+        "DATE" | "DAY" | "TIME" | "HOUR" | "MINUTE" | "MONTH" | "SECOND" | "YEAR" |
+        "SQL_TSI_DAY" | "SQL_TSI_HOUR" | "SQL_TSI_MINUTE" | "SQL_TSI_MONTH" | "SQL_TSI_SECOND" | "SQL_TSI_YEAR" |
+        "ASCII" | "CHARSET" => (1, 1),
+        "COLLATION" | "MICROSECOND" | "QUARTER" | "SQL_TSI_QUARTER" | "REVERSE" if mysql => (1, 1),
+        "PASSWORD" if !mysql => (1, 1),
+        "LEFT" | "RIGHT" | "MOD" | "REPEAT" | "TRUNCATE" | "ADDDATE" | "SUBDATE" => (2, 2),
+        "POINT" if mysql => (2, 2),
+        "REPLACE" | "IF" => (3, 3),
+        "INSERT" => (4, 4),
+        "TIMESTAMP" => (1, 2),
+        "WEEK" | "SQL_TSI_WEEK" if mysql => (1, 2),
+        "FORMAT" if mysql => (2, 3),
+        "ROW" => (2, std.u64.MAX),
+        "COALESCE" | "GROUPING" | "LINESTRING" | "MULTILINESTRING" | "MULTIPOINT" |
+        "MULTIPOLYGON" | "POLYGON" if mysql => (1, std.u64.MAX),
+        "GEOMETRYCOLLECTION" | "GEOMCOLLECTION" if mysql => (0, std.u64.MAX),
+        "CONTAINS" | "OVERLAPS" | "WITHIN" if !mysql => (0, std.u64.MAX),
+        // Generic calls take IDENT_sys in MySQL and ident_func in MariaDB.
+        // Either admits a quoted name or a name after a schema qualifier.
+        _ if key != "" && (mysql_word_flags(key, p.dialect) & (if mysql { 2 } else { 8 })) != 0 =>
+            fail val_expected(p, "an operator"),
+        _ => {
+            generic = !qualified && key != "BINARY"
+            (0, std.u64.MAX)
+        },
+    }
+    let (min_args, max_args) = arity
+    p.i += 1
+    let count: u64 = 0
+    if max_args != 0 {
+        if !val_matches(p, ")") {
+            loop {
+                val_expr(mut p)?
+                if generic && val_take(mut p, "AS") {
+                    if val_mysql_label_at(p) || val_plain_literal(p) { p.i += 1 }
+                    else { p.i -= 1 }
+                }
+                count += 1
+                if count >= max_args || !val_take(mut p, ",") { break }
+            }
+        }
+        if count < min_args { fail val_expected(p, "a function argument") }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_mysql_over(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "OVER")?
+    if val_matches(p, "(") { val_window(mut p)? }
+    else { val_mysql_label(mut p)? }
+}
+
+// MySQL's NTILE and navigation offsets use stable_integer. A routine
+// parameter, a local or a user variable is legal, a calculation is not.
+priv fn val_mysql_offset(mut p: ValParser) fails { ValError } {
+    if val_key(p).starts_with("@") { val_mysql_user_variable(mut p, true)? }
+    else { val_mysql_limit_value(mut p)? }
+}
+
+priv fn val_mysql_window_func(mut p: ValParser, key: str) fails { ValError } {
+    let mysql = p.dialect == "mysql"
+    p.i += 1
+    match key {
+        "RANK" | "DENSE_RANK" | "CUME_DIST" | "PERCENT_RANK" | "ROW_NUMBER" => (),
+        "NTILE" if mysql => val_mysql_offset(mut p)?,
+        "LEAD" | "LAG" => {
+            val_expr(mut p)?
+            if val_take(mut p, ",") {
+                if mysql {
+                    val_mysql_offset(mut p)?
+                    if val_take(mut p, ",") { val_expr(mut p)? }
+                } else { val_expr(mut p)? }
+            }
+        },
+        "NTH_VALUE" => {
+            val_expr(mut p)?
+            val_need(mut p, ",")?
+            if mysql { val_subexpr(mut p, 40)? }
+            else { val_expr(mut p)? }
+        },
+        "LAST_VALUE" if !mysql => {
+            // MariaDB also has a scalar LAST_VALUE(expr, ...).
+            val_expr(mut p)?
+            let single = val_matches(p, ")")
+            if !single {
+                val_need(mut p, ",")?
+                val_expr_list(mut p)?
+            }
+            val_need(mut p, ")")?
+            if single && val_matches(p, "OVER") { val_mysql_over(mut p)? }
+            return
+        },
+        _ => val_expr(mut p)?,
+    }
+    val_need(mut p, ")")?
+    if mysql && (key is "LEAD" | "LAG" | "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE") {
+        if key == "NTH_VALUE" && val_take(mut p, "FROM") && !val_take(mut p, "FIRST") { val_need(mut p, "LAST")? }
+        let _ = val_null_treatment(mut p)?
+    }
+    val_mysql_over(mut p)?
+}
+
+priv fn val_mariadb_percentile(mut p: ValParser, key: str) fails { ValError } {
+    p.i += 1
+    val_expr(mut p)?
+    val_need(mut p, ")")?
+    if key != "MEDIAN" {
+        val_need(mut p, "WITHIN")?
+        val_need(mut p, "GROUP")?
+        val_need(mut p, "(")?
+        val_need(mut p, "ORDER")?
+        val_need(mut p, "BY")?
+        val_expr(mut p)?
+        val_order_options(mut p)
+        val_need(mut p, ")")?
+    }
+    val_need(mut p, "OVER")?
+    val_need(mut p, "(")?
+    if val_pair(mut p, "PARTITION", "BY") { val_expr_list(mut p)? }
+    val_need(mut p, ")")?
+}
+
+priv fn val_mysql_aggregate(mut p: ValParser, key: str) fails { ValError } {
+    p.i += 1
+    let maria = p.dialect == "mariadb"
+    let ordered = key == "GROUP_CONCAT" || maria && key == "JSON_ARRAYAGG"
+    let distinct = (ordered || (key is "SUM" | "MIN" | "MAX" | "AVG" | "COUNT" | "ST_COLLECT")) &&
+        !val_mysql_qualifier(p) && val_take(mut p, "DISTINCT")
+    if !ordered && !(key == "COUNT" && distinct) && !(maria && key == "JSON_OBJECTAGG") &&
+        !val_mysql_qualifier(p) { let _ = val_take(mut p, "ALL") }
+    if ordered || key == "COUNT" && distinct { val_expr_list(mut p)? }
+    else if key != "COUNT" || !val_take(mut p, "*") { val_expr(mut p)? }
+    if key == "JSON_OBJECTAGG" {
+        val_need(mut p, ",")?
+        if !maria && !val_mysql_qualifier(p) { let _ = val_take(mut p, "ALL") }
+        val_expr(mut p)?
+    }
+    if ordered {
+        if val_pair(mut p, "ORDER", "BY") { val_order_list(mut p)? }
+        if key == "GROUP_CONCAT" && val_take(mut p, "SEPARATOR") {
+            if !val_plain_literal(p) && !val_mysql_hex_literal(p) && !val_mysql_bit_literal(p) &&
+                !(val_kind(p, "quoted") && p.t[p.i].text.starts_with("\"")) {
+                fail val_expected(p, "a concrete value")
+            }
+            p.i += 1
+        }
+        if maria && val_take(mut p, "LIMIT") {
+            if val_matches(p, ")") { fail val_expected(p, "an expression") }
+            val_mysql_limit_value(mut p)?
+            if val_take(mut p, ",") || val_take(mut p, "OFFSET") { val_mysql_limit_value(mut p)? }
+        }
+    }
+    val_need(mut p, ")")?
+    if val_matches(p, "OVER") { val_mysql_over(mut p)? }
+}
+
+priv fn val_mysql_conversion(mut p: ValParser, cast: bool) fails { ValError } {
+    p.i += 1
+    // Preserve the engine's empty routine spelling for CAST().
+    if cast && val_take(mut p, ")") { return }
+    val_expr(mut p)?
+    if cast && p.dialect == "mysql" && val_triple(mut p, "AT", "TIME", "ZONE") {
+        let _ = val_take(mut p, "INTERVAL")
+        if !val_plain_literal(p) { fail val_expected(p, "a time zone string") }
+        p.i += 1
+        val_need(mut p, "AS")?
+        val_need(mut p, "DATETIME")?
+        val_precision(mut p)?
+    } else if !cast && val_take(mut p, "USING") {
+        val_mysql_charset_value(mut p)?
+    } else {
+        val_need(mut p, val_choice(cast, "AS", ","))?
+        val_mysql_cast_target(mut p)?
+        if cast && p.dialect == "mysql" { let _ = val_take(mut p, "ARRAY") }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_mysql_weight_string(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    val_expr(mut p)?
+    if val_matches(p, ",") {
+        for _ in 0..3 {
+            val_need(mut p, ",")?
+            let _ = val_mysql_ulong(mut p)?
+        }
+    } else {
+        let binary = false
+        if val_take(mut p, "AS") {
+            binary = val_take(mut p, "BINARY")
+            if !binary && !val_take(mut p, "CHAR") { fail val_expected(p, "CHAR or BINARY") }
+            val_need(mut p, "(")?
+            val_uint(mut p)?
+            val_need(mut p, ")")?
+        }
+        if !binary && p.dialect == "mariadb" && val_take(mut p, "LEVEL") {
+            val_uint(mut p)?
+            if val_take(mut p, "-") { val_uint(mut p)? }
+            else {
+                loop {
+                    if !val_take(mut p, "ASC") { let _ = val_take(mut p, "DESC") }
+                    let _ = val_take(mut p, "REVERSE")
+                    if !val_take(mut p, ",") { break }
+                    val_uint(mut p)?
+                }
+            }
+        }
+    }
+    val_need(mut p, ")")?
+}

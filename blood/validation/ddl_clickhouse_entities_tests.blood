@@ -1,0 +1,76 @@
+namespace flowscope
+
+test "ClickHouse standalone indexes share expressions with hypothetical indexes" {
+    check_val_accept("CREATE UNIQUE INDEX ix ON db.t (a, b DESC)", "clickhouse")
+    check_val_accept("CREATE INDEX i ON db.t ON CLUSTER c (a AS k DESC, b ASC NULLS FIRST COLLATE 'x', c WITH FILL STEP 1) TYPE minmax GRANULARITY 0", "clickhouse")
+    check_val_accept("CREATE INDEX IF NOT EXISTS i ON {t:Identifier} lower(s) TYPE bloom_filter(0.01)", "clickhouse")
+    check_utility("CREATE HYPOTHETICAL INDEX i ON t (vec) TYPE vector_similarity('hnsw', 'L2Distance', 2)", "clickhouse")?
+    check_utility("CREATE HYPOTHETICAL PROJECTION p ON t (SELECT k, count() GROUP BY k)", "clickhouse")?
+    check_utility("DROP ALL HYPOTHETICAL INDEXES", "clickhouse")?
+    check_utility("DROP HYPOTHETICAL INDEX IF EXISTS i ON db.t", "clickhouse")?
+    check_utility("DROP INDEX IF EXISTS i ON db.t ON CLUSTER c", "clickhouse")?
+    check_val_error("CREATE INDEX i ON t ()", "clickhouse", "an expression, found: )")
+    check_val_error("CREATE UNIQUE HYPOTHETICAL INDEX i ON t (x)", "clickhouse", "a ClickHouse object type")
+    check_val_error("CREATE INDEX i ON t a, b TYPE minmax", "clickhouse", "end of statement, found: ,")
+    check_val_error("CREATE INDEX i ON t (a b)", "clickhouse", "), found: b")
+    check_val_error("CREATE INDEX i ON t (a) TYPE", "clickhouse", "function name, found: EOF")
+    check_val_error("CREATE INDEX i ON t (a) GRANULARITY -1", "clickhouse", "literal int, found: -")
+    check_val_error("DROP INDEX i", "clickhouse", "ON, found: EOF")
+    check_val_error("DROP HYPOTHETICAL INDEX i ON t ON CLUSTER c", "clickhouse", "end of statement, found: ON")
+}
+
+test "ClickHouse workloads assign literal settings to resources with compatible units" {
+    check_utility("CREATE WORKLOAD IF NOT EXISTS w ON CLUSTER c IN parent SETTINGS weight=2 FOR disk, max_speed=1.2 FOR cpu", "clickhouse")?
+    check_utility("CREATE OR REPLACE RESOURCE r (READ DISK d, WRITE ANY DISK)", "clickhouse")?
+    check_utility("CREATE RESOURCE IF NOT EXISTS r ON CLUSTER 'db' (MASTER THREAD, WORKER THREAD)", "clickhouse")?
+    check_utility("CREATE RESOURCE m (MEMORY RESERVATION)", "clickhouse")?
+    check_utility("DROP WORKLOAD IF EXISTS w ON CLUSTER c", "clickhouse")?
+    check_utility("DROP RESOURCE r", "clickhouse")?
+    check_val_error("CREATE OR REPLACE WORKLOAD IF NOT EXISTS w", "clickhouse", "without IF NOT EXISTS")
+    check_val_error("CREATE WORKLOAD w SETTINGS weight", "clickhouse", "=, found: EOF")
+    check_val_error("CREATE WORKLOAD w SETTINGS weight=other", "clickhouse", "a setting value")
+    check_val_error("CREATE WORKLOAD w SETTINGS weight=1 FOR", "clickhouse", "identifier, found: EOF")
+    check_val_error("CREATE RESOURCE r ()", "clickhouse", "a resource operation")
+    check_val_error("CREATE RESOURCE r (READ DISK)", "clickhouse", "identifier, found: )")
+    check_val_error("CREATE RESOURCE r (READ ANY DISK, MASTER THREAD)", "clickhouse", "the same cost unit")
+    check_val_error("CREATE RESOURCE r (QUERY, MEMORY RESERVATION)", "clickhouse", "the same cost unit")
+}
+
+test "ClickHouse named collections scope override markers to individual settings" {
+    check_utility("CREATE NAMED COLLECTION IF NOT EXISTS c ON CLUSTER prod AS host='example.org' NOT OVERRIDABLE, port=9000 OVERRIDABLE", "clickhouse")?
+    check_utility("CREATE OR REPLACE NAMED COLLECTION c AS key1=1", "clickhouse")?
+    check_utility("ALTER NAMED COLLECTION IF EXISTS c SET x=2 NOT OVERRIDABLE, y=3 DELETE a, b", "clickhouse")?
+    check_utility("DROP NAMED COLLECTION c ON CLUSTER prod", "clickhouse")?
+    check_val_error("CREATE NAMED COLLECTION c", "clickhouse", "AS, found: EOF")
+    check_val_error("CREATE NAMED COLLECTION c AS x", "clickhouse", "=, found: EOF")
+    check_val_error("CREATE NAMED COLLECTION c AS x=1 NOT", "clickhouse", "end of statement, found: NOT")
+    check_val_error("ALTER NAMED COLLECTION c SET x=1 DELETE", "clickhouse", "identifier, found: EOF")
+    check_val_error("ALTER NAMED COLLECTION c DELETE x SET y=1", "clickhouse", "end of statement, found: SET")
+    check_val_error("CREATE TABLE t (x UInt8) SETTINGS x=1 OVERRIDABLE", "clickhouse", "end of statement, found: OVERRIDABLE")
+}
+
+test "ClickHouse handlers preserve the boundaries of embedded statements and set operands" {
+    check_utility("CREATE HANDLER IF NOT EXISTS h PROTOCOL ANY URL PREFIX '/path' METHODS (GET, POST) TYPE query SQL SECURITY INVOKER AS SELECT 1", "clickhouse")?
+    check_utility("CREATE HANDLER h URL REGEXP '/test/.*' AS (SELECT 1) EXCEPT (SELECT 2)", "clickhouse")?
+    check_utility("CREATE HANDLER h URL '/metadata' AS (SHOW DATABASES)", "clickhouse")?
+    check_utility("CREATE HANDLER h URL '/docs'", "clickhouse")?
+    check_utility("ALTER HANDLER h METHODS (PUT, DELETE) AS INSERT INTO db.t SELECT 1", "clickhouse")?
+    check_utility("DROP HANDLER IF EXISTS h ON CLUSTER c", "clickhouse")?
+    check_val_error("CREATE HANDLER h AS SELECT 1", "clickhouse", "URL, found: AS")
+    check_val_error("CREATE HANDLER h URL '/a' METHODS (GET, HEAD)", "clickhouse", "GET, POST, PUT or DELETE")
+    check_val_error("CREATE HANDLER h URL '/a' METHODS ('GET')", "clickhouse", "GET, POST, PUT or DELETE")
+    check_val_error("CREATE HANDLER h URL '/a' AS SELECT", "clickhouse", "found: EOF")
+    check_val_error("CREATE HANDLER h URL '/a' AS (SHOW DATABASES", "clickhouse", "), found: EOF")
+    check_val_error("ALTER HANDLER IF EXISTS h URL '/a'", "clickhouse", "end of statement, found: EXISTS")
+}
+
+test "ClickHouse object prefixes do not leak generic DDL alternatives" {
+    check_val_accept("CREATE DATABASE d UUID ‘00000000-0000-0000-0000-000000000001’ ENGINE Atomic", "clickhouse")
+    check_val_error("CREATE DATABASE db.name", "clickhouse", "end of statement, found: .")
+    check_val_error("CREATE TEMPORARY FUNCTION f AS a -> a", "clickhouse", "TABLE or VIEW after TEMPORARY")
+    check_val_error("CREATE OR REPLACE DATABASE d", "clickhouse", "a replaceable ClickHouse object type")
+    check_val_error("DROP TEMPORARY DATABASE d", "clickhouse", "a ClickHouse object type after DROP")
+    check_val_error("DROP MATERIALIZED VIEW v", "clickhouse", "a ClickHouse object type after DROP")
+    check_val_error("DROP FUNCTION db.f", "clickhouse", "end of statement, found: .")
+    check_val_error("DROP FUNCTION f, g", "clickhouse", "end of statement, found: ,")
+}

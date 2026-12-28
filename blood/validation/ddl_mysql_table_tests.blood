@@ -1,0 +1,44 @@
+namespace flowscope
+
+test "MySQL CREATE TABLE query heads include grouped queries and collision handling" {
+    for dialect in ["mysql", "mariadb"] {
+        for sql in [
+            "CREATE TABLE t (SELECT 1)", "CREATE TABLE t ((SELECT 1))", "CREATE TABLE t IGNORE SELECT 1",
+            "CREATE TABLE t REPLACE AS (SELECT 1)", "CREATE TABLE t WITH q AS (SELECT 1 AS x) SELECT x FROM q",
+            "CREATE TABLE t (x INT) ENGINE=InnoDB IGNORE AS SELECT 1",
+            "CREATE TABLE t (x INT) PARTITION BY HASH(x) PARTITIONS 2 AS (SELECT 1)",
+        ] {
+            check_utility(sql, dialect)?
+            assert val_statement_type(lex(sql, dialect), dialect) == "CREATE_TABLE_AS"
+        }
+        for sql in ["CREATE TABLE t LIKE d.u", "CREATE TABLE t (LIKE d.u)", "CREATE TABLE d.select (x INT)",
+            "CREATE TABLE t(x INT) UNION=(d.select, `select`)", "CREATE TABLE t(a INT AS (x+1))"] {
+            check_utility(sql, dialect)?
+            assert val_statement_type(lex(sql, dialect), dialect) == "CREATE_TABLE"
+        }
+        for sql in [
+            "CREATE TABLE t ()", "CREATE TABLE t (x INT,)", "CREATE TABLE t (LIKE)",
+            "CREATE TABLE t (LIKE x) AS SELECT 1", "CREATE TABLE t LIKE x ENGINE=InnoDB",
+            "CREATE TABLE t LIKE d.x (a INT)", "CREATE TABLE t (x INT) LIKE u", "CREATE TABLE t CLONE u",
+            "CREATE TABLE t STRICT", "CREATE TABLE t (x INT) ORDER BY x", "CREATE TABLE t (x INT) WITHOUT ROWID",
+            "CREATE TABLE t IGNORE", "CREATE TABLE t REPLACE AS", "CREATE TABLE t IGNORE REPLACE SELECT 1",
+            "CREATE TABLE t AS INSERT INTO t SELECT 1", "CREATE TABLE t AS UPDATE u SET x=1",
+        ] {
+            assert (try parse_sql_input(sql, dialect, true)).is_err()
+        }
+    }
+    for (dialect, sql) in [
+        ("mysql", "CREATE TABLE t TABLE src"), ("mysql", "CREATE TABLE t IGNORE (TABLE src)"),
+        ("mysql", "CREATE TABLE t VALUES ROW(1), ROW(2)"),
+        ("mariadb", "CREATE TABLE t VALUE (1)"), ("mariadb", "CREATE TABLE t ENGINE=InnoDB REPLACE AS VALUE (1)"),
+        ("mariadb", "CREATE TABLE t (x INT) VALUES (1), (2)"),
+        ("mariadb", "CREATE TABLE t AS SELECT 1 WITH SYSTEM VERSIONING"),
+    ] {
+        check_utility(sql, dialect)?
+        assert val_statement_type(lex(sql, dialect), dialect) == "CREATE_TABLE_AS"
+    }
+    for sql in ["CREATE TABLE t (x INT) AS VALUE (1)", "CREATE TABLE t UNION=(u) VALUE (1)",
+        "CREATE TABLE t AS (VALUE (1))", "CREATE TABLE t PARTITION BY HASH(x) AS VALUE (1)"] {
+        assert (try parse_sql_with_dialect(sql, "mariadb")).is_err()
+    }
+}

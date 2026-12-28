@@ -29,6 +29,203 @@ test "FROM binds comma sources, joined views and correlated ON clauses in order"
     assert ctx.nodes[1].filters.is_empty()
 }
 
+test "deferred join constraints retain both ON clauses and all physical USING inputs" {
+    for dialect in ["generic", "postgres", "mysql", "mssql", "fabric", "snowflake", "bigquery", "duckdb", "trino"] {
+        let sql = "SELECT a.id FROM a JOIN b JOIN c ON b.id=c.id ON a.id=b.id"
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["a", "b", "c"]
+        let ctx = query_test_context(dialect)
+        let _ = query_test_sql(mut ctx, sql)
+        let b = node_id("table", normalize_table(ctx.reg, "b"))
+        let c = node_id("table", normalize_table(ctx.reg, "c"))
+        assert ctx.join_conditions.lookup(b) == .Some("a.id = b.id")
+        assert ctx.join_conditions.lookup(c) == .Some("b.id = c.id")
+        assert ctx.tracker.consumed.len() == 3
+    }
+    let sql = "SELECT id FROM a JOIN b JOIN c USING(id) USING(id)"
+    for dialect in ["generic", "trino"] {
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["a", "b", "c"]
+        let ctx = query_test_context(dialect)
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.issues.is_empty()
+        for name in ["a", "b", "c"] { assert query_source_flow(ctx, name, "id", "id") }
+    }
+}
+
+test "deferred USING keys preserve the correct side of each outer join" {
+    let cases: Vec<(str, Vec<str>)> = [
+        ("a LEFT JOIN b JOIN c USING(id) USING(id)", ["a"]),
+        ("a JOIN b RIGHT JOIN c USING(id) USING(id)", ["a", "c"]),
+        ("a RIGHT JOIN b JOIN c USING(id) USING(id)", ["b", "c"]),
+        ("a FULL JOIN b RIGHT JOIN c LEFT JOIN d USING(id) USING(id) USING(id)", ["a", "c"]),
+        ("a LEFT JOIN b USING(id) JOIN c USING(id)", ["a", "c"]),
+        ("a JOIN b USING(id) RIGHT JOIN c USING(id)", ["c"]),
+    ]
+    for (joins, names) in cases {
+        let sql = "SELECT id FROM $joins"
+        let ctx = query_test_context("bigquery")
+        let _ = parse_sql_with_dialect(sql, "bigquery")?
+        let _ = query_test_sql(mut ctx, sql)
+        for name in ["a", "b", "c", "d"] {
+            assert query_source_flow(ctx, name, "id", "id") == names.any { n => n == name }
+        }
+    }
+}
+
+test "Spark NEAREST and ASOF preserve the two input bindings and join predicates" {
+    for sql in [
+        "SELECT u.id,p.price FROM users u LEFT JOIN products p APPROX NEAREST 3 BY DISTANCE abs(u.id-p.id)",
+        "FROM users u |> LEFT JOIN products p EXACT NEAREST BY DISTANCE abs(u.id-p.id) |> SELECT u.id,p.price",
+        "SELECT u.id,p.price FROM users u LEFT ASOF JOIN products p MATCH_CONDITION (u.ts > p.ts) ON u.id=p.id",
+        "FROM users u |> LEFT ASOF JOIN products p MATCH_CONDITION (u.ts > p.ts) |> SELECT u.id,p.price",
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == ["users", "products"]
+        let ctx = query_test_context("sparksql")
+        let _ = query_test_sql(mut ctx, sql)
+        let products = node_id("table", "products")
+        assert query_source_flow(ctx, "users", "id", "id") && query_source_flow(ctx, "products", "price", "price")
+        let condition = upper(ctx.join_conditions.get(products)?)
+        if sql.contains("NEAREST") {
+            assert ctx.joins.lookup(products) == .Some("LEFT") && condition.contains("NEAREST")
+        } else {
+            assert ctx.joins.lookup(products) == .Some("AS_OF") && condition.contains("MATCH_CONDITION")
+            assert condition.contains("U.TS > P.TS")
+        }
+    }
+    let ctx = query_test_context("sparksql")
+    let _ = query_test_sql(mut ctx, "SELECT asof.x FROM a ASOF JOIN b ON TRUE")
+    assert query_source_flow(ctx, "a", "x", "x") && ctx.joins.lookup(node_id("table", "b")) == .Some("INNER")
+}
+
+test "DuckDB NEAREST belongs to its JOIN and leaves both table aliases visible" {
+    let sql = "SELECT u.id, p.price FROM users u LEFT JOIN products p APPROX NEAREST 3 BY DISTANCE abs(u.id-p.id)"
+    assert extract_tables(parse_sql_with_dialect(sql, "duckdb")?) == ["users", "products"]
+    let ctx = query_test_context("duckdb")
+    let _ = query_test_sql(mut ctx, sql)
+    assert query_source_flow(ctx, "users", "id", "id") && query_source_flow(ctx, "products", "price", "price")
+    let products = node_id("table", "products")
+    assert ctx.joins.lookup(products) == .Some("LEFT")
+    let condition = ctx.join_conditions.get(products)?
+    assert upper(condition).starts_with("APPROX NEAREST 3 BY DISTANCE")
+    let nested = "FROM a JOIN b JOIN c ON b.k=c.k EXACT NEAREST BY DISTANCE f(a.x,b.x)"
+    let joined = query_test_context("duckdb")
+    let _ = query_test_sql(mut joined, nested)
+    assert joined.join_conditions.lookup(node_id("table", "c")) == .Some("b.k = c.k")
+    assert joined.join_conditions.get(node_id("table", "b"))?.contains("NEAREST")
+    let alias = query_test_context("duckdb")
+    let _ = query_test_sql(mut alias, "SELECT nearest.id FROM a JOIN b nearest ON TRUE")
+    assert query_source_flow(alias, "b", "id", "id")
+}
+
+test "Trino and SQLite distinguish tables named lateral from a lateral subquery" {
+    for dialect in ["trino", "sqlite"] {
+        for (name, alias) in [("lateral", "s"), ("lateral.q", "s"), ("lateral", "")] {
+            let sql = "SELECT id FROM $name $alias"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == [name.clone()]
+            let ctx = query_test_context(dialect)
+            let fields = query_test_sql(mut ctx, sql)
+            assert fields.len() == 1 && query_source_flow(ctx, name, "id", "id")
+            assert ctx.tracker.consumed.map { c => c.canonical.clone() } == [name.clone()]
+        }
+    }
+    for sql in ["UPDATE lateral SET id==id+1", "DELETE FROM lateral WHERE id=1"] {
+        assert extract_tables(parse_sql_with_dialect(sql, "sqlite")?) == ["lateral"]
+        let result = analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: "sqlite" }, 0)
+        assert result.nodes.any { n => n.id == node_id("table", "lateral") }
+    }
+    let query = "SELECT q.x FROM LATERAL (SELECT id FROM src) AS q(x)"
+    assert extract_tables(parse_sql_with_dialect(query, "trino")?) == ["src"]
+    let ctx = query_test_context("trino")
+    let fields = query_test_sql(mut ctx, query)
+    let inner = column_id(.Some(scoped_id("derived", 3, "q")), "id")
+    assert fields.len() == 1 && ctx.edge_ids.contains(edge_id(inner, fields[0].node_id))
+}
+
+test "SQLite nested aliases and ordinary TOP names retain the outer binding" {
+    for sql in ["SELECT z.top FROM ((src x) y) z", "SELECT top FROM (src AS x) AS y"] {
+        let ctx = query_test_context("sqlite")
+        assert extract_tables(parse_sql_with_dialect(sql, "sqlite")?) == ["src"]
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.issues.is_empty() && query_source_flow(ctx, "src", "top", "top")
+    }
+}
+
+test "Trino aliases stay visible through nested relations and sampling" {
+    for source in ["((src x) y) z", "(src x TABLESAMPLE SYSTEM(1)) z TABLESAMPLE BERNOULLI(5)"] {
+        let sql = "SELECT z.id FROM $source"
+        let ctx = query_test_context("trino")
+        assert extract_tables(parse_sql_with_dialect(sql, "trino")?) == ["src"]
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.issues.is_empty() && query_source_flow(ctx, "src", "id", "id")
+    }
+    let nested = "SELECT y.k FROM ((SELECT id FROM src) x) y(k)"
+    assert extract_tables(parse_sql_with_dialect(nested, "trino")?) == ["src"]
+    let ctx = query_test_context("trino")
+    let fields = query_test_sql(mut ctx, nested)
+    let inner = column_id(.Some(scoped_id("derived", 3, "y")), "id")
+    assert fields.len() == 1 && ctx.edge_ids.contains(edge_id(inner, fields[0].node_id))
+    for name in ["pivot", "match_recognize"] {
+        let sql = "SELECT $name.x FROM (SELECT id FROM src) $name(x)"
+        let ctx = query_test_context("trino")
+        assert extract_tables(parse_sql_with_dialect(sql, "trino")?) == ["src"]
+        let outputs = query_test_sql(mut ctx, sql)
+        let field = column_id(.Some(scoped_id("derived", 3, name)), "id")
+        assert outputs.len() == 1 && ctx.edge_ids.contains(edge_id(field, outputs[0].node_id))
+        assert ctx.issues.is_empty()
+    }
+}
+
+test "Trino projection aliases named limit offset and fetch keep the source and actual paging clause" {
+    let sql = "SELECT x limit, y offset, z fetch FROM src window LIMIT 1"
+    assert extract_tables(parse_sql_with_dialect(sql, "trino")?) == ["src"]
+    let ctx = query_test_context("trino")
+    let fields = query_test_sql(mut ctx, sql)
+    assert fields.map { c => c.name.clone() } == ["limit", "offset", "fetch"]
+    assert query_source_flow(ctx, "src", "x", "limit") && query_source_flow(ctx, "src", "y", "offset")
+    assert query_source_flow(ctx, "src", "z", "fetch")
+}
+
+test "Trino NEAREST reads the wrapped relation with its own alias or outer alias" {
+    let sql = "SELECT trades.symbol, quotes.price FROM trades LEFT JOIN NEAREST (FROM quotes WHERE quotes.symbol=trades.symbol MATCH quotes.ts >= trades.ts) ON TRUE"
+    assert extract_tables(parse_sql_with_dialect(sql, "trino")?) == ["trades", "quotes"]
+    let ctx = query_test_context("trino")
+    let _ = query_test_sql(mut ctx, sql)
+    assert ctx.issues.is_empty() && ctx.tracker.consumed.len() == 2
+    assert query_source_flow(ctx, "quotes", "price", "price")
+    assert ctx.join_conditions.lookup(node_id("table", "quotes")) == .Some("true")
+    for source in ["NEAREST (FROM prices p MATCH p.ts <= t.ts)", "NEAREST (FROM prices MATCH prices.ts <= t.ts) p"] {
+        let query = "SELECT p.price FROM trades t CROSS JOIN $source"
+        let joined = query_test_context("trino")
+        let _ = query_test_sql(mut joined, query)
+        assert query_source_flow(joined, "prices", "price", "price")
+        assert extract_tables(parse_sql_with_dialect(query, "trino")?) == ["trades", "prices"]
+    }
+    let multiple = "SELECT * FROM t, NEAREST (FROM a JOIN b USING (id) MATCH a.n + 1 > t.k)"
+    assert extract_tables(parse_sql_with_dialect(multiple, "trino")?) == ["t", "a", "b"]
+    let derived = "SELECT n.x FROM t, NEAREST (FROM (SELECT x FROM s) q WHERE q.match = t.k MATCH (q.x < t.x)) n"
+    let result = analyze_at(AnalyzeRequest { sql: derived.clone(), dialect: "trino" }, 0)
+    assert result.nodes.any { n => n.qualified_name == .Some("s.x") }
+    assert extract_tables(parse_sql_with_dialect(derived, "trino")?) == ["t", "s"]
+}
+
+test "PostgreSQL Unicode names and their quoted equivalents resolve to one relation" {
+    for sql in [
+        r#"WITH U&"C!0054" UESCAPE '!' (v) AS (SELECT id FROM src) SELECT v FROM "CT""#,
+        r#"WITH "CT" (v) AS (SELECT id FROM src) SELECT v FROM U&"C\0054""#,
+    ] {
+        let ctx = query_test_context("postgres")
+        let outputs = query_test_sql(mut ctx, sql)
+        assert ctx.tracker.consumed.map { input => input.canonical.clone() } == ["src"]
+        assert outputs.len() == 1 && outputs[0].name == "v"
+        assert extract_tables(parse_sql_with_dialect(sql, "postgres")?) == [r#""CT""#]
+    }
+    let name = r#"U&"Sch!0065ma" UESCAPE '!'.U&"t!0062l" UESCAPE '!'"#
+    let sql = "SELECT U&\"m!0079\" UESCAPE '!'.id FROM $name AS U&\"m!0079\" UESCAPE '!'"
+    let ctx = query_test_context("postgres")
+    let _ = query_test_sql(mut ctx, sql)
+    assert query_source_flow(ctx, "Schema.tbl", "id", "id")
+    assert extract_tables(parse_sql_with_dialect(sql, "postgres")?) == [r#""Schema"."tbl""#]
+}
+
 test "JOIN expressions in derived tables use the enclosing join until an inner join overrides it" {
     let ctx = rel_from("accounts a LEFT JOIN (SELECT b.id FROM bills b JOIN prices p ON p.id=b.pid) AS d ON a.id=d.id", "generic", .None)
     let derived = scoped_id("derived", 0, "d")
@@ -55,6 +252,19 @@ test "a repeated derived alias keeps its identity and exposes only the last proj
     assert ctx.table_node_ids.lookup("x") == .Some(derived.id.clone())
     assert resolve_column(ctx, ColumnRef { column: "aa" }).is_none()
     assert resolve_column(ctx, ColumnRef { column: "bb" }) is .Some(owner) && owner.id == derived.id
+}
+
+test "ClickHouse ONLY is the sided ANTI join and LOCAL leaves ordinary joins unchanged" {
+    for (operator, kind) in [("LEFT ONLY JOIN", "LEFT_ANTI"), ("ONLY RIGHT JOIN", "RIGHT_ANTI"),
+        ("LOCAL LEFT ONLY JOIN", "LEFT_ANTI"), ("LOCAL JOIN", "INNER")] {
+        let sql = "a $operator b ON a.id=b.id"
+        assert extract_tables(parse_sql_with_dialect("SELECT * FROM $sql", "clickhouse")?) == ["a", "b"]
+        let ctx = rel_from(sql, "clickhouse", .Some("sink"))
+        assert ctx.joins.lookup(node_id("table", "b")) == .Some(kind.clone())
+        assert ctx.edges[1].join_type == .Some(kind.clone()) && ctx.edges[1].join_condition == .Some("a.id = b.id")
+    }
+    let alias = rel_from("a AS local JOIN b ON local.id=b.id", "clickhouse", .Some("sink"))
+    assert alias.table_aliases.lookup("local") == .Some("a")
 }
 
 test "join variants map to the same operation and predicate strings on source edges" {
@@ -194,6 +404,9 @@ test "query keywords name grouped tables only when a complete query cannot consu
     let derived = rel_from("(FROM join AS j SELECT x) d", "duckdb", .None)
     assert derived.nodes[0].id == scoped_id("derived", 0, "d")
     assert derived.table_aliases.lookup("j") == .Some("join")
+    assert (try parse_sql_with_dialect("SELECT * FROM (FROM join AS j SELECT x) d", "duckdb")).is_err()
+    let quoted = "SELECT * FROM (FROM \"join\" AS j SELECT x) d"
+    assert extract_tables(parse_sql_with_dialect(quoted, "duckdb")?) == ["\"join\""]
 }
 
 test "derived aliases in a retained SQL slice use the first closing parenthesis anchor" {

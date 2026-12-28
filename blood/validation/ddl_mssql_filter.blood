@@ -1,0 +1,80 @@
+namespace flowscope
+
+priv fn val_mssql_comparison(mut p: ValParser, what: view str) fails { ValError } {
+    if !val_split_comparison(val_key(p), val_next(p), p.dialect).is_empty() { p.i += 2 }
+    else if val_scalar_comparison(val_key(p), p.dialect) || (val_key(p) is "!<" | "!>") { p.i += 1 }
+    else { fail val_expected(p, what) }
+}
+
+// ScriptDom uses the same restricted WHERE grammar for filtered indexes
+// and statistics. Parentheses group conjunctions. The left operand names
+// a column, while ordinary comparisons and IN take constant values.
+priv fn val_mssql_index_filter(mut p: ValParser) fails { ValError } {
+    val_enter(mut p)?
+    defer { p.level -= 1 }
+    loop {
+        if val_take(mut p, "(") {
+            val_mssql_index_filter(mut p)?
+            val_need(mut p, ")")?
+        } else {
+            val_mssql_filter_column(mut p)?
+            if val_take(mut p, "IS") {
+                let _ = val_take(mut p, "NOT")
+                if val_pair(mut p, "DISTINCT", "FROM") { val_mssql_scalar(mut p)? }
+                else { val_need(mut p, "NULL")? }
+            } else if val_take(mut p, "IN") {
+                val_need(mut p, "(")?
+                val_mssql_filter_constant(mut p)?
+                while val_take(mut p, ",") { val_mssql_filter_constant(mut p)? }
+                val_need(mut p, ")")?
+            } else {
+                val_mssql_comparison(mut p, "a filtered index predicate")?
+                val_mssql_filter_constant(mut p)?
+            }
+        }
+        if !val_take(mut p, "AND") { break }
+    }
+}
+
+priv fn val_mssql_filter_column(mut p: ValParser) fails { ValError } {
+    let parts: u64 = 0
+    loop {
+        if val_take(mut p, ".") { parts += 1; continue }
+        if (val_key(p) is "IDENTITYCOL" | "ROWGUIDCOL") || val_mssql_pseudocolumn(val_key(p)) {
+            if parts > 3 { fail val_expected(p, "at most three pseudo-column qualifiers") }
+            p.i += 1
+            return
+        }
+        if val_key(p).starts_with("$") { fail val_expected(p, "a column") }
+        val_mssql_source_ident(mut p)?
+        if !val_take(mut p, ".") { return }
+        parts += 1
+    }
+}
+
+// A literal may be signed, grouped and converted once. The style of
+// CONVERT remains a scalar expression even when the value is constant.
+priv fn val_mssql_filter_constant(mut p: ValParser, conversion: bool = true) fails { ValError } {
+    val_enter(mut p)?
+    defer { p.level -= 1 }
+    while val_key(p) is "+" | "-" | "~" { p.i += 1 }
+    if val_take(mut p, "(") {
+        val_mssql_filter_constant(mut p, conversion)?
+        val_need(mut p, ")")?
+    } else if conversion && val_pair(mut p, "CAST", "(") {
+        val_mssql_filter_constant(mut p, false)?
+        val_need(mut p, "AS")?
+        val_type(mut p)?
+        val_need(mut p, ")")?
+    } else if conversion && val_pair(mut p, "CONVERT", "(") {
+        val_type(mut p)?
+        val_need(mut p, ",")?
+        val_mssql_filter_constant(mut p, false)?
+        if val_take(mut p, ",") { val_mssql_scalar(mut p)? }
+        val_need(mut p, ")")?
+    } else {
+        if val_key(p).starts_with("@") { fail val_expected(p, "a constant") }
+        val_mssql_constant(mut p)?
+    }
+    if val_take(mut p, "COLLATE") { val_mssql_collation(mut p)? }
+}

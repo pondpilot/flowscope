@@ -1,5 +1,335 @@
 namespace flowscope
 
+test "dynamic function names take a separate list of arguments" {
+    for dialect in ["snowflake", "databricks", "sparksql"] {
+        check_val_accept("SELECT IDENTIFIER('db.fn')(t.a, t.b), IDENTIFIER('pi')() FROM t", dialect)
+        check_val_error("SELECT IDENTIFIER('db.fn')(t.a, )", dialect, "an expression, found: )")
+    }
+    for dialect in ["databricks", "sparksql"] {
+        check_val_accept("SELECT IDENTIFIER(:schema || '.fn')(t.a, t.b), IDENTIFIER(concat(:prefix, 'id')) FROM t", dialect)
+        check_val_error("SELECT IDENTIFIER()", dialect, "an expression, found: )")
+        check_val_error("SELECT IDENTIFIER('db', 'fn')(t.a) FROM t", dialect, "Expected: ), found: ,")
+    }
+    check_val_accept("SELECT IDENTIFIER(:catalog '.' :schema '.' :fn)(t.a, t.b) FROM t", "databricks")
+    check_val_accept("SELECT IDENTIFIER(? '.' ?) AS v FROM t", "databricks")
+    check_val_error("SELECT IDENTIFIER(:db '.' name)", "databricks", "Expected: ), found: '.'")
+    check_val_error("SELECT IDENTIFIER(:db '.' :fn)(x)", "sparksql", "Expected: ), found: '.'")
+    check_val_error("SELECT IDENTIFIER('fn')(1)", "postgres", "end of statement, found: (")
+}
+
+test "Spark computed fields require one decoded name while qualified functions preserve labels" {
+    check_val_accept("SELECT f(t.v).IDENTIFIER('x'), (t.v).IDENTIFIER('y'), t.a[0].IDENTIFIER('z') FROM t", "sparksql")
+    check_val_accept("SELECT q.IDENTIFIER('a.b')(x), q.IDENTIFIER(:fn)(y), q.IDENTIFIER('x' :suffix)(v) FROM t", "sparksql")
+    check_val_accept("SELECT q.IDENTIFIER('a' || b), q.IDENTIFIER('a', b), q.IDENTIFIER(?) FROM t", "sparksql")
+    check_val_accept("SELECT q.IDENTIFIER('x' :suffix).fn(t.a), IDENTIFIER(:schema).IDENTIFIER(1) FROM t", "sparksql")
+    check_val_accept("SELECT IDENTIFIER('x' :suffix).f(1), IDENTIFIER(:q).IDENTIFIER(:fn)(t.a) FROM t", "sparksql")
+    check_val_error("SELECT IDENTIFIER('x' :suffix).field", "sparksql", "a parameter marker")
+    check_val_error("SELECT IDENTIFIER('q').IDENTIFIER(:field)", "sparksql", "a literal identifier")
+    check_val_error("SELECT IDENTIFIER('q').IDENTIFIER('a.b')", "sparksql", "a single identifier")
+    for expr in ["IDENTIFIER(X'01')", "IDENTIFIER(N'x')", "IDENTIFIER(:1)", "IDENTIFIER(?1)"] {
+        check_val_error("SELECT $expr.*", "sparksql", "found:")
+    }
+    check_val_error("SELECT f(x).IDENTIFIER('x.y') FROM t", "sparksql", "a single identifier")
+    check_val_error("SELECT f(x).IDENTIFIER('') FROM t", "sparksql", "a valid identifier literal")
+    for label in ["?", ":name", "'x' || 'y'", "concat('x','y')", "name", "1"] {
+        check_val_error("SELECT f(x).IDENTIFIER($label) FROM t", "sparksql", "a literal identifier")
+    }
+    for label in ["", "name", "1", ":1", "concat('x','y')", "X'FF'"] {
+        check_val_error("SELECT q.IDENTIFIER($label) FROM t", "sparksql", "a literal identifier")
+    }
+}
+
+test "Spark names can qualify calls or select fields with output aliases" {
+    check_val_accept("SELECT IDENTIFIER('s').f(x), IDENTIFIER('s').f(t.x), IDENTIFIER('s').f(1) FROM t", "sparksql")
+    check_val_accept("SELECT IDENTIFIER('s' :s).f(x) AS v, f(IDENTIFIER('s' :s).f(x)), (IDENTIFIER('s' :s).f(x)) FROM t", "sparksql")
+    check_val_accept("SELECT q.IDENTIFIER('s' :s).f(x), IDENTIFIER('s' :s).f(x) + 1 FROM t", "sparksql")
+    for expr in ["IDENTIFIER('s' :s).f(x)", "x + IDENTIFIER('s' :s).f(y,z)",
+        "STRUCT(IDENTIFIER('s' :s).f(x))", "(IDENTIFIER('s' :s).f(x), y)"] {
+        check_val_error("SELECT $expr FROM t", "sparksql", "a parameter marker")
+    }
+    check_val_accept("SELECT IDENTIFIER('s').IDENTIFIER(x) FROM t", "sparksql")
+    check_val_error("SELECT f(v).IDENTIFIER(x) FROM t", "sparksql", "a literal identifier")
+    check_val_error("SELECT IDENTIFIER('s').IDENTIFIER(:fld)(x) FROM t", "sparksql", "a literal identifier")
+    let sql = "SELECT IDENTIFIER('s').f(x) FROM t"
+    let tokens = lex(sql, "sparksql")
+    let p = ValParser { t: tokens.view_of(), i: 1, sql, dialect: "sparksql" }
+    assert !val_wildcard_expr(mut p)? && val_key(p) == "(" && val_next(p) == "X"
+}
+
+test "Spark lateral aliases in grouped values are reserved for standalone lint" {
+    let sql = "SELECT (1 AS one) + 1 AS col_1, one + 3 AS col_2, one + 5 AS col_3, one + 7 AS col_4"
+    check_val_error(sql, "sparksql", "a second field in a row constructor")
+    let config = fix_config(["LINT_LT_001"])
+    assert !fix_errors(lint_source(sql, "sparksql", config, .None), "PARSE_ERROR")
+    for expr in ["(1 AS)", "(1 one)", "(1 AS (one, two))", "(1 AS one) +", "f(1 AS one)"] {
+        assert fix_errors(lint_source("SELECT $expr", "sparksql", config, .None), "PARSE_ERROR")
+    }
+}
+
+test "Snowflake lambda declarations, model methods and wildcard argument modifiers" {
+    check_val_accept("SELECT {* ILIKE 'col%'}, {t.* EXCLUDE (a,b)} FROM t", "snowflake")
+    check_val_accept("SELECT transform(items, a int -> a + 1), reduce(items, 0, (a NUMBER(8,2), b INT) -> a + b) FROM t", "snowflake")
+    check_val_accept("SELECT model!PREDICT(foo), db.sch.model!PREDICT(t.x, t.y) FROM t", "snowflake")
+    check_val_accept("SELECT OBJECT_CONSTRUCT_KEEP_NULL(t.* ILIKE 'col%'), OBJECT_CONSTRUCT(t.* EXCLUDE (a,b)) FROM t", "snowflake")
+    check_val_error("SELECT transform(x, a INT -> )", "snowflake", "an expression, found: )")
+    check_val_error("SELECT transform(x, (a int, ) -> x)", "snowflake", "identifier, found: )")
+    check_val_error("SELECT transform(x, a INT -> a + 1)", "postgres", "Expected: ), found: INT")
+}
+
+test "aggregate PER follows the whole argument and leaves ordinary names alone" {
+    check_val_accept("SELECT AVG(LAG(AGG(revenue)) OVER (PARTITION BY customer ORDER BY year) PER (customer)) FROM t", "generic")
+    check_val_accept("SELECT AVG(SUM(x) - SUM(y) PER (c, ds WITH FILL FROM 1 TO 10 STEP 1)) FROM t", "generic")
+    check_val_accept("SELECT per, SUM(x) per FROM t", "generic")
+    check_val_accept("SELECT ((a, b) AS c), X((y AS z)).1, (x AS y, y AS z) FROM t", "generic")
+    check_val_error("SELECT AVG(SUM(x) PER ())", "generic", "an expression, found: )")
+    check_val_error("SELECT AVG(SUM(x) PER (c))", "mysql", "Expected: ), found: PER")
+}
+
+test "ClickHouse APPLY and Spark aliases remain within each expression" {
+    check_val_accept("SELECT COLUMNS('^data_') APPLY(sum) APPLY(x -> round(x, 2)) FROM t", "clickhouse")
+    check_val_accept("SELECT [1, 2, 3][1] FROM VIEW(SELECT x FROM t)", "clickhouse")
+    check_val_error("SELECT [1, 2, 3][1], VIEW(SELECT x FROM t)", "clickhouse", "found: x")
+    check_val_accept("SELECT IF(cond, foo AS bar, bla AS baz) FROM t", "databricks")
+    check_val_error("SELECT IF(cond, foo AS bar, bla AS baz) FROM t", "sparksql", "Expected: ), found: AS")
+    check_val_accept(r#"SELECT REGEXP_EXTRACT(subject, pattern, "group")"#, "duckdb")
+    check_query_lint_only("SELECT REGEXP_EXTRACT(subject, pattern, group)", "duckdb")
+    check_val_error("SELECT COLUMNS('^data_') APPLY() FROM t", "clickhouse", "an expression, found: )")
+}
+
+test "BigQuery WITH binds expressions and table functions distinguish object arguments" {
+    check_val_accept("SELECT WITH(a AS 1, b AS WITH(x AS a + 1, x * 2), b - a) AS n", "bigquery")
+    check_val_accept("SELECT WITH(s AS SUM(x), c AS COUNT(x), s/c), WITH(t AS [1,2], t)[OFFSET(0)] FROM scores", "bigquery")
+    check_val_accept("SELECT * FROM ML.PREDICT(MODEL ds.churn, TABLE ds.customers)", "bigquery")
+    check_val_accept("SELECT * FROM GAP_FILL(TABLE readings, ts_column => 'ts', bucket_width => INTERVAL 1 HOUR)", "bigquery")
+    check_val_accept("SELECT ABS(table + 1), COUNTIF(table IS NULL) FROM t", "bigquery")
+    check_val_accept("SELECT ARRAY_AGG(DISTINCT x IGNORE NULLS HAVING MAX x ORDER BY x LIMIT 1) FROM t", "bigquery")
+    check_val_error("SELECT WITH(a AS 1)", "bigquery", "Expected: ,, found: )")
+    check_val_error("SELECT WITH(a AS 1, )", "bigquery", "Expected: an expression, found: )")
+    check_val_error("SELECT WITH(a AS 1, a)", "duckdb", "an expression, found: WITH")
+    check_val_error("SELECT * FROM ML.PREDICT(MODEL ds., TABLE input)", "bigquery", "Expected: identifier, found: ,")
+}
+
+test "Flink table parameters can partition and order each input independently" {
+    check_val_accept("SELECT * FROM my_ptf(input => TABLE events PARTITION BY user_id ORDER BY ts, on_time => DESCRIPTOR(ts))", "flink")
+    check_val_accept("SELECT * FROM my_ptf(input => TABLE (SELECT id, ts FROM t) PARTITION BY (id) ORDER BY (ts ASC NULLS LAST, id DESC))", "flink")
+    check_val_accept("SELECT * FROM ML_PREDICT(INPUT => TABLE texts, MODEL => MODEL sentiment, ARGS => DESCRIPTOR(txt))", "flink")
+    check_val_accept("SELECT CEILING(event_time TO DAY), FLOOR(ts TO WEEK) FROM events", "flink")
+    check_val_accept("SELECT CEIL(__time TO WEEK), FLOOR(__time TO WEEK) FROM events", "druid")
+    check_val_error("SELECT f(input => TABLE t PARTITION BY )", "flink", "an expression, found: )")
+    check_val_error("SELECT f(input => TABLE t)", "postgres", "Expected: ), found: =>")
+}
+
+test "MariaDB aggregate limits and StarRocks null treatment keep their clause order" {
+    check_val_accept("SELECT GROUP_CONCAT(v ORDER BY v DESC SEPARATOR ',' LIMIT 2 OFFSET 1) FROM t", "mariadb")
+    check_val_accept("SELECT JSON_ARRAYAGG(v ORDER BY v LIMIT 1, 2) FROM t", "mariadb")
+    check_val_accept("SELECT LEAD(x IGNORE NULLS, 1, 0) OVER (ORDER BY ts), TRIM('--abc--', '-') FROM t", "starrocks")
+    check_val_error("SELECT GROUP_CONCAT(v SEPARATOR ',' LIMIT ) FROM t", "mariadb", "an expression, found: )")
+    check_val_error("SELECT GROUP_CONCAT(v SEPARATOR ',' LIMIT 2) FROM t", "mysql", "Expected: ), found: LIMIT")
+}
+
+test "SQLite separates a lone wildcard from an ordered expression list" {
+    check_val_accept("SELECT count(*), count(ALL), count(ORDER BY a), count(ALL ORDER BY a DESC) FROM t", "sqlite")
+    check_val_accept("SELECT count(DISTINCT a ORDER BY b), group_concat(a, ',' ORDER BY b, c DESC) FILTER (WHERE a) FROM t", "sqlite")
+    check_val_accept("SELECT count(*) FILTER (WHERE ok) OVER (PARTITION BY k) FROM t", "sqlite")
+    for args in ["DISTINCT *", "ALL *", "a, *", "(*)"] {
+        check_val_error("SELECT count($args) FROM t", "sqlite", "an expression, found: *")
+    }
+    check_val_error("SELECT count(* ORDER BY a) FROM t", "sqlite", "Expected: ), found: ORDER")
+    check_val_error("SELECT count(t.*) FROM t", "sqlite", "Expected: ), found: .")
+    check_val_error("SELECT count(ORDER BY) FROM t", "sqlite", "an expression, found: )")
+    check_val_error("SELECT count(a ORDER BY a LIMIT 1) FROM t", "sqlite", "Expected: ), found: LIMIT")
+}
+
+test "SQLite recognizes OVER and FILTER only with a window or predicate" {
+    check_val_accept("SELECT b() OVER, dense_rank() OVER d, max(d) OVER FROM t1 WINDOW d AS (ORDER BY d)", "sqlite")
+    check_val_accept("SELECT max(d) FILTER, max(d) FILTER (WHERE ok) OVER FROM t1", "sqlite")
+    check_val_accept("SELECT max(d) OVER 'w', max(d) OVER LEFT FROM t1 WINDOW 'w' AS (), LEFT AS ()", "sqlite")
+    check_val_accept("SELECT max(d) IGNORE, min(d) RESPECT FROM t1", "sqlite")
+    check_val_accept("SELECT max(d) OVER ('w' ROWS BETWEEN '' PRECEDING AND false FOLLOWING) FROM t1 WINDOW 'w' AS ()", "sqlite")
+    check_val_accept("SELECT max(d) OVER (LEFT ROWS '1' + 1 PRECEDING) FROM t1 WINDOW LEFT AS ()", "sqlite")
+    check_val_error("SELECT max(d) OVER (ROWS '1' DAY PRECEDING) FROM t1", "sqlite", "PRECEDING or FOLLOWING, found: DAY")
+    check_val_error("SELECT max(d) OVER (ORDER BY) FROM t1", "sqlite", "an expression, found: )")
+    check_val_error("SELECT max(d) OVER FILTER FROM t1", "sqlite", "found: FILTER")
+    check_val_error("SELECT max(d) OVER INDEXED FROM t1", "sqlite", "found: INDEXED")
+    check_val_error("SELECT max(d) IGNORE NULLS FROM t1", "sqlite", "found: NULLS")
+}
+
+test "aggregate and analytic suffixes consume only complete clauses" {
+    check_val_accept("SELECT MAX(salary) KEEP (DENSE_RANK FIRST ORDER BY hired) OVER (PARTITION BY dept) FROM e", "oracle")
+    check_val_accept("SELECT NTH_VALUE(price, 2) FROM LAST IGNORE NULLS OVER (ORDER BY ts) FROM t", "snowflake")
+    check_val_accept("SELECT APPROXIMATE COUNT(DISTINCT person), FIRST_VALUE(x IGNORE NULLS) OVER () FROM t", "redshift")
+    check_val_accept("SELECT FIRST_VALUE(x ORDER BY i IGNORE NULLS) OVER (ORDER BY k), RANK(ORDER BY x) OVER () FROM t", "duckdb")
+    check_val_accept("SELECT sum(x) FILTER (x > 0) FROM t", "duckdb")
+    check_val_accept("SELECT min(COLUMNS(* EXCLUDE (id))), coalesce(*COLUMNS('^value_')) FROM t", "duckdb")
+    for dialect in ["generic", "postgres", "duckdb", "sqlite", "oracle", "trino"] {
+        check_val_accept("SELECT sum(x) OVER (ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW EXCLUDE TIES) FROM t", dialect)
+        check_val_accept("SELECT sum(x) OVER (PARTITION BY x RANGE BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW)", dialect)
+        check_val_error("SELECT sum(x) OVER (ROWS 1 PRECEDING EXCLUDE NO)", dialect, "Expected: OTHERS, found: )")
+    }
+    check_val_error("SELECT sum(x) OVER (ROWS 1 PRECEDING EXCLUDE GROUP)", "mysql", "Expected: ), found: EXCLUDE")
+    check_val_error("SELECT max(x) KEEP (DENSE_RANK ORDER BY y)", "oracle", "Expected: LAST, found: ORDER")
+    check_val_error("SELECT sum(x) FILTER (x > )", "duckdb", "Expected: an expression, found: )")
+    check_val_error("SELECT min(COLUMNS(* EXCLUDE ())) FROM t", "duckdb", "Expected: identifier, found: )")
+}
+
+test "aggregate suffixes cannot consume the FROM clause as a window name or filter" {
+    for dialect in ["duckdb", "postgres"] {
+        check_val_accept("SELECT count(*) AS filter, sum(x) OVER \"from\" FROM t WINDOW \"from\" AS ()", dialect)
+        check_val_error("SELECT count(*) FILTER FROM t", dialect, "Expected: (, found: FROM")
+        check_val_error("SELECT count(*) FILTER", dialect, "Expected: (, found: EOF")
+        check_val_error("SELECT count(*) FILTER (", dialect, "found: EOF")
+        check_val_error("SELECT count(*) FILTER ()", dialect, "found: )")
+        let partial = "SELECT count(*) FILTER"
+        assert val_partial_filter_tokens(partial, lex(partial, dialect), dialect) == [5]
+        check_val_error("SELECT sum(x) OVER FROM t", dialect, "Expected: identifier, found: FROM")
+        check_val_error("SELECT sum(x) OVER 'w' FROM t", dialect, "Expected: identifier, found: 'w'")
+    }
+    check_val_error("SELECT count(*) FILTER ( FROM t", "duckdb", "a filter expression")
+    check_val_error("SELECT SUM(x) OVER (ORDER BY k, ALL) FROM t", "duckdb", "ORDER BY ALL")
+    check_val_error("PIVOT p ON k USING sum(a) filter", "duckdb", "Expected: (, found: EOF")
+    let pivot = "PIVOT p ON k USING sum(a) AS filter"
+    assert (try val_parse_document(pivot, lex(pivot, "duckdb"), "duckdb")).is_ok()
+}
+
+test "DuckDB window names can also be function names, frame keywords or date fields" {
+    check_val_accept("SELECT row_number() OVER (rank), sum(x) OVER (rows) FROM t WINDOW rank AS (), rows AS ()", "duckdb")
+    check_val_accept("SELECT sum(i) OVER w FROM t WINDOW year AS (), w AS (year ORDER BY i)", "duckdb")
+}
+
+test "DuckDB records window and frame starts only for their grammatical uses" {
+    for (expr, frame) in [("sum(x) OVER (ORDER BY rows)", false),
+        ("sum(x) OVER (ORDER BY rows ROWS CURRENT ROW)", true),
+        ("sum(x) OVER (ORDER BY range RANGE BETWEEN 1 PRECEDING AND CURRENT ROW)", true),
+        ("sum(x) OVER (ORDER BY groups GROUPS 1 PRECEDING)", true)] {
+        let tokens = lex(expr, "duckdb")
+        let p = ValParser { t: tokens.view_of(), sql: expr, dialect: "duckdb" }
+        assert (try val_expr(mut p)).is_ok() && p.i == tokens.len()
+        if frame { assert p.duck_windows == [5, 10] }
+        else { assert p.duck_windows == [5] }
+    }
+}
+
+test "failed expression probes discard only their own DuckDB window references" {
+    for tail in ["obj.f(sum(x) OVER missing, +)", "obj.f(sum(x) OVER missing)[+]", "case sum(x) OVER missing",
+        "CASE WHEN row_number() OVER", "lambda x: row_number() OVER"] {
+        let sql = "sum(a) OVER kept + $tail"
+        let tokens = lex(sql, "duckdb")
+        for editing in [false, true] {
+            let p = ValParser { t: tokens.view_of(), sql, dialect: "duckdb", editing }
+            // The editor can still consume an incomplete keyword as a
+            // name. Both paths must discard windows from rejected syntax.
+            assert (try val_expr(mut p)).is_ok() == (editing || tail.starts_with("obj."))
+            assert p.duck_windows == [5]
+        }
+    }
+}
+
+test "window frames compare bound directions and default to a current row end" {
+    for dialect in ["duckdb", "postgres", "sqlite"] {
+        check_val_accept("SELECT sum(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND 2 PRECEDING) FROM t", dialect)
+        check_val_accept("SELECT sum(x) OVER w FROM t WINDOW w AS (ORDER BY x GROUPS BETWEEN 2 FOLLOWING AND 1 FOLLOWING)", dialect)
+        check_val_accept("SELECT sum(x) OVER (ORDER BY x RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM t", dialect)
+        for frame in ["ROWS UNBOUNDED FOLLOWING", "RANGE 1 FOLLOWING",
+            "GROUPS BETWEEN UNBOUNDED FOLLOWING AND UNBOUNDED FOLLOWING"] {
+            check_val_error("SELECT sum(x) OVER (ORDER BY x $frame) FROM t", dialect, "Invalid window frame start")
+        }
+        for bounds in ["CURRENT ROW AND UNBOUNDED PRECEDING", "CURRENT ROW AND 1 PRECEDING",
+            "1 FOLLOWING AND CURRENT ROW", "1 FOLLOWING AND 1 PRECEDING"] {
+            check_val_error("SELECT sum(x) OVER (ORDER BY x ROWS BETWEEN $bounds) FROM t", dialect, "Invalid window frame end")
+        }
+    }
+}
+
+test "deep ordinary function calls respect the expression recursion limit" {
+    let sql = "SELECT "
+    for _ in 0..40 { sql.push("abs(") }
+    sql.push("1")
+    for _ in 0..40 { sql.push(")") }
+    check_val_accept(sql, "duckdb")
+    let deep = "SELECT "
+    for _ in 0..1100 { deep.push("abs(") }
+    deep.push("1")
+    for _ in 0..1100 { deep.push(")") }
+    check_val_error(deep, "duckdb", "recursion limit exceeded")
+}
+
+test "DuckDB method arguments account for the expression receiver" {
+    check_val_accept("SELECT (1).ifnull(2), ifnull(1, 2), v.ifnull(1, 2), x.trim().ifnull('abc') FROM t", "duckdb")
+    check_val_accept("SELECT (NULL).coalesce(2, 3), (1).construct_array(2, 3), ('2020-01-01').date()", "duckdb")
+    check_val_error("SELECT ifnull(1, 2, 3)", "duckdb", "IFNULL requires two operands")
+    check_val_error("SELECT ifnull(1, a := 2)", "duckdb", "a positional expression")
+    for call in ["(1).ifnull(2, 3)", "(1).ifnull(a := 2)", "(1).coalesce(5 ORDER BY 1)",
+        "(1).construct_array(DISTINCT 2)", "('x').date(ORDER BY 1)", "(1).try(ORDER BY 1)"] {
+        check_val_error("SELECT $call", "duckdb", "end of statement, found: (")
+    }
+}
+
+test "DuckDB aggregate states can be finalized, combined or cast" {
+    check_val_accept("SELECT finalize(sum(i) FILTER (WHERE i > 1) EXPORT_STATE), count(ORDER BY i) EXPORT_STATE AS s FROM t", "duckdb")
+    check_val_accept("SELECT finalize(combine(min(i) EXPORT_STATE, max(i) EXPORT_STATE)) FROM t", "duckdb")
+    check_val_accept("SELECT sum(i) EXPORT_STATE::STRUCT(total HUGEINT).total, s::STRUCT(xs INT[]).xs[1] FROM t", "duckdb")
+    check_val_accept("SELECT export_state, count(*) AS export_state FROM t", "duckdb")
+    check_val_error("SELECT sum(i) EXPORT_STATE OVER () FROM t", "duckdb", "EXPORT_STATE must end")
+    check_val_error("SELECT sum(i) EXPORT_STATE FILTER (WHERE true) FROM t", "duckdb", "EXPORT_STATE must end")
+    check_val_error("SELECT mode(i ORDER BY x) WITHIN GROUP (ORDER BY y) FROM t", "duckdb", "WITHIN GROUP cannot be combined")
+    check_val_error("SELECT finalize(sum(i) EXPORT_STATE) FROM t", "postgres", "Expected: ), found: EXPORT_STATE")
+}
+
+test "DuckDB accepts star expressions and COLUMNS in expression positions" {
+    check_val_accept("SELECT COLUMNS([x FOR x IN * IF x <> 'id']), COLUMNS([c FOR c IN (* EXCLUDE (k))]) FROM t", "duckdb")
+    check_val_accept("SELECT COLUMNS(*COLUMNS(*)), count(t.* EXCLUDE (k)), count(* RENAME (a AS b)) FROM t", "duckdb")
+    check_val_accept("SELECT * FROM t WHERE * IS NOT NULL GROUP BY t.* HAVING * > 0 ORDER BY * + 1", "duckdb")
+    check_val_error("SELECT COLUMNS([x FOR x IN (* EXCLUDE ())]) FROM t", "duckdb", "Expected: identifier, found: )")
+    check_val_error("SELECT 1 + * FROM t", "postgres", "Expected: an expression, found: *")
+}
+
+test "DuckDB ordered aggregates validate arguments after resolving the window suffix" {
+    check_val_accept("SELECT main.mode() WITHIN GROUP (ORDER BY x DESC NULLS FIRST) FROM t", "duckdb")
+    check_val_accept("SELECT \"MODE\"() WITHIN GROUP (ORDER BY coalesce(x, y),) FILTER (WHERE x > 0) FROM t", "duckdb")
+    check_val_accept("SELECT percentile_cont([.1, .9]) WITHIN GROUP (ORDER BY x), percentile_disc(.5,) WITHIN GROUP (ORDER BY y) FROM t", "duckdb")
+    check_val_accept("SELECT sum(x) WITHIN GROUP (ORDER BY y) FILTER (WHERE x > 0) OVER () FROM t", "duckdb")
+    check_val_error("SELECT mode(x) WITHIN GROUP (ORDER BY y) FROM t", "duckdb", "takes no arguments")
+    for call in ["percentile_disc()", "percentile_cont(.1, .9)"] {
+        check_val_error("SELECT $call WITHIN GROUP (ORDER BY x) FROM t", "duckdb", "takes one argument")
+    }
+    check_val_error("SELECT mode() WITHIN GROUP (ORDER BY x, y) FROM t", "duckdb", "a single sort key")
+    check_val_error("SELECT sum(x) WITHIN GROUP (ORDER BY y) FROM t", "duckdb", "Unknown ordered aggregate")
+    check_val_accept("SELECT custom(x, y) WITHIN GROUP (ORDER BY x, y) FROM t", "postgres")
+}
+
+test "PostgreSQL ordered-set aggregates take one ordering at the call level" {
+    check_val_accept("SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY x) FILTER (WHERE y) FROM t", "postgres")
+    check_val_accept("SELECT f((SELECT x FROM t ORDER BY y LIMIT 1)) WITHIN GROUP (ORDER BY z) FROM u", "postgres")
+    for args in ["x ORDER BY y", "DISTINCT x", "VARIADIC a", "x, VARIADIC a"] {
+        check_val_error("SELECT f($args) WITHIN GROUP (ORDER BY z) FROM t", "postgres", "WITHIN GROUP cannot be combined")
+    }
+    check_val_accept("SELECT LISTAGG(DISTINCT x, '|') WITHIN GROUP (ORDER BY x) FROM t", "redshift")
+}
+
+test "sequence values, variadic arguments and character sets respect dialect boundaries" {
+    check_val_accept("SELECT NEXT VALUE FOR dbo.seq OVER (ORDER BY k DESC), NEXT VALUE FOR seq FROM t", "mssql")
+    check_val_accept("SELECT NEXT VALUE FOR s FROM sysibm.sysdummy1", "db2")
+    check_val_accept("SELECT NEXT VALUE FOR s, PREVIOUS VALUE FOR s", "mariadb")
+    check_val_accept("SELECT _binary'x', _utf8mb4 X'41', _utf8mb4 0x41, _latin1 b'1000001'", "mysql")
+    check_val_error("SELECT PREVIOUS VALUE FOR", "mariadb", "identifier, found: EOF")
+    check_val_accept("SELECT fn(x, VARIADIC arr), fn(VARIADIC args => ARRAY[1,2]) FROM t", "postgres")
+    check_val_accept("SELECT f(VARIADIC ARRAY[1,2]), f(x, VARIADIC args) FROM t", "redshift")
+    check_val_error("SELECT f(VARIADIC )", "redshift", "an expression after VARIADIC")
+    check_val_accept("SELECT CHAR(65, 66 USING utf8mb4), CAST(x AS CHAR(10) CHARACTER SET utf8mb4) FROM t", "mysql")
+    check_val_accept("SELECT * FROM f(TABLE(SELECT a, b FROM t), 1)", "databricks")
+    check_val_error("SELECT NEXT VALUE FOR s OVER (PARTITION BY x)", "mssql", "Expected: ORDER, found: PARTITION")
+    check_val_error("SELECT fn(VARIADIC )", "postgres", "an expression after VARIADIC")
+    check_val_error("SELECT fn(VARIADIC arr)", "mysql", "Expected: ), found: arr")
+    check_val_error("SELECT CHAR(65 USING)", "mysql", "Expected: identifier, found: )")
+}
+
+test "Oracle collection results accept one expression per subscript" {
+    check_val_accept("SELECT TO_CHAR(get_sum_multiples(m, sn)(n)), pkg.get_matrix(m)(i)(j + 1) FROM t", "oracle")
+    check_val_error("SELECT get_values(m)() FROM t", "oracle", "an expression, found: )")
+    check_val_error("SELECT get_values(m)(i, j) FROM t", "oracle", "Expected: ), found: ,")
+    check_val_error("SELECT get_values(m)(i) FROM t", "postgres", "end of statement, found: (")
+}
+
 test "CEIL and FLOOR can round to a temporal field" {
     check_val_accept("SELECT CEIL(x TO DAY) FROM a JOIN b ON a.id=b.id", "generic")
     check_val_accept("SELECT FLOOR(x TO WEEK(MONDAY)), CEIL(x, 2) FROM t", "bigquery")
@@ -10,7 +340,31 @@ test "CEIL and FLOOR can round to a temporal field" {
 test "ClickHouse ORDER BY interpolation and table settings" {
     check_val_accept("SELECT x FROM t ORDER BY x WITH FILL FROM 1 TO 8 STEP 2 INTERPOLATE (y AS y + 1, z)", "clickhouse")
     check_val_accept("SELECT * FROM f(x, SETTINGS resource = 1) SETTINGS extra = 2", "generic")
-    check_val_error("SELECT * FROM t SETTINGS k", "clickhouse", "Expected: =, found: EOF")
+    check_val_accept("SELECT * FROM t SETTINGS k", "clickhouse")
+    check_val_error("SELECT * FROM t SETTINGS k =", "clickhouse", "a setting value, found: EOF")
+    check_val_error("SELECT * FROM t SETTINGS", "clickhouse", "a setting name, found: EOF")
+}
+
+test "ClickHouse nested table calls share SETTINGS until a query boundary" {
+    for source in ["numbers(numbers(SETTINGS x = 1), SETTINGS y = 2)", "f(1 + g(x, SETTINGS y=1))",
+        "f(g(SETTINGS x), h(a, SETTINGS x=1, y=2))", "f((SELECT n FROM g(SETTINGS a=1)))",
+        "f(SETTINGS, SETTINGS['a'], SETTINGS = 1)", "f(g(view(SELECT 1)))", "trim(BOTH '' FROM 'x')",
+        "substring('abc' FROM 1)", "substring(s, 1, SETTINGS x=1)", "CAST(x AS Int64)"] {
+        check_val_accept("SELECT * FROM $source", "clickhouse")
+    }
+    for sql in ["SELECT f(SETTINGS x=1)", "SELECT f(g(SETTINGS x=1))", "SELECT * FROM f((SELECT g(SETTINGS x=1)))",
+        "SELECT * FROM f(view(SELECT g(SETTINGS x=1)))", "SELECT * FROM f(g(SETTINGS x=1)) WHERE h(SETTINGS x=1)",
+        "SELECT * FROM f(SETTINGS x=1, 2)", "SELECT * FROM f(g(SETTINGS x=))"] {
+        assert (try parse_sql_with_dialect(sql, "clickhouse")).is_err()
+    }
+    let sql = "SELECT * FROM f(g(SETTINGS x=))"
+    let t = lex(sql, "clickhouse")
+    let p = ValParser { t: t.view_of(), sql, dialect: "clickhouse" }
+    assert (try val_query_alternative(mut p, false)).is_err()
+    assert p.i == 0 && !p.click_table
+    p.click_table = true
+    assert (try val_query_alternative(mut p, true)).is_err()
+    assert p.i == 0 && p.click_table
 }
 
 test "MySQL table hints follow the table alias and precede join constraints" {
@@ -22,7 +376,8 @@ test "MySQL table hints follow the table alias and precede join constraints" {
 
 test "lambda parameters and JSON argument clauses retain expression boundaries" {
     check_val_accept("SELECT list_transform([1,2], lambda x: x + 1)", "duckdb")
-    check_val_accept("SELECT list_filter(xs, lambda (v, i): i < 10 AND v IS NOT NULL)", "duckdb")
+    check_val_accept("SELECT list_filter(xs, lambda v, i: i < 10 AND v IS NOT NULL)", "duckdb")
+    check_query_lint_only("SELECT list_filter(xs, lambda (v, i): i < 10 AND v IS NOT NULL)", "duckdb")
     check_val_accept("SELECT json_serialize(doc::json RETURNING bytea) FROM t", "postgres")
     check_val_accept("SELECT f(a, b ABSENT ON NULL RETURNING VARCHAR(30))", "generic")
     check_val_error("SELECT json_serialize(x RETURNING )", "postgres", "Expected: a data type name, found: )")
@@ -30,6 +385,8 @@ test "lambda parameters and JSON argument clauses retain expression boundaries" 
 
 test "function separators are MySQL-style concrete values" {
     check_val_accept("SELECT GROUP_CONCAT(name ORDER BY id SEPARATOR ',') FROM t", "mysql")
+    check_val_accept("SELECT GROUP_CONCAT(name ORDER BY id SEPARATOR ',') OVER (PARTITION BY dept) FROM t", "exasol")
+    check_val_error("SELECT GROUP_CONCAT(name SEPARATOR ) FROM t", "exasol", "Expected: a value, found: )")
     check_val_accept("SELECT GROUP_CONCAT(name SEPARATOR ?) FROM t", "generic")
     check_val_error("SELECT GROUP_CONCAT(name SEPARATOR ',') FROM t", "postgres", "Expected: ), found: SEPARATOR")
     check_val_error("SELECT GROUP_CONCAT(name SEPARATOR x) FROM t", "mysql", "Expected: a concrete value, found: x")
@@ -42,6 +399,16 @@ test "expression-named arguments can include operators but take only one colon" 
     }
     check_val_accept("SELECT f(x + 1 => 2)", "postgres")
     check_val_error("SELECT f(x => )", "generic", "Expected: ), found: =>")
+}
+
+test "DuckDB distinguishes the arrow operator from named argument assignment" {
+    check_val_accept("SELECT 1 => 2, 1 => 2 => 3, func(1 => 2, 3), func('a' => 1)", "duckdb")
+    check_val_accept(r#"SELECT func(a := 1), func("a" := 2), func(a => 1)"#, "duckdb")
+    check_val_error("SELECT 1 := 2", "duckdb", "end of statement, found: :=")
+    check_val_error("SELECT func('a' := 1)", "duckdb", "Expected: ), found: :=")
+    check_val_error("SELECT func(1 := 2)", "duckdb", "Expected: ), found: :=")
+    check_val_error("SELECT func(a.b := 1)", "duckdb", "Expected: ), found: :=")
+    check_val_error("SELECT 1 => 2", "postgres", "end of statement, found: =>")
 }
 
 test "colon assignment commits to a named function argument" {
@@ -57,9 +424,10 @@ test "grouping sets as expression and as modifier have distinct tuple rules" {
     check_val_accept("SELECT a FROM t GROUP BY CUBE(a, (), (b,c)), ROLLUP(a)", "postgres")
     check_val_accept("SELECT a FROM t GROUP BY a GROUPING SETS (a, (b))", "hive")
     check_val_error("SELECT a FROM t GROUP BY GROUPING SETS ((a))", "hive", "end of statement, found: SETS")
-    check_val_error("SELECT a FROM t GROUP BY GROUPING SETS (a)", "generic", "Expected: (, found: a")
+    check_val_accept("SELECT a FROM t GROUP BY GROUPING SETS (a)", "generic")
     check_val_error("SELECT a FROM t GROUP BY ()", "mysql", "Expected: an expression, found: )")
-    check_val_error("SELECT a FROM t GROUP BY a WITH ROLLUP", "mysql", "end of statement, found: WITH")
+    check_val_accept("SELECT a FROM t GROUP BY a WITH ROLLUP", "mysql")
+    check_val_error("SELECT a FROM t GROUP BY a WITH CUBE", "mysql", "end of statement, found: WITH")
     check_val_accept("SELECT a FROM t GROUP BY a WITH ROLLUP WITH TOTALS", "clickhouse")
 }
 
@@ -68,6 +436,11 @@ test "single-quoted frame bounds parse as intervals without the keyword" {
         check_val_accept("SELECT sum(x) OVER (ORDER BY ts RANGE BETWEEN '1' DAY TO SECOND(3) PRECEDING AND '2' MONTH FOLLOWING) FROM t", dialect)
     }
     check_val_accept("SELECT count(*) OVER (ROWS '1' PRECEDING)", "postgres")
+    check_val_accept("SELECT sum(x) OVER (ORDER BY ts RANGE BETWEEN '1 year'::interval PRECEDING AND '2 years'::interval FOLLOWING EXCLUDE TIES) FROM t", "postgres")
+    check_val_accept("SELECT sum(x) OVER w FROM t WINDOW w AS (ROWS BETWEEN unbounded.x PRECEDING AND unbounded(1) FOLLOWING)", "postgres")
+    check_val_accept("SELECT sum(x) OVER (ROWS BETWEEN '1'::int + 2 PRECEDING AND UNBOUNDED FOLLOWING) FROM t", "postgres")
+    check_val_error("SELECT sum(x) OVER (ROWS unbounded.x)", "postgres", "Expected: PRECEDING or FOLLOWING, found: )")
+    check_val_error("SELECT sum(x) OVER (RANGE '1 year'::interval)", "postgres", "Expected: PRECEDING or FOLLOWING, found: )")
     check_val_error("SELECT count(*) OVER (ROWS '1' PRECEDING)", "mysql", "INTERVAL requires a unit")
     check_val_error("SELECT count(*) OVER (ROWS '1' + n PRECEDING)", "generic", "PRECEDING or FOLLOWING, found: +")
 }
@@ -116,7 +489,9 @@ test "a frame consumes its unit even when reporting a malformed window" {
 test "function argument clauses consume complete null treatments" {
     check_val_error("SELECT lead(col1, 1) RESPECT", "redshift", "Expected: NULLS, found: EOF")
     check_val_error("SELECT f(x IGNORE)", "generic", "Expected: NULLS, found: )")
-    check_val_accept("SELECT f(2)(DISTINCT x ORDER BY y)", "clickhouse")
+    check_val_accept("SELECT f(2)(DISTINCT x)", "clickhouse")
+    check_val_error("SELECT f(2)(DISTINCT x ORDER BY y)", "clickhouse", "Expected: ), found: ORDER")
+    check_val_error("SELECT f(x LIMIT 2)", "clickhouse", "Expected: ), found: LIMIT")
     check_val_error("SELECT CAST(DISTINCT pg_namespace.nspname AS int)", "redshift", "Expected: AS, found: pg_namespace")
 }
 
@@ -130,8 +505,14 @@ test "normalizing partial filters exposes outer set operators" {
 
 test "ARRAY probes the whole subquery before treating it as ordinary arguments" {
     check_val_accept("SELECT ARRAY(TABLE public.items), ARRAY(VALUES (1), x), ARRAY(INSERT INTO t VALUES (1))", "generic")
-    check_val_accept("SELECT ARRAY(TABLE(x)), ARRAY(TABLE, x), ARRAY(SELECT, y)", "postgres")
-    check_val_error("SELECT ARRAY(TABLE items) AS chosen FROM users", "generic", "Expected: ), found: chosen")
+    check_val_accept("SELECT ARRAY(TABLE(x)), ARRAY(TABLE, x), ARRAY(SELECT, y)", "generic")
+    check_val_accept("SELECT ARRAY(TABLE items), ARRAY(SELECT x FROM t), ARRAY(VALUES (1)), ARRAY[1, 2]", "postgres")
+    check_val_error("SELECT ARRAY(TABLE(x))", "postgres", "identifier, found: (")
+    check_val_error("SELECT ARRAY(TABLE, x)", "postgres", "identifier, found: ,")
+    check_val_error("SELECT ARRAY(SELECT, y)", "postgres", "an expression, found: ,")
+    check_val_error("SELECT ARRAY(1)", "postgres", "subquery in the query body, found: 1")
+    check_val_accept("SELECT ARRAY(TABLE items) AS chosen FROM users", "generic")
+    check_val_error("SELECT ARRAY(TABLE items.) AS chosen FROM users", "generic", "identifier, found: )")
     check_val_error("SELECT ARRAY(TABLE items) AS chosen FROM users", "databricks", "Expected: ), found: items")
     check_val_error("SELECT ARRAY(x) OVER (PART", "postgres", "subquery in the query body, found: x")
     check_val_error("SELECT ARRAY(x) OVER (PART", "clickhouse", "Expected: ROWS, RANGE, GROUPS, found: PART")
@@ -143,7 +524,7 @@ test "named arguments distinguish comparison operators and assignments" {
     check_val_error("SELECT f(label := ANY(SELECT y FROM t))", "duckdb", "as comparison operator, found: :=")
     check_val_accept("SELECT f(INTERVAL VALUE ) FROM t", "duckdb")
     check_val_error("SET x = f(label = )", "duckdb", "Expected: variable value, found: EOF")
-    check_val_error("SELECT f(EXISTS => ) FROM t", "duckdb", "Expected: (, found: =>")
+    check_val_error("SELECT f(EXISTS => ) FROM t", "duckdb", "an expression, found: )")
 }
 
 test "failed nested assignments preserve the innermost error without reparsing each operand" {
@@ -158,12 +539,348 @@ test "failed nested assignments preserve the innermost error without reparsing e
 }
 
 test "function arguments distinguish qualified stars from projection wildcards" {
-    check_val_accept("SELECT f(t.* : v), f(t.* => v), NOT(current_date.*), CAST(x : t.*) FROM t", "postgres")
+    check_val_accept("SELECT f(t.* : v), f(t.* => v), NOT(t.flag), CAST(t.* AS record) FROM t", "postgres")
+    check_val_error("SELECT NOT(current_date.*)", "postgres", "an identifier before '.', found: current_date")
+    check_val_error("SELECT CAST(x : t.*)", "postgres", "Expected: AS, found: :")
     check_val_error("SELECT f(t.fn().*) FROM t", "postgres", "Expected: ), found: ( at Line: 1, Column: 14")
     for dialect in ["bigquery", "snowflake"] {
         check_val_accept("SELECT (t).* FROM t", dialect)
         check_val_error("SELECT f((t).*) FROM t", dialect, "Expected: ), found: .")
         check_val_error("SELECT CAST(x + t.*) FROM t", dialect, "Expected: AS, found: .")
         check_val_error("SELECT NOT(t.fn().*) FROM t", dialect, "Expected: ), found: .")
+    }
+}
+
+test "a parenthesized set expression can own a generic function argument" {
+    check_val_accept("SELECT X((SELECT 1) UNION (SELECT 2))", "generic")
+    check_val_accept("SELECT X((SELECT v FROM t) + a, b) FROM src", "generic")
+    check_val_error("SELECT X((SELECT v FROM t) UNION )", "generic", "SELECT, VALUES")
+    check_val_error("SELECT X((SELECT 1) UNION (SELECT 2))", "postgres", "Expected: ), found: UNION")
+}
+
+test "EXCLUDING in a generic partition key can be a column or a modifier" {
+    for key in ["excluding", "excluding, a", "excluding.a", "EXCLUDING b, c"] {
+        check_val_accept("SELECT SUM(a) OVER (PARTITION BY $key ORDER BY a) FROM t", "generic")
+    }
+    for exclusion in ["CURRENT ROW", "TIES", "GROUP", "NO OTHERS"] {
+        check_val_accept("SELECT SUM(x) OVER (PARTITION BY x RANGE BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE $exclusion)", "generic")
+    }
+    check_val_error("SELECT SUM(a) OVER (PARTITION BY excluding. ORDER BY a)", "generic", "ROWS, RANGE, GROUPS")
+    check_val_error("SELECT SUM(a) OVER (ROWS 1 PRECEDING EXCLUDE )", "generic", "CURRENT ROW, GROUP")
+}
+
+test "DuckDB ISO week fields and generic tuples and literal types" {
+    check_val_accept("SELECT EXTRACT(WEEKOFYEAR FROM foo), EXTRACT(YEARWEEK FROM bar) FROM t", "duckdb")
+    check_val_accept("SELECT (a,), (a,b,), case_fn(c), t.case, \"case\" FROM t", "generic")
+    check_val_accept("SELECT TIMESTAMP WITH LOCAL TIME ZONE '2022-01-01', TIMESTAMP(1) WITH LOCAL TIME ZONE '2022-01-01'", "generic")
+    check_val_error("SELECT CASE FROM t", "generic", "a CASE expression")
+    check_val_error("SELECT f(a,)", "generic", "an expression")
+}
+
+test "date arithmetic validates unqualified built-ins in the dialects with two arguments" {
+    for dialect in ["bigquery", "mysql", "doris", "starrocks"] {
+        check_val_accept("SELECT DATE_ADD(ts, INTERVAL 1 DAY), DATE_SUB(fn(x, y), INTERVAL 1 MONTH) FROM t", dialect)
+        check_val_accept("SELECT util.DATE_ADD(x), `DATE_SUB`(x), custom_date_add(x) FROM t", dialect)
+        check_val_error("SELECT DATE_ADD()", dialect, "an expression, found: )")
+        check_val_error("SELECT date_sub(x)", dialect, "Expected: ,, found: )")
+        check_val_error("SELECT DATE_ADD(x, INTERVAL 1 DAY, y)", dialect, "Expected: ), found: ,")
+        check_val_error("SELECT DATE_ADD(x,", dialect, "an expression, found: EOF")
+    }
+    for name in ["DATETIME_ADD", "DATETIME_SUB", "TIME_ADD", "TIME_SUB", "TIMESTAMP_ADD", "TIMESTAMP_SUB"] {
+        check_val_accept("SELECT $name(ts, INTERVAL 1 HOUR) FROM t", "bigquery")
+        check_val_error("SELECT $name(ts) FROM t", "bigquery", "Expected: ,, found: )")
+    }
+    for dialect in ["doris", "starrocks"] {
+        check_val_accept("SELECT ADDDATE(d, 1), SUBDATE(d, INTERVAL 1 YEAR) FROM t", dialect)
+        check_val_error("SELECT ADDDATE()", dialect, "an expression, found: )")
+        check_val_error("SELECT SUBDATE(d)", dialect, "Expected: ,, found: )")
+    }
+    check_val_accept("SELECT DATE_ADD('day', 1, ts), DATE_SUB(x), TIMESTAMP_ADD() FROM t", "generic")
+    check_val_accept("SELECT DATE_ADD('day', 1, ts) FROM t", "trino")
+}
+
+test "conditional and array built-ins keep qualified and case-sensitive routine names" {
+    check_val_accept(r#"SELECT IF(cond, a), IF(cond, f(a, b), c), pkg.IF(x), "IF"(x) FROM t"#, "generic")
+    check_val_error("SELECT IF(a > 0)", "generic", "Expected: ,, found: )")
+    check_val_error("SELECT IF(a > 0, a, b, c)", "generic", "Expected: ), found: ,")
+    check_val_accept("SELECT arrayMin(arr), arrayMax((x, y) -> x + y, a, b), pkg.arrayMin(), arraymax() FROM t", "clickhouse")
+    check_val_error("SELECT arrayMin()", "clickhouse", "an array expression, found: )")
+    check_val_error("SELECT arrayMax()", "clickhouse", "an array expression, found: )")
+}
+
+test "Doris maps and Snowflake objects require pairs or one allowed wildcard" {
+    check_val_accept("SELECT MAP(), MAP('a', f(x, y), 'b', NULL), GET_JSON_STRING(doc, '$.a') FROM t", "doris")
+    check_val_accept("SELECT COLLECT_SET(v), COLLECT_SET(v, 2) OVER (PARTITION BY k), pkg.MAP(x) FROM t", "doris")
+    check_val_error("SELECT MAP('a', 1, 'b')", "doris", "Expected: ,, found: )")
+    check_val_error("SELECT COLLECT_SET(v, 2, 3) FROM t", "doris", "Expected: ), found: ,")
+    check_val_error("SELECT GET_JSON_STRING('{}', '$.a', 'x')", "doris", "Expected: ), found: ,")
+    check_val_accept("SELECT OBJECT_CONSTRUCT(), OBJECT_CONSTRUCT('a', x, 'b', y), OBJECT_CONSTRUCT_KEEP_NULL(*) FROM t", "snowflake")
+    check_val_accept("SELECT pkg.OBJECT_CONSTRUCT_KEEP_NULL(t.*, 'a', 1) FROM t", "snowflake")
+    check_val_error("SELECT OBJECT_CONSTRUCT_KEEP_NULL(t.*, 'a', 1) FROM t", "snowflake", "Expected: ), found: ,")
+    check_val_error("SELECT OBJECT_CONSTRUCT('a', 1, 'b')", "snowflake", "Expected: ,, found: )")
+}
+
+test "Trino scalar routines enforce their own argument and modifier rules" {
+    check_val_accept("SELECT IF(a,b), IF(a,b,c), TRY(f(x => 1)), COALESCE(x,y), NULLIF(a,b), FORMAT('%s', x)", "trino")
+    check_val_accept("SELECT q.if(1), f(ALL), f(ALL => x), f(returning => 1), IF(x,y ORDER BY z)", "trino")
+    check_val_accept("SELECT FINAL SUM(x), RUNNING a.b(x), FINAL q.if(a,1) FROM t", "trino")
+    for call in ["FINAL IF(a,1,2)", "RUNNING NULLIF(a,1)", "FINAL COALESCE(a,1)", "FINAL TRY(a)", "RUNNING FORMAT('%s',a)"] {
+        check_val_error("SELECT $call", "trino", "FINAL or RUNNING is not valid")
+    }
+    check_val_error("SELECT m OVER (MEASURES RUNNING NULLIF(a,1) AS m ROWS CURRENT ROW)", "trino", "FINAL or RUNNING is not valid")
+    for call in [r#""if"(x)"#, "IF(x,y,z,a)", "TRY(*)", "TRY(x,y)", "COALESCE(x)", "NULLIF(x)", "FORMAT(1)"] {
+        check_val_error("SELECT $call", "trino", "Invalid number of arguments")
+    }
+    check_val_error("SELECT IF(x => 1, y => 2)", "trino", "Named arguments")
+    check_val_error("SELECT FORMAT(DISTINCT x,y)", "trino", "DISTINCT is not valid")
+    check_val_error("SELECT IF(x,y) FILTER (WHERE ok)", "trino", "FILTER or OVER")
+    check_val_error("SELECT COALESCE(x,y) OVER ()", "trino", "FILTER or OVER")
+    check_val_error("SELECT f(order => 1)", "trino", "identifier, found: order")
+}
+
+test "Trino stars, ordered aggregates and window patterns have distinct call syntax" {
+    check_val_accept("SELECT COUNT(*) FILTER (WHERE ok), COUNT(a.*), SUM(ORDER BY x) FROM t", "trino")
+    check_val_accept("SELECT FINAL app.f(t.x), PREV(RUNNING LAST(t.y)), f(x) IGNORE NULLS OVER w FROM t", "trino")
+    check_val_accept("SELECT f(x) FILTER, f(x) IGNORE, x OVER, m OVER w FROM t", "trino")
+    check_val_accept("SELECT m OVER (MEASURES LAST(A.x) AS m ROWS BETWEEN CURRENT ROW AND 5 FOLLOWING AFTER MATCH SKIP TO NEXT ROW SEEK PATTERN (A+) DEFINE A AS A.x > 0)", "trino")
+    check_val_accept("SELECT x OVER (MEASURES 1 AS x ROWS CURRENT ROW)", "trino")
+    check_val_error("SELECT x OVER (MEASURES 1 AS x)", "trino", "ROWS, RANGE, GROUPS")
+    check_val_error("SELECT x OVER (MEASURES 1 x ROWS CURRENT ROW)", "trino", "a measure alias, found: x")
+    check_val_error("SELECT count(DISTINCT *)", "trino", "an expression, found: *")
+    check_val_error("SELECT f(t.*, y)", "trino", "Expected: ), found: ,")
+    check_val_error("SELECT f(*) FILTER (", "trino", "WHERE, found: EOF")
+    check_val_error("SELECT f(x) RESPECT NULLS", "trino", "OVER, found: EOF")
+    check_val_error("SELECT f(*) IGNORE NULLS OVER w", "trino", "Unexpected null treatment")
+    check_val_error("SELECT sum(x) WITHIN GROUP (ORDER BY y)", "trino", "WITHIN GROUP requires LISTAGG")
+}
+
+test "Spark fields and lambda names can also be ordinary arguments" {
+    for dialect in ["sparksql", "databricks"] {
+        check_val_accept("SELECT extract(yr FROM d), extract(DAYOFWEEK_ISO FROM d), extract(`day` FROM d), extract(a, b) FROM t", dialect)
+        check_val_error("SELECT extract('year' FROM d) FROM t", dialect, "date/time field")
+        check_val_accept("SELECT transform(ys, all -> all * all), transform(ys, (all,i) -> all+i) FROM t", dialect)
+        check_val_accept("SELECT max(all), f(all, x), f(ALL x), f(all * all) FROM t", dialect)
+    }
+}
+
+test "Spark window references and foldable bounds" {
+    check_val_accept("SELECT max(x) OVER (w), min(x) OVER IDENTIFIER('w'), count(*) OVER (IDENTIFIER('w')) FROM t", "sparksql")
+    check_val_accept("SELECT max(x) OVER (CLUSTER BY y ROWS '1' PRECEDING) FROM t", "sparksql")
+    check_val_accept("SELECT max(x) OVER (DISTRIBUTE BY k SORT BY v RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) FROM t", "sparksql")
+    check_val_accept("SELECT max(x) OVER (ROWS CAST(1 AS INT) + 2 PRECEDING), max(x) OVER (RANGE :n FOLLOWING) FROM t", "sparksql")
+    check_val_error("SELECT max(x) OVER (GROUPS 1 PRECEDING) FROM t", "sparksql", "ROWS or RANGE")
+    check_val_error("SELECT max(x) OVER (RANGE 'NaN' DAY PRECEDING) FROM t", "sparksql", "PRECEDING or FOLLOWING")
+    for bound in ["x", "current_date", "rand()", "1 + y", "CAST(x AS INT)"] {
+        check_val_error("SELECT max(x) OVER (ROWS $bound PRECEDING) FROM t", "sparksql", "a literal window frame bound")
+    }
+}
+
+test "Spark OVER requires a single static window name" {
+    check_val_accept("SELECT max(x) OVER IDENTIFIER('`one.part`') FROM t", "sparksql")
+    check_val_error("SELECT max(x) OVER IDENTIFIER('one.part') FROM t", "sparksql", "a single identifier")
+    check_val_error("SELECT max(x) OVER (IDENTIFIER(:win)) FROM t", "sparksql", "a literal identifier")
+    check_val_accept("SELECT max(x) OVER IDENTIFIER(:win) FROM t", "databricks")
+}
+
+test "Spark three-argument datetime calls require an unquoted unit" {
+    check_val_accept("SELECT dateadd(day, n, d), date_add('2024-01-01', n), db.dateadd('day', n, d) FROM t", "sparksql")
+    check_val_accept("SELECT dateadd(unit, n, d), timestampdiff(week, d1, d2) FROM t", "sparksql")
+    check_val_error("SELECT dateadd('day', n, d) FROM t", "sparksql", "an unquoted datetime unit")
+    check_val_error("SELECT timediff(:unit, d1, d2) FROM t", "sparksql", "an unquoted datetime unit")
+    check_val_error("SELECT x = ANY(SELECT 1)", "sparksql", "Expected: ), found: 1")
+}
+
+test "ClickHouse ordinary calls distinguish lambda arguments, aliases and quantifiers" {
+    for expr in [
+        "f(ALL)", "f(DISTINCT,x)", "f(DISTINCT x)", "f(ALL x)", "f(*, t.*)",
+        "f(x, y -> x + y, t.a)", "f(x AS one, y -> x+y)", "f(1, (x) -> x + t.n)",
+        "f(a -> a, (x, y) -> x + y)", "arrayMap((x,) -> x + 1, t.a)",
+        "f((x AS y) -> x)", "f(() -> 1)", "f((a.b, c.d,) -> 1)",
+        "CAST(* AS Nullable(UInt8))", "CAST(t.x lhs AS String)", "CAST(t.x AS lhs AS String)",
+        "TRY_CAST(t.x lhs, 'String' rhs)", "db.cast(t.x AS val)", "SAFE_CAST(t.x)"
+    ] { check_val_accept("SELECT $expr FROM t", "clickhouse") }
+    for expr in ["f(ALL DISTINCT x)", "f(DISTINCT ALL x)"] {
+        check_val_error("SELECT $expr", "clickhouse", "Cannot specify both ALL and DISTINCT")
+    }
+    for expr in ["f(1, x -> x)", "f(1, x, y -> x+y)", "[x -> x, y -> y]"] {
+        check_val_error("SELECT $expr", "clickhouse", "a parenthesized lambda after an argument")
+    }
+    check_val_error("SELECT f(1 AS 'bad')", "clickhouse", "an alias, found: 'bad'")
+    check_val_error("SELECT f(x LIMIT 1)", "clickhouse", "), found: LIMIT")
+    check_val_error("SELECT f(a := 1)", "clickhouse", "), found: :=")
+    check_val_error("SELECT CAST(1 AS UInt64) OVER ()", "clickhouse", "end of statement, found: (")
+}
+
+test "ClickHouse operand aliases yield to the separators of each special form" {
+    for expr in ["trim(x FOR)", "substring(x FOR, y FOR n FOR)", "position(x FOR IN y FOR)",
+        "overlay(x PLACING y FOR FROM z FOR n FOR)", "CAST(x FOR AS String)",
+        "CASE WHEN x WHEN THEN y THEN ELSE z WHEN END", "CASE x END", "CASE x ELSE y END",
+        "CASE (x) AS k ELSE y END", "CASE + x AS a WHEN 1 THEN 2 END", "trim(x SELECT)", "trim(x END)",
+        r"trim(x {label:Identifier})", r"CASE WHEN x {label:Identifier} THEN y END",
+        r"f(x AS {label:Identifier})"] {
+        check_val_accept("SELECT $expr FROM t", "clickhouse")
+    }
+    for expr in ["substring(x FROM y FOR)", "overlay(x PLACING y FROM z FOR)",
+        r"trim(x {label:UInt64})", r"f(x {label:Identifier})", "CASE END END", "CASE ELSE x END",
+        "trim(x ANY)", "CASE WHEN x ALL THEN y END"] {
+        assert (try parse_sql_with_dialect("SELECT $expr FROM t", "clickhouse")).is_err()
+    }
+}
+
+test "ClickHouse permits a final comma on a cast type name" {
+    for expr in ["if(ok, x::UInt64, y::UInt64,)", "f(a + b::Int32(5),)", "f(x::DOUBLE PRECISION,)",
+        "f(x::`UInt32` /* type */,)", "position(x IN y::String,)", "arrayMap(x -> x::Int32,)",
+        "sum(x) OVER (ORDER BY z::UInt64,)"] {
+        check_val_accept("SELECT $expr FROM t", "clickhouse")
+    }
+    for expr in ["f(x,)", "f(x::String,,)", "f(x::String AS y,)", "f((x::UInt64),)", "f(x::UInt64 + y,)",
+        "f(x::Nullable(UInt64),)", "f(x::Decimal(7,2),)", "f(CAST(x AS UInt64),)", "[x::UInt64,]"] {
+        assert (try parse_sql_with_dialect("SELECT $expr FROM t", "clickhouse")).is_err()
+    }
+}
+
+test "ClickHouse lambda declarations contain names and their bodies cannot start another bare lambda" {
+    for prefix in ["SELECT", "EXPLAIN AST SELECT"] {
+        for lhs in ["tuple(a)", "tuple(a,b)", "(tuple(a))", "(f(a))", "(a::UInt64)", "(1)", "(1::UInt64)", "((a,b))"] {
+            check_val_error("$prefix $lhs -> f(a)", "clickhouse", "end of statement, found: ->")
+        }
+        check_val_accept("$prefix (a,b,) -> f(a,b)", "clickhouse")
+    }
+    check_val_error("SELECT x -> y -> z", "clickhouse", "end of statement, found: ->")
+}
+
+test "ClickHouse FILTER predicates and window partitions admit explicit aliases" {
+    for call in ["count(*) FILTER (WHERE ok)", "sum(x) FILTER (WHERE ok AS k) IGNORE NULLS OVER ()",
+        "sum(x) FILTER (WHERE ok) OVER (PARTITION BY y AS z, x AS n ORDER BY id)",
+        "sum(x) OVER (PARTITION BY t.*)", "avg(x) IGNORE", "avg(x) AS FILTER",
+        "sum(x) OVER (PARTITION BY y AS z ORDER BY id AS k DESC ROWS 1 PRECEDING)"] {
+        check_val_accept("SELECT $call FROM t", "clickhouse")
+    }
+    check_val_accept("SELECT sum(x) OVER w FROM t WINDOW w AS (PARTITION BY k AS g)", "clickhouse")
+    check_val_error("SELECT sum(x) FILTER FROM t", "clickhouse", "(, found: FROM")
+    check_val_error("SELECT sum(x) FILTER (ok)", "clickhouse", "WHERE, found: ok")
+    check_val_error("SELECT sum(x) FILTER (WHERE ok k)", "clickhouse", "), found: k")
+    check_val_error("SELECT sum(x) OVER (PARTITION BY k g)", "clickhouse", "found: g")
+    check_val_error("SELECT sum(x) WITHIN GROUP (ORDER BY id)", "clickhouse", "WITHIN GROUP")
+}
+
+test "ClickHouse checks unbounded frame endpoints separately from offset values" {
+    for frame in ["ROWS '2' PRECEDING", "ROWS INTERVAL 1 DAY PRECEDING", "ROWS 1 FOLLOWING",
+        "RANGE BETWEEN CURRENT ROW AND 1 PRECEDING", "GROUPS BETWEEN 2 FOLLOWING AND 1 PRECEDING"] {
+        check_val_accept("SELECT sum(x) OVER (ORDER BY id $frame) FROM t", "clickhouse")
+    }
+    for unit in ["ROWS", "RANGE", "GROUPS"] {
+        check_val_error("SELECT sum(x) OVER ($unit UNBOUNDED FOLLOWING)", "clickhouse", "Invalid window frame start")
+        check_val_error("SELECT sum(x) OVER ($unit BETWEEN CURRENT ROW AND UNBOUNDED PRECEDING)", "clickhouse",
+            "Invalid window frame end")
+    }
+}
+
+test "ClickHouse special operators accept argument aliases without generalizing ordinary calls" {
+    for call in ["substring(s AS text FROM pos AS i FOR n AS size)", "substring(s text, pos i, n size)",
+        "substring(s FROM i, n)", "substring(s, i FOR n)", "substring((s,x) -> x + 1)", "substring(s,x -> x)",
+        "position((h,x) -> x + 1)", "position(needle x IN haystack y)", "position(x AND y IN z)",
+        "position((x IN y), z)", "position(x NOT IN y, z)", "trim(LEADING ch c FROM s AS value)",
+        "trim(s input, ch chars)", "extract(text haystack, regex pattern)", "extract(DOW FROM d value)",
+        "datePart(‘year’ field, d dt)", r"date_part($unit$epoch$unit$, d)", "date_part(x'79656172', d)",
+        "dateAdd(day, t.n n, t.d d)", "timestamp_sub(day, 1 n, t.d dt)", "dateDiff(day, d x, e y, tz z)",
+        "date_diff('day', d x, e y, tz z, extra)", "dateAdd(dates dt, n amount)", "db.substring(x)"] {
+        check_val_accept("SELECT $call FROM t", "clickhouse")
+    }
+    check_val_accept("CREATE TABLE t (src String, s String DEFAULT concat(substring(upper(src) AS u, 1, 3), '-', u)) ENGINE Memory", "clickhouse")
+    for call in ["substring(s)", "substring(s FOR 1)", "substring(s FROM i FOR n, extra)", "substring(1,x -> x)",
+        "position(s)", "position(x IN y, z)", "position((x,y) -> x + y AS n)", "trim(LEADING FROM s)",
+        "trim(ch FROM s)", "extract(DATE FROM d)", "extract('day' FROM d)", "date_part('unknown', d)",
+        "datepart(day,d)", "date_part(“year”,d)", "date_add(day,d)", "date_diff(day x,d,e)",
+        "timestampdiff(day,d,e,tz,extra)", "substr(s x,i y)", "db.substring(s x,i y)", "f(s x)",
+        "substring(s,1) FILTER (WHERE x)", "position(x,y) OVER ()"] {
+        assert (try parse_sql_with_dialect("SELECT $call FROM t", "clickhouse")).is_err()
+    }
+}
+
+test "ClickHouse distinguishes a CASE identifier from a signed CASE operand" {
+    check_val_accept("SELECT CASE + x WHEN 1 THEN 2 ELSE 3 END FROM t", "clickhouse")
+    let sql = "SELECT "
+    for _ in 0..19 { sql.push("(case + ") }
+    sql.push("1")
+    for _ in 0..19 { sql.push(")") }
+    sql.push(" FROM (SELECT 1 AS `case`)")
+    check_val_accept(sql, "clickhouse")
+}
+
+test "ClickHouse OVERLAY and OVERLAYUTF8 distinguish positional and PLACING arguments" {
+    for name in ["overlay", "overlayUTF8"] {
+        check_val_accept("SELECT $name('abc' PLACING '_' FROM 2)", "clickhouse")
+        check_val_accept("SELECT $name(s text PLACING y AS repl FROM i AS pos FOR n width)", "clickhouse")
+        check_val_accept("SELECT $name(s, y, 1, 2), $name(s x)", "clickhouse")
+        for args in ["", "s PLACING x", "s PLACING y FROM n, l", "s, y FROM n"] {
+            assert (try parse_sql_with_dialect("SELECT $name($args)", "clickhouse")).is_err()
+        }
+    }
+    check_val_error("SELECT db.overlayUTF8(s PLACING x FROM i)", "clickhouse", "end of statement, found: (")
+}
+
+test "ClickHouse argument and CASE aliases can bind an intermediate result once" {
+    check_val_accept("SELECT ifNull(sum((x AS a1) IN [y] AS c3 = TRUE), 0)", "clickhouse")
+    check_val_accept("SELECT f(x AS y + z, a AS b[1]), [x AS y + z], arr[x AS k + 1]", "clickhouse")
+    check_val_accept("SELECT CASE x a WHEN y b THEN z c ELSE t.v e END", "clickhouse")
+    check_val_accept("SELECT CASE WHEN x AS c=1 THEN 1 AS one WHEN x=2 THEN one / 2 END", "clickhouse")
+    for sql in ["SELECT f(x AS y + 1 AS z)", "SELECT f(x y + 1)", "SELECT x AS y + 1",
+        "SELECT 1 WHERE x AS y = z", "SELECT CASE WHEN x THEN y AS 'z' END"] {
+        assert (try parse_sql_with_dialect(sql, "clickhouse")).is_err()
+    }
+}
+
+test "Spark constructors accept named fields only in their own expression lists" {
+    check_val_accept("SELECT (a x, b AS y).x, ((a AS x, b)), (a x, b y) IN ((1,2), (3,4)) FROM t", "sparksql")
+    check_val_accept("SELECT STRUCT(), STRUCT(t.* fields, a AS `key`, f(x => v) score).score FROM t", "sparksql")
+    check_val_accept("SELECT (1 AS (x,y), 2 z), STRUCT(a IDENTIFIER('x'), b AS (y, z)) FROM t", "sparksql")
+    check_val_accept("SELECT STRUCT(x => t.a), STRUCT(t.a) OVER (), db.struct(a), `struct`(a) FROM t", "sparksql")
+    check_val_accept("SELECT f((a id, b title)), a IN ((1 x, 2 y)) FROM t", "sparksql")
+    for expr in ["(a x)", "(a AS x)", "((a AS x))"] {
+        check_val_error("SELECT $expr", "sparksql", "a second field in a row constructor")
+    }
+    for expr in ["cube(a AS x)", "`struct`(a AS x)", "STRUCT(a AS x, y => b)", "STRUCT(a AS x) OVER ()",
+        "a IN (1 AS x, 2 AS y)"] {
+        check_val_error("SELECT $expr", "sparksql", "Expected: ), found: AS")
+    }
+    check_val_error("SELECT db.struct(a AS x)", "sparksql", "end of statement, found: (")
+    check_val_error("SELECT STRUCT(a AS \"x\")", "sparksql", "identifier, found:")
+    check_val_error("SELECT (a AS (x, 'y'), b)", "sparksql", "identifier, found: 'y'")
+    check_val_error("SELECT (a AS IDENTIFIER(:x), b)", "sparksql", "a literal identifier")
+    check_val_accept("SELECT (a AS x), f(a AS y) FROM t", "databricks")
+}
+
+test "Spark scalar arguments use static identifier labels and expression values" {
+    check_val_accept("SELECT f(`key` => t.a, b, IDENTIFIER('flag') => c), f(k => v -> v + t.a) FROM t", "sparksql")
+    check_val_accept("SELECT f(DISTINCT), f(DISTINCT x => 1), f(ALL y => 2), f(k => t.*) FROM t", "sparksql")
+    check_val_accept("SELECT f(IDENTIFIER('a.b') => t.a, IDENTIFIER('a-b') => t.b, IDENTIFIER('') => t.c) FROM t", "sparksql")
+    check_val_accept("SELECT f(IDENTIFIER('x' :suffix) => a, IDENTIFIER(?) => b, IDENTIFIER(r'x' ? 'y') => c) FROM t", "sparksql")
+    check_val_accept("SELECT f(IDENTIFIER(: name) => a, IDENTIFIER(:1a) => b, 123x => c) FROM t", "sparksql")
+    check_val_accept("SELECT f(IDENTIFIER(:x'suffix') => a, IDENTIFIER(:n'_id') => b), IDENTIFIER(:x'q').* FROM t", "sparksql")
+    check_val_error("SELECT f(IDENTIFIER(:r'x') => v)", "sparksql", "a parameter name")
+    for label in ["'a' || 'b'", "concat('a','b')", "name", "1", "X'FF'", ":1"] {
+        check_val_error("SELECT f(IDENTIFIER($label) => v)", "sparksql", "found:")
+    }
+    check_val_accept("SELECT trim(x => y), substring(a, pos => n), cast(IDENTIFIER('key') => x) FROM t", "sparksql")
+    check_val_accept("SELECT first(x IGNORE NULLS), last(v IGNORE NULLS), any_value(a IGNORE NULLS) FROM t", "sparksql")
+    check_val_accept("SELECT f(x) FILTER (WHERE active) IGNORE NULLS OVER w FROM t", "sparksql")
+    check_val_error("SELECT f('x' => y)", "sparksql", "identifier, found: 'x'")
+    check_val_error("SELECT f(a.b => y)", "sparksql", "Expected: ), found: =>")
+    check_val_error("SELECT f(a => b AS y)", "sparksql", "Expected: ), found: AS")
+    check_val_error("SELECT f(a VALUE b)", "sparksql", "Expected: ), found: VALUE")
+    check_val_error("SELECT f(a := b)", "sparksql", "Expected: ), found: :=")
+    check_val_error("SELECT f(a IGNORE NULLS)", "sparksql", "Expected: ), found: IGNORE")
+    check_val_error("SELECT first(a RESPECT NULLS)", "sparksql", "Expected: ), found: RESPECT")
+    check_val_error("SELECT f(a ORDER BY b)", "sparksql", "Expected: ), found: ORDER")
+    check_val_error("SELECT f(a LIMIT 1)", "sparksql", "Expected: ), found: LIMIT")
+}
+
+test "Spark lambda heads distinguish parameter lists from named rows" {
+    check_val_accept("SELECT transform(arr, (v,i) -> v + i), x -> y -> x + y FROM t", "sparksql")
+    check_val_accept("SELECT STRUCT((x, y) -> x + y AS add, x -> x + 1 inc)", "sparksql")
+    check_val_accept("SELECT f((x, IDENTIFIER('y')) -> x + y)", "sparksql")
+    for expr in ["(x)", "(a x, b y)", "(a AS x,b AS y)", "a.b", "f(x)"] {
+        check_val_error("SELECT $expr -> x + 1", "sparksql", "found: ->")
     }
 }

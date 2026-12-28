@@ -1,0 +1,47 @@
+namespace flowscope
+
+test "Snowflake scoped SHOW, EXPLAIN and dbt project options retain SQL boundaries" {
+    check_utility("SHOW TERSE DATABASES HISTORY LIKE 'a' LIMIT 1 FROM 'b' WITH PRIVILEGES USAGE, MODIFY; SHOW FUNCTIONS LIKE 'x' IN CLASS cls", "snowflake")?
+    check_utility("EXPLAIN USING JSON SELECT 1; EXECUTE DBT PROJECT IF EXISTS FROM WORKSPACE ws ARGS='run' WRITEBACK=false ENV_VARS=('env'='prod')", "snowflake")?
+    check_utility(r"EXECUTE DBT PROJECT d.s.p IMPORTS=(SYSTEM$DBT_GET_LAST_SUCCESSFUL_RUN_TARGET() AS 'state') EXTERNAL_ACCESS_INTEGRATIONS=(i)", "snowflake")?
+    check_val_error("EXPLAIN USING XML SELECT 1", "snowflake", "explain format, found: XML")
+    check_val_error("SHOW FUNCTIONS IN CLASS", "snowflake", "identifier, found: EOF")
+    check_val_error("EXECUTE DBT PROJECT FROM ws", "snowflake", "WORKSPACE, found: ws")
+    check_val_error("EXECUTE DBT PROJECT p ARGS='a' ARGS='b'", "snowflake", "distinct project option")
+    check_val_error("EXECUTE DBT PROJECT p ENV_VARS=('x'=)", "snowflake", "string literal, found: )")
+}
+
+test "Snowflake DEFINE resources use typed CREATE definitions and task bodies" {
+    check_utility("DEFINE TABLE db.s.t(id INT); DEFINE VIEW db.s.v AS SELECT id FROM db.s.t", "snowflake")?
+    check_utility("DEFINE TASK heartbeat WAREHOUSE=wh STARTED AS CALL tick(); DEFINE APPLICATION ROLE app_role", "snowflake")?
+    check_utility("DEFINE PIPE ingest AS COPY INTO dest FROM @src FILE_FORMAT=(TYPE=CSV)", "snowflake")?
+    check_utility("ATTACH DATA METRIC FUNCTION schema.f TO DYNAMIC TABLE db.s.t ON (id) EXPECTATION uniqueness (VALUE=0)", "snowflake")?
+    check_val_error("DEFINE VIEW v AS SELECT * FROM", "snowflake", "identifier, found: EOF")
+    check_val_error("DEFINE PIPE p AS SELECT 1", "snowflake", "COPY, found: SELECT")
+    check_val_error("DEFINE TASK heartbeat STARTED AS", "snowflake", "an SQL statement, found: EOF")
+    check_val_error("DEFINE TABLE t (id int)", "postgres", "an SQL statement, found: DEFINE")
+    check_val_error("ATTACH DATA METRIC FUNCTION f TO TABLE t ON (a,)", "snowflake", "identifier, found: )")
+}
+
+test "Snowflake DESCRIBE and UNDROP check object kinds and routine signatures" {
+    check_utility("DESCRIBE AGGREGATION POLICY db.s.policy; DESC NETWORK RULE rule; DESC MCP SERVER srv; DESC SECRET s", "snowflake")?
+    check_utility("DESC RESULT LAST_QUERY_ID(); DESC RESULT 'id'; DESC PROCEDURE p(INT,NUMBER(10,2)); DESCRIBE EXTERNAL TABLE t TYPE=STAGE", "snowflake")?
+    check_utility("SHOW TABLES IN APPLICATION PACKAGE db.pkg; SHOW SCHEMAS IN APPLICATION app", "snowflake")?
+    check_utility("UNDROP EXTERNAL VOLUME v; UNDROP SNAPSHOT IDENTIFIER('old') RENAME TO recent; UNDROP ICEBERG TABLE db.t", "snowflake")?
+    check_val_error("DESC TABLE t TYPE=INDEX", "snowflake", "STAGE, found: INDEX")
+    check_val_error("DESC RESULT LAST_QUERY_ID", "snowflake", "(, found: EOF")
+    check_val_error("DESC FUNCTION f(INT,)", "snowflake", "data type")
+    check_val_error("UNDROP DYNAMIC VIEW v", "snowflake", "UNDROP object type, found: DYNAMIC")
+    check_val_error("UNDROP SNAPSHOT old RENAME TO", "snowflake", "identifier, found: EOF")
+}
+
+test "Snowflake GET and PUT require a local file URL and a stage in the right order" {
+    check_utility(r#"PUT file:///tmp/a--b/a".csv @dest; GET @%t file://C:\temp\load"#, "snowflake")?
+    check_utility("GET @%orders 'file:///dir/input.csv' PATTERN='.*csv' PARALLEL=2", "snowflake")?
+    check_utility("PUT 'file:///dir/input.csv' @~/tmp/ AUTO_COMPRESS=TRUE OVERWRITE=FALSE SOURCE_COMPRESSION=gzip", "snowflake")?
+    check_val_error("PUT 's3://bucket/file' @dest", "snowflake", "file:// location, found:")
+    check_val_error("GET src 'file:///dir'", "snowflake", "stage location, found: src")
+    check_val_error("PUT 'file:///dir' @dest PATTERN='.*'", "snowflake", "transfer option, found: PATTERN")
+    check_val_error("GET @src 'file:///dir' PARALLEL=two", "snowflake", "literal int, found: two")
+    check_val_error("GET @src 'file:///dir' PARALLEL=1 PARALLEL=2", "snowflake", "distinct transfer option, found: PARALLEL")
+}

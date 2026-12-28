@@ -1,0 +1,37 @@
+namespace flowscope
+
+test "Flink session commands validate modules, properties, jars and jobs" {
+    check_utility("USE MODULES hive, core; LOAD MODULE hive WITH ('hive-version'='3.1.3'); UNLOAD MODULE hive", "flink")?
+    check_utility("SET table.local-time-zone = UTC; SET execution.checkpointing.interval = 5 s; RESET; RESET 'table.planner'; RESET table.local-time-zone", "flink")?
+    check_utility("ADD JAR 'a.jar'; REMOVE JAR 'a.jar'; STOP JOB 'abc' WITH SAVEPOINT WITH DRAIN", "flink")?
+    check_val_error("USE MODULES hive,", "flink", "identifier, found: EOF")
+    check_val_error("UNLOAD MODULE hive WITH ('k'='v')", "flink", "end of statement, found: WITH")
+    check_val_error("ADD JAR ; SELECT 1", "flink", "string literal, found: ;")
+    check_val_error("STOP JOB 'abc' WITH STOP", "flink", "end of statement, found: WITH")
+    check_val_error("SET checkpointing.interval = ;", "flink", "identifier, found: ;")
+    check_val_error("STOP JOB 'abc'", "postgres", "an SQL statement, found: STOP")
+}
+
+test "Flink compile and execute plans own complete insert statement sets" {
+    check_utility("COMPILE PLAN 'a.json' IF NOT EXISTS FOR INSERT INTO t SELECT * FROM src; EXECUTE PLAN 'a.json'", "flink")?
+    check_utility("COMPILE AND EXECUTE PLAN 'a.json' FOR STATEMENT SET BEGIN INSERT INTO t SELECT 1; INSERT INTO u SELECT 2; END", "flink")?
+    check_utility("BEGIN STATEMENT SET; INSERT INTO sink SELECT * FROM src; END; SELECT 1", "flink")?
+    check_utility("EXPLAIN ESTIMATED_COST, PLAN_ADVICE EXECUTE STATEMENT SET BEGIN INSERT INTO a SELECT * FROM b; END", "flink")?
+    check_utility("EXPLAIN CHANGELOG_MODE, JSON_EXECUTION_PLAN PLAN FOR SELECT * FROM src", "flink")?
+    check_val_error("COMPILE PLAN 'a' INSERT INTO t SELECT 1", "flink", "FOR, found: INSERT")
+    check_val_error("EXECUTE STATEMENT SET BEGIN END", "flink", "INSERT, found: END")
+    check_val_error("EXECUTE STATEMENT SET BEGIN SELECT 1; END", "flink", "INSERT, found: SELECT")
+    check_val_error("BEGIN STATEMENT SET INSERT INTO t SELECT 1; END", "flink", ";, found: INSERT")
+    check_val_error("EXECUTE STATEMENT SET BEGIN INSERT INTO t SELECT 1 END", "flink", ";, found: END")
+    check_val_error("EXPLAIN PLAN_ADVICE, SELECT 1", "flink", "EXPLAIN detail, found: SELECT")
+}
+
+test "Flink SHOW and DESCRIBE bind the selected object and any filters" {
+    check_utility("SHOW CATALOGS NOT ILIKE '%test%'; SHOW CURRENT CATALOG; SHOW CREATE OR ALTER MATERIALIZED TABLE db.t", "flink")?
+    check_utility("SHOW PARTITIONS t PARTITION (id=100, dt='2026-01-01'); SHOW USER FUNCTIONS IN db; SHOW FULL MODULES", "flink")?
+    check_utility("DESC JOB '1234'; DESCRIBE FUNCTION EXTENDED f; DESC DATABASE EXTENDED cat.db; SHOW COLUMNS IN t LIKE 'id%'", "flink")?
+    check_val_error("SHOW COLUMNS t", "flink", "FROM or IN, found: t")
+    check_val_error("SHOW TABLES NOT LIKE", "flink", "string literal, found: EOF")
+    check_val_error("SHOW CREATE OR ALTER VIEW v", "flink", "MATERIALIZED, found: VIEW")
+    check_val_error("DESC JOB 123", "flink", "string literal, found: 123")
+}

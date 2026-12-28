@@ -1,0 +1,239 @@
+namespace flowscope
+
+test "Spark recursive CTE limits apply to one named query and require unsigned Int32 levels" {
+    check_val_accept("WITH RECURSIVE r(level) MAX RECURSION LEVEL 35 AS (VALUES 0 UNION ALL SELECT level+1 FROM r WHERE level<10) SELECT * FROM r", "sparksql")
+    check_val_accept("WITH RECURSIVE r MAX RECURSION LEVEL 0 (SELECT 1), s(x) MAX RECURSION LEVEL 2147483647 AS (SELECT 2) SELECT * FROM s", "sparksql")
+    check_val_accept("WITH RECURSIVE q(SELECT) MAX RECURSION LEVEL 3 AS (SELECT 1) SELECT * FROM q", "sparksql")
+    check_val_accept("WITH recursive(n) AS (SELECT 1) SELECT n FROM recursive", "sparksql")
+    check_val_accept("WITH q(SELECT) (SELECT 1) SELECT * FROM q", "sparksql")
+    check_val_accept("WITH q (SELECT 1) (SELECT 2)", "sparksql")
+    let plain = "WITH q(n) MAX RECURSION LEVEL 1 AS (SELECT 1) SELECT * FROM q"
+    check_val_error(plain, "sparksql", "AS, found: MAX")
+    for level in ["-1", "+1", "1.5", "1e1", "1L", "1_0", "2147483648", "92233720368547758080", "ALL", "?", ""] {
+        let sql = "WITH RECURSIVE r MAX RECURSION LEVEL $level AS (SELECT 1) SELECT * FROM r"
+        assert (try parse_sql_with_dialect(sql, "sparksql")).is_err()
+    }
+    check_val_error("WITH RECURSIVE t MAX RECURSION 3 AS (SELECT 1) SELECT * FROM t", "sparksql", "LEVEL")
+    check_val_error("WITH RECURSIVE t MAX RECURSION LEVEL 3 AS (SELECT 1) SELECT * FROM t", "postgres", "AS, found: MAX")
+}
+
+test "Spark CTE duplicate names compare literal and quoted identifiers within a WITH list" {
+    for name in ["src", "Src", "`SRC`", "IDENTIFIER('src')", "IDENTIFIER('`SRC`')"] {
+        let sql = "WITH src(x) AS (SELECT 1), $name(y) AS (SELECT 2) SELECT * FROM src"
+        check_val_error(sql, "sparksql", "Duplicate CTE name")
+    }
+    check_val_accept("WITH src AS (SELECT 1), `SRC ` AS (SELECT 2) SELECT * FROM src", "sparksql")
+    check_val_accept("WITH src AS (SELECT 1) SELECT * FROM (WITH src AS (SELECT 2) SELECT * FROM src) t", "sparksql")
+}
+
+test "Spark grouping sets nest and only permit empty groups within GROUPING SETS" {
+    for keys in ["all, city", "all+1", "all[1]", "all.city", "all WITH CUBE", "ROLLUP((k,v),x)",
+        "CUBE()", "CUBE(x)+1", "CUBE(a), ROLLUP(b)", "a, b GROUPING SETS((a,b),(b),())",
+        "GROUPING SETS((x)+1,(), GROUPING SETS((a,b),ROLLUP(x), CUBE(y,z)))"] {
+        check_val_accept("SELECT k, count(*) FROM data GROUP BY $keys", "sparksql")
+    }
+    for keys in ["()", "x, ()", "ROLLUP(())", "CUBE(x,())", "GROUPING SETS()", "GROUPING SETS(x,)",
+        "x WITH TOTALS", "x WITH CUBE WITH ROLLUP", "x WITH CUBE GROUPING SETS((a),())",
+        "GROUPING SETS((a),()) WITH CUBE", "x GROUPING SETS(GROUPING SETS(y))"] {
+        assert (try parse_sql_with_dialect("SELECT k FROM t GROUP BY $keys", "sparksql")).is_err()
+    }
+    let keys = "x"
+    for _ in 0..54 { keys = "GROUPING SETS($keys)" }
+    check_val_error("SELECT k FROM t GROUP BY $keys", "sparksql", "recursion limit exceeded")
+}
+
+test "Spark disambiguates a quantifier from a column named ALL or DISTINCT" {
+    for word in ["all", "distinct"] {
+        for suffix in ["", ", city FROM data", ".k FROM t", "[1] FROM t", " * 2 FROM t", " / 2 FROM t",
+            " = 1 FROM t", " ::INT FROM t", " GROUP BY k", " ORDER BY k", " UNION ALL SELECT 1",
+            " FROM db.t", " FROM t AS x", " FROM t JOIN u USING(k)", " FROM range(3)", " |> LIMIT 1"] {
+            check_val_accept("SELECT $word$suffix", "sparksql")
+        }
+        for suffix in [" * FROM t", " * FROM (SELECT x FROM t) q", " * EXCEPT(x) FROM t", " + 2 FROM t", " FROM t"] {
+            check_val_accept("SELECT $word$suffix", "sparksql")
+        }
+    }
+    check_val_accept("SELECT all, city, count(*) FROM data GROUP BY all, city", "sparksql")
+    check_val_accept("TABLE data |> SELECT all, city", "sparksql")
+    check_val_accept("SELECT ALL DISTINCT x FROM data", "sparksql")
+    check_val_accept("SELECT DISTINCT ALL x FROM data", "sparksql")
+    for sql in ["SELECT ALL DISTINCT 1", "SELECT DISTINCT ALL 1", "SELECT DISTINCT a,",
+        "SELECT ALL * 2 +", "SELECT ALL FROM t JOIN u ON"] {
+        assert (try parse_sql_with_dialect(sql, "sparksql")).is_err()
+    }
+    check_val_error("SELECT ALL DISTINCT x FROM data", "databricks", "Cannot specify ALL then DISTINCT")
+    check_val_error("SELECT DISTINCT ALL x FROM data", "postgres", "Cannot specify DISTINCT then ALL")
+}
+
+test "Spark window declarations allow forward references directly to a specification" {
+    for windows in ["w AS (), W AS ()", "w AS z, z AS (PARTITION BY x)",
+        "w AS (), z AS (w)", "w AS IDENTIFIER('z'), z AS ()",
+        "w AS (IDENTIFIER('z')), IDENTIFIER('z') AS (ORDER BY x)"] {
+        check_val_accept("SELECT x FROM t WINDOW $windows", "sparksql")
+    }
+    for name in ["w", "`w`", "IDENTIFIER('w')"] {
+        check_val_error("SELECT x FROM t WINDOW w AS (), $name AS ()", "sparksql", "Duplicate window name")
+    }
+    for windows in ["w AS w", "w AS (w)", "w AS missing", "w AS z, z AS w", "w AS (), z AS w, x AS z",
+        "w AS (), z AS W", "w AS (IDENTIFIER('z')), z AS (x), x AS ()"] {
+        check_val_error("SELECT x FROM t WINDOW $windows", "sparksql", "a window specification")
+    }
+    check_val_accept("SELECT sum(x) OVER w FROM t WINDOW z AS ()", "sparksql")
+    check_val_accept("SELECT x WINDOW IDENTIFIER('w') AS ()", "sparksql")
+    check_val_accept("TABLE t |> SELECT sum(v) OVER w WINDOW IDENTIFIER('w') AS (), W AS ()", "sparksql")
+    check_val_accept("TABLE t |> SELECT sum(v) OVER IDENTIFIER('w') WINDOW w AS ()", "sparksql")
+    check_val_error("TABLE t |> SELECT x WINDOW w AS other", "sparksql", "a window specification")
+}
+
+test "Spark attaches result clauses after a complete set, table, pipe or FROM body" {
+    for sql in [
+        "TABLE t DISTRIBUTE BY id SORT BY seq DESC",
+        "SELECT k FROM t UNION ALL SELECT k FROM u CLUSTER BY k",
+        "TABLE t |> WHERE k=1 ORDER BY id WINDOW w AS (PARTITION BY k) LIMIT 2 OFFSET 1",
+        "SELECT x FROM t WINDOW first AS () QUALIFY ok WINDOW second AS ()",
+        "SELECT x FROM t WINDOW w AS () ORDER BY x WINDOW w AS ()",
+        "SELECT 1 LIMIT ALL OFFSET 2", "SELECT 1 LIMIT 1 + 2 OFFSET :skip",
+        "FROM t SELECT x ORDER BY x LIMIT 1 SELECT y SORT BY y",
+        "FROM t SELECT x LIMIT 1 UNION SELECT x FROM u",
+        "TABLE t |> ORDER BY x LIMIT ALL |> SELECT x",
+        "TABLE t |> SORT BY k DISTRIBUTE BY k LIMIT 2",
+        "TABLE t |> DISTRIBUTE BY k SORT BY x DISTRIBUTE BY y",
+    ] { check_val_accept(sql, "sparksql") }
+    for suffix in ["ORDER BY x CLUSTER BY y", "ORDER BY x DISTRIBUTE BY y", "ORDER BY x SORT BY y",
+        "CLUSTER BY x DISTRIBUTE BY y", "CLUSTER BY x SORT BY y", "SORT BY y DISTRIBUTE BY x",
+        "OFFSET 1 LIMIT 2", "OFFSET 1 ROWS", "FETCH FIRST 1 ROW ONLY", "FETCH NEXT 5 ROWS ONLY",
+        "FOR UPDATE", "FOR SHARE", "CONNECT BY PRIOR x=y", "QUALIFY x WINDOW w AS () ORDER BY x",
+        "SORT BY x UNION SELECT k FROM u", "UNION BY NAME SELECT k FROM u"] {
+        assert (try parse_sql_with_dialect("SELECT k FROM t $suffix", "sparksql")).is_err()
+    }
+    check_val_accept("SELECT TOP x, top + 1, TOP(10) AS z FROM t", "sparksql")
+    check_val_error("SELECT TOP 10 x FROM t", "sparksql", "found: 10")
+    check_val_error("SELECT x INTO tmp FROM t", "sparksql", "a SELECT without INTO")
+    check_val_accept("SELECT TOP 10 x FROM t", "mssql")
+    check_val_accept("SELECT x FROM t FETCH FIRST 2 ROWS ONLY", "postgres")
+}
+
+test "Spark standalone lint permits SQLFluff result clauses with complete counts and orderings" {
+    let config = fix_config(["LINT_LT_001"])
+    for suffix in ["ORDER BY x DISTRIBUTE BY y", "CLUSTER BY x SORT BY y",
+        "FETCH FIRST 1 ROW ONLY", "FETCH NEXT 2 ROWS WITH TIES"] {
+        let sql = "SELECT x FROM t $suffix"
+        assert (try parse_sql_with_dialect(sql, "sparksql")).is_err()
+        assert !fix_errors(lint_source(sql, "sparksql", config, .None), "PARSE_ERROR")
+    }
+    for suffix in ["ORDER BY x DISTRIBUTE BY", "CLUSTER BY x SORT BY", "FETCH FIRST", "FETCH FIRST ROWS ONLY",
+        "FETCH FIRST 1 ROW", "FETCH 1 ROW ONLY", "FETCH NEXT 2 ROWS WITH"] {
+        assert fix_errors(lint_source("SELECT x FROM t $suffix", "sparksql", config, .None), "PARSE_ERROR")
+    }
+}
+
+test "Spark aliases distinguish a complete expression from an unfinished query" {
+    for sql in ["SELECT 1.2f(x)", "SELECT 1 (x,y) FROM t", "SELECT explode(xs) (k,v) FROM t",
+        "SELECT 1 (IDENTIFIER('x'),y) FROM t", "SELECT 1 AS (IDENTIFIER('x'), y)", "SELECT * (a,b) FROM t",
+        "SELECT (id) SELECT", "VALUES (id) SELECT", "VALUES (id) FROM", "SELECT x TOP FROM t"] {
+        check_val_accept(sql, "sparksql")
+    }
+    for sql in ["SELECT 1 ()", "SELECT 1 (x,)", "SELECT 1 ('x')", "SELECT 1 (1)", "SELECT a AS \"x\"",
+        "SELECT a AS (x, \"y\")", "SELECT x FROM", "SELECT x WHERE", "FROM t SELECT"] {
+        assert (try parse_sql_with_dialect(sql, "sparksql")).is_err()
+    }
+    check_val_error("SELECT 1 (x,y) FROM t", "databricks", "end of statement")
+}
+
+test "Spark scalar VALUES preserves ordinary column and arithmetic expressions" {
+    for sql in ["SELECT (VALUES 1)", "SET VAR t = (VALUES 1)", "SELECT (VALUES x)",
+        "SELECT (VALUES (1) AS t(x))", "SELECT x FROM t WHERE x IN (VALUES 1,2)",
+        "SELECT (values), (values + 1), (values * 2), (values.k), (values[0]) FROM t"] {
+        check_val_accept(sql, "sparksql")
+    }
+    for sql in ["SELECT (VALUES 1,)", "SELECT (VALUES 1 +)", "SET VAR t=(VALUES 1,2 AS)"] {
+        assert (try parse_sql_with_dialect(sql, "sparksql")).is_err()
+    }
+    for row in ["values + 1", "values - 1", "values(1,2)", "values(1 x, 2 y)", "values(1)+2"] {
+        let t = lex("($row)", "sparksql")
+        assert val_scalar_relation(t.view_of(), 1, "sparksql")
+    }
+    for column in ["values", "values * 1", "values.k", "values[0]", "values(1),(2)",
+        "values()", "values(1) OVER (ORDER BY id)", "values(1) FILTER (WHERE a=1)"] {
+        let t = lex("($column)", "sparksql")
+        assert !val_scalar_relation(t.view_of(), 1, "sparksql")
+    }
+}
+
+test "Spark VALUES rows accept whole expressions, named fields and scalar subqueries" {
+    for sql in ["SELECT * FROM VALUES (1 AS a, 2 AS b), (3 x, 4 y) AS data(k,v)",
+        "VALUES (1 + 2) * 3, (4) + 5 AS t(n)", "VALUES (1), VALUES(2)",
+        "SELECT * FROM VALUES (1), (SELECT value FROM src) AS data(v)",
+        "SELECT (VALUES (SELECT value FROM src))", "SET VAR x=(VALUES (SELECT x FROM src))",
+        "SELECT (VALUES (1 AS k, 2 AS v))", "SELECT x FROM t WHERE x IN (VALUES (1),(2) AS t(x))",
+        "SELECT * FROM (VALUES (1,2)) AS outer_alias(a)", "VALUES (1,2), (3), (x)",
+        "VALUES (1,2), (SELECT x FROM src)", "VALUES (x, y) AS t(one)",
+        "VALUES (1, ?) AS t(one)", "VALUES (1, current_timestamp()) AS t(one)",
+        "VALUES ROW(1,2) AS t(one)", "VALUES STRUCT(1,2) AS IDENTIFIER('v')"] {
+        check_val_accept(sql, "sparksql")
+    }
+    for sql in ["VALUES (1 AS x)", "VALUES (1 AS,)", "VALUES (SELECT x FROM src WHERE)", "VALUES (1),",
+        "VALUES (1) +", "VALUES 1, VALUES 2", "SELECT 1 UNION VALUE (1)"] {
+        assert (try parse_sql_with_dialect(sql, "sparksql")).is_err()
+    }
+}
+
+test "Spark checks literal row widths and direct aliases before analysis" {
+    let config = fix_config(["LINT_LT_001"])
+    for sql in ["VALUES (1,2), (3)", "VALUES (1,2), (3,4,5)", "VALUES 1, (2,3)",
+        "SELECT * FROM VALUES ('one',2.0),('two') AS t(a,b)",
+        "SELECT * FROM (VALUES (1,2),(3)) AS t(a,b)"] {
+        check_val_error(sql, "sparksql", "matching VALUES row widths")
+        assert !fix_errors(lint_source(sql, "sparksql", config, .None), "PARSE_ERROR")
+    }
+    for rows in ["(1,2)", "((1,2))", "(1,(2,3))", "((1,2),3)", "(-1,-2)", "(1+2,3)",
+        "(1 AS k,2 AS v)", "(1 k,2 v)", "(TRUE, NULL)", "(DATE '2025-01-01',1)", "STRUCT(1,2)"] {
+        check_val_error("SELECT * FROM VALUES $rows AS t(a)", "sparksql", "2 column aliases")
+        check_val_accept("SELECT * FROM VALUES $rows AS t(a,b)", "sparksql")
+    }
+    check_val_error("SELECT * FROM VALUES (1,2) AS IDENTIFIER('t')(a)", "sparksql", "2 column aliases")
+    check_val_error("VALUES (1), (2) AS t(IDENTIFIER('a'),b)", "sparksql", "1 column")
+    check_val_error("VALUES STRUCT() AS t(a)", "sparksql", "0 column aliases")
+    check_val_error("VALUES STRUCT(), (1)", "sparksql", "matching VALUES row widths")
+    check_val_error("VALUES (1::INT, 2) AS t(a)", "sparksql", "2 column aliases")
+    check_val_accept("VALUES (1+2.0,3) AS t(a)", "sparksql")
+    check_val_accept("VALUES (1/2,3) AS t(a)", "sparksql")
+    assert !fix_errors(lint_source("SELECT * FROM VALUES (1,2) AS t(a)", "sparksql", config, .None), "PARSE_ERROR")
+    assert fix_errors(lint_source("VALUES (1,2), (3,)", "sparksql", config, .None), "PARSE_ERROR")
+}
+
+test "Spark VALUES visitor exposes one range per complete row and stops before an alias" {
+    let sql = "VALUES (SELECT x FROM src), (1+2) * 3 AS v(a)"
+    let tokens = lex(sql, "sparksql")
+    let p = ValParser { t: tokens.view_of(), sql, dialect: "sparksql", i: 1 }
+    let rows: Vec<Span> = []
+    let width = val_spark_values(mut p, false, { row => rows.push(row) })?
+    assert width.is_none() && rows.len() == 2
+    assert rows[0] == Span { start: 1, end: 7 }
+    assert rows[1] == Span { start: 8, end: 15 }
+    assert val_key(p) == "AS"
+}
+
+test "Spark terminal projection labels respect script delimiters and closed queries" {
+    for sql in ["SELECT 1 END", "SELECT a END FROM t", "SELECT a END, b FROM t",
+        "SELECT (SELECT a end)", "SELECT (SELECT a from)", "SELECT (SELECT a as)"] {
+        check_val_accept(sql, "sparksql")
+    }
+    check_utility("BEGIN SELECT 1 END; END", "sparksql")?
+    check_utility("BEGIN DECLARE EXIT HANDLER FOR DIVIDE_BY_ZERO SELECT 1 END; END", "sparksql")?
+    check_utility("BEGIN SELECT CASE WHEN x THEN 1 ELSE 2 END; END", "sparksql")?
+    for sql in ["BEGIN SELECT 1 END", "SELECT x FROM", "SELECT x AS", "SELECT x WHERE"] {
+        assert (try parse_sql_with_dialect(sql, "sparksql")).is_err()
+    }
+    check_val_error("SELECT (SELECT a from)", "postgres", "identifier")
+    check_val_error("SELECT (SELECT a as)", "postgres", "identifier")
+}
+
+test "Spark VALUES as an EXISTS argument can also be a column or a function" {
+    for sql in ["SELECT exists(VALUES), exists(VALUES * 1), exists(VALUES.x) FROM t",
+        "SELECT exists(VALUES 1)", "SELECT exists(VALUES (1), (2))",
+        "SELECT (VALUES (1 x, 2 y))", "SELECT (values(1) OVER (PARTITION BY x))",
+        "SELECT (values(1,2) FILTER (WHERE x=1))"] { check_val_accept(sql, "sparksql") }
+    check_val_error("SELECT exists(VALUES 1,)", "sparksql", "an expression")
+    check_val_error("SELECT exists(VALUES)", "postgres", "Expected: (")
+}

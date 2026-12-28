@@ -1,0 +1,90 @@
+namespace flowscope
+
+// SQLFluff rule references are ASCII. An unmatched '[' is a literal.
+// Keep one retry point for the most recent star, without recursive expansion.
+priv fn lint_selector_glob(pattern: str, reference: str) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    let resume: u64 = 0
+    let consumed: u64 = 0
+    while j < reference.len() {
+        let b = std.text.ascii_lower(reference.byte(j))
+        if i < pattern.len() {
+            let ch = pattern.byte(i)
+            if ch == '*' {
+                i += 1
+                resume = i
+                consumed = j
+                continue
+            }
+            if ch == '?' || ch == b {
+                i += 1
+                j += 1
+                continue
+            }
+            if ch == '[' {
+                let end = std.bytes.find_byte(pattern, i + 1, pattern.len(), ']')
+                if end < pattern.len() && lint_selector_class(pattern[i + 1..end], b) {
+                    i = end + 1
+                    j += 1
+                    continue
+                }
+            }
+        }
+        if resume == 0 { return false }
+        consumed += 1
+        j = consumed
+        i = resume
+    }
+    while i < pattern.len() && pattern.byte(i) == '*' { i += 1 }
+    i == pattern.len()
+}
+
+priv fn lint_selector_class(chars: str, b: u8) -> bool {
+    let negate = chars.starts_with("!")
+    let i: u64 = if negate { 1 } else { 0 }
+    if i == chars.len() { return false }
+    while i < chars.len() {
+        if i + 2 < chars.len() && chars.byte(i + 1) == '-' {
+            if chars.byte(i) <= b && b <= chars.byte(i + 2) { return !negate }
+            i += 3
+        } else {
+            if chars.byte(i) == b { return !negate }
+            i += 1
+        }
+    }
+    negate
+}
+
+priv fn lint_selector_matches(pattern: str, rule: LintRule) -> bool {
+    let family = rule.name.find(".") ?? rule.name.len()
+    if lint_selector_glob(pattern, rule.name[..family]) ||
+        (rule.core && lint_selector_glob(pattern, "core")) ||
+        (rule.name.starts_with("aliasing.unique.") && lint_selector_glob(pattern, "aliasing.unique")) {
+        return true
+    }
+    let short = "${rule.code[5..7]}${rule.code[9..]}"
+    if lint_selector_glob(pattern, short) || (pattern.starts_with("lint_") && lint_selector_glob(pattern, rule.code)) ||
+        lint_selector_glob(pattern, rule.name) { return true }
+    if !rule.aliases.is_empty() {
+        for alias in rule.aliases.split(",") {
+            if lint_selector_glob(pattern, alias) { return true }
+        }
+    }
+    false
+}
+
+priv fn lint_expand_selector(reference: str, mut selected: Set<str>) {
+    if canonicalize_rule_code(reference) is .Some(code) {
+        let _ = selected.insert(code)
+        return
+    }
+    let pattern = lower(lint_trim(reference))
+    if pattern.is_empty() { return }
+    let all = lint_selector_glob(pattern, "all")
+    for rule in LINT_RULES {
+        if all || lint_selector_matches(pattern, rule) {
+            let _ = selected.insert(rule.code.clone())
+        }
+    }
+}

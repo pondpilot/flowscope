@@ -1,0 +1,36 @@
+namespace flowscope
+
+// IMPORT INTO (...) declares output columns. Only INTO name writes a
+// table, and only the database transfer's TABLE clause names a source.
+priv fn dml_exasol_import_ranges(t: Vec<Token>, start: u64, end: u64) -> DmlInsert {
+    let ranges = DmlInsert {}
+    let p = ValParser { t: t.view_of()[..end], i: start + 1, sql: "", dialect: "exasol" }
+    if val_take(mut p, "INTO") {
+        if val_key(p) != "(" {
+            let first = p.i
+            if (try val_name(mut p)).is_err() { return ranges }
+            ranges.targets.push(Span { start: first, end: p.i })
+        }
+        if val_key(p) == "(" { p.i = infer_step(t, p.i, end) }
+    }
+    if !val_take(mut p, "FROM") || !(val_key(p) is "EXA" | "ORA" | "JDBC") { return ranges }
+    if val_take(mut p, "JDBC") {
+        if !val_pair(mut p, "DRIVER", "=") || (try val_query_string(mut p)).is_err() { return ranges }
+    } else { p.i += 1 }
+    if (try val_exasol_connection(mut p)).is_err() || !val_take(mut p, "TABLE") { return ranges }
+    let first = p.i
+    if (try val_name(mut p)).is_ok() { ranges.source = Span { start: first, end: p.i } }
+    ranges
+}
+
+priv fn dml_exasol_import(mut ctx: Context, t: Vec<Token>, start: u64, end: u64, target: Option<str>) {
+    let ranges = dml_exasol_import_ranges(t, start, end)
+    let sink = if ranges.targets.is_empty() { target.clone() }
+        else { dml_write_target(mut ctx, t, ranges.targets[0]) }
+    let source = ranges.source
+    if source.start >= source.end { return }
+    let raw = rel_table_name(t, source.start, source.end, ctx.reg.dialect)
+    push_scope(mut ctx)
+    rel_source(mut ctx, t, raw, .None, sink)
+    pop_scope(mut ctx)
+}

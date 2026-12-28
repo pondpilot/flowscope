@@ -1,0 +1,22 @@
+namespace flowscope
+
+test "ClickHouse DETACH validates the object kind, cluster and trailing modifiers" {
+    for kind in ["TABLE", "VIEW", "DICTIONARY"] {
+        check_utility("DETACH $kind t", "clickhouse")?
+        check_utility("DETACH $kind IF EXISTS db.obj ON CLUSTER 'eu-west' PERMANENTLY SYNC", "clickhouse")?
+        check_utility("DETACH TEMPORARY $kind t", "clickhouse")?
+        check_utility("EXPLAIN AST DETACH TEMPORARY $kind v", "clickhouse")?
+    }
+    check_utility("DETACH DATABASE t; DETACH DATABASE IF EXISTS db ON CLUSTER 'eu-west' PERMANENTLY SYNC", "clickhouse")?
+    check_utility("DETACH TEMPORARY TABLE IF EXISTS t; DETACH TEMPORARY VIEW v", "clickhouse")?
+    check_utility("DETACH TEMPORARY DICTIONARY d PARALLEL WITH DETACH TABLE {db:Identifier}.t NO DELAY", "clickhouse")?
+    for invalid in ["DETACH OBJECT t", "DETACH TEMPORARY DATABASE d", "DETACH TABLE IF t",
+        "DETACH DATABASE IF EXISTS db.obj ON CLUSTER 'eu-west' PERMANENTLY SYNC",
+        "EXPLAIN AST DETACH DATABASE db.obj", "SELECT * FROM (EXPLAIN AST DETACH TEMPORARY VIEW v)",
+        "DETACH TABLE ON CLUSTER c", "DETACH TABLE IF EXISTS", "DETACH TABLE t ON CLUSTER",
+        "DETACH TABLE t SYNC PERMANENTLY", "DETACH TABLE t PERMANENTLY PERMANENTLY"] {
+        assert (try parse_sql_with_dialect(invalid, "clickhouse")).is_err()
+    }
+    check_val_error("DETACH TABLE t", "postgres", "an SQL statement")
+    check_utility("DETACH DATABASE db", "sqlite")?
+}

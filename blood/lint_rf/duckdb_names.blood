@@ -1,0 +1,165 @@
+namespace flowscope
+
+// A later DuckDB subquery can bind a bare name from an earlier
+// source. Isolation is provable for derived siblings with explicit,
+// non-overlapping outputs. A wildcard, a column mapping, or an
+// unknown input leaves the reference diagnostic without a fix.
+priv fn rf_duck_disjoint(t: Vec<Token>, start: u64, end: u64, block: RfBlock) -> bool {
+    if block.scope.normal == 0 || block.scope.normal + 1 != block.scope.factors ||
+        block.scope.unsafe_alias || !block.scope.values.is_empty() { return false }
+    let names: Set<str> = []
+    let count: u64 = 0
+    for source in block.expressions {
+        if !(source.role is .Derived | .Lateral) { continue }
+        let .Some(alias) = source.owner else { return false }
+        if !t[source.start].word("SELECT") || source.end >= alias ||
+            !(alias == source.end + 1 || alias == source.end + 2 && t[alias - 1].word("AS")) ||
+            alias + 1 < start && (t[alias + 1].upper is "(" | "PIVOT" | "UNPIVOT" | "WITH") { return false }
+        // UNION BY NAME also exposes columns missing from the
+        // left projection. Only use a single SELECT as proof.
+        for at in source.start + 1..source.end {
+            if t[at].depth == t[source.start].depth && lint_set_rhs(t, at, source.end, "duckdb").is_some() {
+                return false
+            }
+        }
+        let _ = names.insert(rf_key(t[alias], "duckdb"))
+        let columns = query_select_parts(t, source.start, source.end, "duckdb").projection
+        let i = columns.start
+        if i >= columns.end { return false }
+        while i < columns.end {
+            let stop = projection_item_end(t, i, columns.end, "duckdb")
+            if stop <= i { return false }
+            let item = projection_item(t, i, stop, "duckdb")
+            if item.wildcard || !projection_simple(t, item.start, item.end, "duckdb") { return false }
+            let name = item.alias ?? (item.end - 1)
+            if !names.insert(rf_output_name(t[name], "duckdb")) { return false }
+            i = stop + 1
+        }
+        count += 1
+    }
+    if count != block.scope.normal { return false }
+    for i in start..end {
+        if t[i].ident() && names.contains(rf_output_name(t[i], "duckdb")) { return false }
+    }
+    true
+}
+
+priv fn rf_duck_macro(doc: LintInput, name: u64, end: u64, rules: RfOptions, mut out: RfFindings) {
+    let t = doc.tokens
+    let _ = rf_relation_path(t, name, end, rules, mut out)
+    for part in lint_duck_macros(doc, name, end) {
+        for (param, stop) in ddl_items(t, part.parameters.start - 1, rules.dialect) {
+            if param >= stop || stop > part.parameters.end { continue }
+            // A typed parameter is a function declaration. An untyped
+            // argument is a naked or quoted identifier in the macro.
+            if param + 1 == stop || (t[param + 1].text is ":=" | "=>") {
+                rf_candidate(t[param], .Other, rules, mut out)
+            }
+        }
+        let body = part.body
+        if part.table {
+            out.pending.push(RfTask { start: body.start, end: body.end, scope: RfScope {} })
+        } else {
+            let block = RfBlock {}
+            rf_add(mut block, body.start, body.end, .Expressions)
+            rf_visit_block(doc, rules, body.start, body.end, block, mut out)
+        }
+    }
+}
+
+priv fn rf_duck_secret(t: Vec<Token>, kind: u64, end: u64, rules: RfOptions, mut out: RfFindings) {
+    let i = rf_exists_name(t, kind + 1, end)
+    if i >= end { return }
+    if !t[i].word("IN") { i = rf_relation_path(t, i, end, rules, mut out) }
+    // Only the object and provider store are names. The option list
+    // can contain arbitrary provider data, even nested SQL expressions.
+    if i < end && (t[i].upper is "IN" | "FROM") { let _ = rf_relation_path(t, i + 1, end, rules, mut out) }
+}
+
+// DuckDB COPY has separate table, query, database-transfer and file
+// option forms. Neither a file path nor a value string is a column.
+priv fn rf_duck_copy(doc: LintInput, start: u64, end: u64, rules: RfOptions, mut out: RfFindings) {
+    let t = doc.tokens
+    let i = start + 1
+    if i >= end { return }
+    if am_pair(t, i, end, "FROM", "DATABASE") {
+        i = rf_relation_path(t, i + 2, end, rules, mut out)
+        if i < end && t[i].word("TO") { let _ = rf_relation_path(t, i + 1, end, rules, mut out) }
+        return
+    }
+    if t[i].text == "(" {
+        rf_copy_query(t, i, end, rules, mut out)
+        i = rf_close(t, i, end) + 1
+    } else {
+        i = rf_relation_path(t, i, end, rules, mut out)
+        i = rf_name_list(t, i, end, rules, mut out)
+    }
+    if i + 1 >= end || !(t[i].upper is "FROM" | "TO") { return }
+    i += 1
+    if t[i].text == "(" { i = rf_close(t, i, end) + 1 }
+    else { i = std.num.max(i + 1, qualified_end(t, i)) }
+    if i < end && t[i].word("WITH") { i += 1 }
+    if i >= end || t[i].text != "(" { return }
+    let block = RfBlock {}
+    for (key, limit) in ddl_items(t, i, rules.dialect) {
+        if key + 1 >= limit || limit > end { continue }
+        match t[key].upper {
+            "FORCE_QUOTE" | "FORCE_NOT_NULL" | "FORCE_NULL" | "PARTITION_BY" | "PARTITIONED_BY" |
+            "PARTITION" | "PARTITIONED" | "ORDER_BY" | "ORDER" => {
+                let first = if t[key + 1].word("BY") { key + 2 } else { key + 1 }
+                rf_add(mut block, first, limit, .Expressions)
+            },
+            "FORMAT" | "COMPRESSION" | "CODEC" | "PARQUET_VERSION" | "GEOPARQUET_VERSION" |
+            "FILENAME_PATTERN" | "FILE_EXTENSION" | "INT96_AS" | "ID_COLUMN" | "GEOMETRY_COLUMN" |
+            "REJECTS_TABLE" | "REJECTS_SCAN" if t[key + 1].ident() =>
+                rf_candidate(t[key + 1], .Other, rules, mut out),
+            _ => (),
+        }
+    }
+    rf_visit_block(doc, rules, start, end, block, mut out)
+}
+
+// Simplified PIVOT and UNPIVOT are complete query operands. The input,
+// value expressions and renamed outputs use different identifier contexts.
+priv fn rf_duck_pivot(doc: LintInput, start: u64, end: u64, rules: RfOptions, mut out: RfFindings) {
+    let t = doc.tokens
+    let p = ValParser { t: t.view_of()[..end], sql: doc.sql, dialect: doc.dialect, i: start + 1 }
+    if !(try val_joins(mut p)).is_ok() { return }
+    let block = RfBlock { scope: RfScope { check_from: false, check_qualification: false, check_style: false } }
+    rf_tables(doc, start + 1, p.i, false, false, rules, mut block, mut out)
+    let depth = t[start].depth
+    let into = rf_next_keyword(t, p.i, end, depth, "INTO")
+    for i in p.i..into {
+        if t[i].depth != depth || !t[i].word("AS") || i + 1 >= into || !rf_alias_token(t[i + 1]) { continue }
+        rf_candidate(t[i + 1], .ColumnAlias, rules, mut out)
+    }
+    let using = rf_next_keyword(t, p.i + 1, into, depth, "USING")
+    rf_add(mut block, p.i + 1, using, .Expressions)
+    rf_add(mut block, using + 1, into, .Expressions)
+    if into + 2 < end && t[into + 1].word("NAME") {
+        rf_candidate(t[into + 2], .Other, rules, mut out)
+        let _ = rf_object_list(t, into + 4, end, rules, mut out)
+    }
+    rf_visit_block(doc, rules, start, end, block, mut out)
+}
+
+priv fn rf_duck_utility(t: Vec<Token>, start: u64, end: u64, rules: RfOptions, mut out: RfFindings) {
+    let i = start + 1
+    if i >= end { return }
+    match t[start].upper {
+        "EXPORT" if t[i].word("DATABASE") => i += 1,
+        "FORCE" if t[i].word("CHECKPOINT") => i += 1,
+        "CHECKPOINT" => (),
+        "SHOW" | "SUMMARIZE" | "DESC" | "DESCRIBE" => {
+            if t[i].word("TABLE") { i += 1 }
+            else if am_pair(t, i, end, "TABLES", "FROM") { i += 2 }
+            else if t[i].upper is "ALL" | "TABLES" | "SCHEMAS" | "DATABASES" | "VARIABLES" { return }
+            if i < end && t[i].kind == "string" {
+                rf_delimited_name(t[i], rules, mut out)
+                return
+            }
+        },
+        _ => return,
+    }
+    let _ = rf_relation_path(t, i, end, rules, mut out)
+}

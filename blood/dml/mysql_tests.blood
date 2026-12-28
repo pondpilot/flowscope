@@ -1,0 +1,247 @@
+namespace flowscope
+
+test "MariaDB DELETE aliases, index hints and partition labels are local to the destination" {
+    for sql in [
+        "DELETE FROM dst a WHERE a.k=1",
+        "DELETE FROM dst AS a WHERE a.k=1",
+        "DELETE FROM dst = a USE INDEX (idx) PARTITION(p) WHERE a.k=1 RETURNING k",
+        "DELETE HISTORY FROM dst AS a FORCE INDEX (idx) PARTITION(p) BEFORE SYSTEM_TIME TIMESTAMP 1",
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, "mariadb")?) == ["dst"]
+        let ctx = dml_test_context("mariadb", .None)
+        dml_test_sql(mut ctx, sql, "DELETE")
+        assert ctx.tracker.produced.len() == 1 && ctx.tracker.produced.contains("dst")
+        assert ctx.nodes.filter { n => n.node_type == "table" }.len() == 1
+        assert !(ctx.nodes.any { n => n.label is "a" | "idx" | "p" })
+    }
+}
+
+test "MySQL table renames keep both object paths and exclude column and index renames" {
+    for dialect in ["mysql", "mariadb"] {
+        for op in ["RENAME", "RENAME AS", "RENAME TO", "RENAME =", "ADD COLUMN a INT, RENAME"] {
+            let sql = "ALTER TABLE sales.old_name $op warehouse.new_name"
+            let _ = parse_sql_with_dialect(sql, dialect)?
+            let result = analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: dialect.clone() }, 0)
+            assert !result.summary.has_errors && result.nodes.len() == 2
+            assert result.edges.any { e => e.source == node_id("table","sales.old_name") &&
+                e.target == node_id("table","warehouse.new_name") && e.operation == .Some("RENAME") }
+            assert result.nodes[1].name_spans == [Span { start: sql.len() - "new_name".len(), end: sql.len() }]
+        }
+        for target in ["COLUMN", "INDEX", "KEY"] {
+            let sql = "ALTER TABLE src RENAME $target old_name TO new_name"
+            let result = analyze_at(AnalyzeRequest { sql, dialect: dialect.clone() }, 0)
+            assert !result.summary.has_errors && result.nodes.is_empty()
+        }
+    }
+}
+
+test "MariaDB table renames skip lock waits but retain a table named ONLY" {
+    for (prefix, source, name) in [
+        ("ONLINE IGNORE TABLE IF EXISTS", "grammar.src NOWAIT", "grammar.src"),
+        ("IGNORE ONLINE TABLE", ".src WAIT 7", "src"),
+        ("TABLE", "ONLY WAIT 0", "ONLY"),
+        ("TABLE IF EXISTS", "db.123", "db.123"),
+    ] {
+        let sql = "ALTER $prefix $source RENAME TO warehouse.moved"
+        let result = analyze_at(AnalyzeRequest { sql, dialect: "mariadb" }, 0)
+        assert !result.summary.has_errors && result.statements[0].statement_type == "ALTER_TABLE"
+        assert result.edges.any { e => e.source == node_id("table", name) &&
+            e.target == node_id("table","warehouse.moved") && e.operation == .Some("RENAME") }
+    }
+    let sql = "ALTER IGNORE TABLE src NOWAIT RENAME INDEX IF EXISTS old_name TO new_name"
+    let result = analyze_at(AnalyzeRequest { sql, dialect: "mariadb" }, 0)
+    assert !result.summary.has_errors && result.nodes.is_empty()
+}
+
+test "MySQL condition subqueries constrain mutations without supplying assignment values" {
+    for dialect in ["mysql", "mariadb"] {
+        let sql = "UPDATE src s JOIN dst d ON d.a=(SELECT x FROM side) SET d.b=s.a WHERE d.id=(SELECT max(id) FROM ids)"
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["src","dst"]
+        let ctx = dml_test_context(dialect, .None)
+        dml_test_sql(mut ctx, sql, "UPDATE")
+        assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["src","dst","side","ids"]
+        let dst = node_id("table","dst")
+        let b = column_id(.Some(dst.clone()),"b")
+        assert ctx.edges.count { e => e.edge_type == "data_flow" && e.target == dst } == 3
+        assert ctx.edges.count { e => e.edge_type == "data_flow" && e.target == b } == 1
+        assert ctx.edge_ids.contains(edge_id(column_id(.Some(node_id("table","src")),"a"), b))
+    }
+}
+
+test "MySQL DEFAULT and variables never create assignment input columns" {
+    for dialect in ["mysql", "mariadb"] {
+        let sql = "UPDATE dst SET v=DEFAULT, x=@user_value, y=@@session.sql_mode"
+        let ctx = dml_test_context(dialect, .None)
+        dml_test_sql(mut ctx, sql, "UPDATE")
+        assert ctx.nodes.len() == 4 && ctx.edges.len() == 3
+        assert ctx.edges.all { e => e.edge_type == "ownership" }
+    }
+    let ctx = dml_test_context("mariadb", .None)
+    dml_test_sql(mut ctx, "UPDATE .dst SET .dst.b=.dst.a, c=IGNORE", "UPDATE")
+    let dst: Option<str> = .Some(node_id("table", "dst"))
+    assert ctx.edge_ids.contains(edge_id(column_id(dst, "a"), column_id(dst, "b")))
+    assert !ctx.node_index.contains(column_id(dst, "ignore"))
+}
+
+test "MySQL joined updates bind each assignment to the named source instance" {
+    for dialect in ["mysql", "mariadb"] {
+        let src = node_id("table", "src")
+        let dst = node_id("table", "dst")
+        let a = column_id(.Some(src.clone()), "a")
+        let b = column_id(.Some(dst.clone()), "b")
+        for join in ["src s, dst d", "src s JOIN dst d ON s.id=d.id",
+            "(src s JOIN dst d ON s.id=d.id)", "{ OJ src s LEFT JOIN dst d ON s.id=d.id }"] {
+            let sql = "UPDATE $join SET d.b:=s.a"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["src","dst"]
+            let ctx = dml_test_context(dialect, .None)
+            dml_test_sql(mut ctx, sql, "UPDATE")
+            assert ctx.tracker.produced.len() == 1 && ctx.tracker.produced.contains("dst")
+            assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["src","dst"]
+            assert ctx.edge_ids.contains(edge_id(src, dst)) && !ctx.edge_ids.contains(edge_id(dst, src))
+            assert ctx.edge_ids.contains(edge_id(a, b)) && !ctx.node_index.contains(column_id(.Some(src.clone()), "b"))
+        }
+        let both = "UPDATE src s JOIN dst d ON d.id=s.id SET d.b=s.a,s.c=d.x"
+        let ctx = dml_test_context(dialect, .None)
+        dml_test_sql(mut ctx, both, "UPDATE")
+        assert ctx.tracker.produced.len() == 2 && ctx.tracker.produced.contains("dst") && ctx.tracker.produced.contains("src")
+        assert ctx.edge_ids.contains(edge_id(a, b))
+        assert ctx.edge_ids.contains(edge_id(column_id(.Some(dst.clone()), "x"), column_id(.Some(src.clone()), "c")))
+        let one = dml_test_context(dialect, .None)
+        dml_test_sql(mut one, "UPDATE src SET b=a", "UPDATE")
+        assert one.tracker.produced.len() == 1 && one.tracker.produced.contains("src")
+        assert one.edge_ids.contains(edge_id(a, column_id(.Some(src.clone()), "b")))
+        assert !one.edge_ids.contains(edge_id(src, src))
+    }
+}
+
+test "MySQL matched and ambiguous writes keep qualified same-name tables separate" {
+    for dialect in ["mysql", "mariadb"] {
+        let sql = "UPDATE db1.t, db2.t SET db2.t.x=db1.t.y"
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["db1.t","db2.t"]
+        let ctx = dml_test_context(dialect, .None)
+        dml_test_sql(mut ctx, sql, "UPDATE")
+        assert ctx.tracker.produced.len() == 1 && ctx.tracker.produced.contains("db2.t")
+        let src = node_id("table", "db1.t")
+        let dst = node_id("table", "db2.t")
+        assert ctx.edge_ids.contains(edge_id(src, dst))
+        assert ctx.edge_ids.contains(edge_id(column_id(.Some(src.clone()), "y"), column_id(.Some(dst.clone()), "x")))
+        for assignment in ["x=1", "t.x=1", "missing.x=1"] {
+            let unknown = dml_test_context(dialect, .None)
+            dml_test_sql(mut unknown, "UPDATE db1.t, db2.t SET $assignment", "UPDATE")
+            assert unknown.tracker.produced.is_empty() && unknown.tracker.consumed.len() == 2
+        }
+        let schema = SchemaMetadata { tables: [
+            SchemaTable { name: "src", columns: [ColumnSchema { name: "a" }] },
+            SchemaTable { name: "dst", columns: [ColumnSchema { name: "b" }] },
+        ] }
+        let known = dml_test_context(dialect, .Some(schema))
+        dml_test_sql(mut known, "UPDATE src, dst SET b=a", "UPDATE")
+        assert known.tracker.produced.len() == 1 && known.tracker.produced.contains("dst")
+    }
+}
+
+test "MySQL DELETE FROM USING identifies named writers without adding alias tables" {
+    for dialect in ["mysql", "mariadb"] {
+        for targets in ["a", "a.*", "a,b", "a.*,b.*"] {
+            let sql = "DELETE FROM $targets USING x a JOIN y b ON a.id=b.id"
+            let expected: Vec<str> = if targets.contains(",") { ["a","b","x","y"] } else { ["a","x","y"] }
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == expected
+            let ctx = dml_test_context(dialect, .None)
+            dml_test_sql(mut ctx, sql, "DELETE")
+            assert ctx.tracker.produced.contains("x") && ctx.tracker.produced.contains("y") == targets.contains(",")
+            assert ctx.nodes.len() == 2 && ctx.edges.len() == ctx.tracker.produced.len() * 2
+            assert ctx.edges[1].join_condition == .Some("a.id = b.id")
+        }
+        for target in ["db2.t", "db2.t.*"] {
+            let sql = "DELETE $target FROM db1.t JOIN db2.t ON db1.t.id=db2.t.id"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["db2.t","db1.t","db2.t"]
+            let ctx = dml_test_context(dialect, .None)
+            dml_test_sql(mut ctx, sql, "DELETE")
+            assert ctx.tracker.produced.len() == 1 && ctx.tracker.produced.contains("db2.t")
+        }
+        let plain = dml_test_context(dialect, .None)
+        dml_test_sql(mut plain, "DELETE FROM dst WHERE id=1", "DELETE")
+        assert plain.tracker.produced.len() == 1 && plain.tracker.produced.contains("dst")
+        assert plain.edge_ids.contains(edge_id(node_id("table", "dst"), node_id("table", "dst")))
+    }
+}
+
+test "MySQL scalar assignment queries reach only their own destination columns" {
+    for dialect in ["mysql", "mariadb"] {
+        for (head, kind) in [
+            ("UPDATE dst SET", "UPDATE"), ("INSERT INTO dst SET", "INSERT"), ("REPLACE INTO dst SET", "INSERT"),
+            ("INSERT INTO dst(b) VALUES (1) ON DUPLICATE KEY UPDATE", "INSERT")
+        ] {
+            let sql = "$head b:=(SELECT a FROM src)"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["dst"]
+            for columns in [true, false] {
+                let ctx = dml_test_context(dialect, .None)
+                ctx.column_lineage = columns
+                dml_test_sql(mut ctx, sql, kind)
+                let dst = node_id("table", "dst")
+                assert ctx.tracker.produced.len() == 1 && ctx.tracker.produced.contains("dst")
+                assert ctx.tracker.consumed.any { r => r.canonical == "src" }
+                assert ctx.edges.any { e => e.target == dst && e.edge_type == "data_flow" }
+                let b = column_id(.Some(dst), "b")
+                assert (ctx.edges.any { e => e.target == b && e.edge_type == "data_flow" }) == columns
+            }
+        }
+    }
+}
+
+test "MariaDB single-table periods and omitted schemas retain the physical write" {
+    for (sql, kind) in [
+        ("UPDATE .dst SET .dst.b=(SELECT a FROM src)", "UPDATE"),
+        ("UPDATE .dst FOR PORTION OF p FROM 1 TO 2 AS x SET x.a=1", "UPDATE"),
+        ("DELETE HISTORY FROM .dst BEFORE SYSTEM_TIME 1", "DELETE"),
+        ("DELETE FROM .dst FOR PORTION OF p FROM 1 TO 2", "DELETE"),
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, "mariadb")?) == [".dst"]
+        let ctx = dml_test_context("mariadb", .None)
+        dml_test_sql(mut ctx, sql, kind)
+        assert ctx.tracker.produced.len() == 1 && ctx.tracker.produced.contains("dst")
+        if sql.contains("SELECT") { assert ctx.tracker.consumed.any { r => r.canonical == "src" } }
+    }
+}
+
+test "MySQL and MariaDB direct VALUE rows retain each INSERT or REPLACE destination" {
+    for dialect in ["mysql", "mariadb"] {
+        for verb in ["INSERT INTO", "INSERT IGNORE", "REPLACE INTO"] {
+            for rows in ["VALUES (1)", "VALUE (1),(2)", "VALUES (DEFAULT), (3), (NULL)", "VALUES ()"] {
+                let sql = "$verb db.t $rows"
+                let parsed = parse_sql_with_dialect(sql, dialect)?
+                assert extract_tables(parsed) == ["db.t"]
+                let ctx = dml_test_context(dialect, .None)
+                dml_test_sql(mut ctx, sql, "INSERT")
+                assert ctx.tracker.produced.len() == 1 && ctx.tracker.produced.contains("db.t")
+                assert ctx.tracker.consumed.is_empty()
+            }
+        }
+        let sql = "SELECT * FROM t; INSERT INTO t VALUES (2), (3), (4); SELECT * FROM t"
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["t","t","t"]
+        let result = analyze_at(AnalyzeRequest { sql, dialect: dialect.clone() }, 0)
+        assert !result.summary.has_errors && result.statements.len() == 3
+        assert result.edges.any { e => e.edge_type == "cross_statement" && e.statement_ids == [1,2] }
+    }
+}
+
+test "MySQL distinguishes insert rows, read-only query inputs and trailing write options" {
+    for (dialect, sql) in [
+        ("mysql", "INSERT INTO dst PARTITION (p1) (i) TABLE src"),
+        ("mysql", "INSERT INTO dst (i) VALUES ROW(1) UNION ALL SELECT i FROM src"),
+        ("mysql", "INSERT INTO dst (i) (SELECT i FROM src) ON DUPLICATE KEY UPDATE i=2"),
+        ("mysql", "INSERT directory (i) SELECT i FROM src"),
+        ("mariadb", "INSERT INTO dst (i) VALUES (1) UNION ALL SELECT i FROM src"),
+        ("mariadb", "INSERT INTO dst VALUE (1) UNION ALL SELECT i FROM src"),
+        ("mariadb", "REPLACE INTO dst PARTITION (p1) (i) SELECT i FROM src"),
+        ("mariadb", "INSERT INTO dst (i) SELECT i FROM src RETURNING i"),
+    ] {
+        let parsed = parse_sql_with_dialect(sql, dialect)?
+        let target = if sql.contains("directory") { "directory" } else { "dst" }
+        assert extract_tables(parsed) == [target.clone(), "src"]
+        let ctx = dml_test_context(dialect, .None)
+        dml_test_sql(mut ctx, sql, "INSERT")
+        assert ctx.tracker.produced.contains(target) && ctx.tracker.consumed.map { r => r.canonical.clone() } == ["src"]
+        assert ctx.edge_ids.contains(edge_id(node_id("table", "src"), node_id("table", target)))
+    }
+}

@@ -1,0 +1,79 @@
+namespace flowscope
+
+// ClickHouse labels in filters, grouping keys and the query tail belong
+// to the entire SELECT. Find their expression spans before projecting,
+// while the input relations are in scope. An AS inside CAST or a nested
+// SELECT is consumed by the expression grammar, never by this SELECT.
+priv fn query_click_aliases(mut ctx: Context, t: Vec<Token>, parts: QuerySelect) -> Map<u64, u64> {
+    let aliases: Map<u64, u64> = Map.new()
+    let values: Map<str, Vec<ColumnRef>> = Map.new()
+    for range in [parts.prewhere, parts.selection, parts.grouping, parts.having, parts.qualify,
+                  parts.ordering, parts.paging] {
+        if range.start >= range.end || !(t.view_of()[range.start..range.end].any { token => token.word("AS") }) {
+            continue
+        }
+        let p = ValParser { t: t.view_of()[..range.end], i: range.start, dialect: "clickhouse", sql: "" }
+        let grouping = range == parts.grouping
+        let sets = grouping && val_pair(mut p, "GROUPING", "SETS")
+        if sets || grouping && (val_key(p) is "CUBE" | "ROLLUP") {
+            if !sets { p.i += 1 }
+            if !val_take(mut p, "(") { continue }
+        }
+        if range == parts.paging { p.i += 1 }
+        while p.i < range.end {
+            if sets && (val_take(mut p, "(") || val_take(mut p, ")") || val_take(mut p, ",")) { continue }
+            let .Ok(expr) = try val_click_aliased(mut p) else { break }
+            if expr.end < p.i && t[expr.end].word("AS") {
+                if aliases.is_empty() && !ctx.scopes.is_empty() {
+                    let depth = ctx.scopes.len() - 1
+                    if ctx.scopes[depth].scalar_inputs.is_none() { ctx.scopes[depth].scalar_inputs = .Some(Map.new()) }
+                }
+                aliases.insert(expr.start, expr.end)
+                let item = Span { start: expr.start, end: p.i }
+                if query_scalar_alias(t, item) is .Some(index) {
+                    let refs = column_refs_with_warning(mut ctx, t, expr.start, expr.end)
+                    let sources = column_expand_refs(ctx, move refs)
+                    rel_scalar_inputs(mut ctx, t, expr.start, expr.end, mut sources)
+                    let name = projection_alias_name(t[index], "clickhouse")
+                    values.insert(normalize_identifier(ctx.reg, name), move sources)
+                } else {
+                    query_clause_queries(mut ctx, t, QueryRange { start: expr.start, end: expr.end }, .None)
+                }
+            }
+            if sets && val_key(p) == ")" { continue }
+            if range == parts.ordering {
+                val_order_options(mut p)
+                if val_take(mut p, "COLLATE") && (try val_query_string(mut p)).is_err() { break }
+                let _ = val_pair(mut p, "WITH", "FILL")
+                if val_key(p) is "FROM" | "TO" | "STEP" | "STALENESS" { p.i += 1; continue }
+            }
+            if range == parts.paging && (val_key(p) is "BY" | "LIMIT" | "OFFSET") { p.i += 1; continue }
+            if !val_take(mut p, ",") { break }
+        }
+    }
+    for name in values.keys_view() {
+        let sources = query_click_sources(ctx.reg, values, name)
+        column_bind_alias(mut ctx, .None, name, move sources)
+    }
+    aliases
+}
+
+// A label may refer to a later one. Walk each dependency at most once
+// per binding, preserving a same-name input such as "a + 1 AS a".
+priv fn query_click_sources(reg: Registry, values: Map<str, Vec<ColumnRef>>, name: str) -> Vec<ColumnRef> {
+    let sources: Vec<ColumnRef> = []
+    let pending: Vec<str> = [name.clone()]
+    let seen: Set<str> = []
+    while pending.try_pop() is .Some(key) {
+        if !seen.insert(key.clone()) { continue }
+        let .Some(refs) = values.get_view(key) else { continue }
+        for ref in refs.view_of() {
+            if ref.table.is_none() {
+                let other = normalize_identifier(reg, ref.column)
+                if other != key && values.contains(other) { pending.push(move other); continue }
+            }
+            sources.push(ref.clone())
+        }
+    }
+    sources
+}

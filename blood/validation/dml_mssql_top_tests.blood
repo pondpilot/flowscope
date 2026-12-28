@@ -1,0 +1,25 @@
+namespace flowscope
+
+test "SQL Server DML TOP requires a parenthesized count and has no WITH TIES" {
+    for dialect in ["mssql", "fabric"] {
+        for (verb, tail) in [
+            ("INSERT", "INTO t VALUES (1)"),
+            ("UPDATE", "t SET x=2"),
+            ("DELETE", "FROM t WHERE k=2"),
+            ("MERGE", "t USING u ON t.i=u.i WHEN MATCHED THEN DELETE;")
+        ] {
+            for count in ["(1)", "(@n)", "(1+2) PERCENT", "(101) PERCENT",
+                "(SELECT k FROM limits)", "((SELECT k FROM limits))"] {
+                check_val_accept("$verb TOP $count $tail", dialect)
+            }
+            for count in ["1", "1 PERCENT", "@n", "(1) WITH TIES", "(1) PERCENT WITH TIES",
+                "(1) WITH APPROX", "()", "(1, 2)", "(1=1)", "(DEFAULT)"] {
+                assert (try parse_sql_with_dialect("$verb TOP $count $tail", dialect)).is_err()
+            }
+            for count in ["1", "@n", "2.5 PERCENT"] {
+                let sql = "$verb TOP $count $tail"
+                assert !fix_errors(lint_source(sql, dialect, fix_config(["LINT_LT_001"]), .None), "PARSE_ERROR")
+            }
+        }
+    }
+}

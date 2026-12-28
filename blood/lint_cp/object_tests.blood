@@ -1,0 +1,199 @@
+namespace flowscope
+
+test "Sequence types can follow numeric options in PostgreSQL and DB2" {
+    let sql = "create sequence app.s start with 3 as bigint no cycle"
+    for dialect in ["postgres", "db2"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") == "CREATE SEQUENCE app.s START WITH 3 AS bigint NO CYCLE"
+        assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("bigint", "BIGINT")
+    }
+    let alter = "alter sequence app.s increment by 2 as public.my_type"
+    let roles = cp_object_issues(alter, "postgres")?
+    assert cp_test_fixed(alter, roles, "LINT_CP_002") == "alter sequence APP.S increment by 2 as public.my_type"
+    assert cp_test_fixed(alter, roles, "LINT_CP_005") == alter.replace("my_type", "MY_TYPE")
+}
+
+test "Exasol SELECT INTO TABLE and MERGE INSERT VALUES classify the target and its rows separately" {
+    let sql = "select name into table temp.results from src"
+    assert cp_test_upper(sql, "exasol")? == "select NAME into table TEMP.RESULTS from SRC"
+    let merge = "merge into a using b on a.id=b.id when not matched then insert values(b.id,b.name)"
+    assert cp_test_fixed(merge, cp_object_issues(merge, "exasol")?, "LINT_CP_001") ==
+        "MERGE INTO a USING b ON a.id=b.id WHEN NOT MATCHED THEN INSERT VALUES(b.id,b.name)"
+}
+
+priv fn cp_object_issues(sql: str, dialect: str) -> Vec<Issue> fails { std.json.Bad } {
+    let selection = fix_config(["LINT_CP_001", "LINT_CP_002", "LINT_CP_003", "LINT_CP_004", "LINT_CP_005"])
+    let config = std.json.object()
+    config.push("enabled", .Bool(true))
+    config.push("disabledRules", selection.get("disabledRules") ?? .Null)
+    config.push("ruleConfigs", std.json.Value.parse(r#"{
+        "CP01":{"capitalisation_policy":"upper"},"CP02":{"extended_capitalisation_policy":"upper"},
+        "CP03":{"extended_capitalisation_policy":"upper"},"CP04":{"capitalisation_policy":"upper"},
+        "CP05":{"extended_capitalisation_policy":"upper"}
+    }"#)?)
+    let issues = lint_source(sql, dialect, config.finish(), .None)
+    // Object DDL may have no lineage representation. Only check CP findings.
+    issues.retain { issue => issue.code.starts_with("LINT_CP_") }
+    move issues
+}
+
+test "Exasol script names, parameter types and foreign bodies have distinct capitalisation roles" {
+    let body = "\r\ndef run(ctx):\r\n    # select min(name) from t\r\n    return ctx.name\r\n/\r\n"
+    let sql = "create or replace python3 scalar script demo.f(name varchar(40)) returns int as$body"
+    let issues = cp_object_issues(sql, "exasol")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "CREATE OR REPLACE python3 SCALAR SCRIPT demo.f(name varchar(40)) RETURNS int AS$body"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "create or replace PYTHON3 scalar script DEMO.F(NAME varchar(40)) returns int as$body"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") ==
+        "create or replace python3 scalar script demo.f(name VARCHAR(40)) returns INT as$body"
+    for issue in issues {
+        let .Some(span) = issue.span else { fail NotFound {} }
+        assert span.end <= sql.len() - body.len()
+    }
+    let lua = "create lua script runner (x) returns rowcount as\n    return x\n/\n"
+    assert cp_test_upper(lua, "exasol")? == "create lua script RUNNER (X) returns rowcount as\n    return x\n/\n"
+}
+
+test "Exasol settings distinguish consumer group keys and literal schema properties" {
+    let sql = "alter role worker set consumer_group = null; alter session set time_zone = 'Europe/London'"
+    let issues = cp_object_issues(sql, "exasol")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "ALTER ROLE worker SET CONSUMER_GROUP = NULL; ALTER SESSION SET time_zone = 'Europe/London'"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") == sql.replace("worker", "WORKER")
+    assert cp_test_fixed(sql, issues, "LINT_CP_004") == sql
+    assert cp_test_upper("create virtual schema ext using adapters.jdbc with username = 'Abc'", "exasol")? ==
+        "create virtual schema EXT using ADAPTERS.JDBC with username = 'Abc'"
+    assert cp_test_upper("alter virtual schema ext set username = 'Abc'", "exasol")? ==
+        "alter virtual schema EXT set USERNAME = 'Abc'"
+    let properties = "alter virtual schema ext set fmt.mode = false"
+    let changed = cp_object_issues(properties, "exasol")?
+    assert cp_test_fixed(properties, changed, "LINT_CP_002") == "alter virtual schema EXT set FMT.MODE = false"
+    assert cp_test_fixed(properties, changed, "LINT_CP_004") == properties.replace("false", "FALSE")
+}
+
+test "CP01 CP02 and CP05 keep Exasol key lists outside column types" {
+    let sql = "create table t (id int, dt date, distribute by id, partition by dt) comment is 'Keep'"
+    let issues = cp_object_issues(sql, "exasol")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "CREATE TABLE t (id int, dt date, DISTRIBUTE BY id, PARTITION BY dt) COMMENT IS 'Keep'"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "create table T (ID int, DT date, distribute by ID, partition by DT) comment is 'Keep'"
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") ==
+        "create table t (id INT, dt DATE, distribute by id, partition by dt) comment is 'Keep'"
+    let alter = "alter table t add column if not exists content varchar(200 byte) utf8"
+    let altered = cp_object_issues(alter, "exasol")?
+    assert cp_test_fixed(alter, altered, "LINT_CP_001") ==
+        "ALTER TABLE t ADD COLUMN IF NOT EXISTS content varchar(200 BYTE) utf8"
+    assert cp_test_fixed(alter, altered, "LINT_CP_005") ==
+        "alter table t add column if not exists content VARCHAR(200 byte) UTF8"
+    assert cp_test_upper("alter table t drop constraint if exists pk_x", "exasol")? ==
+        "alter table T drop constraint if exists PK_X"
+    let defaults = "alter table t alter column content set default current_user"
+    let updated = cp_object_issues(defaults, "exasol")?
+    assert cp_test_fixed(defaults, updated, "LINT_CP_003") == defaults.replace("current_user", "CURRENT_USER")
+}
+
+test "Exasol function declarations leave local variable declarations and assignments alone" {
+    let sql = "create function fn(x int) return int as tmp int; begin tmp := x + 1; return tmp; end;\n/\n"
+    let issues = cp_object_issues(sql, "exasol")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "create function FN(X int) return int as tmp int; begin tmp := X + 1; return TMP; end;\n/\n"
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("int", "INT")
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql
+    let drop = "drop function fn cascade"
+    assert cp_test_fixed(drop, cp_object_issues(drop, "exasol")?, "LINT_CP_003") == "drop function FN cascade"
+}
+
+test "CP03 visits calls in parenthesized CTAS without mistaking them for column types" {
+    let sql = "create table counts as (select count(*) as n from src) with no data"
+    let issues = cp_object_issues(sql, "exasol")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "CREATE TABLE counts AS (SELECT count(*) AS n FROM src) WITH NO DATA"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("count(*)", "COUNT(*)")
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql
+}
+
+test "Oracle object types separate attributes from member signatures and parameters" {
+    let sql = "create type person_t as object (id number, member function f(x in varchar2) return number) not final"
+    let issues = cp_object_issues(sql, "oracle")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "CREATE TYPE person_t AS OBJECT (id number, MEMBER FUNCTION f(x IN varchar2) RETURN number) NOT FINAL"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "create type PERSON_T as object (ID number, member function f(x in varchar2) return number) not final"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace(" f(", " F(")
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") ==
+        "create type person_t as object (id NUMBER, member function f(x in VARCHAR2) return NUMBER) not final"
+}
+
+test "Oracle CP02 locates each link component separately and leaves qualified calls protected" {
+    let sql = "create public synonym people for hr.staff@remote.us"
+    let issues = cp_test_identifiers(cp_test_doc(sql, "oracle", r#"{"ruleConfigs":{"CP02":{"extended_capitalisation_policy":"upper"}}}"#)?)
+    assert issues.len() == 5
+    let at = sql.find("remote")?
+    assert issues[3].span == .Some(Span { start: at, end: at + 6 })
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") == "create public synonym PEOPLE for HR.STAFF@REMOTE.US"
+    let query = "select price@catalog(1) from items@source"
+    let names = cp_object_issues(query, "oracle")?
+    assert cp_test_fixed(query, names, "LINT_CP_002") == "select price@catalog(1) from ITEMS@SOURCE"
+    assert cp_test_fixed(query, names, "LINT_CP_003") == query
+    let ignore = r#"{"ruleConfigs":{"CP02":{"extended_capitalisation_policy":"upper","ignore_words":"remote"}}}"#
+    let link = "insert into app.people@remote (id) values (7)"
+    let filtered = cp_test_identifiers(cp_test_doc(link, "oracle", ignore)?)
+    assert cp_test_fixed(link, filtered, "LINT_CP_002") == "insert into APP.PEOPLE@remote (ID) values (7)"
+    assert cp_test_upper("select * from \"Mixed\"@db_name.us", "oracle")? == "select * from \"Mixed\"@DB_NAME.US"
+}
+
+test "Oracle triggers distinguish built-in pseudorecords from named correlation variables" {
+    let query = "create trigger t before update of amount on receipts for each row begin :new.amount := :old.amount; end;\n/"
+    let issues = cp_object_issues(query, "oracle")?
+    assert cp_test_fixed(query, issues, "LINT_CP_001") ==
+        "CREATE TRIGGER t BEFORE UPDATE OF amount ON receipts FOR EACH ROW BEGIN :NEW.amount := :OLD.amount; END;\n/"
+    assert cp_test_fixed(query, issues, "LINT_CP_002") ==
+        "create trigger T before update of AMOUNT on RECEIPTS for each row begin :new.AMOUNT := :old.AMOUNT; end;\n/"
+    let named = "create trigger t after update on a referencing old as was for each row begin :new.amt := :was.amt; end;"
+    assert cp_test_fixed(named, cp_object_issues(named, "oracle")?, "LINT_CP_002") ==
+        "create trigger T after update on A referencing old as WAS for each row begin :new.AMT := :was.amt; end;"
+}
+
+test "Oracle declarations keep record field types separate from expression roles" {
+    let sql = "create procedure p is type rec_t is record (id number, dt date); rec rec_t; begin null; end;"
+    let issues = cp_object_issues(sql, "oracle")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "CREATE PROCEDURE p IS TYPE rec_t IS RECORD (id number, dt date); rec rec_t; BEGIN NULL; END;"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "create procedure p is type REC_T is record (ID number, DT date); REC rec_t; begin null; end;"
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") ==
+        "create procedure p is type rec_t is record (id NUMBER, dt DATE); rec REC_T; begin null; end;"
+    let body = "create function f(dt date) return number is begin case when true then return extract(year from dt); else return 2; end case; end;"
+    let mixed = cp_object_issues(body, "oracle")?
+    assert cp_test_fixed(body, mixed, "LINT_CP_004") == body.replace("true", "TRUE")
+    assert cp_test_fixed(body, mixed, "LINT_CP_002") == body.replace("from dt", "from DT")
+    assert cp_test_fixed(body, mixed, "LINT_CP_001") ==
+        "CREATE FUNCTION f(dt date) RETURN number IS BEGIN CASE WHEN true THEN RETURN extract(YEAR FROM dt); ELSE RETURN 2; END CASE; END;"
+    assert cp_test_fixed(body, mixed, "LINT_CP_003") == body.replace(" f(", " F(").replace("extract", "EXTRACT")
+}
+
+test "Oracle storage and session clauses keep parameter keys and size units intact" {
+    let sql = "create index app.idx on app.items (id) tablespace ind storage (initial 1m next 2m) nologging"
+    let issues = cp_object_issues(sql, "oracle")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "CREATE INDEX app.idx ON app.items (id) TABLESPACE ind STORAGE (INITIAL 1m NEXT 2m) NOLOGGING"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "create index APP.IDX on APP.ITEMS (ID) tablespace IND storage (initial 1m next 2m) nologging"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql
+    let settings = "alter session set nls_language = French isolation_level = read committed"
+    let changed = cp_object_issues(settings, "oracle")?
+    assert cp_test_fixed(settings, changed, "LINT_CP_001") ==
+        "ALTER SESSION SET nls_language = French ISOLATION_LEVEL = READ COMMITTED"
+    assert cp_test_fixed(settings, changed, "LINT_CP_002") == settings.replace("French", "FRENCH")
+    let nested = "create table t (k number primary key using index (create unique index k_i on t (k) logging tablespace tbs))"
+    let index = cp_object_issues(nested, "oracle")?
+    assert cp_test_fixed(nested, index, "LINT_CP_002") ==
+        "create table T (K number primary key using index (create unique index K_I on T (K) logging tablespace TBS))"
+    assert cp_test_fixed(nested, index, "LINT_CP_003") == nested
+    let service = "create table t (id number) inmemory distribute for service default"
+    assert cp_test_fixed(service, cp_object_issues(service, "oracle")?, "LINT_CP_001") ==
+        "CREATE TABLE t (id number) INMEMORY DISTRIBUTE FOR SERVICE DEFAULT"
+}

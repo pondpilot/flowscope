@@ -1,0 +1,112 @@
+namespace flowscope
+
+// PL/SQL declarations can anchor a type to a column or cursor. Keep this
+// suffix out of the expression grammar, where % can also mean modulo.
+priv fn val_oracle_pl_type(mut p: ValParser) fails { ValError } {
+    val_type(mut p)?
+    if val_take(mut p, "%") && !val_take(mut p, "TYPE") { val_need(mut p, "ROWTYPE")? }
+}
+
+// AUTHID and ACCESSIBLE BY have the same form on routines, packages and types.
+priv fn val_oracle_rights(mut p: ValParser) -> bool fails { ValError } {
+    if val_take(mut p, "AUTHID") {
+        if !val_take(mut p, "DEFINER") && !val_take(mut p, "CURRENT_USER") {
+            fail val_expected(p, "DEFINER or CURRENT_USER")
+        }
+    } else if val_pair(mut p, "ACCESSIBLE", "BY") {
+        val_need(mut p, "(")?
+        loop {
+            if val_key(p) is "PROCEDURE" | "FUNCTION" | "PACKAGE" | "TRIGGER" | "TYPE" { p.i += 1 }
+            val_name(mut p)?
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+    } else { return false }
+    true
+}
+
+// Outer and local PL/SQL routines have the same signature. Leave AS, IS or
+// the declaration terminator to the enclosing CREATE or declaration list.
+priv fn val_oracle_routine_header(mut p: ValParser, function: bool) fails { ValError } {
+    let _ = val_oracle_signature(mut p, function)?
+}
+
+// An aggregate or pipelined table function can name an implementation
+// object with USING instead of providing a PL/SQL body.
+priv fn val_oracle_signature(mut p: ValParser, function: bool, constructor: bool = false) -> bool fails { ValError } {
+    val_name(mut p)?
+    if val_take(mut p, "(") && !val_take(mut p, ")") {
+        loop {
+            val_ident(mut p)?
+            let _ = val_take(mut p, "IN")
+            if val_take(mut p, "OUT") { let _ = val_take(mut p, "NOCOPY") }
+            val_oracle_pl_type(mut p)?
+            if val_take(mut p, "DEFAULT") || val_take(mut p, ":=") { val_expr(mut p)? }
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+    }
+    if function {
+        val_need(mut p, "RETURN")?
+        if constructor {
+            val_need(mut p, "SELF")?
+            val_need(mut p, "AS")?
+            val_need(mut p, "RESULT")?
+        } else { val_oracle_pl_type(mut p)? }
+    }
+    val_oracle_sharing(mut p)?
+    loop {
+        if val_oracle_rights(mut p)? { continue }
+        if val_pair(mut p, "DEFAULT", "COLLATION") { val_ident(mut p)? }
+        else if !function { break }
+        else if val_take(mut p, "PIPELINED") {
+            if val_take(mut p, "ROW") || val_take(mut p, "TABLE") { val_need(mut p, "POLYMORPHIC")? }
+            if val_take(mut p, "USING") {
+                val_name(mut p)?
+                return true
+            }
+        } else if val_pair(mut p, "AGGREGATE", "USING") {
+            val_name(mut p)?
+            return true
+        } else if val_take(mut p, "RESULT_CACHE") {
+            if val_take(mut p, "RELIES_ON") {
+                val_need(mut p, "(")?
+                val_ddl_name_list(mut p)?
+                val_need(mut p, ")")?
+            }
+        } else if val_take(mut p, "SQL_MACRO") {
+            if val_take(mut p, "(") {
+                if val_take(mut p, "TYPE") { val_need(mut p, "=>")? }
+                if !val_take(mut p, "SCALAR") { val_need(mut p, "TABLE")? }
+                val_need(mut p, ")")?
+            }
+        } else if val_take(mut p, "PARALLEL_ENABLE") {
+            if val_take(mut p, "(") { val_oracle_parallel_partition(mut p)? }
+        } else if !val_take(mut p, "DETERMINISTIC") && !val_take(mut p, "SHARD_ENABLE") { break }
+    }
+    false
+}
+
+priv fn val_oracle_parallel_partition(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "PARTITION")?
+    val_ident(mut p)?
+    val_need(mut p, "BY")?
+    if val_take(mut p, "VALUE") {
+        val_need(mut p, "(")?
+        val_name(mut p)?
+        val_need(mut p, ")")?
+    } else if !val_take(mut p, "ANY") {
+        if !val_take(mut p, "RANGE") { val_need(mut p, "HASH")? }
+        val_need(mut p, "(")?
+        val_ddl_name_list(mut p)?
+        val_need(mut p, ")")?
+        if val_take(mut p, "ORDER") || val_take(mut p, "CLUSTER") {
+            val_expr(mut p)?
+            val_need(mut p, "BY")?
+            val_need(mut p, "(")?
+            val_ddl_name_list(mut p)?
+            val_need(mut p, ")")?
+        }
+    }
+    val_need(mut p, ")")?
+}

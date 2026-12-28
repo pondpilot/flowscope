@@ -1,0 +1,47 @@
+namespace flowscope
+
+test "a stray END cannot silently truncate the document after a complete statement" {
+    let header = "CREATE PROCEDURE p() LANGUAGE SQL BEGIN ATOMIC UPDATE t SET a=1; END"
+    let statements = parse_sql_with_dialect("$header; SELECT 2; END;", "postgres")?
+    assert statements.len() == 3
+    assert statements[0].kind == "CREATE_PROCEDURE" && statements[1].kind == "SELECT"
+    assert statements[2].kind == "TRANSACTION"
+    check_val_error("$header END", "postgres", "end of statement, found: END")
+    check_val_error("SELECT 1 END; SELECT 2", "postgres", "end of statement, found: END")
+    check_val_error("ROLLBACK END; bad_statement", "generic", "end of statement, found: END")
+    check_val_error("SELECT CASE WHEN ok THEN 1 END END; SELECT 2", "duckdb", "end of statement, found: END")
+    check_utility("SELECT CASE WHEN ok THEN 1 END; SELECT 2", "duckdb")?
+    check_utility("BEGIN TRANSACTION; UPDATE t SET x=1; END", "sqlite")?
+}
+
+test "Snowflake procedures and task actions retain DECLARE and BEGIN in one statement" {
+    let declare = "DECLARE\n x VARCHAR;\nBEGIN RETURN x; END"
+    let proc = "CREATE OR REPLACE PROCEDURE p() RETURNS STRING LANGUAGE SQL AS"
+    let tail = "SELECT * FROM visible"
+    for header in [proc.clone(), "CREATE TASK t WAREHOUSE=w AS", "ALTER TASK t MODIFY AS",
+                   "ALTER ALERT t MODIFY ACTION", "CREATE ALERT t IF (EXISTS (SELECT 1)) THEN"] {
+        let sql = "$header $declare;\n$tail;"
+        let rows = parse_sql_with_dialect(sql, "snowflake")?
+        assert rows.len() == 2 && rows[1].kind == "SELECT"
+        assert sql[rows[0].span.start..rows[0].span.end] == "$header $declare"
+        assert sql[rows[1].span.start..rows[1].span.end] == tail
+    }
+    let sql = "$proc DECLARE n NUMBER DEFAULT 0; c CURSOR FOR SELECT 1; x RESULTSET := (SELECT 2); BEGIN n := 1; RETURN n; EXCEPTION WHEN OTHER THEN RAISE; END;"
+    let rows = parse_sql_with_dialect(sql, "snowflake")?
+    assert rows.len() == 1 && rows[0].kind == "CREATE_PROCEDURE"
+    let anonymous = "WITH p AS PROCEDURE () RETURNS VARCHAR LANGUAGE SQL AS $declare CALL p()"
+    check_utility(anonymous, "snowflake")?
+    let top = parse_sql_with_dialect("DECLARE x INT; BEGIN TRANSACTION; ROLLBACK", "snowflake")?
+    assert top.len() == 3 && top[1].kind == "TRANSACTION"
+}
+
+test "Snowflake routine declarations require a complete executable block" {
+    let proc = "CREATE PROCEDURE p() RETURNS INT LANGUAGE SQL AS"
+    check_val_error("$proc DECLARE x;", "snowflake", "a data type or an initializer, found: ;")
+    check_val_error("$proc DECLARE x INT;", "snowflake", "BEGIN, found: EOF")
+    check_val_error("$proc DECLARE x INT; SELECT 1", "snowflake", "BEGIN, found: SELECT")
+    check_val_error("$proc DECLARE x INT; BEGIN END;", "snowflake", "a statement in Snowflake block, found: END")
+    check_val_error("$proc DECLARE x INT; BEGIN RETURN x;", "snowflake", "END, found: EOF")
+    check_val_error("$proc DECLARE x INT; BEGIN RETURN x END;", "snowflake", ";, found: END")
+    check_val_error("CREATE TASK t AS DECLARE x INT; BEGIN x := ; END", "snowflake", "an expression, found: ;")
+}

@@ -1,0 +1,135 @@
+namespace flowscope
+
+priv fn val_clickhouse_policy_scope(mut p: ValParser) fails { ValError } {
+    // Policies can name all tables in one database, never a prefix
+    // pattern or all databases at once.
+    if val_has_pair(p, "*", ".") { fail val_expected(p, "a single policy database") }
+    val_click_scope(mut p, false, false)?
+}
+
+// Policies can share one table, one policy can span a list of tables,
+// or each comma-separated policy can carry its own ON clause.
+priv fn val_clickhouse_policy_names(mut p: ValParser) -> (bool, bool) fails { ValError } {
+    val_clickhouse_access_name(mut p)?
+    let multiple = false
+    while val_take(mut p, ",") {
+        multiple = true
+        val_clickhouse_access_name(mut p)?
+    }
+    let cluster = val_has_pair(p, "ON", "CLUSTER") && val_at(p.t, p.i + 3) == "ON"
+    if cluster { val_click_cluster(mut p)? }
+    val_need(mut p, "ON")?
+    val_clickhouse_policy_scope(mut p)?
+    if !multiple && val_matches(p, ",") {
+        multiple = true
+        let pairs = val_at(p.t, p.i + 2) == "ON" && val_at(p.t, p.i + 3) != "CLUSTER"
+        while val_take(mut p, ",") {
+            if pairs {
+                val_clickhouse_access_name(mut p)?
+                val_need(mut p, "ON")?
+            }
+            val_clickhouse_policy_scope(mut p)?
+        }
+    }
+    if !cluster && val_has_pair(p, "ON", "CLUSTER") {
+        val_click_cluster(mut p)?
+        cluster = true
+    }
+    (multiple, cluster)
+}
+
+priv fn val_clickhouse_filter_expr(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "NONE") { return }
+    let start = p.i
+    val_expr(mut p)?
+    if val_clickhouse_root_alias(p.t, start, p.i) { fail val_expected(p, "an unaliased row filter") }
+}
+
+priv fn val_clickhouse_row_filters(mut p: ValParser) fails { ValError } {
+    loop {
+        if val_take(mut p, "FOR") {
+            loop {
+                if !val_take(mut p, "ALL") { val_need(mut p, "SELECT")? }
+                if !val_take(mut p, ",") { break }
+            }
+        }
+        let using = val_take(mut p, "USING")
+        if using { val_clickhouse_filter_expr(mut p)? }
+        if val_pair(mut p, "WITH", "CHECK") { val_clickhouse_filter_expr(mut p)? }
+        else if !using { fail val_expected(p, "USING or WITH CHECK") }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_clickhouse_row_policy(mut p: ValParser, action: str) fails { ValError } {
+    let (multiple, initial_cluster) = val_clickhouse_policy_names(mut p)?
+    if action == "DROP" { val_clickhouse_drop_access(mut p, initial_cluster)?; return }
+    let cluster = initial_cluster
+    let renamed = action != "ALTER" || multiple
+    let mode = false
+    let storage = false
+    loop {
+        if !renamed && val_pair(mut p, "RENAME", "TO") {
+            renamed = true
+            val_clickhouse_access_name(mut p)?
+        } else if !mode && val_take(mut p, "AS") {
+            mode = true
+            if !val_take(mut p, "RESTRICTIVE") { val_need(mut p, "PERMISSIVE")? }
+        } else if val_key(p) is "FOR" | "USING" | "WITH" {
+            val_clickhouse_row_filters(mut p)?
+        } else if !storage && val_take(mut p, "IN") {
+            storage = true
+            val_clickhouse_access_name(mut p)?
+        } else if !cluster && val_pair(mut p, "ON", "CLUSTER") {
+            cluster = true
+            val_clickhouse_access_name(mut p)?
+        } else { break }
+    }
+    if val_take(mut p, "TO") { val_click_principals(mut p, true, false)? }
+    if !cluster { val_click_cluster(mut p)? }
+}
+
+priv fn val_clickhouse_masking_policy(mut p: ValParser, action: str) fails { ValError } {
+    val_clickhouse_access_name(mut p)?
+    let cluster = action == "DROP" && val_has_pair(p, "ON", "CLUSTER") &&
+        val_at(p.t, p.i + 3) == "ON"
+    if cluster { val_click_cluster(mut p)? }
+    val_need(mut p, "ON")?
+    val_click_scope(mut p, true, false)?
+    if action == "DROP" { val_clickhouse_drop_access(mut p, cluster)?; return }
+    let renamed = action != "ALTER"
+    let update = false
+    let condition = false
+    let priority = false
+    let roles = false
+    let storage = false
+    loop {
+        if !renamed && val_pair(mut p, "RENAME", "TO") {
+            renamed = true
+            val_clickhouse_access_name(mut p)?
+        } else if !update && val_take(mut p, "UPDATE") {
+            update = true
+            val_assignments(mut p)?
+        } else if !condition && val_take(mut p, "WHERE") {
+            condition = true
+            val_expr(mut p)?
+        } else if !priority && val_take(mut p, "PRIORITY") {
+            priority = true
+            let raw = val_number_digits(p, "a nonnegative Int64 priority")?
+            if (std.num.parse_u64(raw) ?? 9223372036854775808) > 9223372036854775807 {
+                fail val_expected(p, "a nonnegative Int64 priority")
+            }
+            p.i += 1
+        } else if !roles && val_take(mut p, "TO") {
+            roles = true
+            val_click_principals(mut p, true, false)?
+        } else if !storage && val_take(mut p, "IN") {
+            storage = true
+            val_clickhouse_access_name(mut p)?
+        } else if !cluster && val_pair(mut p, "ON", "CLUSTER") {
+            cluster = true
+            val_clickhouse_access_name(mut p)?
+        } else { break }
+    }
+    if action == "CREATE" && !update { fail val_expected(p, "UPDATE in a masking policy") }
+}

@@ -1,0 +1,98 @@
+namespace flowscope
+
+test "TQ04 moves aliases around complete expressions, retaining comments and assignment targets" {
+    let code = "LINT_TQ_004"
+    let options = r#"{"tsql.prefer_as_alias":{"force_enable":true}}"#
+    let config = lint_test_selection(code, options)?
+    let head = "SELECT 'λ'; SELECT "
+    let sql = "$head[a]=col1, b = /* keep */ CASE WHEN id = 1 THEN 'ok' END FROM t"
+    let issues = lint_test_findings(sql, "mssql", code, options)?
+    assert issues.len() == 2
+    let first = sql.find("=")?
+    assert issues[0].span == .Some(Span { start: first, end: first + 1 })
+    let second = sql.find("= /*")?
+    assert issues[1].span == .Some(Span { start: second, end: second + 1 })
+    let result = fix_sql(sql, "mssql", config, FixOptions {})
+    assert result.sql == "${head}col1 AS [a], /* keep */ CASE WHEN id = 1 THEN 'ok' END AS b FROM t"
+    assert !fix_sql(result.sql, "mssql", config, FixOptions {}).changed
+    for query in ["SELECT @a = 2", "SELECT v AS a FROM t WHERE a = 1", "SELECT 1 a", "SELECT CASE WHEN a=b THEN 1 END"] {
+        assert lint_test_findings(query, "mssql", code, options)?.is_empty()
+    }
+    assert lint_test_findings(sql, "ansi", code, options)?.is_empty()
+    let annotated = "SELECT a /* label */ = 1"
+    let guarded = lint_test_findings(annotated, "mssql", code, options)?
+    assert guarded.len() == 1 && guarded[0].autofix.is_none()
+    assert !fix_sql(annotated, "mssql", config, FixOptions {}).changed
+    let multiline = "SELECT a =\n    /* keep */ 1"
+    assert fix_sql(multiline, "mssql", config, FixOptions {}).sql == "SELECT     /* keep */ 1 AS a"
+    let batch = "SELECT tag = 1\nGO\nSELECT tag = 2\nGO\n"
+    assert fix_sql(batch, "mssql", config, FixOptions {}).sql == "SELECT 1 AS tag\nGO\nSELECT 2 AS tag\nGO\n"
+}
+
+test "TQ04 distinguishes assignments from comparisons and variables from quoted aliases" {
+    let code = "LINT_TQ_004"
+    let options = r#"{"TQ04":{"force_enable":true}}"#
+    let config = lint_test_selection(code, options)?
+    for expression in [
+        "@var = 1", "@@version = 1", "#tmp = 1", "##tmp = 1", "CURRENT_USER = 1", "SYSTEM_USER = 1",
+        "x = ANY (SELECT 1)", "[x] = ALL (SELECT 1)", "'x' = SOME (SELECT 1)", "'x' = y AS label",
+    ] {
+        let sql = "SELECT $expression FROM t"
+        assert lint_test_findings(sql, "mssql", code, options)?.is_empty()
+        assert !fix_sql(sql, "mssql", config, FixOptions {}).changed
+    }
+    let sql = "SELECT [#tmp] = 1, [USER] = 2, '@var' = 3, x#y = 4 FROM t"
+    assert lint_test_findings(sql, "mssql", code, options)?.len() == 4
+    assert fix_sql(sql, "mssql", config, FixOptions {}).sql == "SELECT 1 AS [#tmp], 2 AS [USER], 3 AS '@var', 4 AS x#y FROM t"
+}
+
+test "TQ04 maps literal edits to the original source and protects generated expressions" {
+    let config = lint_test_selection("LINT_TQ_004", r#"{"TQ04":{"force_enable":true}}"#)?
+    let template = std.json.Value.parse(r#"{"mode":"jinja"}"#)?
+    let sql = "SELECT {{ 1 }}; SELECT [id] = 1;"
+    let issues = lint_source(sql, "mssql", config, .Some(template.clone()))
+    let at = sql.find("=")?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: at, end: at + 1 })
+    assert al_test_fix(sql, issues[0]) == "SELECT {{ 1 }}; SELECT 1 AS [id];"
+    let guarded = lint_source("SELECT [id] = {{ 1 }};", "mssql", config, .Some(template))
+    assert guarded.len() == 1 && guarded[0].code == "LINT_TQ_004" && guarded[0].autofix.is_none()
+}
+
+test "TQ04 stops each expression at the correct statement after a bare carriage return" {
+    let code = "LINT_TQ_004"
+    let options = r#"{"TQ04":{"force_enable":true}}"#
+    let config = lint_test_selection(code, options)?
+    let sql = "SELECT alias1 = -- comment\r1, other = 2;\nSELECT 1;"
+    let issues = lint_test_findings(sql, "mssql", code, options)?
+    assert issues.len() == 2
+    let first = issues[0].autofix ?? IssueAutofix { applicability: "" }
+    assert first.edits == [st_edit(Span { start: 7, end: sql.find(",")? }, "-- comment\r1 AS alias1")]
+    let fixed = fix_sql(sql, "mssql", config, FixOptions {})
+    assert fixed.sql == "SELECT -- comment\r1 AS alias1, 2 AS other;\nSELECT 1;"
+    assert !fix_sql(fixed.sql, "mssql", config, FixOptions {}).changed
+}
+
+test "TQ04 moves the entire lint expression and continues past field aliases" {
+    let code = "LINT_TQ_004"
+    let config = lint_test_selection(code, r#"{"TQ04":{"force_enable":true}}"#)?
+    for (sql, expected) in [
+        ("SELECT x = f(0, SELECT 1), y = 2;", "SELECT f(0, SELECT 1) AS x, 2 AS y;"),
+        ("SELECT a AS x(id,k), n = 1 FROM t;", "SELECT a AS x(id,k), 1 AS n FROM t;"),
+        ("SELECT x = f(t.a AS varchar(5)) FROM t;", "SELECT f(t.a AS varchar(5)) AS x FROM t;"),
+        ("SELECT x = t.* + 1 FROM t;", "SELECT t.* + 1 AS x FROM t;"),
+        ("SELECT x = date 1;", "SELECT date 1 AS x;"),
+    ] {
+        let issues = lint_source(sql, "mssql", config, .None)
+        let first = sql.find("=")?
+        let last = sql.rfind("=")?
+        assert issues.len() == (if first == last { 1 } else { 2 })
+        for issue in issues {
+            assert issue.code == code && issue.autofix.is_some()
+        }
+        assert issues[0].span == .Some(Span { start: first, end: first + 1 })
+        assert issues[issues.len() - 1].span == .Some(Span { start: last, end: last + 1 })
+        let fixed = fix_sql(sql, "mssql", config, FixOptions {})
+        assert fixed.sql == expected
+        assert !fix_sql(fixed.sql, "mssql", config, FixOptions {}).changed
+    }
+}

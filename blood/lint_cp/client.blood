@@ -1,0 +1,44 @@
+namespace flowscope
+
+// SQLCMD's :setvar command takes a name followed by an opaque value.
+// Only the name participates in CP02. Never rewrite the binding or scan
+// the value as SQL, even when it contains a keyword or another command.
+priv fn cp_sqlcmd_names(text: str) -> Vec<Token> {
+    if text.len() <= 7 || !(text.byte(7) is ' ' | '\t') ||
+        !std.text.eq_ignore_ascii_case(text[..7], ":setvar") { return [] }
+    let at = lex_batch_space(text, 7)
+    let names: Vec<Token> = []
+    while at < text.len() && lex_word_start(text, at, "mssql") && !(text.byte(at) is '@' | '#') {
+        let end = lex_word_end(text, at, "mssql")
+        let word = text[at..end].clone()
+        names.push(Token { kind: "word", text: word, upper: upper(word),
+            start: at, end, depth: 0 })
+        if end == text.len() { return [] }
+        if text.byte(end) != '.' {
+            let value = lex_batch_space(text, end)
+            if value == end || value == text.len() { return [] }
+            return move names
+        }
+        at = end + 1
+    }
+    []
+}
+
+// Client commands are separators outside statement spans. Visit their
+// names in source order, sharing the same style as the surrounding SQL.
+priv fn cp_client_identifiers(doc: LintInput, t: [Token], rule: CpRule, index: u64, mut style: CpStyle,
+    mut issues: Vec<Issue>) {
+    for token in t {
+        if token.kind != "batch" || (doc.source_map.track && !lint_is_literal(doc, token.span())) { continue }
+        let names = cp_sqlcmd_names(token.text)
+        if names.is_empty() { continue }
+        let context: Map<u64, CpWord> = []
+        for name in mut names {
+            name.start += token.start
+            name.end += token.start
+            context.insert(name.start, .ReadOnlyName)
+        }
+        let roles: Vec<CpRole> = Vec.filled(names.len(), .Name)
+        cp_identifiers(names, roles, names, context, rule, "all", index, mut style, mut issues)
+    }
+}

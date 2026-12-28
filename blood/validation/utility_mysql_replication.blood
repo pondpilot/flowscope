@@ -1,0 +1,140 @@
+namespace flowscope
+
+priv fn val_mysql_channel(mut p: ValParser, named: bool) fails { ValError } {
+    if !named && val_pair(mut p, "FOR", "CHANNEL") { val_ddl_quoted(mut p)? }
+}
+
+priv fn val_mariadb_connection(mut p: ValParser) -> bool {
+    if p.dialect != "mariadb" || !val_plain_literal(p) { return false }
+    p.i += 1
+    true
+}
+
+priv fn val_mysql_reset(mut p: ValParser) fails { ValError } {
+    if p.dialect != "mariadb" && val_take(mut p, "PERSIST") {
+        if val_pair(mut p, "IF", "EXISTS") || !(val_key(p) is ";" | "") {
+            if val_pair(mut p, "DEFAULT", ".") { val_mysql_variable_part(mut p)? }
+            else if p.dialect == "mysql" { val_mysql_object_name(mut p)? }
+            else { val_name(mut p)? }
+        }
+        return
+    }
+    loop {
+        if val_take(mut p, "REPLICA") || val_take(mut p, "SLAVE") {
+            let named = val_mariadb_connection(mut p)
+            let _ = val_take(mut p, "ALL")
+            val_mysql_channel(mut p, named)?
+        } else if p.dialect != "mysql" && val_take(mut p, "QUERY") {
+            val_need(mut p, "CACHE")?
+        } else {
+            if p.dialect == "mariadb" { val_need(mut p, "MASTER")? }
+            else if !val_take(mut p, "MASTER") {
+                val_need(mut p, "BINARY")?
+                val_need(mut p, "LOGS")?
+                val_need(mut p, "AND")?
+                val_need(mut p, "GTIDS")?
+            }
+            if val_take(mut p, "TO") {
+                if p.dialect == "mysql" { val_mysql_bounded_uint(mut p, 2000000000, true)? }
+                else if p.dialect == "mariadb" { let _ = val_mysql_ulong(mut p, "literal int")? }
+                else { val_uint(mut p)? }
+            }
+        }
+        if !(p.dialect is "mysql" | "mariadb") || !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_mysql_replication(mut p: ValParser) fails { ValError } {
+    let start = val_matches(p, "START")
+    p.i += 1
+    if p.dialect != "mariadb" && val_take(mut p, "GROUP_REPLICATION") {
+        if start && (val_key(p) is "USER" | "PASSWORD" | "DEFAULT_AUTH") {
+            val_mysql_group_options(mut p)?
+        }
+        return
+    }
+    let all = p.dialect == "mariadb" && val_take(mut p, "ALL")
+    if all {
+        if !val_take(mut p, "REPLICAS") { val_need(mut p, "SLAVES")? }
+    } else if !val_take(mut p, "REPLICA") { val_need(mut p, "SLAVE")? }
+    let named = !all && val_mariadb_connection(mut p)
+    if val_key(p) is "IO_THREAD" | "RELAY_THREAD" | "SQL_THREAD" {
+        let io = !val_matches(p, "SQL_THREAD")
+        p.i += 1
+        if val_take(mut p, ",") {
+            if io { val_need(mut p, "SQL_THREAD")? }
+            else if !val_take(mut p, "RELAY_THREAD") { val_need(mut p, "IO_THREAD")? }
+        }
+    }
+    if all { return }
+    if start && val_take(mut p, "UNTIL") { val_mysql_replica_until(mut p)? }
+    if start && p.dialect != "mariadb" {
+        val_mysql_start_option(mut p, "USER")?
+        val_mysql_start_option(mut p, "PASSWORD")?
+        val_mysql_start_option(mut p, "DEFAULT_AUTH")?
+        val_mysql_start_option(mut p, "PLUGIN_DIR")?
+    }
+    val_mysql_channel(mut p, named)?
+}
+
+priv fn val_mysql_start_option(mut p: ValParser, option: str) fails { ValError } {
+    if val_take(mut p, option) { val_need(mut p, "=")?; val_ddl_quoted(mut p)? }
+}
+
+priv fn val_mysql_group_options(mut p: ValParser) fails { ValError } {
+    let seen = Set.new<str>()
+    loop {
+        if !(val_key(p) is "USER" | "PASSWORD" | "DEFAULT_AUTH") { fail val_expected(p, "replication option") }
+        if !seen.insert(val_key(p).to_owned()) { fail val_expected(p, "distinct replication option") }
+        p.i += 1
+        val_need(mut p, "=")?
+        val_ddl_quoted(mut p)?
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_mysql_replica_until(mut p: ValParser) fails { ValError } {
+    if p.dialect != "mariadb" && val_take(mut p, "SQL_AFTER_MTS_GAPS") { return }
+    if val_take(mut p, "SQL_BEFORE_GTIDS") || val_take(mut p, "SQL_AFTER_GTIDS") ||
+        p.dialect == "mariadb" && val_take(mut p, "MASTER_GTID_POS") {
+        val_need(mut p, "=")?
+        val_ddl_quoted(mut p)?
+        return
+    }
+    // File and position may arrive in either order. MASTER and SOURCE
+    // refer to the same log. A RELAY position needs its own relay file.
+    let source_file = false
+    let source_pos = false
+    let relay_file = false
+    let relay_pos = false
+    let last = p.i
+    loop {
+        last = p.i
+        let relay = val_key(p) is "RELAY_LOG_FILE" | "RELAY_LOG_POS"
+        let file = val_key(p) is "MASTER_LOG_FILE" | "RELAY_LOG_FILE" | "SOURCE_LOG_FILE"
+        if (!relay && !file && !(val_key(p) is "MASTER_LOG_POS" | "SOURCE_LOG_POS")) ||
+            p.dialect == "mariadb" && (val_key(p) is "SOURCE_LOG_FILE" | "SOURCE_LOG_POS") {
+            fail val_expected(p, "replication position")
+        }
+        p.i += 1
+        val_need(mut p, "=")?
+        if file {
+            val_ddl_quoted(mut p)?
+            if relay { relay_file = true } else { source_file = true }
+        } else if relay {
+            let _ = val_mysql_ulong(mut p)?
+            relay_pos = true
+        } else {
+            val_mysql_replica_decimal(mut p)?
+            source_pos = true
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    let mixed = (source_file || source_pos) && (relay_file || relay_pos)
+    if !(source_file && source_pos || relay_file && relay_pos) || p.dialect == "mariadb" && mixed {
+        if mixed { p.i = last }
+        if relay_file && !relay_pos { fail val_expected(p, "RELAY_LOG_POS") }
+        if relay_pos && !relay_file { fail val_expected(p, "RELAY_LOG_FILE") }
+        fail val_expected(p, "matching log file and position")
+    }
+}

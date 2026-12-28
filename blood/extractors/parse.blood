@@ -18,15 +18,18 @@ pub struct ParseError {
 
 // FlowScope takes the first position in the parser's complete message,
 // even if it came from a quoted token before the appended source location.
-priv const EXTRACT_POSITION: Option<regex.Matcher> = try regex.Matcher.compile(
-    r"Line:\s*(\d+)\s*,\s*Column:\s*(\d+)", regex.CompileOptions {},
+priv const EXTRACT_POSITION: Option<regex.PcreMatcher> = try regex.compile_pcre(
+    r"Line:\s*(\d+)\s*,\s*Column:\s*(\d+)",
 )
 
 priv fn extract_message_position(message: str) -> Option<(u64, u64)> {
     let .Some(pattern) = EXTRACT_POSITION else { return .None }
-    let .Some(captures) = pattern.captures(message) else { return .None }
-    let parsed_line: Option<u64> = try std.num.parse_u64(captures.text(message, 1) ?? "")
-    let parsed_column: Option<u64> = try std.num.parse_u64(captures.text(message, 2) ?? "")
+    let .Some(captures) = pattern.captures_at(message, 0) else { return .None }
+    if captures.len() < 3 { return .None }
+    let .Some(line_span) = captures[1] else { return .None }
+    let .Some(column_span) = captures[2] else { return .None }
+    let parsed_line: Option<u64> = try std.num.parse_u64(message[line_span.lo..line_span.hi])
+    let parsed_column: Option<u64> = try std.num.parse_u64(message[column_span.lo..column_span.hi])
     let .Some(line) = parsed_line else { return .None }
     let .Some(column) = parsed_column else { return .None }
     .Some((line, column))
@@ -48,18 +51,26 @@ pub fn parse_sql(sql: str) -> Vec<ParsedStatement> fails { ParseError } {
 /// Parsing is all-or-nothing. The analyzer's recovery warnings do not make
 /// a syntactically valid statement fail the public parsing API.
 pub fn parse_sql_with_dialect(sql: str, dialect: str) -> Vec<ParsedStatement> fails { ParseError } {
-    // Keep delimiters and whitespace visible to the lexer. For example, in
-    // MySQL only whitespace after -- makes it a comment. Each dialect retry
-    // must also accept the entire batch, even when only one query needs it.
+    parse_sql_input(sql, dialect, false)?
+}
+
+priv fn parse_sql_input(sql: str, dialect: str, lint_only: bool) -> Vec<ParsedStatement> fails { ParseError } {
+    // Keep delimiters and whitespace visible to the lexer. MySQL distinguishes
+    // subtraction from line comments using the character after --. Each
+    // dialect retry must accept the batch even when only one query needs it.
     let executable: Vec<Span> = []
-    let tokens = lex_document(sql, dialect, mut executable)
+    let tokens = if lex_native_names(sql, dialect) {
+        lex_tokens(sql, dialect, .EscapeNames, { _ => () })
+    } else if lint_only {
+        lex_tokens(sql, dialect, .LintDocument) { span => executable.push(span) }
+    } else { lex_document(sql, dialect, mut executable) }
     if tokens.is_empty() { return [] }
     // The grammar already knows which delimiters belong to a statement.
     // Ranges index the token stream from the successful parse, including
     // when a retry merges or drops tokens.
     let ranges: Vec<Span> = []
-    let (retry, grammar) = val_parse_ranges_with_dialect(sql, tokens, dialect, mut ranges) catch {
-        ValError { text, offset } => fail extract_parse_error(sql, extract_primary_offset(sql, executable, offset), text)
+    let (retry, grammar) = val_parse_ranges_with_dialect(sql, tokens, dialect, mut ranges, lint_only) catch {
+        ValError { text, offset } => fail extract_parse_error(sql, extract_primary_offset(sql, executable, offset, dialect), text)
     }
     // PostgreSQL treats MySQL executable comments as ordinary trivia.
     if grammar != dialect { executable.clear() }
@@ -123,13 +134,13 @@ priv fn extract_source_span(sql: str, t: Vec<Token>, range: Span, executable: Ve
 // The tokenizer in sqlparser counts positions within an executable
 // comment from its opening slash, skipping the version prefix. Only error
 // positions use this convention. Returned tokens keep their source bytes.
-priv fn extract_primary_offset(sql: str, executable: Vec<Span>, position: Option<u64>) -> Option<u64> {
+priv fn extract_primary_offset(sql: str, executable: Vec<Span>, position: Option<u64>, dialect: str) -> Option<u64> {
     let .Some(offset) = position else { return .None }
     for span in executable {
         if span.start > offset { break }
         if offset > span.end - 2 { continue }
-        let body = span.start + 3
-        while body < offset && std.text.is_ascii_digit(sql.byte(body)) { body += 1 }
+        let body = lex_executable_body(sql, span.start, dialect)
+        if offset < body { return .Some(offset) }
         return .Some(lex_hint_offset(sql, body, offset, span.start))
     }
     .Some(offset)

@@ -1,0 +1,217 @@
+namespace flowscope
+
+// MariaDB roles are unqualified. MySQL uses user@host syntax, but the
+// unquoted role name cannot be a privilege keyword or CURRENT_USER.
+priv fn val_mysql_role(mut p: ValParser) fails { ValError } {
+    if p.dialect == "mariadb" {
+        if val_take(mut p, "CURRENT_ROLE") {
+            if val_take(mut p, "(") { val_need(mut p, ")")? }
+        } else {
+            if (val_plain_literal(p) || val_kind(p, "quoted")) && unquote(p.t[p.i].text).trim().is_empty() {
+                fail val_expected(p, "role name")
+            }
+            val_mysql_ident_or_text(mut p)?
+        }
+        return
+    }
+    if p.dialect == "mysql" && val_kind(p, "word") {
+        let name = val_key(p)
+        if name is "CURRENT_USER" | "EVENT" | "EXECUTE" | "FILE" | "NONE" | "PROCESS" |
+            "PROXY" | "RELOAD" | "REPLICATION" | "RESOURCE" | "RESTART" | "SHUTDOWN" | "SUPER" {
+            fail val_expected(p, "role name")
+        }
+    }
+    val_ddl_mysql_account(mut p)?
+}
+
+priv fn val_mysql_roles(mut p: ValParser) fails { ValError } {
+    val_mysql_role(mut p)?
+    while val_take(mut p, ",") { val_mysql_role(mut p)? }
+}
+
+priv fn val_mariadb_authentication(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "IDENTIFIED")?
+    if val_take(mut p, "BY") {
+        let _ = val_take(mut p, "PASSWORD")
+        val_ddl_quoted(mut p)?
+        return
+    }
+    if !val_take(mut p, "VIA") { val_need(mut p, "WITH")? }
+    loop {
+        val_mysql_ident_or_text(mut p)?
+        if val_take(mut p, "AS") || val_take(mut p, "USING") {
+            let password = val_take(mut p, "PASSWORD")
+            if password { val_need(mut p, "(")? }
+            val_ddl_quoted(mut p)?
+            if password { val_need(mut p, ")")? }
+        }
+        if !val_take(mut p, "OR") { break }
+    }
+}
+
+priv fn val_mysql_hash(mut p: ValParser) fails { ValError } {
+    if p.dialect == "mysql" && val_mysql_hex_literal(p) { p.i += 1 }
+    else { val_ddl_quoted(mut p)? }
+}
+
+priv fn val_mysql_password_limit(mut p: ValParser, expire: bool = false, login: bool = false) fails { ValError } {
+    if !(p.dialect is "mysql" | "mariadb") { val_uint(mut p)?; return }
+    let maximum: u64 = if p.dialect == "mariadb" { 2147483647 }
+        else if expire { 65535 } else if login { 32767 } else { std.u64.MAX }
+    val_mysql_bounded_uint(mut p, maximum, expire)?
+}
+
+priv fn val_mysql_resource_limit(mut p: ValParser) fails { ValError } {
+    let option = p.t[p.i - 1].upper
+    if p.dialect == "mariadb" && option == "MAX_USER_CONNECTIONS" {
+        if !val_take(mut p, "+") { let _ = val_take(mut p, "-") }
+        val_mysql_bounded_uint(mut p, 2147483647)?
+        return
+    }
+    if option != "MAX_STATEMENT_TIME" {
+        let _ = val_mysql_ulong(mut p, "numeric resource limit")?
+        return
+    }
+    if !val_kind(p, "number") || val_key(p).starts_with("0X") || val_key(p).starts_with("0B") {
+        fail val_expected(p, "numeric resource limit")
+    }
+    p.i += 1
+}
+
+@derive(Copy, Eq)
+priv enum ValMysqlAuth {
+    Password,
+    Plugin,
+    PluginHash,
+    PluginPassword,
+    PluginRandom,
+}
+
+priv fn val_mysql_identification(mut p: ValParser) -> ValMysqlAuth fails { ValError } {
+    val_need(mut p, "IDENTIFIED")?
+    let plugin = val_take(mut p, "WITH")
+    if plugin {
+        val_mysql_ident_or_text(mut p)?
+        if val_take(mut p, "AS") {
+            val_mysql_hash(mut p)?
+            return .PluginHash
+        }
+        if !val_matches(p, "BY") { return .Plugin }
+    }
+    val_need(mut p, "BY")?
+    if val_pair(mut p, "RANDOM", "PASSWORD") {
+        if plugin { return .PluginRandom }
+    } else {
+        val_ddl_quoted(mut p)?
+        if plugin { return .PluginPassword }
+    }
+    .Password
+}
+
+priv fn val_mysql_create_auth(mut p: ValParser) fails { ValError } {
+    if val_matches(p, "IDENTIFIED") {
+        let method = val_mysql_identification(mut p)?
+        if method == .Plugin && val_pair(mut p, "INITIAL", "AUTHENTICATION") {
+            let start = p.i
+            let initial = val_mysql_identification(mut p)?
+            if initial != .Password && initial != .PluginHash {
+                p.i = start
+                fail val_expected(p, "initial password or plugin hash")
+            }
+            return
+        }
+    } else if p.dialect == "mariadb" { return }
+    // At most two additional factors may follow the primary factor.
+    for _ in 0..2 {
+        if !val_take(mut p, "AND") { break }
+        let _ = val_mysql_identification(mut p)?
+    }
+}
+
+priv fn val_mysql_factor(mut p: ValParser) -> bool fails { ValError } {
+    let second = val_take(mut p, "2")
+    if !second && !val_take(mut p, "3") { fail val_expected(p, "2 or 3") }
+    val_need(mut p, "FACTOR")?
+    second
+}
+
+priv fn val_mysql_registration(mut p: ValParser) fails { ValError } {
+    let _ = val_mysql_factor(mut p)?
+    if val_take(mut p, "UNREGISTER") || val_pair(mut p, "INITIATE", "REGISTRATION") { return }
+    val_need(mut p, "FINISH")?
+    val_need(mut p, "REGISTRATION")?
+    val_need(mut p, "SET")?
+    val_need(mut p, "CHALLENGE_RESPONSE")?
+    val_need(mut p, "AS")?
+    val_mysql_hash(mut p)?
+}
+
+priv fn val_mysql_alter_auth(mut p: ValParser, user_function: bool) fails { ValError } {
+    if val_triple(mut p, "DISCARD", "OLD", "PASSWORD") { return }
+    if !user_function && (val_key(p) is "ADD" | "MODIFY" | "DROP") {
+        let action = val_key(p).to_owned()
+        p.i += 1
+        let second = val_mysql_factor(mut p)?
+        if action != "DROP" { let _ = val_mysql_identification(mut p)? }
+        if val_key(p) == action {
+            p.i += 1
+            if val_mysql_factor(mut p)? == second || (action == "ADD" && !second) {
+                fail val_error(p, "Invalid order or repeated authentication factor")
+            }
+            if action != "DROP" { let _ = val_mysql_identification(mut p)? }
+        }
+        return
+    }
+    if !user_function && !val_matches(p, "IDENTIFIED") { return }
+    let method = val_mysql_identification(mut p)?
+    if user_function && method != .Password { fail val_error(p, "USER() requires IDENTIFIED BY") }
+    if method == .Plugin { return }
+    if (method == .Password || method == .PluginPassword) && val_take(mut p, "REPLACE") {
+        val_ddl_quoted(mut p)?
+    }
+    let _ = val_triple(mut p, "RETAIN", "CURRENT", "PASSWORD")
+}
+
+priv fn val_mysql_user_list(mut p: ValParser, drop: bool, alter: bool) -> bool fails { ValError } {
+    let mysql = p.dialect == "mysql"
+    if mysql && alter && val_pair(mut p, "USER", "(") {
+        val_need(mut p, ")")?
+        if val_kind(p, "number") { val_mysql_registration(mut p)? }
+        else { val_mysql_alter_auth(mut p, true)? }
+        return true
+    }
+    let first = true
+    loop {
+        let role = !mysql && val_matches(p, "CURRENT_ROLE")
+        if drop && role { fail val_expected(p, "user name") }
+        val_ddl_mysql_account(mut p)?
+        if mysql && alter {
+            // Registration and DEFAULT ROLE apply to exactly one account
+            // and cannot be combined with general account options.
+            if first && val_kind(p, "number") { val_mysql_registration(mut p)?; return true }
+            if first && val_pair(mut p, "DEFAULT", "ROLE") {
+                if !val_take(mut p, "ALL") && !val_take(mut p, "NONE") { val_mysql_roles(mut p)? }
+                return true
+            }
+            val_mysql_alter_auth(mut p, false)?
+        } else if !drop && !role {
+            // SQLFluff inherits MySQL CREATE USER for MariaDB.
+            if mysql { val_mysql_create_auth(mut p)? }
+            else if val_matches(p, "IDENTIFIED") {
+                if p.lint_extensions && !alter {
+                    let start = p.i
+                    if (try val_mariadb_authentication(mut p)).is_err() || (val_key(p) is "AND" | "BY" | "INITIAL") {
+                        p.i = start
+                        val_mysql_create_auth(mut p)?
+                    }
+                } else { val_mariadb_authentication(mut p)? }
+            }
+        }
+        if !val_take(mut p, ",") { break }
+        first = false
+    }
+    if !drop && !alter && (mysql || p.lint_extensions) && val_pair(mut p, "DEFAULT", "ROLE") {
+        val_mysql_roles(mut p)?
+    }
+    drop
+}

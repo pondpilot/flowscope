@@ -1,0 +1,77 @@
+namespace flowscope
+
+test "PostgreSQL name checks distinguish settings, channels and extension identifiers from payloads" {
+    for (sql, expected) in [
+        (r#"SET LOCAL search_path TO "my_schema", public, "extra_schema""#, "SET LOCAL search_path TO my_schema, public, extra_schema"),
+        (r#"ALTER DATABASE db SET search_path = "items""#, "ALTER DATABASE db SET search_path = items"),
+        (r#"ALTER VIEW v OWNER TO "role_name""#, "ALTER VIEW v OWNER TO role_name"),
+        (r#"SET SESSION AUTHORIZATION "my_role""#, "SET SESSION AUTHORIZATION my_role"),
+        (r#"COMMENT ON TABLE "schema"."tbl" IS '"text"'"#, r#"COMMENT ON TABLE schema.tbl IS '"text"'"#),
+        (r#"ALTER EXTENSION "hstore" ADD TABLE "tbl""#, "ALTER EXTENSION hstore ADD TABLE tbl"),
+        (r#"ALTER DOMAIN d DROP CONSTRAINT "valid_id""#, "ALTER DOMAIN d DROP CONSTRAINT valid_id"),
+        (r#"DROP TRANSFORM IF EXISTS FOR "app"."obj" LANGUAGE "plpython3u""#, "DROP TRANSFORM IF EXISTS FOR app.obj LANGUAGE plpython3u"),
+    ] {
+        let found = rf_test(sql, "postgres", "{}")?
+        assert rf_test_fix(sql, found, "LINT_RF_006") == expected
+    }
+    let path = r#"ALTER FUNCTION f SET search_path = "$user", public"#
+    let channel = r#"NOTIFY "event queue", '"payload text"'"#
+    let collation = r#"ALTER COLLATION public."en-US" RENAME TO "en-GB""#
+    assert rf_test_count(rf_test(path, "postgres", "{}")?, "LINT_RF_005") == 1
+    assert rf_test_count(rf_test(channel, "postgres", "{}")?, "LINT_RF_005") == 1
+    assert rf_test_count(rf_test(collation, "postgres", "{}")?, "LINT_RF_005") == 2
+    assert rf_test(r#"CREATE EXTENSION "postgis-system""#, "postgres", "{}")?.is_empty()
+    assert rf_test("SET search_path = 'a,b'", "postgres", "{}")?.is_empty()
+}
+
+test "PostgreSQL foreign option keys are identifiers, while their values are data" {
+    let source = r#"CREATE FOREIGN TABLE "items" ("title" text OPTIONS ("force_not_null" 'true')) SERVER "srvr" OPTIONS ("schema_name" 'fake.key')"#
+    assert rf_test_fix(source, rf_test(source, "postgres", "{}")?, "LINT_RF_006") ==
+        "CREATE FOREIGN TABLE items (title text OPTIONS (force_not_null 'true')) SERVER srvr OPTIONS (schema_name 'fake.key')"
+    let alter = r#"ALTER SERVER conn OPTIONS (SET "debug" 'true', DROP "header", ADD "special key" 'v')"#
+    let checks = rf_test(alter, "postgres", "{}")?
+    assert rf_test_count(checks, "LINT_RF_005") == 1
+    assert rf_test_fix(alter, checks, "LINT_RF_006") ==
+        r#"ALTER SERVER conn OPTIONS (SET debug 'true', DROP header, ADD "special key" 'v')"#
+    let value = "CREATE SERVER remote FOREIGN DATA WRAPPER fdw OPTIONS (host 'some.server')"
+    assert rf_test(value, "postgres", "{}")?.is_empty()
+}
+
+test "PostgreSQL Unicode escapes and typed literal contents are not alias declarations" {
+    let sql = r#"SELECT U&"valid" UESCAPE '!', U&'escaped!0020text' UESCAPE '!' FROM t"#
+    let names = rf_test(sql, "postgres", "{}")?
+    assert names.len() == 1 && names[0].code == "LINT_RF_005"
+    assert names[0].span == .Some(Span { start: 7, end: 16 })
+    assert al_test(sql, "postgres", "LINT_AL_008").is_empty()
+    let lines = "SELECT lseg '[(0,0),(2,2)]' # lseg '[(0,2),(2,0)]'"
+    assert rf_test(lines, "postgres", "{}")?.is_empty()
+    let operator = r#"SELECT x OPERATOR("odd schema".+) y FROM t"#
+    assert rf_test_count(rf_test(operator, "postgres", "{}")?, "LINT_RF_005") == 1
+    let call = "SELECT a.flag, func(VARIADIC a.ids) FROM a"
+    assert rf_test(call, "postgres", "{}")?.is_empty()
+    let name = "MERGE INTO a USING b ON a.id=b.id WHEN MATCHED THEN DELETE RETURNING merge_action() AS action"
+    assert rf_test_count(rf_test(name, "postgres", "{}")?, "LINT_RF_004") == 1
+}
+
+test "Set output ordering does not use the left operand as a qualification source" {
+    let query = "SELECT a.id FROM a UNION ALL SELECT b.id FROM b ORDER BY id"
+    for dialect in ["postgres", "ansi"] {
+        assert rf_test(query, dialect, "{}")?.is_empty()
+        assert rf_test(query.replace("BY id", "BY b.id"), dialect, "{}")?.is_empty()
+        let ordinary = "SELECT a.id FROM a ORDER BY id"
+        assert rf_test_fix(ordinary, rf_test(ordinary, dialect, "{}")?, "LINT_RF_003") ==
+            "SELECT a.id FROM a ORDER BY a.id"
+    }
+    let quoted = query.replace("BY id", "BY \"id\"")
+    assert rf_test_fix(quoted, rf_test(quoted, "postgres", "{}")?, "LINT_RF_006") == query
+    let materialized = "CREATE MATERIALIZED VIEW v AS $query WITH NO DATA"
+    assert rf_test(materialized, "postgres", "{}")?.is_empty()
+}
+
+test "PostgreSQL LANGUAGE names can be quoted independently of the routine body" {
+    let sql = r"CREATE FUNCTION f(integer) RETURNS integer AS 'select $1' LANGUAGE 'sql'"
+    let refs = rf_test(sql, "postgres", "{}")?
+    assert rf_test_count(refs, "LINT_RF_005") == 0
+    assert rf_test_fix(sql, refs, "LINT_RF_006") == sql.replace("'sql'", "sql")
+    assert lint_test_findings(sql.replace("'sql'", "'SQL'"), "postgres", "LINT_RF_006")?.is_empty()
+}

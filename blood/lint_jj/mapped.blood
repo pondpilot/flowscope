@@ -1,0 +1,63 @@
+namespace flowscope
+
+// An expression can supply some or all of a SQL token. Each bad tag gets
+// its own edit, but SQLFluff locates it on the first token it contributes to.
+priv fn jj_anchor(mapping: TemplateSourceMap, tokens: [Token], tag: TmplTag, size: u64) -> Span {
+    let span = tag.source
+    let output = tag.rendered
+    if output.start == output.end { return span }
+    let i = tokens.partition_point { token => token.end <= output.start }
+    if i == tokens.len() || tokens[i].start > output.start { return span }
+    let token = tokens[i]
+    if token.start < output.start && lint_source_byte(mapping, token.start, size) is .Some(first) {
+        span.start = std.num.min(span.start, first.start)
+    }
+    if token.end > output.end && lint_source_byte(mapping, token.end - 1, size) is .Some(last) {
+        span.end = std.num.max(span.end, last.end)
+    }
+    span
+}
+
+// A sign separated from the delimiter is part of the expression. Treat
+// each whitespace edge independently and preserve multiline formatting.
+priv fn jj_format_tag(raw: str) -> Option<str> {
+    let start: u64 = if jj_marker(raw.byte(2)) { 3 } else { 2 }
+    let end = raw.len() - if jj_marker(raw.byte(raw.len() - 3)) { 3 } else { 2 }
+    let first = tmpl_skip_space(raw[..end], start)
+    let last = tmpl_trim_end(raw, first, end)
+    let before = raw[start..first]
+    let after = raw[last..end]
+    let fix_before = before != " " && !before.contains("\n")
+    let fix_after = after != " " && !after.contains("\n")
+    if !fix_before && !fix_after { return .None }
+    let replacement = raw[..start].clone()
+    replacement.push(if fix_before { " " } else { before })
+    replacement.push(raw[first..last])
+    replacement.push(if fix_after { " " } else { after })
+    replacement.push(raw[end..])
+    .Some(move replacement)
+}
+
+priv fn jj_template(sql: str, dialect: str, mapping: TemplateSourceMap, raw: str) -> Vec<Issue> {
+    let pending: Vec<(TmplTag, str)> = []
+    for tag in mapping.tags {
+        if jj_format_tag(raw[tag.source.start..tag.source.end]) is .Some(replacement) {
+            pending.push((tag, replacement))
+        }
+    }
+    if pending.is_empty() { return [] }
+    let tokens = lex_with_comments(sql, dialect)
+    let issues: Vec<Issue> = []
+    for (tag, replacement) in move pending {
+        let source = tag.source
+        let text = raw[source.start..source.end]
+        let span = jj_anchor(mapping, tokens, tag, raw.len())
+        let edit = IssuePatchEdit { span: source, replacement }
+        issues.push(Issue {
+            severity: "info", code: "LINT_JJ_001", statement_index: .Some(0), span: .Some(span),
+            message: "Jinja tags should have a single whitespace on either side: $text",
+            autofix: .Some(IssueAutofix { applicability: "safe", edits: [edit] }),
+        })
+    }
+    move issues
+}

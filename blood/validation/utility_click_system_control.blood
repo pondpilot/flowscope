@@ -1,0 +1,149 @@
+namespace flowscope
+
+priv fn val_click_listen_type(mut p: ValParser) -> bool fails { ValError } {
+    if val_take(mut p, "QUERIES") {
+        if !(val_key(p) is "ALL" | "CUSTOM" | "DEFAULT") { fail val_expected(p, "ALL, CUSTOM or DEFAULT") }
+        p.i += 1
+        return true
+    }
+    if val_take(mut p, "CUSTOM") { val_query_string(mut p)? }
+    else if val_take(mut p, "TCP") {
+        if val_take(mut p, "WITH") { val_need(mut p, "PROXY")? }
+        else if val_key(p) is "SECURE" | "SSH" { p.i += 1 }
+    } else if val_take(mut p, "INTERSERVER") {
+        if !val_take(mut p, "HTTP") { val_need(mut p, "HTTPS")? }
+    } else if val_key(p) is "HTTP" | "HTTPS" | "MYSQL" | "GRPC" | "POSTGRESQL" | "PROMETHEUS" | "CLOUD" {
+        p.i += 1
+    } else if !val_pair(mut p, "ARROW", "FLIGHT") && !val_triple(mut p, "ICEBERG", "REST", "CATALOG") {
+        fail val_expected(p, "a listener type")
+    }
+    false
+}
+
+// START and STOP have specialized forms in addition to controlling an
+// individual background table. Match the full keyword sequence first.
+priv fn val_click_system_activity(mut p: ValParser) fails { ValError } {
+    let both = val_key(p) is "START" | "STOP"
+    let views = both || val_matches(p, "PAUSE")
+    p.i += 1
+    if val_pair(mut p, "ALL", "BACKGROUND") || views && val_take(mut p, "VIEWS") { return }
+    if val_take(mut p, "VIEW") || both && val_pair(mut p, "REPLICATED", "VIEW") {
+        val_click_table(mut p)?
+        return
+    }
+    if both && val_take(mut p, "LISTEN") {
+        val_click_cluster(mut p)?
+        if val_click_listen_type(mut p)? && val_take(mut p, "EXCEPT") {
+            let _ = val_click_listen_type(mut p)?
+            while val_take(mut p, ",") { let _ = val_click_listen_type(mut p)? }
+        }
+        return
+    }
+    if both && val_pair(mut p, "DISTRIBUTED", "SENDS") { val_click_system_target(mut p, .OptionalTable)?; return }
+    if both && (val_pair(mut p, "THREAD", "FUZZER") || val_triple(mut p, "REPLICATED", "DDL", "QUERIES")) {
+        val_click_cluster(mut p)?
+        return
+    }
+    let merges = both && val_take(mut p, "MERGES")
+    if merges || both && (val_take(mut p, "FETCHES") || val_take(mut p, "MOVES") || val_take(mut p, "CLEANUP") ||
+        val_pair(mut p, "TTL", "MERGES") || val_pair(mut p, "REPLICATED", "SENDS") ||
+        val_pair(mut p, "REPLICATION", "QUEUES") || val_triple(mut p, "PULLING", "REPLICATION", "LOG") ||
+        val_triple(mut p, "VIRTUAL", "PARTS", "UPDATE") || val_triple(mut p, "REDUCE", "BLOCKING", "PARTS")) {
+        if !merges || !val_next_is(p, "VOLUME") { val_click_cluster(mut p, true)? }
+        if merges && val_pair(mut p, "ON", "VOLUME") {
+            val_clickhouse_ident(mut p)?
+            if p.lint_extensions && !val_matches(p, ".") { return }
+            val_need(mut p, ".")?
+            val_clickhouse_ident(mut p)?
+        } else if val_ident_at(p) || val_matches(p, "{") { val_click_table(mut p)? }
+        return
+    }
+    val_click_table(mut p)?
+}
+
+priv fn val_click_instrument(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "REMOVE") {
+        if val_take(mut p, "ALL") { return }
+        if val_take(mut p, "(") {
+            val_query(mut p, .ReadOnly)?
+            val_need(mut p, ")")?
+        } else if val_kind(p, "string") { p.i += 1 }
+        else { val_uint(mut p)? }
+        return
+    }
+    val_need(mut p, "ADD")?
+    val_query_string(mut p)?
+    if val_take(mut p, "PROFILE") { return }
+    val_clickhouse_ident(mut p)?
+    if !val_take(mut p, "ENTRY") { val_need(mut p, "EXIT")? }
+    loop {
+        if val_kind(p, "string") { p.i += 1 }
+        else {
+            let negative = val_take(mut p, "-")
+            if !negative { let _ = val_take(mut p, "+") }
+            if !val_kind(p, "number") && !(val_key(p) is "NAN" | "INF" | "INFINITY") {
+                fail val_expected(p, "a string or numeric argument")
+            }
+            let raw = p.t[p.i].text
+            if !negative && (std.num.parse_u64(raw) ?? 0) > 9223372036854775807 {
+                fail val_expected(p, "a signed 64-bit argument")
+            }
+            p.i += 1
+        }
+        if !val_kind(p, "string") && !val_kind(p, "number") && !(val_key(p) is "+" | "-" | "NAN" | "INF" | "INFINITY") { break }
+    }
+}
+
+priv fn val_click_system_control(mut p: ValParser) fails { ValError } {
+    if val_pair(mut p, "FREE", "MEMORY") || val_triple(mut p, "DISABLE", "ALL", "FAILPOINTS") { return }
+    if val_key(p) is "ENABLE" | "DISABLE" | "NOTIFY" | "WAIT" {
+        let waiting = val_matches(p, "WAIT")
+        p.i += 1
+        val_need(mut p, "FAILPOINT")?
+        val_clickhouse_ident(mut p)?
+        if waiting && (val_key(p) is "PAUSE" | "RESUME") { p.i += 1 }
+        return
+    }
+    if val_take(mut p, "INSTRUMENT") { val_click_instrument(mut p)?; return }
+    if val_pair(mut p, "ALLOCATE", "MEMORY") { val_uint(mut p)?; return }
+    if val_triple(mut p, "SET", "COVERAGE", "TEST") {
+        if val_kind(p, "string") { p.i += 1 }
+        return
+    }
+    if val_key(p) is "ALLOCATE" | "CREATE" {
+        let create = val_matches(p, "CREATE")
+        p.i += 1
+        val_need(mut p, "AMBER")?
+        val_need(mut p, "VOLUME")?
+        if create { val_uint(mut p)? }
+        val_need(mut p, "IN")?
+        val_need(mut p, "CLUSTER")?
+        val_uint(mut p)?
+        if create {
+            val_need(mut p, "SHARDS")?
+            val_uint(mut p)?
+            val_need(mut p, "SEGMENTS")?
+            val_uint(mut p)?
+        }
+        return
+    }
+    if val_take(mut p, "SUSPEND") {
+        val_click_cluster(mut p)?
+        val_need(mut p, "FOR")?
+        val_uint(mut p)?
+        val_need(mut p, "SECOND")?
+        return
+    }
+    if val_take(mut p, "JEMALLOC") {
+        if !val_take(mut p, "PURGE") {
+            if !(val_key(p) is "ENABLE" | "DISABLE" | "FLUSH") { fail val_expected(p, "a profiling action") }
+            p.i += 1
+            val_need(mut p, "PROFILE")?
+        }
+    } else if !val_take(mut p, "SHUTDOWN") && !val_take(mut p, "KILL") &&
+        !val_pair(mut p, "RESTART", "REPLICAS") && !val_pair(mut p, "REPLICA", "READY") &&
+        !val_pair(mut p, "REPLICA", "UNREADY") && !val_pair(mut p, "RECONNECT", "ZOOKEEPER") {
+        fail val_expected(p, "SYSTEM operation")
+    }
+    val_click_cluster(mut p)?
+}

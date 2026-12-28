@@ -1,0 +1,204 @@
+namespace flowscope
+
+test "T-SQL hints distinguish physical relations from function arguments" {
+    for dialect in ["mssql", "fabric"] {
+        for suffix in ["(NOLOCK) AS n", "WITH (ROWLOCK, INDEX(ix, [order], 2))",
+            "AS n (INDEX(ix))", "n (INDEX=[IX name])", "n (1)", "n WITH (1)",
+            "AS n WITH (FORCESEEK(ix (k, [name])))", "WITH (FORCESEEK(2 (id)) TABLOCKX)",
+            "WITH (SPATIAL_WINDOW_MAX_CELLS=128)", "WITH (NOEXPAND INDEX=[index])",
+            "WITH (READCOMMITTEDLOCK, SNAPSHOT)", "HOLDLOCK", "n HOLDLOCK (1)",
+            "FOR SYSTEM_TIME AS OF @ts (INDEX(ix)) n", "FOR SYSTEM_TIME ALL AS a WITH (NOLOCK)",
+            "AS n TABLESAMPLE SYSTEM (5+5 PERCENT) REPEATABLE (@seed) WITH (UPDLOCK)",
+            "AS n TABLESAMPLE (1 ROWS) (ROWLOCK)", "WITH (NOLOCK) OPTION (RECOMPILE)",
+            "(a, b) AS q(x, y)", "(DEFAULT, 1+2) (x, y)", "(NOLOCK, id)", "(FORCESEEK(i(k)))"] {
+            check_val_accept("SELECT * FROM dbo.t $suffix", dialect)
+        }
+        check_val_accept("SELECT * FROM t a (INDEX(ix)) JOIN u b (UPDLOCK) ON a.id = b.id", dialect)
+        check_val_accept("SELECT * FROM (SELECT x FROM a) AS q(nolock)", dialect)
+    }
+    let sql = "dbo.t AS t (INDEX(ix)) JOIN u"
+    let t = lex(sql, "mssql")
+    let p = ValParser { t: t.view_of(), sql, dialect: "mssql" }
+    let info = val_factor(mut p)?
+    assert info.alias == .Some(Span { start: 3, end: 5 }) && val_key(p) == "JOIN"
+}
+
+test "only complete bare SQL Server hints claim function parentheses" {
+    for (sql, native, lint) in [
+        ("(NOLOCK)", true, true), ("(TABLOCKX)", true, true), ("(HOLDLOCK)", true, true),
+        ("(NOLOCK, id)", false, false), ("([NOLOCK])", false, false), ("(1)", false, false),
+        ("(NOLOCK, ROWLOCK)", false, true), ("(READCOMMITTEDLOCK)", false, true),
+        ("(FORCESEEK(ix (id)))", false, true), ("(INDEX(ix))", false, true),
+    ] {
+        let t = lex(sql, "mssql")
+        for extensions in [false, true] {
+            let p = ValParser { t: t.view_of(), sql, dialect: "mssql", lint_extensions: extensions }
+            let hint = val_mssql_table_hints(mut p)?
+            assert hint == (if extensions { lint } else { native })
+            assert p.i == (if hint { t.len() } else { 0 })
+        }
+    }
+}
+
+test "malformed hints and misplaced samples stay outside the SQL Server function grammar" {
+    for suffix in ["WITH (id)", "WITH ()", "WITH (INDEX)", "WITH (INDEX())",
+        "WITH (INDEX(i,))", "WITH (INDEX=)", "WITH (INDEX=1.2)", "WITH (INDEX=-1)",
+        "WITH (INDEX=2147483648)", "WITH (INDEX=0x1)", "WITH (INDEX='ix')", "WITH (INDEX=ORDER)",
+        "WITH (NOLOCK,)", "WITH (NOLOCK, x)", "WITH (FORCESEEK(ix))", "WITH (FORCESEEK(ix()))",
+        "WITH (FORCESEEK(ix(t.id)))", "WITH (SPATIAL_WINDOW_MAX_CELLS=-1)",
+        "WITH (NOLOCK) WITH (ROWLOCK)", "WITH (1, NOLOCK)", "AS a (NOLOCK, id)",
+        "AS a (INDEX(ix), ROWLOCK)", "AS a (x,y)", "AS HOLDLOCK", "(INDEX)", "(x=1)",
+        "(NOLOCK) a WITH (ROWLOCK)", "WITH (NOLOCK) TABLESAMPLE (10 ROWS)",
+        "TABLESAMPLE 1 ROWS", "TABLESAMPLE (1 ROWS) (NOLOCK)", "TABLESAMPLE BERNOULLI(1)",
+        "(1) AS a WITH (NOLOCK)", "(1) TABLESAMPLE (2)", "FOR SYSTEM_TIME AS OF @ts (ix)"] {
+        assert (try parse_sql_with_dialect("SELECT * FROM dbo.t $suffix", "mssql")).is_err()
+    }
+    check_val_error("SELECT * FROM @items WITH (NOLOCK)", "mssql", "end of statement, found: WITH")
+    check_val_error("SELECT * FROM dbo.t WITH (BOGUS)", "fabric", "a SQL Server table hint")
+    check_val_accept("SELECT * FROM t a(x,y)", "postgres")
+}
+
+test "lint accepts SQLFluff T-SQL index syntax and aliases after WITH hints" {
+    let config = fix_config(["LINT_LT_001"])
+    for suffix in ["WITH (INDEX = (ix_table_id))", "WITH (INDEX = ([ix]))", "WITH (INDEX=(1))",
+        "WITH (INDEX([db].[ix]))", "WITH (NOLOCK) AS t", "(INDEX(ix))", "(INDEX(ix,iy), NOLOCK) AS t"] {
+        let sql = "SELECT * FROM dbo.t $suffix"
+        assert (try parse_sql_with_dialect(sql, "mssql")).is_err()
+        assert !fix_errors(lint_source(sql, "mssql", config, .None), "PARSE_ERROR")
+    }
+    for suffix in ["WITH (INDEX=(ix_one,ix_two))", "WITH (INDEX=())", "WITH (BOGUS)",
+        "WITH (FORCESEEK(ix))", "WITH (NOLOCK) AS", "WITH (NOLOCK) WITH (INDEX(i))"] {
+        assert fix_errors(lint_source("SELECT * FROM t $suffix", "mssql", config, .None), "PARSE_ERROR")
+    }
+}
+
+test "T-SQL named sources count every omitted multipart name component" {
+    for dialect in ["mssql", "fabric"] {
+        for source in ["d..t", "s.d..t", "s..dbo.t", "s...t", ".d..t", "..dbo.t", "...t",
+            "[s]..[dbo].[t]", "s /* gap */ .d. /* gap */ .t", "#x..t", "@items AS i",
+            "s.d..t AS t WITH (NOLOCK)", "s.d..t FOR SYSTEM_TIME AS OF @ts AS t",
+            "s...f(1) AS f(x)", "d..f('x') a"] {
+            check_val_accept("SELECT * FROM $source", dialect)
+        }
+        for source in ["s.d.dbo.t.extra", ".d.dbo.t.extra", "s....t", "s.d...t", "s.d.dbo.", "s..",
+            "[s].[]..[t]", "a..@t", "@t..a", ".@t", "s.d.dbo.t.extra(1)"] {
+            assert (try parse_sql_with_dialect("SELECT * FROM $source", dialect)).is_err()
+        }
+    }
+    check_val_error("SELECT * FROM s.d..t", "postgres", "identifier")
+}
+
+test "SQL Server variable rowset methods require an alias and output names" {
+    for dialect in ["mssql", "fabric"] {
+        for source in ["@xml.nodes('/row') AS t(c)", "@x.[nodes](1) q(c)", "@x.foo() r(c)",
+            "@x.f(1, 2, (SELECT n FROM src)) AS z(k,v)", "@x.f('s') q(c) JOIN y ON q.c=y.c"] {
+            check_val_accept("SELECT * FROM $source", dialect)
+        }
+        for source in ["@x.nodes", "@x.nodes(1)", "@x.nodes(1) AS t", "@x.nodes(1) (c)",
+            "@x.nodes(1) AS t()", "@x.nodes(1) AS t(c INT)", "@x.a.b(1) q(c)", "@x..f(1) q(c)",
+            "@x.nodes(1) q(c) WITH (NOLOCK)", "@x() AS q"] {
+            assert (try parse_sql_with_dialect("SELECT * FROM $source", dialect)).is_err()
+        }
+    }
+}
+
+test "OPENQUERY arguments end before a T-SQL source alias or target column list" {
+    for dialect in ["mssql", "fabric"] {
+        for source in ["OPENQUERY(OracleSvr, 'SELECT x FROM t')", "OPENQUERY([Linked Server], N'SELECT 1') AS q",
+            "OPENQUERY([select], 'SELECT v, k FROM s') q PIVOT(max(v) FOR k IN ([a])) p"] {
+            check_val_accept("SELECT * FROM $source", dialect)
+        }
+        for source in ["OPENQUERY", "OPENQUERY.s", "OPENROWSET", "OPENDATASOURCE.s", "OPENQUERY()",
+            "OPENQUERY(s)", "OPENQUERY('s', 'select 1')", "OPENQUERY(@s, 'select 1')", "OPENQUERY(s,@q)",
+            "OPENQUERY(select, 'select 1')", "OPENQUERY(s.q, 'select 1')", "OPENQUERY(s,'select 1',t)",
+            "OPENQUERY(s,'select 1') q(k)", "OPENQUERY(s,'select 1') WITH (NOLOCK)",
+            "OPENQUERY(s,'select 1') AS 'q'"] {
+            assert (try parse_sql_with_dialect("SELECT * FROM $source", dialect)).is_err()
+        }
+    }
+    let sql = "INSERT OPENQUERY(s, N'SELECT id FROM t')(id) SELECT 1"
+    let t = lex(sql, "mssql")
+    let p = ValParser { t: t.view_of(), sql, i: 1, dialect: "mssql" }
+    val_mssql_openquery(mut p)?
+    assert val_key(p) == "(" && val_next(p) == "ID"
+}
+
+test "T-SQL reserves rowset introducers in every physical name component" {
+    for dialect in ["mssql", "fabric"] {
+        for key in ["OPENQUERY", "OPENROWSET", "OPENDATASOURCE", "OPENXML"] {
+            check_val_accept("SELECT * FROM dbo.[$key]", dialect)
+            check_val_accept("SELECT * FROM db.[$key].events", dialect)
+            for name in [key.clone(), "dbo.$key", "dbo.$key(x)", "db.$key.events", "$key.dbo.events"] {
+                assert (try parse_sql_with_dialect("SELECT * FROM $name", dialect)).is_err()
+            }
+        }
+    }
+}
+
+test "T-SQL OPENROWSET reports only a named provider source" {
+    for dialect in ["mssql", "fabric"] {
+        for name in ["t", ".t", "..t", "db..t", "db.dbo.[select]"] {
+            let sql = "OPENROWSET('p','server';'u';'pw',$name) AS r"
+            let t = lex(sql, dialect)
+            let p = ValParser { t: t.view_of(), sql: "", dialect, i: 2 }
+            let .Some(source) = val_open_rowset(mut p)? else { fail val_expected(p, "a provider relation") }
+            assert sql[t[source.start].start..t[source.end - 1].end] == name
+            assert val_key(p) == "AS"
+        }
+        for rowset in ["'p','i','SELECT x FROM t')", "BULK 'a.csv', FORMAT='CSV') WITH (id INT)"] {
+            let sql = "OPENROWSET($rowset AS r"
+            let t = lex(sql, dialect)
+            let p = ValParser { t: t.view_of(), sql, dialect, i: 2 }
+            assert (val_open_rowset(mut p)?).is_none() && val_key(p) == "AS"
+        }
+        for name in ["...t", "server.db.dbo.t", "@t", "dbo.OPENQUERY", "t()"] {
+            assert (try parse_sql_with_dialect("SELECT * FROM OPENROWSET('p','i',$name)", dialect)).is_err()
+        }
+    }
+}
+
+test "T-SQL standalone USING aliases distinguish hints, column names and join predicates" {
+    let config = fix_config(["LINT_LT_001"])
+    for dialect in ["mssql", "fabric"] {
+        for source in ["t using", "t using (NOLOCK)", "t using JOIN u ON u.id=using.id",
+            "q, dbo.t using", "(SELECT 1 AS id) using (id)", "dbo.f() using(id,label)"] {
+            check_val_accept("SELECT using.id FROM $source", dialect)
+        }
+        for source in ["t using (id,label)", "q, t USING(id)", "t using (id) WHERE using.id=1"] {
+            let sql = "SELECT using.id FROM $source"
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+            assert !fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+        }
+        for suffix in ["using ()", "using (id,)", "using (id INT)", "using (id) ON t.id=1", "using ON"] {
+            assert fix_errors(lint_source("SELECT * FROM t $suffix", dialect, config, .None), "PARSE_ERROR")
+        }
+        let sql = "SELECT * FROM t JOIN u USING(id)"
+        let t = lex(sql, dialect)
+        for lint in [true, false] {
+            let p = ValParser { t: t.view_of(), sql, dialect, i: 5, lint_extensions: lint }
+            assert val_factor(mut p, true)?.alias.is_none() && val_key(p) == "USING"
+            assert val_join_constraint(mut p)? && p.i == t.len()
+        }
+    }
+}
+
+test "a grouped T-SQL statement after a source is separate from hints and alias columns" {
+    for dialect in ["mssql", "fabric"] {
+        for source in ["t THROW", "t AS a", "t a", "t USING", "t FOR PATH", "t FOR SYSTEM_TIME ALL AS t1",
+            "t x TABLESAMPLE (1 ROWS)", "t HOLDLOCK", "dbo.f()", "dbo.f() AS f", "dbo.f() USING",
+            "(SELECT 1) a", "(VALUES(1)) a", "CHANGETABLE(CHANGES dbo.t, 1) ct",
+            "OPENROWSET(BULK 'abc', SINGLE_BLOB) a"] {
+            assert parse_sql_with_dialect("SELECT * FROM $source (SELECT 1)", dialect)?.len() == 2
+            assert parse_sql_with_dialect("SELECT * FROM $source ((SELECT 1)) UNION SELECT 2", dialect)?.len() == 2
+            assert (try parse_sql_with_dialect("SELECT * FROM $source (SELECT)", dialect)).is_err()
+        }
+        for source in ["t ((SELECT 1))", "t USING (1)", "t THROW (NOLOCK)", "dbo.f() ([select])",
+            "dbo.f() AS f ([order], k)", "(SELECT 1) AS q ([select])"] {
+            assert parse_sql_with_dialect("SELECT * FROM $source", dialect)?.len() == 1
+        }
+        for source in ["t (SELECT 1)", "dbo.f() AS f (order)", "dbo.f() AS f (x INT)",
+            "(SELECT 1) q(SELECT 1) AS x", "t WITH (SELECT 1)"] {
+            assert (try parse_sql_with_dialect("SELECT * FROM $source", dialect)).is_err()
+        }
+    }
+}

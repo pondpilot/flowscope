@@ -1,0 +1,88 @@
+namespace flowscope
+
+// The lexer keeps a bracketed Redshift identifier together for table
+// names and t.[field]. In an expression SQLFluff sees a bare [value]
+// as an array. Only expand it for visitors that already know the range
+// is an expression, retaining absolute byte offsets for diagnostics.
+priv fn st_redshift_array(token: Token) -> bool {
+    token.kind == "quoted" && token.text.starts_with("[") && token.text.ends_with("]") &&
+        token.start + token.text.len() == token.end
+}
+
+priv fn st_array_elements(token: Token, mut expanded: Vec<Token>) -> bool {
+    let offset = token.start + 1
+    expanded.push(Token {
+        text: "[", upper: "[", kind: "symbol", start: token.start, end: offset, depth: token.depth,
+    })
+    let comparison = false
+    for part in move lex(token.text[1..token.text.len() - 1], "redshift") {
+        part.start += offset
+        part.end += offset
+        part.depth += token.depth
+        if part.text is "=" | "!=" | "<>" { comparison = true }
+        expanded.push(move part)
+    }
+    expanded.push(Token {
+        text: "]", upper: "]", kind: "symbol", start: token.end - 1, end: token.end, depth: token.depth,
+    })
+    comparison
+}
+
+priv fn st_array_expression(t: Vec<Token>, start: u64, end: u64) -> Option<Vec<Token>> {
+    let expanded: Vec<Token> = []
+    let from = start
+    for i in start..end {
+        if !st_redshift_array(t[i]) || i > start && (t[i - 1].upper is "." | "AS" | "FROM" | "JOIN") { continue }
+        for j in from..i { expanded.push(t[j].clone()) }
+        let _ = st_array_elements(t[i], mut expanded)
+        from = i + 1
+    }
+    if expanded.is_empty() { return .None }
+    for j in from..end { expanded.push(t[j].clone()) }
+    .Some(move expanded)
+}
+
+// Visit a bracket's comparisons for ST09 without editing a possible
+// delimited identifier. A comparison in the parent ON takes precedence.
+priv fn st_array_join(doc: LintInput, condition: Span, walk: StJoinWalk, order: StJoinOrder) -> Option<Span> {
+    let t = doc.tokens
+    for i in condition.start..condition.end {
+        if !st_redshift_array(t[i]) || i > condition.start &&
+            (t[i - 1].upper is "." | "AS" | "FROM" | "JOIN") { continue }
+        let elements: Vec<Token> = []
+        let _ = st_array_elements(t[i], mut elements)
+        let range = Span { start: 0, end: elements.len() }
+        for pair in st_comparisons(elements, 0, range.end, doc.dialect) {
+            if st_join_pair(elements, range, pair, doc.dialect, walk, order).is_some() &&
+                !st_comments(doc.sql, elements, pair.op - 1, pair.op + 2) {
+                return .Some(st_span(elements, pair.start, pair.op))
+            }
+        }
+    }
+    .None
+}
+
+// An array can contain a CASE, but the physical token may also be a
+// delimited name. Never replace a substring of that token.
+priv fn st_array_cases(doc: LintInput, scopes: StScopes, index: u64, mut issues: Vec<Issue>) {
+    let seen: Set<u64> = []
+    let elements: Vec<Token> = []
+    for query in scopes.selects {
+        st_reference_ranges(doc.tokens, query, doc.dialect, false) { start, end =>
+            for i in start..end {
+                if !st_redshift_array(doc.tokens[i]) || !upper(doc.tokens[i].text).contains("CASE") ||
+                    i > start && (doc.tokens[i - 1].upper is "." | "AS" | "FROM" | "JOIN") || seen.contains(i) {
+                    continue
+                }
+                let _ = seen.insert(i)
+                let _ = st_array_elements(doc.tokens[i], mut elements)
+            }
+        }
+    }
+    if elements.is_empty() { return }
+    let input = doc.clone()
+    input.tokens = move elements
+    let before = issues.len()
+    st_cases(input, 0, input.tokens.len(), index, mut issues)
+    for i in before..issues.len() { issues[i].autofix = .None }
+}

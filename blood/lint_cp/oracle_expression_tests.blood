@@ -1,0 +1,104 @@
+namespace flowscope
+
+test "Oracle insert destinations split the target alias and its column list" {
+    let sql = "insert into sch.tbl dest (id, value) values (1, 'text') returning id into x"
+    let issues = cp_object_issues(sql, "oracle")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "insert into SCH.TBL DEST (ID, VALUE) values (1, 'text') returning ID into X"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql
+    assert cp_test_alias_scope(sql, "oracle", "column_aliases")? == sql.replace("dest", "DEST")
+    assert cp_test_alias_scope(sql, "oracle", "table_aliases")? == sql
+    let inline = "insert into (select col from t) a (id) values (1)"
+    assert cp_test_upper(inline, "oracle")? == "insert into (select COL from T) A (ID) values (1)"
+    let merge = "merge into t using src s on t.id=s.id when not matched then insert (id,name) values (1,true)"
+    assert cp_test_upper(merge, "oracle")? ==
+        "merge into T using SRC S on T.ID=S.ID when not matched then insert (ID,NAME) values (1,true)"
+}
+
+test "Oracle distinguishes bare tuple fields from single row literals" {
+    let row = "insert into tbl (id, flag) values (1,true)"
+    let rows = "${row}, (2,false)"
+    assert cp_test_fixed(row, cp_object_issues(row, "oracle")?, "LINT_CP_004") == row.replace("true", "TRUE")
+    assert cp_test_fixed(rows, cp_object_issues(rows, "oracle")?, "LINT_CP_004") == rows
+    assert cp_test_upper(rows, "oracle")? == "insert into TBL (ID, FLAG) values (1,TRUE), (2,FALSE)"
+}
+
+test "Oracle hierarchy keywords retain ordinary function spellings in calls" {
+    let sql = "select prior t.id as tag from src t start with t.parent_id is null connect by prior t.id=t.parent_id"
+    assert cp_test_fixed(sql, cp_object_issues(sql, "oracle")?, "LINT_CP_001") ==
+        "SELECT PRIOR t.id AS tag FROM src t START WITH t.parent_id IS null CONNECT BY PRIOR t.id=t.parent_id"
+    let calls = "select level(id), returning(id), prior(id) from tbl"
+    assert cp_test_fixed(calls, cp_object_issues(calls, "oracle")?, "LINT_CP_003") ==
+        "select LEVEL(id), RETURNING(id), PRIOR(id) from tbl"
+    let typed = "select id level from tbl"
+    assert cp_test_fixed(typed, cp_object_issues(typed, "oracle")?, "LINT_CP_005") == "select ID level from tbl"
+    assert cp_test_upper_aliases(typed, "oracle")?.is_empty()
+}
+
+test "Oracle constraint predicates use expression syntax after a declared type" {
+    let sql = "alter table tbl add n int check (n is not null)"
+    let issues = cp_object_issues(sql, "oracle")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") == "ALTER TABLE tbl ADD n int CHECK (n IS NOT null)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_004") == sql.replace("null", "NULL")
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("int", "INT")
+    let column = "alter table tbl add n int default 1 not null"
+    assert cp_test_fixed(column, cp_object_issues(column, "oracle")?, "LINT_CP_001") ==
+        "ALTER TABLE tbl ADD n int DEFAULT 1 NOT NULL"
+    for expr in ["n in (1, 2)", "n between 1 and 3", "n like 'abc'"] {
+        let check = "create table tbl (n int check (${expr}))"
+        assert cp_test_fixed(check, cp_object_issues(check, "oracle")?, "LINT_CP_005") == check.replace("int", "INT")
+    }
+}
+
+test "Oracle LISTAGG overflow and qualified functions do not create references" {
+    let sql = "select listagg(last_name, '; ' on overflow truncate '...' with count) within group (order by x) from t"
+    let issues = cp_object_issues(sql, "oracle")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT listagg(last_name, '; ' ON OVERFLOW TRUNCATE '...' WITH COUNT) WITHIN GROUP (ORDER BY x) FROM t"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select listagg(LAST_NAME, '; ' on overflow truncate '...' with count) within group (order by X) from T"
+    let qualified = "select dbms_random.value()"
+    assert cp_test_upper(qualified, "oracle")? == qualified
+    assert cp_test_fixed(qualified, cp_object_issues(qualified, "oracle")?, "LINT_CP_003") == qualified
+}
+
+test "Oracle JSON null policies follow the preceding expression" {
+    let sql = "select json_array(1, null, 2 null on null)"
+    let issues = cp_object_issues(sql, "oracle")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") == "SELECT json_array(1, null, 2 NULL ON NULL)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_004") == "select json_array(1, NULL, 2 null on null)"
+    let typed = "select json_object('a' value x null on null) from t"
+    let values = cp_object_issues(typed, "oracle")?
+    assert cp_test_fixed(typed, values, "LINT_CP_005") == "select json_object('a' value X null ON null) from t"
+    assert cp_test_fixed(typed, values, "LINT_CP_004") == "select json_object('a' value x NULL on NULL) from t"
+    let opts = "select json_object('a' value x absent on null returning clob) from t"
+    assert cp_test_fixed(opts, cp_object_issues(opts, "oracle")?, "LINT_CP_001") ==
+        "SELECT json_object('a' VALUE x ABSENT ON NULL RETURNING CLOB) FROM t"
+}
+
+test "SQL JSON query quote options follow each dialect's argument grammar" {
+    for action in ["keep", "omit"] {
+        let sql = "select json_query(doc, '$.a' ${action} quotes) from tbl"
+        for dialect in ["oracle", "trino", "flink"] {
+            assert cp_test_upper(sql, dialect)? == "select json_query(DOC, '$.a' ${upper(action)} QUOTES) from TBL"
+        }
+        assert cp_test_fixed(sql, cp_object_issues(sql, "postgres")?, "LINT_CP_001") ==
+            "SELECT json_query(doc, '$.a' ${upper(action)} QUOTES) FROM tbl"
+    }
+}
+
+test "Oracle RETURNING and XMLTABLE separate options from calls and typed paths" {
+    let agg = "select json_array(foo() format json, bar() null on null returning clob strict)"
+    let issues = cp_object_issues(agg, "oracle")?
+    assert cp_test_fixed(agg, issues, "LINT_CP_001") ==
+        "SELECT json_array(foo() FORMAT JSON, bar() null on null RETURNING CLOB strict)"
+    assert cp_test_fixed(agg, issues, "LINT_CP_002") == agg.replace("strict", "STRICT")
+    assert cp_test_fixed(agg, issues, "LINT_CP_005") == agg.replace("bar", "BAR").replace(" on ", " ON ")
+    let value = "select json_value(doc, '$.a' returning varchar2(10)) from t"
+    assert cp_test_upper(value, "oracle")? == "select json_value(DOC, '$.a' RETURNING varchar2(10)) from T"
+    let xml = "select * from xmltable('/items' passing x columns qty varchar(40) path 'qty' default null) q"
+    for dialect in ["oracle", "postgres"] {
+        assert cp_test_fixed(xml, cp_object_issues(xml, dialect)?, "LINT_CP_005") ==
+            xml.replace("path", "PATH").replace("default", "DEFAULT")
+    }
+}

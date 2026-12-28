@@ -1,0 +1,468 @@
+namespace flowscope
+
+// T-SQL allows the quantifier on either side of TOP in the lint
+// grammar. AM01 anchors the first DISTINCT, while the first target
+// follows the entire modifier. Fall back to native boundaries if a
+// bare count would swallow the projection, as in TOP 1 -x AS y.
+priv fn st_mssql_modifiers(t: Vec<Token>, start: u64, end: u64, dialect: str) -> (u64, Option<u64>) {
+    if start >= end || !(t[start].upper is "TOP" | "DISTINCT" | "ALL") ||
+        (start + 1 < end && t[start + 1].text == ".") { return (start, .None) }
+    let p = ValParser { t: t.view_of()[..end], i: start, dialect, sql: "", lint_extensions: true }
+    if (try val_mssql_lint_modifiers(mut p)) is .Ok(distinct) && p.i < end &&
+        !(t[p.i].upper is "," | ")" | ";" | "." | "AS" | "FROM" | "WHERE" | "INTO" | "WITH" | "GROUP" |
+           "HAVING" | "ORDER" | "UNION" | "EXCEPT" | "INTERSECT" | "OPTION" | "FOR") {
+        return (p.i, distinct)
+    }
+    let native = query_projection_start(t, start, end, dialect)
+    (native, if native > start && t[start].word("DISTINCT") { .Some(start) } else { .None })
+}
+
+// ST06 and ST08 examine the select_clause_modifier, which can include several
+// keywords and a TOP or DISTINCT ON expression. Oracle's UNIQUE before
+// a parenthesis parses as a function call in this grammar.
+priv fn st_modifier_prefix(t: Vec<Token>, at: u64, end: u64, dialect: str) -> u64 {
+    if at >= end { return end }
+    if dialect == "generic" {
+        if !(t[at].upper is "ALL" | "DISTINCT") { return at }
+        if at + 2 < end && t[at + 1].word("ON") && t[at + 2].text == "(" {
+            return matching_paren(t, at + 2) + 1
+        }
+        return at + 1
+    }
+    if dialect_family(dialect) == "mssql" { return st_mssql_modifiers(t, at, end, dialect).0 }
+    if t[at].upper is "UNIQUE" | "INTO" { return at }
+    if t[at].word("TOP") && !(dialect is "redshift" | "snowflake" | "teradata") { return at }
+    if dialect_family(dialect) == "mysql" {
+        // The lint grammar gives each option one ordered slot. A later
+        // DISTINCT(...) after HIGH_PRIORITY is a projection call. An
+        // adjacent qualifier such as ALL.k is already a target.
+        let tokens = t.view_of()[..end]
+        if mysql_qualifier_at(tokens, at) { return at }
+        let i = if t[at].upper is "DISTINCT" | "ALL" | "DISTINCTROW" { at + 1 } else { at }
+        for option in ["HIGH_PRIORITY", "STRAIGHT_JOIN", "SQL_SMALL_RESULT", "SQL_BIG_RESULT",
+            "SQL_BUFFER_RESULT", "SQL_CACHE", "SQL_NO_CACHE", "SQL_CALC_FOUND_ROWS"] {
+            if i < end && t[i].word(option) && !mysql_qualifier_at(tokens, i) { i += 1 }
+        }
+        return i
+    }
+    if dialect is "snowflake" | "redshift" {
+        // Only a numeric literal introduces TOP. Redshift takes TOP or
+        // a quantifier, Snowflake also takes a quantifier before TOP.
+        let top = if dialect == "snowflake" && (t[at].upper is "ALL" | "DISTINCT") { at + 1 } else { at }
+        if top < end && t[top].word("TOP") {
+            return if top + 1 < end && t[top + 1].kind == "number" { top + 2 } else { top }
+        }
+    }
+    if t[at].word("DISTINCT") && at + 1 < end && t[at + 1].word("ON") && !lint_distinct_on(dialect) {
+        return at + 1
+    }
+    // Teradata chooses one of a quantifier, TOP, and NORMALIZE.
+    // Outside the combined modifiers handled above, TOP after a
+    // quantifier starts a target, even if a server accepts both.
+    if (t[at].upper is "ALL" | "DISTINCT") && (dialect == "teradata" ||
+        (at + 1 < end && t[at + 1].word("TOP"))) { return at + 1 }
+    let first = query_projection_start(t, at, end, dialect, true)
+    st_top_end(t, at, first, end, dialect)
+}
+
+// The T-SQL lint grammar accepts repeated quantifiers. The query
+// walker can instead read the last one as a call. Locate the same
+// bracket for diagnostics without moving or unwrapping that target.
+priv fn st_modifier_end(t: Vec<Token>, at: u64, end: u64, dialect: str) -> (u64, bool) {
+    let first = st_modifier_prefix(t, at, end, dialect)
+    if dialect_family(dialect) == "mssql" && first > at {
+        let quantifier = false
+        let top = false
+        let i = at
+        while i < first {
+            let head = i
+            i += 1
+            if t[head].upper is "ALL" | "DISTINCT" {
+                if quantifier { return (first, true) }
+                quantifier = true
+            } else if t[head].word("TOP") {
+                if top || i >= first { return (first, true) }
+                top = true
+                // Skip the full count, including any comparisons in a
+                // CASE. Only a bare number can end the native count
+                // early, as in TOP 1+2 x projecting +2 AS x.
+                let after = st_mssql_count_end(t, i, first, dialect)
+                if after <= i || (after > i + 1 && t[i].kind == "number") { return (first, true) }
+                i = after
+            }
+        }
+    }
+    (first, false)
+}
+
+// A direct bracketed term can also follow an operator in the first
+// projection, as in x + (y). Brackets inside a call or CASE don't count.
+priv fn st_grouped_term(doc: LintInput, first: u64, end: u64) -> bool {
+    let t = doc.tokens
+    let p = ValParser { t: t.view_of()[..end], i: first, sql: doc.sql, dialect: doc.dialect }
+    if (try val_expr(mut p)).is_err() { return false }
+    let nested: u64 = 0
+    for i in first..p.i {
+        if t[i].depth != t[first].depth { continue }
+        if t[i].upper is "CASE" | "[" | "{" { nested += 1 }
+        else if nested > 0 && (t[i].upper is "END" | "]" | "}") { nested -= 1 }
+        if t[i].text != "(" || nested > 0 || i == first { continue }
+        if t[i - 1].kind == "operator" || (t[i - 1].upper is "AND" | "OR" | "NOT" | "IN" | "BETWEEN") ||
+            (dialect_family(doc.dialect) == "mssql" && t[i - 1].word("EXISTS")) { return true }
+    }
+    false
+}
+
+// Replacing a projection's outer brackets reflows its children as a
+// sequence of raw segments. Some multi-part operators then acquire an
+// internal space and the upstream edit fails to parse. Keep the finding
+// but withhold the edit. An angle bracket in a type is not a shift.
+@derive(Copy)
+priv enum StReflow { Expression, Typed, Blocked }
+
+// Removing brackets or promoting a target can expose a new option to
+// the database, even when the lint grammar sees a function or name.
+priv fn st_mysql_leading_option(doc: LintInput, first: u64, end: u64) -> bool {
+    if !(doc.dialect is "mysql" | "mariadb") || first >= end { return false }
+    let p = ValParser { t: doc.tokens.view_of()[..end], i: first, sql: doc.sql,
+        dialect: doc.dialect, lint_extensions: true }
+    (try val_mysql_select_modifiers(mut p)).is_err() || p.i > first
+}
+
+priv fn st_target_reflow(doc: LintInput, first: u64, end: u64) -> StReflow {
+    // A name inside the group can become a second SELECT modifier
+    // when exposed, changing how the remaining expression is parsed.
+    if st_modifier_prefix(doc.tokens, first, end, doc.dialect) > first ||
+        st_mysql_leading_option(doc, first, end) { return .Blocked }
+    let t = doc.tokens.view_of()[..end]
+    let family = dialect_family(doc.dialect)
+    // Removing a group can turn an equality into an output alias or
+    // local-variable assignment, e.g. DISTINCT (@result = value).
+    if family == "mssql" && first + 2 < end && (t[first].ident() || t[first].kind == "string") &&
+        t[first + 1].text == "=" { return .Blocked }
+    let angle_end: u64 = 0
+    let result = StReflow.Expression
+    for i in first..end {
+        if t[i].kind != "operator" { continue }
+        if lt_angle(doc.sql, t, i, doc.dialect, mut angle_end) {
+            result = .Typed
+            continue
+        }
+        let split = match t[i].text {
+            "!=" | "<>" | ">=" | "<=" => !(family is "mssql" | "oracle"),
+            "<=>" => family is "mysql" | "hive",
+            "||" | "&&" => family != "mysql",
+            "<<" | ">>" | "&<" | "&>" | "-|-" => true,
+            _ => doc.dialect == "redshift" && t[i].text.starts_with("&>"),
+        }
+        if split { return .Blocked }
+    }
+    result
+}
+
+// In a replaced target the opening bracket no longer inherits the
+// enclosing function's or accessor's tight spacing. Keep type groups
+// intact and never turn an index into a delimited alias.
+priv fn st_reflow_open(doc: LintInput, next: u64, config: LtSpacing, functions: bool) -> bool {
+    let left = doc.tokens[next - 1]
+    let right = doc.tokens[next]
+    if right.text == "(" {
+        if !left.ident() || left.word("DISTINCT") || dialect_family(doc.dialect) == "mysql" ||
+            (config.styles.lookup("start_bracket") ?? LtStyle {}).before.is_some() { return false }
+        return !functions || lt_bracket_role(doc.tokens.view_of(), next - 1, doc.dialect, LtNameContext {}) != .Call
+    }
+    right.text == "[" && (left.ident() || (left.text is ")" | "]")) &&
+        (config.styles.lookup("start_square_bracket") ?? LtStyle {}).before.is_none() &&
+        !lex_bracket_name(doc.sql, right.start, dialect_family(doc.dialect))
+}
+
+// Reuse the layout visitor for the inside of a modifier or an unwrapped
+// target. Take only complete gaps between adjacent tokens. Never reflow
+// a literal's contents, a template boundary, a comment or a line break.
+priv fn st_expression_spaces(
+    doc: LintInput, first: u64, end: u64, mut edits: Vec<IssuePatchEdit>, unwrapped: bool = false
+) {
+    if doc.dialect == "generic" || first + 1 >= end { return }
+    let t = doc.tokens
+    let gaps: Vec<LtGap> = []
+    let config = lt_spacing_config(doc)
+    // Keep the enclosing pair as context so the first word has an
+    // operand position. Only edit gaps strictly inside the pair.
+    let count = first > 0 && t[first - 1].word("TOP") && dialect_family(doc.dialect) == "mssql"
+    let start = if unwrapped || count { first - 1 } else { first }
+    let stop = if unwrapped { end + 1 } else { end }
+    lt_space_pairs(doc.sql, t.view_of()[start..stop], doc.dialect, [], config, mut gaps)
+    // When LT01 or LT06 also runs, avoid creating a gap the next rule
+    // would close again. LT06 applies to calls only, not type arguments.
+    let disabled = lint_disabled(doc.config)
+    let raw = unwrapped && disabled.contains("LINT_LT_001")
+    let functions = !disabled.contains("LINT_LT_006")
+    gaps.sort_by_key { gap => gap.span.start }
+    let j: u64 = 0
+    for next in first + 1..end {
+        let span = Span { start: t[next - 1].end, end: t[next].start }
+        while j < gaps.len() && gaps[j].span.start < span.start { j += 1 }
+        let layout = j < gaps.len() && gaps[j].span.start == span.start
+        if layout && (gaps[j].span != span || gaps[j].replacement.is_none()) { continue }
+        let open = raw && st_reflow_open(doc, next, config, functions)
+        if !layout && !open { continue }
+        let value = if open { " " } else { gaps[j].replacement ?? "" }
+        // Without IGNORE_SPACE, a MySQL built-in and its opening
+        // parenthesis must remain adjacent for function recognition.
+        if dialect_family(doc.dialect) == "mysql" && span.start == span.end &&
+            t[next - 1].ident() && t[next].text == "(" && !value.is_empty() { continue }
+        let text = doc.sql[span.start..span.end]
+        if text == value || text.contains("\n") || text.contains("\r") || st_gap_comment(doc.sql, span.start, span.end) ||
+            !lint_is_literal(doc, st_span(t, next - 1, next + 1)) { continue }
+        edits.push(st_edit(span, value.clone()))
+    }
+}
+
+// Required brackets stay in place. Reflow the modifier itself and the
+// space before its first target, preserving comments and line breaks.
+priv fn st_modifier_spacing(doc: LintInput, start: u64, first: u64, target: bool = true) -> Vec<IssuePatchEdit> {
+    let t = doc.tokens
+    let edits: Vec<IssuePatchEdit> = []
+    if doc.dialect == "generic" {
+        if target && t[first].text == "(" && t[first].start == t[first - 1].end {
+            edits.push(st_edit(Span { start: t[first].start, end: t[first].start }, " "))
+        }
+        return move edits
+    }
+    let i = start
+    while i < first {
+        if i > start && t[i - 1].word("TOP") && dialect_family(doc.dialect) == "mssql" {
+            let after = st_mssql_count_end(t, i, first, doc.dialect)
+            if after == i { return [] }
+            st_expression_spaces(doc, i, after, mut edits)
+            i = after - 1
+        } else if t[i].text == "(" {
+            let after = std.num.min(first, matching_paren(t, i) + 1)
+            st_expression_spaces(doc, i, after, mut edits)
+            i = after - 1
+        }
+        let left = t[i].end
+        i += 1
+        if !target && i == first { break }
+        let right = t[i].start
+        let gap = doc.sql[left..right]
+        if gap == " " || gap.contains("\n") || gap.contains("\r") || st_gap_comment(doc.sql, left, right) { continue }
+        edits.push(st_edit(Span { start: left, end: right }, " "))
+    }
+    move edits
+}
+
+// VALUE and VALUES rows can have an explicit ROW marker. Distinguish
+// those rows from a function call before removing argument parentheses.
+priv fn st_values_row(t: Vec<Token>, first: u64, end: u64, dialect: str) -> bool {
+    let row = first > 0 && t[first].word("ROW")
+    // Trino consumes a tuple expression. ROW in an expression-valued
+    // VALUES list starts a constructor, not an optional row marker.
+    let family = dialect_family(dialect)
+    if family == "trino" || (row && (family is "databricks" | "db2" | "exasol" | "oracle")) { return false }
+    let at = if row { first - 1 } else { first }
+    if !lint_values_keyword(t, at, end, dialect) { return false }
+    if t[at].word("VALUES") || at == 0 { return true }
+    if t[at - 1].text == "(" {
+        return at < 2 || !t[at - 2].ident() ||
+            (t[at - 2].upper is "AS" | "JOIN" | "FROM" | "IN" | "EXISTS")
+    }
+    t[at - 1].text != "." && !lint_select_keyword(t[at - 1], dialect)
+}
+
+// A DISTINCT call is only replaceable by a quantifier at the start of
+// an argument list. In a later argument or a standalone expression the
+// same replacement would not be legal SQL.
+priv fn st_distinct_argument(doc: LintInput, at: u64) -> bool {
+    let t = doc.tokens
+    if at < 2 || t[at - 1].text != "(" || !t[at - 2].ident() { return false }
+    if at >= 3 && t[at - 3].text == "." { return true }
+    if st_values_row(t, at - 2, at, doc.dialect) { return false }
+    if t[at - 2].upper is "CAST" | "TRY_CAST" | "SAFE_CAST" | "CHECK" | "IN" | "EXISTS" |
+        "VALUES" | "ROW" | "ARRAY" | "ANY" | "SOME" | "ALL" { return false }
+    cp_function(t.view_of(), at - 2, doc.dialect)
+}
+
+// A standalone function in a SELECT list, tuple or IN list is a direct
+// child of that list. In a function argument or BY list it instead has
+// its own expression. Only that expression is an ST08 anchor.
+priv fn st_distinct_list(doc: LintInput, start: u64, at: u64) -> bool {
+    let t = doc.tokens
+    let i = at - 1
+    while i > start {
+        i -= 1
+        if t[i].depth > t[at].depth { continue }
+        if t[i].depth < t[at].depth {
+            if i == start || t[i].text != "(" || t[i - 1].word("IN") { return false }
+            return st_values_row(t, i - 1, at, doc.dialect) ||
+                (i >= 2 && t[i - 1].word("ON") && t[i - 2].word("DISTINCT")) ||
+                st_distinct_argument(doc, i + 1) || t[i - 1].word("ROW")
+        }
+        if t[i].word("BY") { return true }
+        if lint_select_keyword(t[i], doc.dialect) || (t[i].upper is "FROM" | "WHERE" | "SET" | "[") { break }
+    }
+    false
+}
+
+priv fn st_distinct_expression(doc: LintInput, start: u64, at: u64, after: u64, end: u64) -> bool {
+    let t = doc.tokens
+    let prev = t[at - 1].upper
+    let next = if after < end { t[after].upper } else { "" }
+    if doc.dialect == "generic" { return (prev is "(" | ",") && (next is ")" | "ORDER") }
+    if prev == "(" {
+        if at >= 2 && t[at - 2].word("IN") { return false }
+        if next is ")" | "ORDER" { return true }
+        if next == "AS" { return at >= 2 && (t[at - 2].upper is "CAST" | "TRY_CAST" | "SAFE_CAST") }
+        // A leading DISTINCT in a multi-argument call is a keyword.
+        return next == "," && at >= 2 && (st_values_row(t, at - 2, at, doc.dialect) ||
+            (at >= 3 && t[at - 2].word("ON") && t[at - 3].word("DISTINCT") && lint_distinct_on(doc.dialect)))
+    }
+    if prev == "[" {
+        if next != "]" || at < 2 || !t[at - 2].ident() { return false }
+        // Array constructors contain a list, subscripts an expression.
+        return !t[at - 2].word("ARRAY") || !st_typed_array(doc.dialect)
+    }
+    if after < end && !st_distinct_boundary(next) &&
+        !(next is "WHEN" | "THEN" | "ELSE" | "END" | "ASC" | "DESC" | "NULLS" | "JOIN" | "RETURNING") {
+        return false
+    }
+    match prev {
+        "CASE" | "WHEN" | "THEN" | "ELSE" | "WHERE" | "ON" | "HAVING" | "QUALIFY" | "OFFSET" => true,
+        "LIMIT" => dialect_family(doc.dialect) != "databricks",
+        "BY" => !(at >= 2 && t[at - 2].word("GROUP") && dialect_family(doc.dialect) == "postgres"),
+        "," => st_distinct_list(doc, start, at),
+        _ => false,
+    }
+}
+
+// If another bracketed term remains, the next lint pass checks the
+// modifier gap again. Collapse the discarded opening pairs and their
+// horizontal whitespace together. Preserve trivia at every other edge.
+priv fn st_remove_open(
+    doc: LintInput, open: u64, first: u64, modifier: bool, grouped: bool, mut edits: Vec<IssuePatchEdit>
+) {
+    let t = doc.tokens
+    let pos = t[open - 1].end
+    let prefix = Span { start: pos, end: t[first].start }
+    if grouped && !lt_newline(doc.sql[pos..prefix.end]) && !st_comments(doc.sql, t, open - 1, first + 1) &&
+        lint_is_literal(doc, prefix) {
+        edits.push(st_edit(prefix, " "))
+        return
+    }
+    let gap = doc.sql[pos..t[open].start]
+    let inside = doc.sql[t[open].end..t[open + 1].start]
+    if lt_newline(gap) || st_gap_comment(doc.sql, pos, t[open].start) ||
+        (modifier && gap.is_empty() && !inside.is_empty() &&
+            (doc.dialect != "generic" || std.text.is_ascii_space(inside.byte(0)))) {
+        edits.push(st_edit(t[open].span(), ""))
+    } else {
+        edits.push(st_edit(Span { start: pos, end: t[open].end }, " "))
+    }
+    for j in open + 1..first { edits.push(st_edit(t[j].span(), "")) }
+}
+
+priv fn st_distinct(doc: LintInput, start: u64, end: u64, index: u64, mut issues: Vec<Issue>) {
+    let t = doc.tokens
+    let protected: u64 = 0
+    for i in start..end {
+        if i == start || i + 1 >= end { continue }
+        let modifier = lint_select_keyword(t[i - 1], doc.dialect)
+        // T-SQL parses DISTINCT in function arguments as a keyword
+        // followed by a grouped expression, not a DISTINCT function.
+        if !modifier && (dialect_family(doc.dialect) == "mssql" || !t[i].word("DISTINCT")) { continue }
+        let (open, repeated) = if modifier { st_modifier_end(t, i, end, doc.dialect) } else { (i + 1, false) }
+        if open == i || open >= end { continue }
+        if t[open].text != "(" {
+            if !modifier { continue }
+            let edits = st_modifier_spacing(doc, i, open)
+            if edits.is_empty() || !st_grouped_term(doc, open, end) { continue }
+            let issue = st_issue(doc, index, "LINT_ST_008", t[i].upper)
+            if repeated { edits = [] }
+            st_fix(mut issue, st_span(t, i, open), "safe", move edits)
+            issues.push(move issue)
+            continue
+        }
+        let close = matching_paren(t, open)
+        if close >= end || open + 1 == close || (close + 1 < end && t[close + 1].text == "::") { continue }
+        if !modifier && !st_distinct_expression(doc, start, i, close + 1, end) { continue }
+        let groups = st_outer_groups(t, open, close + 1)
+        if groups == 0 { continue }
+        // Protect scalar queries and the last brackets around a row.
+        // Commas inside a type, subscript or function do not make a row.
+        let inner = open + groups
+        let last = close + 1 - groups
+        if inner >= last { continue }
+        let row = am_item_end(t, inner, last, doc.dialect) < last
+        let subquery = for j in inner..last {
+            if lint_select_keyword(t[j], doc.dialect) || t[j].word("VALUES") { break true }
+        } else { false }
+        let required = if subquery { groups } else if row { 1 } else { 0 }
+        if !modifier && subquery { continue }
+        let complete = if modifier { st_distinct_end(t, close + 1, end) }
+            else { !row && st_distinct_argument(doc, i) }
+        let remove = if complete { groups - required } else { 0 }
+        let edits: Vec<IssuePatchEdit> = []
+        let first = open + remove
+        let stop = close + 1 - remove
+        // In TOP @n (-v) id the lint grammar would absorb -v into the
+        // count and project id instead. A trailing keyword such as
+        // PERCENT separates the count from the signed target.
+        let signed_count = modifier && remove > 0 && (t[first].text is "+" | "-") &&
+            dialect_family(doc.dialect) == "mssql" &&
+            !(t[open - 1].upper is "ALL" | "DISTINCT" | "PERCENT" | "TIES" | "APPROX" | "APPROXIMATE")
+        let reflow = if repeated || signed_count || i < protected { StReflow.Blocked }
+        else if modifier && remove > 0 && doc.dialect != "generic" {
+            st_target_reflow(doc, first, stop)
+        } else { StReflow.Expression }
+        // A rejected replacement includes nested DISTINCT calls. Keep
+        // their diagnostics while allowing edits to subsequent targets.
+        if reflow is .Blocked { protected = std.num.max(protected, close) }
+        if remove > 0 && !(reflow is .Blocked) {
+            // If a row or a grouped term survives, ST08 also checks the
+            // modifier. Repair both gaps in one non-overlapping patch.
+            let grouped = modifier && doc.dialect != "generic" && (t[first].text == "(" ||
+                ((open > i + 1 || t[open].end < t[first].start) && st_grouped_term(doc, first, stop)))
+            if grouped && open > i + 1 {
+                edits = st_modifier_spacing(doc, i, open, false)
+            }
+            if !modifier && doc.dialect != "generic" && t[i].text != "DISTINCT" {
+                edits.push(st_edit(t[i].span(), "DISTINCT"))
+            }
+            st_remove_open(doc, open, first, modifier, grouped, mut edits)
+            if modifier {
+                st_expression_spaces(doc, first, stop, mut edits, reflow is .Expression)
+            }
+            for j in stop..close { edits.push(st_edit(t[j].span(), "")) }
+            let adjacent = close + 1 < end && t[close - 1].end == t[close].start &&
+                t[close].end == t[close + 1].start && (t[close + 1].kind is "word" | "string")
+            edits.push(st_edit(t[close].span(), if adjacent { " " } else { "" }))
+        } else if modifier && remove == 0 {
+            edits = st_modifier_spacing(doc, i, open)
+            if edits.is_empty() { continue }
+            if repeated { edits = [] }
+        }
+        // COUNT(DISTINCT (a,b)) has one row argument. Dropping its final
+        // pair of brackets would instead pass two arguments to COUNT.
+        let issue = st_issue(doc, index, "LINT_ST_008", t[i].upper)
+        let anchor = if !modifier { st_span(t, i, close + 1) }
+            else if remove > 0 { st_span(t, open, close + 1) }
+            else if doc.dialect == "generic" { t[i].span() } else { st_span(t, i, open) }
+        st_fix(mut issue, anchor, "safe", move edits)
+        issues.push(move issue)
+    }
+}
+
+priv fn st_distinct_end(t: Vec<Token>, after: u64, end: u64) -> bool {
+    if after >= end || st_distinct_boundary(t[after].upper) { return true }
+    let alias = if t[after].word("AS") { after + 1 } else { after }
+    alias < end && (t[alias].ident() || t[alias].kind == "string") &&
+        (alias + 1 == end || st_distinct_boundary(t[alias + 1].upper))
+}
+
+priv fn st_distinct_boundary(next: str) -> bool {
+    match next {
+        "," | ";" | ")" | "FROM" | "WHERE" | "GROUP" | "HAVING" | "QUALIFY" | "ORDER" |
+        "LIMIT" | "FETCH" | "OFFSET" | "UNION" | "EXCEPT" | "INTERSECT" | "WINDOW" | "INTO" => true,
+        _ => false,
+    }
+}

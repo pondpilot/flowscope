@@ -1,0 +1,152 @@
+namespace flowscope
+
+test "Postgres default privileges name classes and grantees, not query tables" {
+    let sql = "alter default privileges for user adm grant select, update on tables to group ops, public"
+    let issues = cp_object_issues(sql, "postgres")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "ALTER DEFAULT PRIVILEGES FOR USER adm GRANT SELECT, UPDATE ON TABLES TO GROUP ops, public"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "alter default privileges for user ADM grant select, update on tables to group OPS, PUBLIC"
+    let policy = "create policy read_t on accounts for select to current_user, managers using (amount > 0)"
+    assert cp_test_upper(policy, "postgres")? ==
+        "create policy READ_T on ACCOUNTS for select to current_user, MANAGERS using (AMOUNT > 0)"
+}
+
+test "Postgres separates aggregate definition options from routine signatures" {
+    let sql = "create aggregate tally(numeric, numeric) (sfunc = accum, stype = numeric)"
+    let issues = cp_object_issues(sql, "postgres")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "create aggregate tally(numeric, numeric) (sfunc = ACCUM, stype = NUMERIC)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("tally", "TALLY")
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") ==
+        "create aggregate tally(numeric, numeric) (SFUNC = accum, STYPE = numeric)"
+    let drop = "drop function f(int), g(text)"
+    let found = cp_object_issues(drop, "postgres")?
+    assert cp_test_fixed(drop, found, "LINT_CP_003") == "drop function F(int), G(text)"
+    assert cp_test_fixed(drop, found, "LINT_CP_005") == "drop function f(INT), g(TEXT)"
+}
+
+test "Postgres distinguishes raw foreign option keys and ALTER property names" {
+    let sql = "alter foreign data wrapper wrap handler my_handler options (set debug 'yes', add retries '2')"
+    let issues = cp_object_issues(sql, "postgres")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "alter foreign data wrapper WRAP handler my_handler options (set DEBUG 'yes', add RETRIES '2')"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("my_handler", "MY_HANDLER")
+    let server = "create server db foreign data wrapper postgres_fdw options (host 'localhost')"
+    assert cp_test_upper(server, "postgres")? ==
+        "create server DB foreign data wrapper POSTGRES_FDW options (host 'localhost')"
+    let view = "create view daily with (security_invoker = true) as select id from orders with local check option"
+    assert cp_test_upper(view, "postgres")? ==
+        "create view DAILY with (SECURITY_INVOKER = true) as select ID from ORDERS with local check option"
+}
+
+test "CP05 edits only string datatype prefixes, never literal content" {
+    let sql = "select x'aBcD', n'Case' from t"
+    let issues = cp_object_issues(sql, "db2")?
+    issues.retain { issue => issue.code == "LINT_CP_005" }
+    assert issues.len() == 2
+    assert issues[0].span == .Some(Span { start: 7, end: 8 })
+    assert issues[1].span == .Some(Span { start: 16, end: 17 })
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") == "select X'aBcD', N'Case' from t"
+    assert cp_test_fixed(sql, cp_object_issues(sql, "mysql")?, "LINT_CP_005") == sql
+}
+
+test "ClickHouse leaves engine arguments, fields and function names unchanged" {
+    let sql = "create table t (id int, pt tuple(x int, y int)) engine = mergetree order by (id, pt)"
+    let issues = cp_object_issues(sql, "clickhouse")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "CREATE TABLE t (id int, pt TUPLE(x int, y int)) ENGINE = mergetree ORDER BY (id, pt)"
+    for code in ["LINT_CP_002", "LINT_CP_003", "LINT_CP_005"] { assert cp_test_fixed(sql, issues, code) == sql }
+    let query = "select value from items final prewhere id global in (select id from allowed) order by value"
+    assert cp_test_fixed(query, cp_object_issues(query, "clickhouse")?, "LINT_CP_001") ==
+        "SELECT value FROM items FINAL PREWHERE id GLOBAL IN (SELECT id FROM allowed) ORDER BY value"
+}
+
+test "Snowflake stage options and ordinary named arguments have distinct roles" {
+    let sql = "select * from @stage_name/a/File.json (file_format => fmt, pattern => '.*')"
+    let issues = cp_object_issues(sql, "snowflake")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT * FROM @stage_name/a/File.json (FILE_FORMAT => fmt, PATTERN => '.*')"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") == sql.replace("fmt", "FMT")
+    assert cp_test_upper("select f(file_format => fmt, pattern => 'k')", "snowflake")? ==
+        "select f(FILE_FORMAT => FMT, PATTERN => 'k')"
+    let warehouse = "alter warehouse compute set scaling_policy='standard' comment='standard'"
+    assert cp_test_fixed(warehouse, cp_object_issues(warehouse, "snowflake")?, "LINT_CP_001") ==
+        "ALTER WAREHOUSE compute SET SCALING_POLICY='STANDARD' COMMENT='standard'"
+}
+
+test "T-SQL table and query hints distinguish index references from keywords" {
+    let sql = "select * from dbo.items with (forceseek (idx_items (a,b))) option (hash group, fast 10)"
+    let issues = cp_object_issues(sql, "mssql")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT * FROM dbo.items WITH (FORCESEEK (idx_items (a,b))) OPTION (HASH GROUP, FAST 10)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select * from DBO.ITEMS with (forceseek (IDX_ITEMS (A,B))) option (hash group, fast 10)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql
+    assert cp_test_upper("select * from dbo.items (nolock)", "mssql")? == "select * from DBO.ITEMS (nolock)"
+}
+
+test "T-SQL OUTPUT pseudo-tables become ordinary identifiers in scalar expressions" {
+    let sql = "update src set x = 2 output inserted.id, deleted.x, inserted.x-deleted.x as diff into log_tbl"
+    let issues = cp_object_issues(sql, "mssql")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "UPDATE src SET x = 2 OUTPUT INSERTED.id, DELETED.x, inserted.x-deleted.x AS diff INTO log_tbl"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "update SRC set X = 2 output inserted.ID, deleted.X, INSERTED.X-DELETED.X as DIFF into LOG_TBL"
+}
+
+test "T-SQL datatype tokens exclude quoted names outside the datatype grammar" {
+    let sql = "create table t (id [int], d [my_type], a [other type], b [_temp], c [a-b])"
+    assert cp_test_fixed(sql, cp_object_issues(sql, "mssql")?, "LINT_CP_005") ==
+        "create table t (id [INT], d [MY_TYPE], a [other type], b [_temp], c [a-b])"
+    let cast = "select cast(replace(col, 'x', 'y') as varchar(20)) from t"
+    let issues = cp_object_issues(cast, "mssql")?
+    assert cp_test_fixed(cast, issues, "LINT_CP_002") == "select cast(replace(COL, 'x', 'y') as varchar(20)) from T"
+    assert cp_test_fixed(cast, issues, "LINT_CP_003") == cast.replace("replace", "REPLACE")
+    assert cp_test_fixed(cast, issues, "LINT_CP_005") == cast.replace("varchar", "VARCHAR")
+}
+
+test "T-SQL method receivers are identifiers only for exact method spellings" {
+    let sql = "select doc.value('.', 'int'), lib.Value(), geo.STArea(), lib.starea(), node.GetLevel() from src"
+    assert cp_test_upper(sql, "mssql")? ==
+        "select DOC.value('.', 'int'), lib.Value(), GEO.STArea(), lib.starea(), NODE.GetLevel() from SRC"
+    let query = "select * from a natural inner join b"
+    assert cp_test_upper(query, "mssql")? == "select * from A NATURAL inner join B"
+    assert cp_test_upper(query, "ansi")? == "select * from A natural inner join B"
+}
+
+test "T-SQL full-text clauses retain the column and language argument roles" {
+    let sql = "select * from items where contains(property(txt, 'Title'), 'xy', language N'English')"
+    let issues = cp_object_issues(sql, "mssql")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT * FROM items WHERE CONTAINS(PROPERTY(txt, 'Title'), 'xy', LANGUAGE N'English')"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select * from ITEMS where contains(property(TXT, 'Title'), 'xy', language N'English')"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql
+}
+
+test "T-SQL sequence options and login references are distinct from their names" {
+    let sql = "if not exists(select 1) create sequence dbo.seq as bigint start with 1 no cycle"
+    let issues = cp_object_issues(sql, "mssql")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "IF NOT EXISTS(SELECT 1) CREATE SEQUENCE dbo.seq AS bigint START WITH 1 NO CYCLE"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") == sql.replace("dbo.seq", "DBO.SEQ")
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("bigint", "BIGINT")
+    assert cp_test_upper("create login app from asymmetric key secret", "mssql")? ==
+        "create login APP from asymmetric key SECRET"
+    assert cp_test_upper("alter login app add credential provider", "mssql")? ==
+        "alter login APP add credential PROVIDER"
+    assert cp_test_upper("alter schema sales transfer object::dbo.region", "mssql")? ==
+        "alter schema SALES transfer object::DBO.REGION"
+}
+
+test "T-SQL procedure queries and COPY format references preserve their object boundaries" {
+    let sql = "create procedure dbo.run as begin set nocount on; select 1 as result; end"
+    assert cp_test_upper(sql, "mssql")? ==
+        "create procedure DBO.RUN as begin set nocount on; select 1 as RESULT; end"
+    let copy = "copy into t from 'https://app.blob.core.windows.net/data/*.csv' with (file_format = myFormat, credential = (identity = 'Managed Identity'))"
+    let config = fix_config(["LINT_CP_002"])
+    let fixed = fix_sql(copy, "mssql", config, FixOptions {}, .None)
+    assert fixed.sql == copy.replace("myFormat", "myformat")
+    assert !fix_sql(fixed.sql, "mssql", config, FixOptions {}, .None).changed
+}

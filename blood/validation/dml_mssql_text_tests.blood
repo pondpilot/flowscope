@@ -1,0 +1,42 @@
+namespace flowscope
+
+test "T-SQL text operations preserve table and column positions on each side" {
+    for dialect in ["mssql", "fabric"] {
+        let sql = "UPDATETEXT BULK db..dst.body @d TIMESTAMP=0x03 0 NULL WITH LOG dbo.src.[text] @s"
+        let t = lex(sql, dialect)
+        let p = ValParser { sql, t: t.view_of(), dialect }
+        let (table, column, source) = val_mssql_text_command(mut p)?
+        assert p.i == t.len() && table == Span { start: 2, end: 6 } && column == 7
+        assert source == .Some((Span { start: 16, end: 19 }, 20))
+        for statement in [
+            sql, "READTEXT dbo.t.[body] 0x @offset 64 HOLDLOCK", "READTEXT .t.c @ptr 0 @n",
+            "WRITETEXT BULK dbo.t.c 1 TIMESTAMP=0x12 WITH LOG N'abc'", "WRITETEXT t.c @ptr NULL",
+            "WRITETEXT t.c 0x0123 @data", "UPDATETEXT t.c @ptr NULL NULL WITH LOG",
+            "UPDATETEXT t.c 0x01 -1 @length 0x02", "UPDATETEXT t.c 0 NULL 2 ..src.[body] 0xABC",
+            "BEGIN READTEXT t.c @ptr 0 1 WRITETEXT t.c @ptr @value END"
+        ] { check_utility(statement, dialect)? }
+        let batch = parse_sql_with_dialect("UPDATETEXT t.c @ptr 0 1 SELECT 1", dialect)?
+        assert batch.len() == 2 && batch[1].kind == "SELECT"
+        for next in ["THROW", "THROW 50000,'x',1", "RECEIVE 1 FROM q", "RECEIVE * FROM q"] {
+            assert parse_sql_with_dialect("UPDATETEXT t.c @ptr 0 1 $next", dialect)?.len() == 2
+        }
+    }
+}
+
+test "T-SQL text commands constrain pointers, offsets and replacement values independently" {
+    for dialect in ["mssql", "fabric"] {
+        for sql in [
+            "READTEXT c @ptr 0 1", "READTEXT db..c @ptr 0 1", "READTEXT t.* @ptr 0 1",
+            "READTEXT t.c 5 0 1", "READTEXT BULK t.c @ptr 0 1", "READTEXT t.c @ptr -1 1",
+            "READTEXT t.c @ptr 0 1 WITH HOLDLOCK", "READTEXT t.c @ptr 0 NULL",
+            "WRITETEXT t.c @ptr", "WRITETEXT t.c @ptr WITH LOG", "WRITETEXT t.c @ptr 42",
+            "WRITETEXT t.c 1 TIMESTAMP=@ts 'body'", "WRITETEXT t.c @ptr dbo.src.c @sptr",
+            "UPDATETEXT t.c @ptr 0", "UPDATETEXT t.c @ptr +1 NULL", "UPDATETEXT t.c @ptr 1 2 WITH",
+            "UPDATETEXT t.c @ptr 1 2 @data+1", "UPDATETEXT t.c @ptr 1 2 t2.c",
+            "UPDATETEXT t.c @ptr 1 2 t2.c 123", "UPDATETEXT t.c @ptr 1 2 src..col @p",
+            "UPDATETEXT t.c @ptr 1 2 GET CONVERSATION GROUP @g FROM q",
+            "UPDATETEXT t.c @ptr 1 2 RECEIVE @v = message_body FROM q",
+            "UPDATETEXT t.c @ptr 1 2 THROW @n, @msg, @state"
+        ] { assert (try parse_sql_with_dialect(sql, dialect)).is_err() }
+    }
+}

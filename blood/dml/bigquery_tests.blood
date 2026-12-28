@@ -1,0 +1,83 @@
+namespace flowscope
+
+test "BigQuery INSERT targets can be ordinary names shared with statement modifiers" {
+    for name in ["table", "directory", "local", "overwrite", "replace", "values", "update"] {
+        let sql = "INSERT INTO $name (x) VALUES (DEFAULT), (1)"
+        let parsed = parse_sql_with_dialect(sql, "bigquery")?
+        assert extract_tables(parsed) == [name.clone()]
+        let ctx = dml_test_context("bigquery", .None)
+        dml_test_sql(mut ctx, sql, "INSERT")
+        assert ctx.tracker.produced.contains(name) && ctx.tracker.consumed.is_empty()
+        assert ctx.nodes[0].name_spans == [Span { start: 12, end: 12 + name.len() }]
+    }
+    for source in ["TABLE src", "(TABLE src ORDER BY id)", "(FROM src |> SELECT id)",
+        "(SELECT id FROM src) ON CONFLICT (id) DO NOTHING"] {
+        let sql = "INSERT INTO my-project.25events.dst $source"
+        assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == ["my-project.25events.dst", "src"]
+        let ctx = dml_test_context("bigquery", .None)
+        dml_test_sql(mut ctx, sql, "INSERT")
+        assert ctx.tracker.produced.contains("my-project.25events.dst")
+        assert ctx.tracker.consumed.map { c => c.canonical.clone() } == ["src"]
+        assert ctx.edge_ids.contains(edge_id(node_id("table", "src"), node_id("table", "my-project.25events.dst")))
+    }
+}
+
+test "BigQuery OFFSET and alias clauses stay outside UPDATE and DELETE target names" {
+    for sql in [
+        "UPDATE replace SET x=1 WHERE TRUE",
+        "UPDATE replace WITH OFFSET AS off SET x=1 WHERE off=0",
+        "DELETE replace AS d WITH OFFSET AS off WHERE off=0",
+        "DELETE FROM replace WITH OFFSET AS off WHERE off=0",
+    ] {
+        let parsed = parse_sql_with_dialect(sql, "bigquery")?
+        assert extract_tables(parsed) == ["replace"]
+        let ctx = dml_test_context("bigquery", .None)
+        dml_test_sql(mut ctx, sql, parsed[0].kind)
+        assert ctx.tracker.produced.contains("replace")
+        assert ctx.tracker.consumed.all { c => c.canonical == "replace" }
+        assert !ctx.table_aliases.contains("WITH") && !ctx.table_aliases.contains("off")
+        assert !ctx.nodes.any { n => n.node_type == "table" && n.label != "replace" }
+    }
+    for sql in [
+        "UPDATE t-1/* 😀 */d SET d.x=s.x FROM src s WHERE d.id=s.id",
+        "DELETE t-1 d USING src s WHERE d.id=s.id",
+    ] {
+        let parsed = parse_sql_with_dialect(sql, "bigquery")?
+        assert extract_tables(parsed) == ["t-1", "src"]
+        let ctx = dml_test_context("bigquery", .None)
+        dml_test_sql(mut ctx, sql, parsed[0].kind)
+        assert ctx.table_aliases.lookup("d") == .Some("t-1") && ctx.table_aliases.lookup("s") == .Some("src")
+        assert ctx.edge_ids.contains(edge_id(node_id("table", "src"), node_id("table", "t-1")))
+        assert ctx.nodes[0].name_spans == [Span { start: 7, end: 10 }]
+    }
+}
+
+test "BigQuery ordinary quoted assignments preserve every destination field and its owner" {
+    let sql = "UPDATE dest t SET `t.x`=s.x, `t.a`=s.a, `t.b`=s.b FROM src s WHERE t.id=s.id"
+    assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == ["dest", "src"]
+    let ctx = dml_test_context("bigquery", .None)
+    dml_test_sql(mut ctx, sql, "UPDATE")
+    assert ctx.tracker.produced.contains("dest")
+    for name in ["x", "a", "b"] {
+        assert ctx.implied_columns.any { c => c.table == "dest" && c.column == name }
+        assert ctx.node_index.contains(column_id(.Some(node_id("table", "dest")), name))
+    }
+}
+
+test "BigQuery MERGE reads table and query inputs without treating generated sources as objects" {
+    for source in ["src AS s", "(SELECT * FROM src) AS s", "(TABLE src) s", "(FROM src |> SELECT *) s",
+        "src PIVOT(SUM(v) FOR k IN (1,2)) p", "src UNPIVOT (v FOR k IN (x,y)) p",
+        "src AS s FOR SYSTEM_TIME AS OF CURRENT_TIMESTAMP()"] {
+        let sql = "MERGE INTO ds.t AS d USING $source ON FALSE WHEN MATCHED THEN DELETE"
+        assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == ["ds.t", "src"]
+        let ctx = dml_test_context("bigquery", .None)
+        dml_test_sql(mut ctx, sql, "MERGE")
+        assert ctx.tracker.produced.contains("ds.t")
+        assert ctx.tracker.consumed.map { c => c.canonical.clone() } == ["ds.t", "src"]
+    }
+    let sql = "MERGE t USING UNNEST(arr) AS s WITH OFFSET AS pos ON FALSE WHEN MATCHED THEN DELETE"
+    assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == ["t"]
+    let ctx = dml_test_context("bigquery", .None)
+    dml_test_sql(mut ctx, sql, "MERGE")
+    assert ctx.tracker.consumed.map { c => c.canonical.clone() } == ["t"]
+}

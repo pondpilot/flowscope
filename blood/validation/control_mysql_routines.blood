@@ -1,0 +1,132 @@
+namespace flowscope
+
+// MySQL label_keyword and MariaDB keyword_label both exclude a subset
+// of otherwise unreserved words. Backticks bypass keyword recognition.
+priv fn val_mysql_loop_label(mut p: ValParser) fails { ValError } {
+    let blocked = match val_key(p) {
+        "ASCII" | "BEGIN" | "BYTE" | "CACHE" | "CHARSET" | "CHECKSUM" | "COMMENT" | "COMMIT" |
+        "CONTAINS" | "DEALLOCATE" | "DO" | "END" | "EXECUTE" | "FLUSH" | "FOLLOWS" | "HANDLER" |
+        "HELP" | "INSTALL" | "LANGUAGE" | "NO" | "PRECEDES" | "PREPARE" | "REPAIR" | "RESET" |
+        "ROLLBACK" | "SAVEPOINT" | "SHUTDOWN" | "SIGNED" | "SLAVE" | "START" | "STOP" |
+        "TRUNCATE" | "UNICODE" | "UNINSTALL" | "XA" => true,
+        "CLONE" | "IMPORT" | "RESTART" => p.dialect == "mysql",
+        "BACKUP" | "BINLOG" | "CHECKPOINT" | "CLOSE" | "COLUMN_ADD" | "COLUMN_CHECK" |
+        "COLUMN_CREATE" | "COLUMN_DELETE" | "COLUMN_GET" | "COMPRESSED" | "EXAMINED" | "EXCLUDE" |
+        "FOLLOWING" | "FORMAT" | "GET" | "HOST" | "OPEN" | "OPTION" | "OPTIONS" | "OTHERS" |
+        "OWNER" | "PARSER" | "PERIOD" | "PORT" | "PRECEDING" | "REMOVE" | "REPLICA" | "REPLICAS" |
+        "RESTORE" | "SECURITY" | "SERVER" | "SLAVES" | "SOCKET" | "SONAME" | "STORED" | "TIES" |
+        "UNBOUNDED" | "UPGRADE" | "WINDOW" | "WITHIN" | "WRAPPER" => p.dialect == "mariadb",
+        _ => false,
+    }
+    if blocked || !val_mysql_label_at(p) { fail val_expected(p, "a block or loop label") }
+    p.i += 1
+}
+
+// Declarations belong to the leading section of the innermost BEGIN.
+// Variables and conditions precede cursors, which precede handlers.
+priv fn val_mysql_block_declarations(mut p: ValParser) fails { ValError } {
+    let cursor = false
+    let handler = false
+    while val_take(mut p, "DECLARE") {
+        if val_key(p) is "CONTINUE" | "EXIT" | "UNDO" { handler = true }
+        else if val_next_is(p, "CURSOR") {
+            if handler { fail val_expected(p, "cursor declarations before handlers") }
+            cursor = true
+        } else if cursor || handler { fail val_expected(p, "variables and conditions before cursors and handlers") }
+        val_mysql_declaration(mut p)?
+        val_need(mut p, ";")?
+    }
+}
+
+priv fn val_mysql_sqlstate(mut p: ValParser, handler: bool = false) fails { ValError } {
+    val_need(mut p, "SQLSTATE")?
+    let _ = val_take(mut p, "VALUE")
+    if !val_plain_literal(p) { fail val_expected(p, "SQLSTATE string") }
+    let start = p.i
+    let state = val_mysql_string_value(mut p)?
+    // SQLFluff accepts shorter state strings in handler declarations.
+    if p.lint_extensions && handler && state.len() < 5 { return }
+    let valid = state.len() == 5 && !state.starts_with("00") && state == upper(state)
+    for i in 0..state.len() {
+        if !std.text.is_ascii_alnum(state.byte(i)) { valid = false; break }
+    }
+    if !valid { fail ValError { text: "Invalid SQLSTATE value", offset: .Some(p.t[start].start) } }
+}
+
+priv fn val_mysql_condition_value(mut p: ValParser, handler: bool) fails { ValError } {
+    if val_kind(p, "number") || val_matches(p, "+") || val_mysql_hex_literal(p) {
+        if val_mysql_ulong(mut p)? == 0 { fail val_error(p, "A condition requires a positive error code") }
+    } else if !handler || val_matches(p, "SQLSTATE") { val_mysql_sqlstate(mut p, handler)? }
+    else if val_take(mut p, "NOT") { val_need(mut p, "FOUND")? }
+    else if !val_take(mut p, "SQLWARNING") && !val_take(mut p, "SQLEXCEPTION") {
+        val_mysql_label(mut p)?
+    }
+}
+
+priv fn val_mysql_declare_local(mut p: ValParser) fails { ValError } {
+    if (val_key(p) is "CONTINUE" | "EXIT") || p.lint_extensions && val_matches(p, "UNDO") {
+        p.i += 1
+        val_need(mut p, "HANDLER")?
+        val_need(mut p, "FOR")?
+        // MariaDB lexes FOR SYSTEM_TIME as a single temporal keyword.
+        if p.dialect == "mariadb" && val_matches(p, "SYSTEM_TIME") {
+            fail val_expected(p, "a handler condition")
+        }
+        val_mysql_condition_value(mut p, true)?
+        while val_take(mut p, ",") { val_mysql_condition_value(mut p, true)? }
+        val_script_statement(mut p)?
+    } else if val_next_is(p, "CONDITION") {
+        val_mysql_label(mut p)?
+        p.i += 1
+        val_need(mut p, "FOR")?
+        val_mysql_condition_value(mut p, false)?
+    } else if val_next_is(p, "CURSOR") {
+        val_mysql_label(mut p)?
+        p.i += 1
+        if p.dialect == "mariadb" && val_take(mut p, "(") {
+            loop {
+                let _ = val_take(mut p, "IN")
+                val_mysql_label(mut p)?
+                val_mysql_routine_type(mut p, true)?
+                if !val_take(mut p, ",") { break }
+            }
+            val_need(mut p, ")")?
+        }
+        val_need(mut p, "FOR")?
+        // Cursors forbid INTO, but MariaDB still permits PROCEDURE
+        // on a single cursor query.
+        val_query(mut p, .MysqlCursor)?
+    } else { val_mysql_variable_declaration(mut p)? }
+}
+
+priv fn val_mysql_call_arguments(mut p: ValParser, empty: bool) fails { ValError } {
+    if !val_take(mut p, "(") || empty && val_take(mut p, ")") { return }
+    val_expr_list(mut p)?
+    val_need(mut p, ")")?
+}
+
+priv fn val_mysql_call(mut p: ValParser) fails { ValError } {
+    if val_mysql_builtin_call(p) { fail val_expected(p, "routine name") }
+    val_mysql_object_name(mut p)?
+    // MariaDB also accepts database.package.procedure.
+    if p.dialect == "mariadb" && val_take(mut p, ".") { val_mysql_identifier(mut p, true)? }
+    val_mysql_call_arguments(mut p, true)?
+}
+
+priv fn val_mariadb_for(mut p: ValParser) fails { ValError } {
+    val_mysql_label(mut p)?
+    val_need(mut p, "IN")?
+    let _ = val_take(mut p, "REVERSE")
+    if val_take(mut p, "(") {
+        val_query(mut p)?
+        val_need(mut p, ")")?
+        return
+    }
+    let start = p.i
+    val_expr(mut p)?
+    if val_take(mut p, "..") { val_expr(mut p)?; return }
+    // Without a range separator this must be a cursor name or invocation.
+    val_rewind_expr(mut p, start)
+    val_mysql_label(mut p)?
+    val_mysql_call_arguments(mut p, true)?
+}

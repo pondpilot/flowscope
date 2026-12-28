@@ -3,11 +3,102 @@ namespace flowscope
 // GRANT, REVOKE and DENY share the same privilege and object grammar.
 // A comma inside an action's column list is distinct from a new action.
 priv fn val_grant(mut p: ValParser) fails { ValError } {
-    let revoke = val_key(p) == "REVOKE"
-    let deny = val_key(p) == "DENY"
+    let revoke = val_matches(p, "REVOKE")
+    let deny = val_matches(p, "DENY")
+    if deny && (p.dialect is "bigquery" | "mysql" | "mariadb") { fail val_expected(p, "an SQL statement") }
+    let mysql = val_in_family(p, "mysql")
+    let pg = val_in_family(p, "postgres")
     p.i += 1
+    if val_in_family(p, "mssql") { val_mssql_grant(mut p, revoke, deny)?; return }
+    if p.dialect is "mysql" | "mariadb" { val_mysql_grant(mut p, revoke)?; return }
+    if p.dialect == "bigquery" {
+        val_privilege_list(mut p)?
+        val_need(mut p, "ON")?
+        val_privilege_target_type(mut p)
+        val_bigquery_path(mut p, .Table)?
+        val_need(mut p, val_choice(revoke, "FROM", "TO"))?
+        val_bigquery_text_or_parameter(mut p)?
+        while val_take(mut p, ",") { val_bigquery_text_or_parameter(mut p)? }
+        return
+    }
+    if revoke && (pg || p.dialect == "generic" || p.dialect == "snowflake" || p.dialect == "redshift" || mysql) {
+        if !val_triple(mut p, "GRANT", "OPTION", "FOR") && (pg || mysql || p.dialect == "redshift") {
+            if !val_triple(mut p, "ADMIN", "OPTION", "FOR") && pg {
+                let _ = val_triple(mut p, "INHERIT", "OPTION", "FOR") || val_triple(mut p, "SET", "OPTION", "FOR")
+            }
+        }
+    }
+    let inherited = p.dialect == "snowflake" && val_take(mut p, "INHERITED")
+    let first = p.i
+    let roles = !deny && val_grant_roles(mut p, revoke)
+    if !roles {
+        val_privilege_list(mut p)?
+        if val_take(mut p, "ON") {
+            if mysql && p.t[first].word("PROXY") { val_mysql_principal(mut p)? }
+            else { val_grant_objects(mut p)? }
+        } else if p.dialect == "redshift" && val_take(mut p, "FOR") {
+            val_redshift_privilege_scope(mut p)?
+        } else if inherited || (mysql && p.t[first].word("PROXY")) {
+            fail val_expected(p, "ON")
+        } else if deny {
+            fail val_error(p, "DENY statements must specify an object")
+        }
+    }
+    val_need(mut p, val_choice(revoke, "FROM", "TO"))?
+    val_grantees(mut p, revoke)?
+    if !deny && !revoke {
+        if pg && roles && val_take(mut p, "WITH") { val_role_options(mut p)? }
+        else if !val_triple(mut p, "WITH", "GRANT", "OPTION") &&
+            (mysql || p.dialect == "redshift" || p.dialect == "oracle" || p.dialect == "exasol") {
+            if !val_triple(mut p, "WITH", "ADMIN", "OPTION") && p.dialect == "oracle" {
+                let _ = val_triple(mut p, "WITH", "DELEGATE", "OPTION")
+            }
+        }
+        if !val_triple(mut p, "COPY", "CURRENT", "GRANTS") {
+            let _ = val_triple(mut p, "REVOKE", "CURRENT", "GRANTS")
+        }
+    }
+    if !deny && val_pair(mut p, "GRANTED", "BY") { val_ident(mut p)? }
+    if deny || revoke {
+        if val_take(mut p, "CASCADE") {
+            if p.dialect == "oracle" { let _ = val_take(mut p, "CONSTRAINTS") }
+        } else { let _ = val_take(mut p, "RESTRICT") }
+    }
+    if !revoke && val_take(mut p, "AS") { val_ident(mut p)? }
+}
+
+// A role list and a privilege list may use the same identifiers. Only a
+// complete role list directly followed by TO/FROM selects membership syntax.
+priv fn val_grant_roles(mut p: ValParser, revoke: bool) -> bool {
+    let start = p.i
+    let parsed = match dialect_family(p.dialect) {
+        "mysql" => (try val_mysql_principals(mut p)).is_ok(),
+        "postgres" | "oracle" | "exasol" => (try val_ddl_ident_list(mut p)).is_ok(),
+        _ => return false,
+    }
+    if parsed && val_key(p) == (if revoke { "FROM" } else { "TO" }) { return true }
+    p.i = start
+    false
+}
+
+priv fn val_role_options(mut p: ValParser) fails { ValError } {
+    loop {
+        if !(val_key(p) is "ADMIN" | "INHERIT" | "SET") { fail val_expected(p, "role membership option") }
+        p.i += 1
+        if !(val_key(p) is "TRUE" | "FALSE" | "OPTION") { fail val_expected(p, "TRUE, FALSE or OPTION") }
+        p.i += 1
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_privilege_list(mut p: ValParser) fails { ValError } {
+    if val_in_family(p, "mssql") { let _ = val_mssql_permissions(mut p)?; return }
     if val_take(mut p, "ALL") {
         let _ = val_take(mut p, "PRIVILEGES")
+        if p.dialect == "vertica" { let _ = val_take(mut p, "EXTEND") }
+        if (val_in_family(p, "postgres") || p.dialect == "redshift") && val_matches(p, "(") {
+            val_names(mut p)?
+        }
     } else {
         loop {
             val_privilege(mut p)?
@@ -15,39 +106,16 @@ priv fn val_grant(mut p: ValParser) fails { ValError } {
             if p.dialect == "duckdb" && (val_key(p) is "ON" | "" | ";" | ")" | "]" | "}") { break }
         }
     }
-    if val_take(mut p, "ON") {
-        val_grant_objects(mut p)?
-    } else if deny {
-        fail val_error(p, "DENY statements must specify an object")
-    }
-    val_need(mut p, if revoke { "FROM" } else { "TO" })?
-    val_grantees(mut p)?
-    if deny {
-        if !val_take(mut p, "CASCADE") { let _ = val_take(mut p, "RESTRICT") }
-    } else if !revoke {
-        let _ = val_grant_triple(mut p, "WITH", "GRANT", "OPTION")
-        if !val_grant_triple(mut p, "COPY", "CURRENT", "GRANTS") {
-            let _ = val_grant_triple(mut p, "REVOKE", "CURRENT", "GRANTS")
-        }
-    }
-    if !revoke && val_take(mut p, "AS") { val_ident(mut p)? }
-    if !deny && val_pair(mut p, "GRANTED", "BY") { val_ident(mut p)? }
-    if revoke && !val_take(mut p, "CASCADE") { let _ = val_take(mut p, "RESTRICT") }
-}
-
-priv fn val_grant_triple(mut p: ValParser, a: str, b: str, c: str) -> bool {
-    if val_at(p.t, p.i + 2) != c || !val_pair(mut p, a, b) { return false }
-    p.i += 1
-    true
 }
 
 priv fn val_privilege(mut p: ValParser) fails { ValError } {
+    if val_dialect_privilege(mut p)? { return }
     match val_key(p) {
         "SELECT" | "UPDATE" | "INSERT" | "REFERENCES" => {
             p.i += 1
-            if val_key(p) == "(" { val_names(mut p)? }
+            if val_matches(p, "(") { val_names(mut p)? }
         },
-        "DATABASE" if val_next(p) == "ROLE" => {
+        "DATABASE" if val_next_is(p, "ROLE") => {
             p.i += 2
             val_name(mut p)?
         },
@@ -57,6 +125,7 @@ priv fn val_privilege(mut p: ValParser) fails { ValError } {
         },
         "CREATE" => {
             p.i += 1
+            if p.dialect == "snowflake" && val_snow_privilege_object(mut p) { return }
             match val_key(p) {
                 "APPLICATION" => {
                     p.i += 1
@@ -68,22 +137,23 @@ priv fn val_privilege(mut p: ValParser) fails { ValError } {
                     let _ = val_pair(mut p, "COMPUTE", "POOL") || val_pair(mut p, "EXTERNAL", "VOLUME") ||
                         val_pair(mut p, "FAILOVER", "GROUP") || val_pair(mut p, "REPLICATION", "GROUP") ||
                         val_pair(mut p, "NETWORK", "POLICY") || val_pair(mut p, "ORGANIZATION", "LISTING") ||
-                        val_grant_triple(mut p, "DATA", "EXCHANGE", "LISTING")
+                        val_triple(mut p, "DATA", "EXCHANGE", "LISTING")
                 },
             }
         },
         "EXEC" | "EXECUTE" => {
             p.i += 1
             if val_key(p) is "TASK" | "ALERT" { p.i += 1 }
-            else if val_key(p) == "MANAGED" && (val_next(p) is "TASK" | "ALERT") { p.i += 2 }
-            else { let _ = val_grant_triple(mut p, "DATA", "METRIC", "FUNCTION") }
+            else if val_matches(p, "MANAGED") && (val_next(p) is "TASK" | "ALERT") { p.i += 2 }
+            else { let _ = val_triple(mut p, "DATA", "METRIC", "FUNCTION") }
         },
         "APPLY" => {
             p.i += 1
+            if p.dialect == "snowflake" && val_matches(p, "ON") { return }
             if (val_key(p) is "AGGREGATION" | "AUTHENTICATION" | "JOIN" | "MASKING" |
-                "PACKAGES" | "PASSWORD" | "PROJECTION" | "SESSION") && val_next(p) == "POLICY" {
+                "PACKAGES" | "PASSWORD" | "PROJECTION" | "SESSION") && val_next_is(p, "POLICY") {
                 p.i += 2
-            } else if !val_take(mut p, "TAG") && !val_grant_triple(mut p, "ROW", "ACCESS", "POLICY") {
+            } else if !val_take(mut p, "TAG") && !val_triple(mut p, "ROW", "ACCESS", "POLICY") {
                 fail val_expected(p, "GRANT APPLY type")
             }
         },
@@ -91,17 +161,17 @@ priv fn val_privilege(mut p: ValParser) fails { ValError } {
             p.i += 1
             if val_key(p) is "GRANTS" | "WAREHOUSES" | "VERSIONS" | "RELEASES" { p.i += 1 }
             else if (val_key(p) is "ACCOUNT" | "ORGANIZATION" | "USER") &&
-                val_next(p) == "SUPPORT" && val_at(p.t, p.i + 2) == "CASES" { p.i += 3 }
+                val_next_is(p, "SUPPORT") && val_at(p.t, p.i + 2) == "CASES" { p.i += 3 }
             else if !val_pair(mut p, "EVENT", "SHARING") &&
-                !val_grant_triple(mut p, "LISTING", "AUTO", "FULFILLMENT") {
+                !val_triple(mut p, "LISTING", "AUTO", "FULFILLMENT") {
                 fail val_expected(p, "GRANT MANAGE type")
             }
         },
         "MODIFY" => {
             p.i += 1
             let _ = val_pair(mut p, "LOG", "LEVEL") || val_pair(mut p, "TRACE", "LEVEL") ||
-                val_grant_triple(mut p, "SESSION", "LOG", "LEVEL") ||
-                val_grant_triple(mut p, "SESSION", "TRACE", "LEVEL")
+                val_triple(mut p, "SESSION", "LOG", "LEVEL") ||
+                val_triple(mut p, "SESSION", "TRACE", "LEVEL")
         },
         "MONITOR" => {
             p.i += 1
@@ -118,10 +188,10 @@ priv fn val_privilege(mut p: ValParser) fails { ValError } {
             if val_pair(mut p, "IMPORTED", "PRIVILEGES") ||
                 val_pair(mut p, "ATTACH", "POLICY") || val_pair(mut p, "ATTACH", "LISTING") ||
                 val_pair(mut p, "EVOLVE", "SCHEMA") || val_pair(mut p, "IMPORT", "SHARE") ||
-                val_pair(mut p, "RESOLVE", "ALL") || val_grant_triple(mut p, "ADD", "SEARCH", "OPTIMIZATION") ||
-                val_grant_triple(mut p, "BIND", "SERVICE", "ENDPOINT") ||
-                val_grant_triple(mut p, "OVERRIDE", "SHARE", "RESTRICTIONS") { return }
-            if val_at(p.t, p.i + 3) == "LISTING" && val_grant_triple(mut p, "PURCHASE", "DATA", "EXCHANGE") {
+                val_pair(mut p, "RESOLVE", "ALL") || val_triple(mut p, "ADD", "SEARCH", "OPTIMIZATION") ||
+                val_triple(mut p, "BIND", "SERVICE", "ENDPOINT") ||
+                val_triple(mut p, "OVERRIDE", "SHARE", "RESTRICTIONS") { return }
+            if val_at(p.t, p.i + 3) == "LISTING" && val_triple(mut p, "PURCHASE", "DATA", "EXCHANGE") {
                 p.i += 1
                 return
             }
@@ -130,50 +200,68 @@ priv fn val_privilege(mut p: ValParser) fails { ValError } {
     }
 }
 
-// Only consume a collection prefix when it matches in full. Otherwise
-// e.g. ALL is an object name, and the next token should be TO or FROM.
-priv fn val_grant_collection(mut p: ValParser) -> bool {
-    let future = val_key(p) == "FUTURE"
-    if future || val_key(p) == "ALL" {
-        let start = p.i
-        p.i += 1
-        if future && val_grant_triple(mut p, "SCHEMAS", "IN", "DATABASE") { return true }
-        if val_pair(mut p, "EXTERNAL", "TABLES") || val_pair(mut p, "MATERIALIZED", "VIEWS") ||
-            val_take(mut p, "TABLES") || val_take(mut p, "VIEWS") || val_take(mut p, "SEQUENCES") ||
-            (!future && val_take(mut p, "FUNCTIONS")) {
-            if val_pair(mut p, "IN", "SCHEMA") { return true }
-        }
+// ALL and FUTURE can also be object names. Commit only after recognizing
+// a collection noun, then require its enclosing schema, database or account.
+priv fn val_grant_collection(mut p: ValParser) -> bool fails { ValError } {
+    if !(val_key(p) is "ALL" | "FUTURE") { return false }
+    let start = p.i
+    p.i += 1
+    if val_key(p) is "TABLES" | "VIEWS" | "SEQUENCES" | "FUNCTIONS" | "PROCEDURES" | "ROUTINES" { p.i += 1 }
+    else if !val_pair(mut p, "EXTERNAL", "TABLES") && !val_pair(mut p, "MATERIALIZED", "VIEWS") &&
+        !((p.dialect is "snowflake" | "generic" | "ansi") && val_snow_privilege_collection(mut p)) {
         p.i = start
+        return false
     }
-    val_pair(mut p, "RESOURCE", "MONITOR") || val_pair(mut p, "COMPUTE", "POOL") ||
-        val_pair(mut p, "FAILOVER", "GROUP") || val_pair(mut p, "REPLICATION", "GROUP") ||
-        val_pair(mut p, "EXTERNAL", "VOLUME")
+    val_need(mut p, "IN")?
+    if p.dialect == "snowflake" && val_take(mut p, "ACCOUNT") { return true }
+    if !(p.dialect is "snowflake" | "generic") || !val_take(mut p, "DATABASE") { val_need(mut p, "SCHEMA")? }
+    val_ddl_name_list(mut p)?
+    true
 }
 
 priv fn val_grant_objects(mut p: ValParser) fails { ValError } {
-    let collection = val_grant_collection(mut p)
-    let routine = !collection && (val_key(p) is "FUNCTION" | "PROCEDURE")
-    if !collection && (routine || (val_key(p) is "SEQUENCE" | "DATABASE" | "SCHEMA" |
-        "TABLE" | "VIEW" | "WAREHOUSE" | "INTEGRATION" | "USER" | "CONNECTION")) { p.i += 1 }
+    if val_grant_collection(mut p)? { return }
+    let pg = val_in_family(p, "postgres")
+    if pg && val_pair(mut p, "LARGE", "OBJECT") {
+        val_uint(mut p)?
+        while val_take(mut p, ",") { val_uint(mut p)? }
+        return
+    }
+    if p.dialect == "databricks" && (val_pair(mut p, "ANY", "FILE") || val_take(mut p, "METASTORE")) { return }
+    if p.dialect == "materialize" && val_take(mut p, "SYSTEM") { return }
+    if p.dialect == "snowflake" && val_take(mut p, "ACCOUNT") { return }
+    let routine = (val_key(p) is "FUNCTION" | "PROCEDURE") || (pg && val_matches(p, "ROUTINE"))
+    if routine { p.i += 1 }
+    else { val_privilege_target_type(mut p) }
     loop {
-        if collection {
-            val_name(mut p)?
-        } else {
-            val_grant_name(mut p)?
-        }
+        val_grant_name(mut p)?
+        if routine && val_matches(p, "(") { val_grant_signature(mut p)? }
         if !val_take(mut p, ",") || (p.dialect == "duckdb" && val_list_end(p)) { break }
     }
-    if routine && val_take(mut p, "(") && !val_take(mut p, ")") {
-        val_type(mut p)?
-        while val_take(mut p, ",") {
-            if p.dialect == "duckdb" && val_key(p) == ")" { break }
+    if p.dialect == "exasol" && val_pair(mut p, "FOR", "SCRIPT") { val_name(mut p)? }
+}
+
+priv fn val_grant_signature(mut p: ValParser) fails { ValError } {
+    if val_in_family(p, "postgres") { val_function_params(mut p, false)?; return }
+    val_need(mut p, "(")?
+    if val_take(mut p, ")") { return }
+    loop {
+        if p.dialect == "snowflake" && val_pair(mut p, "TABLE", "(") {
             val_type(mut p)?
-        }
-        val_need(mut p, ")")?
+            while val_take(mut p, ",") { val_type(mut p)? }
+            val_need(mut p, ")")?
+        } else { val_type(mut p)? }
+        if !val_take(mut p, ",") || (p.dialect == "duckdb" && val_matches(p, ")")) { break }
     }
+    val_need(mut p, ")")?
 }
 
 priv fn val_grant_name(mut p: ValParser) fails { ValError } {
+    if val_in_family(p, "mssql") {
+        if p.i == p.t.len() { fail val_expected(p, "identifier") }
+        val_mssql_target_name(mut p)?
+        return
+    }
     let first = true
     loop {
         if !val_take(mut p, "*") {
@@ -183,29 +271,35 @@ priv fn val_grant_name(mut p: ValParser) fails { ValError } {
             }
         }
         if !val_take(mut p, ".") { break }
-        if first && (p.dialect is "mssql" | "snowflake") { let _ = val_take(mut p, ".") }
+        if first && p.dialect == "snowflake" { let _ = val_take(mut p, ".") }
         first = false
     }
 }
 
-priv fn val_grantees(mut p: ValParser) fails { ValError } {
-    let public = false
+priv fn val_grantees(mut p: ValParser, revoke: bool) fails { ValError } {
+    if val_in_family(p, "mysql") {
+        val_mysql_principals(mut p)?
+        return
+    }
     loop {
-        if p.dialect != "mssql" && val_take(mut p, "PUBLIC") {
-            public = true
-        } else if val_pair(mut p, "DATABASE", "ROLE") || val_pair(mut p, "APPLICATION", "ROLE") ||
-            val_take(mut p, "ROLE") || val_take(mut p, "USER") || val_take(mut p, "SHARE") ||
-            val_take(mut p, "GROUP") || val_take(mut p, "APPLICATION") {
-            public = false
-        }
-        if !public {
+        if p.dialect == "redshift" && (val_take(mut p, "ACCOUNT") || val_take(mut p, "NAMESPACE")) {
+            val_comment_value(mut p)?
+            let _ = val_triple(mut p, "VIA", "DATA", "CATALOG")
+        } else {
+            if p.dialect != "generic" || !(val_next(p) is "" | ";" | "," | "WITH" | "AS" | "GRANTED" | "CASCADE" | "RESTRICT") {
+                let _ = val_pair(mut p, "DATABASE", "ROLE") || val_pair(mut p, "APPLICATION", "ROLE") ||
+                    val_take(mut p, "ROLE") || val_take(mut p, "USER") || val_take(mut p, "SHARE") ||
+                    val_take(mut p, "GROUP") || val_take(mut p, "APPLICATION") ||
+                    (p.dialect == "databricks" && val_take(mut p, "RECIPIENT"))
+            }
+            if p.dialect == "oracle" { let _ = val_take(mut p, "&") }
             let start = p.i
             val_name(mut p)?
-            if p.i == start + 1 && (p.dialect is "mysql" | "generic") && val_take(mut p, "@") {
-                val_ident(mut p)?
-            }
+            if p.i == start + 1 && p.dialect == "generic" && val_take(mut p, "@") { val_ident(mut p)? }
             if val_take(mut p, ":") { val_ident(mut p)? }
         }
         if !val_take(mut p, ",") { break }
+        if p.dialect == "redshift" { let _ = val_take(mut p, val_choice(revoke, "FROM", "TO")) }
     }
+    if p.dialect == "oracle" && !revoke && val_pair(mut p, "IDENTIFIED", "BY") { val_ddl_ident_list(mut p)? }
 }

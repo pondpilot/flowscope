@@ -1,0 +1,250 @@
+namespace flowscope
+
+test "Spark ALL and DISTINCT can be projected column names or quantifiers" {
+    for (sql, name, output) in [
+        ("SELECT all * 2 AS n FROM t", "all", "n"),
+        ("SELECT DISTINCT all x FROM t", "all", "x"),
+        ("SELECT all FROM t AS s", "all", "all"),
+        ("SELECT distinct FROM t AS s", "distinct", "distinct"),
+        ("SELECT all FROM db.t", "all", "all"),
+    ] {
+        let source = if sql.contains("db.t") { "db.t" } else { "t" }
+        assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == [source.clone()]
+        let ctx = query_test_context("sparksql")
+        let cols = query_test_sql(mut ctx, sql)
+        assert cols.len() == 1 && query_source_flow(ctx, source, name, output)
+    }
+    for sql in ["SELECT ALL FROM t", "SELECT DISTINCT FROM t", "SELECT all FROM t WHERE x=1",
+        "SELECT DISTINCT ALL * FROM t", "SELECT t.all * FROM t", "SELECT DISTINCT DISTINCT * FROM t"] {
+        assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?).is_empty()
+        let ctx = query_test_context("sparksql")
+        let cols = query_test_sql(mut ctx, sql)
+        assert ctx.tracker.consumed.is_empty() && cols.len() == 1 && cols[0].name == "t"
+    }
+    for sql in ["SELECT ALL * FROM t", "SELECT DISTINCT * FROM t", "SELECT DISTINCT * FROM (SELECT id FROM t)"] {
+        assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == ["t"]
+        let ctx = query_test_context("sparksql")
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.tracker.consumed.map { input => input.canonical.clone() } == ["t"]
+    }
+}
+
+test "Spark GROUP BY all and city uses both input columns as keys" {
+    let sql = "SELECT all, city, count(*) FROM t GROUP BY all, city"
+    assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == ["t"]
+    let ctx = query_test_context("sparksql")
+    let cols = query_test_sql(mut ctx, sql)
+    assert cols.len() == 3
+    for key in ["all", "city"] {
+        assert query_source_flow(ctx, "t", key, key)
+        let i = ctx.node_index.get(column_id(ctx.sink, key))?
+        assert ctx.nodes[i].aggregation == .Some(AggregationInfo { is_grouping_key: true })
+    }
+}
+
+test "Spark MAX RECURSION LEVEL and omitted AS retain CTE labels and exact body spans" {
+    for header in ["q(x)", "RECURSIVE q(x) MAX RECURSION LEVEL 5", "RECURSIVE q(x) MAX RECURSION LEVEL 5 AS"] {
+        let sql = "WITH $header (SELECT a FROM src) SELECT x FROM q"
+        assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == ["q"]
+        let ctx = query_test_context("sparksql")
+        let cols = query_test_sql(mut ctx, sql)
+        let id = scoped_id("cte", 3, "q")
+        let a = column_id(.Some(id.clone()), "a")
+        assert cols.len() == 1 && cols[0].name == "x" && ctx.issues.is_empty()
+        assert ctx.edge_ids.contains(edge_id(column_id(.Some(node_id("table", "src")), "a"), a))
+        assert ctx.edge_ids.contains(edge_id(a, cols[0].node_id))
+        let doc = "SELECT 'λ'; /* Δ */ $sql"
+        let result = analyze_at(AnalyzeRequest { dialect: "sparksql", sql: doc.clone() }, 0)
+        let definitions = result.nodes.filter { n => n.node_type == "cte" }
+        assert !result.summary.has_errors && definitions.len() == 1
+        let body = definitions[0].body_span.get()?
+        assert doc[body.start..body.end] == "(SELECT a FROM src)"
+        assert items_scoped_names("sparksql", "WITH $header (SELECT a FROM src) SELECT q.| FROM q") == ["x"]
+    }
+}
+
+test "Spark script outputs depend approximately on every input without positional mapping" {
+    for sql in [
+        "SELECT TRANSFORM(a,b) USING 'cat' AS (k,v) FROM src",
+        "MAP a, b USING 'cat' AS (k INT, v STRING) FROM src",
+        "REDUCE a, b USING 'cat' AS k, v FROM src",
+        "FROM src MAP a, b USING 'cat' AS (k,v)",
+        "FROM src REDUCE a,b USING 'cat' AS (k,v)",
+        "FROM src SELECT TRANSFORM(a, b) USING 'cat' AS (k, v)",
+    ] {
+        let parsed = parse_sql_with_dialect(sql, "sparksql")?
+        assert extract_tables(parsed) == ["src"]
+        let ctx = rel_alias_context("sparksql")
+        let cols = query_test_sql(mut ctx, sql)
+        assert cols.map { col => col.name.clone() } == ["k", "v"]
+        assert cols[0].data_type == .Some(if sql.starts_with("MAP") { "INTEGER" } else { "TEXT" })
+        assert cols[1].data_type == .Some("TEXT")
+        assert ctx.issues.is_empty()
+        for source in ["a", "b"] {
+            let origin = column_id(.Some(node_id("table", "src")), source)
+            for field in cols {
+                assert ctx.edges.any { edge => edge.source == origin && edge.target == field.node_id &&
+                    edge.edge_type == "derivation" && edge.approximate == .Some(true) }
+            }
+        }
+        let result = analyze_at(AnalyzeRequest { dialect: "sparksql", sql: sql.clone() }, 0)
+        assert !result.summary.has_errors && result.summary.table_count == 1
+        assert result.edges.filter { edge => edge.approximate == .Some(true) && edge.edge_type == "derivation" }.len() == 4
+    }
+}
+
+test "Spark scripts retain wildcard origins with declared, aliased and unknown schemas" {
+    let sql = "SELECT TRANSFORM(t.*) USING 'cat' AS (k, v) FROM src AS t(x,y)"
+    let known = rel_alias_context("sparksql")
+    let cols = query_test_sql(mut known, sql)
+    assert cols.len() == 2 && known.issues.is_empty()
+    for output in ["k", "v"] {
+        assert query_source_flow(known, "src", "a", output) && query_source_flow(known, "src", "b", output)
+    }
+    let filtered = rel_alias_context("sparksql")
+    let sql = "SELECT TRANSFORM(t.* EXCEPT (a)) USING 'cat' AS (k,v) FROM src t"
+    assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == ["src"]
+    let _ = query_test_sql(mut filtered, sql)
+    for output in ["k", "v"] {
+        assert !query_source_flow(filtered, "src", "a", output) && query_source_flow(filtered, "src", "b", output)
+    }
+    let sql = "FROM src AS t JOIN other o ON t.id=o.id MAP t.* USING 'cat'"
+    assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == ["src", "other"]
+    let unknown = query_test_context("sparksql")
+    let fields = query_test_sql(mut unknown, sql)
+    assert fields.map { field => field.name.clone() } == ["key", "value"]
+    for field in fields {
+        assert unknown.edges.any { e => e.source == node_id("table", "src") && e.target == field.node_id &&
+            e.approximate == .Some(true) }
+        assert !(unknown.edges.any { e => e.source == node_id("table", "other") && e.target == field.node_id })
+    }
+    assert !(unknown.nodes.any { n => n.node_type == "column" && n.label == "*" })
+}
+
+test "Spark script declarations keep nested types, literal names and scalar query origins" {
+    let sql = "SELECT TRANSFORM((SELECT max(z) FROM other), s.a) USING 'cat' AS (k INT NOT NULL COMMENT 'x', v MAP<STRING, INT>) FROM src s"
+    assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == ["src"]
+    let ctx = query_test_context("sparksql")
+    let cols = query_test_sql(mut ctx, sql)
+    assert cols.len() == 2 && cols[0].name == "k" && cols[0].data_type == .Some("INTEGER")
+    assert cols[1].name == "v" && cols[1].data_type is .Some(ty) && ty.contains("MAP")
+    assert ctx.tracker.consumed.map { item => item.canonical.clone() } == ["src", "other"]
+    let nested = ctx.nodes.filter { n => n.node_type == "cte" }
+    assert nested.len() == 1
+    let aggregate = column_id(.Some(nested[0].id.clone()), "max")
+    assert ctx.edge_ids.contains(edge_id(column_id(.Some(node_id("table", "other")), "z"), aggregate))
+    for col in cols {
+        assert query_source_flow(ctx, "src", "a", col.name)
+        assert ctx.edges.any { edge => edge.source == aggregate && edge.target == col.node_id &&
+            edge.approximate == .Some(true) }
+    }
+    let labels = query_test_context("sparksql")
+    let fields = query_test_sql(mut labels, "SELECT TRANSFORM(a) USING 'cat' AS (IDENTIFIER('`a.b`'),v) FROM src")
+    assert fields.map { col => col.name.clone() } == ["a.b", "v"]
+}
+
+test "Spark FROM-first bodies share a single source and combine the derived output by position" {
+    let query = "FROM src SELECT a AS first_val WHERE a>0 ORDER BY first_val LIMIT 1 SELECT b AS second_val WHERE b>0"
+    assert extract_tables(parse_sql_with_dialect(query, "sparksql")?) == ["src"]
+    let ctx = query_test_context("sparksql")
+    let cols = query_test_sql(mut ctx, query)
+    assert ctx.tracker.consumed.len() == 1 && cols.len() == 2
+    assert query_source_flow(ctx, "src", "a", "first_val") && query_source_flow(ctx, "src", "b", "second_val")
+    for (sql, output) in [(query, "first_val"), ("FROM src MAP a USING 'cat' AS (k) REDUCE b USING 'cat' AS (v)", "k")] {
+        let outer = "SELECT q.* FROM ($sql) q"
+        assert extract_tables(parse_sql_with_dialect(outer, "sparksql")?) == ["src"]
+        let derived = query_test_context("sparksql")
+        let fields = query_test_sql(mut derived, outer)
+        assert fields.len() == 1 && fields[0].name == output
+        let node = derived.nodes.filter { n => n.node_type == "cte" }
+        assert node.len() == 1
+        let shared = column_id(.Some(node[0].id.clone()), output)
+        for name in ["a", "b"] {
+            assert derived.edge_ids.contains(edge_id(column_id(.Some(node_id("table", "src")), name), shared))
+        }
+        assert derived.edge_ids.contains(edge_id(shared, fields[0].node_id))
+    }
+}
+
+test "Spark scripts expose their schema to derived queries and completion" {
+    for body in [
+        "MAP a,b USING 'cat' AS x INT,y STRING FROM src",
+        "FROM src REDUCE a,b USING 'cat' AS (x INT, y STRING)",
+        "SELECT TRANSFORM(a,b) USING 'cat' AS (x INT,y STRING) FROM src",
+    ] {
+        for outer in ["SELECT q.* FROM ($body) q", "WITH q AS ($body) SELECT q.* FROM q"] {
+            let parsed = parse_sql_with_dialect(outer, "sparksql")?
+            let table = if outer.starts_with("WITH") { "q" } else { "src" }
+            assert extract_tables(parsed) == [table.clone()]
+            let ctx = rel_alias_context("sparksql")
+            let columns = query_test_sql(mut ctx, outer)
+            assert ctx.tracker.consumed.map { input => input.canonical.clone() } == ["src"]
+            assert columns.map { column => column.name.clone() } == ["x", "y"]
+            assert columns[0].data_type == .Some("INTEGER") && columns[1].data_type == .Some("TEXT")
+            assert ctx.issues.is_empty()
+        }
+        let direct = items_scoped_names("sparksql", "SELECT q.| FROM ($body) q")
+        let cte = items_scoped_names("sparksql", "WITH q AS ($body) SELECT q.| FROM q")
+        assert std.text.join(direct, ",") == "x,y"
+        assert std.text.join(cte, ",") == "x,y"
+    }
+}
+
+test "Spark script set operands expose the first body's output names" {
+    for inner in [
+        "FROM src MAP a USING 'cat' AS (k) UNION ALL SELECT b FROM alt",
+        "MAP a USING 'cat' AS k FROM src UNION ALL SELECT b FROM alt",
+        "SELECT a AS k FROM src UNION ALL (FROM alt REDUCE b USING 'cat' AS (v))",
+        "SELECT a AS k FROM src UNION ALL MAP b USING 'cat' AS v FROM alt",
+    ] {
+        let sql = "SELECT q.* FROM ($inner) q"
+        assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == ["src", "alt"]
+        let ctx = query_test_context("sparksql")
+        let columns = query_test_sql(mut ctx, sql)
+        assert columns.map { col => col.name.clone() } == ["k"]
+        let derived = ctx.nodes.filter { n => n.node_type == "cte" }
+        assert derived.len() == 1
+        let result = column_id(.Some(derived[0].id.clone()), "k")
+        for (source, column) in [("src", "a"), ("alt", "b")] {
+            assert ctx.edge_ids.contains(edge_id(column_id(.Some(node_id("table", source)), column), result))
+        }
+        assert ctx.edge_ids.contains(edge_id(result, columns[0].node_id))
+    }
+}
+
+test "Spark script pipe and scalar results retain the original input" {
+    for sql in [
+        "SELECT (MAP a USING 'cat' AS (k) FROM src) AS y",
+        "FROM src MAP a USING 'cat' AS (k) |> SELECT k AS y",
+        "MAP a USING 'cat' AS (k) FROM src |> SELECT k AS y",
+        "SELECT TRANSFORM(a) USING 'cat' AS (k) FROM src |> SELECT k AS y",
+    ] {
+        let parsed = parse_sql_with_dialect(sql, "sparksql")?
+        if sql.starts_with("SELECT (") { assert extract_tables(parsed).is_empty() }
+        else { assert extract_tables(parsed) == ["src"] }
+        let ctx = rel_alias_context("sparksql")
+        let cols = query_test_sql(mut ctx, sql)
+        assert cols.len() == 1 && cols[0].name == "y"
+        assert ctx.tracker.consumed.map { item => item.canonical.clone() } == ["src"]
+        let source = column_id(.Some(node_id("table", "src")), "a")
+        let edges = ctx.edges.filter { edge => edge.source == source && edge.approximate == .Some(true) }
+        assert edges.len() == 1 && ctx.edge_ids.contains(edge_id(edges[0].target, cols[0].node_id))
+        assert !(ctx.nodes.any { node => node.qualified_name == .Some("src.k") })
+    }
+}
+
+test "Spark ordinary TRANSFORM and MAP calls and table aliases stay outside script handling" {
+    let sql = "SELECT TRANSFORM(xs, x -> x + 1) AS result, map('k',a) AS pairs FROM src"
+    let ctx = query_test_context("sparksql")
+    let cols = query_test_sql(mut ctx, sql)
+    assert cols.len() == 2 && query_source_flow(ctx, "src", "xs", "result")
+    assert query_source_flow(ctx, "src", "a", "pairs") && !(ctx.edges.any { e => e.approximate == .Some(true) })
+    let sql = "FROM src AS map SELECT map.a AS x"
+    assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == ["src"]
+    let direct = query_test_context("sparksql")
+    let _ = query_test_sql(mut direct, sql)
+    assert query_source_flow(direct, "src", "a", "x")
+    for dialect in ["databricks", "duckdb", "postgres"] {
+        assert (try parse_sql_with_dialect("MAP a USING 'cat' FROM src", dialect)).is_err()
+    }
+}

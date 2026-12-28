@@ -1,0 +1,63 @@
+namespace flowscope
+
+// ATTACH and DETACH take column paths, including nested SUPER fields.
+// A policy definition instead declares typed parameters and an expression.
+priv fn rf_redshift_object(
+    doc: LintInput, start: u64, end: u64, rules: RfOptions, mut out: RfFindings
+) -> bool {
+    let tokens = doc.tokens
+    if start + 2 >= end || !(tokens[start].upper is "ALTER" | "CREATE" | "DROP" | "ATTACH" | "DETACH") {
+        return false
+    }
+    if tokens[start + 1].word("GROUP") {
+        let i = rf_relation_path(tokens, rf_exists_name(tokens, start + 2, end), end, rules, mut out, .Other)
+        if i < end && (tokens[i].upper is "WITH" | "ADD" | "DROP") { i += 1 }
+        if i < end && tokens[i].word("USER") { let _ = rf_object_list(tokens, i + 1, end, rules, mut out) }
+        else if i + 1 < end && tokens[i].word("RENAME") && tokens[i + 1].word("TO") {
+            let _ = rf_relation_path(tokens, i + 2, end, rules, mut out, .Other)
+        }
+        return true
+    }
+    if !tokens[start + 1].word("MASKING") || !tokens[start + 2].word("POLICY") { return false }
+    let first = rf_exists_name(tokens, start + 3, end)
+    let i = rf_exists_name(tokens, rf_relation_path(tokens, first, end, rules, mut out), end)
+    if i < end && tokens[i].word("WITH") { i = rf_name_list(tokens, i + 1, end, rules, mut out) }
+    if i < end && tokens[i].word("ON") {
+        i = rf_relation_path(tokens, i + 1, end, rules, mut out)
+        if i < end && tokens[i].text == "(" {
+            let close = rf_close(tokens, i, end)
+            let _ = rf_object_list(tokens, i + 1, close, rules, mut out)
+            i = close + 1
+        }
+    }
+    if i + 1 < end && tokens[i].word("USING") && tokens[i + 1].text == "(" {
+        let close = rf_close(tokens, i + 1, end)
+        let block = RfBlock {}
+        rf_add(mut block, i + 2, close, .Expressions)
+        rf_visit_block(doc, rules, start, end, block, mut out)
+        i = close + 1
+    }
+    if i < end && (tokens[i].upper is "TO" | "FROM") {
+        i += 1
+        if i < end && tokens[i].word("ROLE") { i += 1 }
+        if i < end && !tokens[i].word("PUBLIC") { let _ = rf_relation_path(tokens, i, end, rules, mut out, .Other) }
+    }
+    true
+}
+
+// Redshift's training input can instead be a string naming a job.
+// TARGET is a column of that input, not a name in the SELECT scope.
+priv fn rf_redshift_training(t: Vec<Token>, start: u64, end: u64, rules: RfOptions, mut out: RfFindings) {
+    let i = start
+    if i + 1 < end && t[i].word("FROM") {
+        i += 1
+        if t[i].text == "(" { i = rf_close(t, i, end) + 1 }
+        else if t[i].kind == "string" { i += 1 }
+        else { i = rf_relation_path(t, i, end, rules, mut out) }
+        if i + 1 < end && t[i].word("TARGET") {
+            rf_candidate(t[i + 1], .Other, rules, mut out)
+            i += 2
+        }
+    }
+    if i < end && t[i].word("FUNCTION") { let _ = rf_relation_path(t, i + 1, end, rules, mut out, .Other) }
+}

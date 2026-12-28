@@ -1,40 +1,209 @@
 namespace flowscope
 
+// DuckDB can transform a completed join and use the result in another
+// join. SQLFluff extends the same syntax to additional dialects.
+priv fn val_join_pivot(p: ValParser) -> bool {
+    p.dialect == "duckdb" || p.lint_extensions && (val_in_family(p, "mssql") ||
+        (p.dialect is "bigquery" | "databricks" | "oracle" | "redshift" | "snowflake"))
+}
+
+priv fn val_pivot_suffix(mut p: ValParser, mut info: ValFactorInfo) fails { ValError } {
+    while val_key(p) is "PIVOT" | "UNPIVOT" {
+        info = val_pivot_factor(mut p)?
+        if (p.dialect is "bigquery" | "redshift") && !p.lint_extensions { break }
+    }
+}
+
+priv fn val_pivot_factor(mut p: ValParser) -> ValFactorInfo fails { ValError } {
+    if val_in_family(p, "mssql") && !p.lint_extensions { return val_mssql_pivot(mut p)? }
+    if val_take(mut p, "PIVOT") { val_pivot(mut p)? }
+    else { val_unpivot(mut p)? }
+    let info = val_wrapped_factor(mut p)?
+    if p.dialect == "snowflake" { val_table_sample(mut p)? }
+    info
+}
+
+// DuckDB's simplified forms are complete query operands. A joined
+// source consumes its own conditions, leaving the pivot's ON in place.
+priv fn val_duck_pivot(mut p: ValParser) fails { ValError } {
+    let unpivot = val_take(mut p, "UNPIVOT") || val_take(mut p, "PIVOT_LONGER")
+    if !unpivot && !val_take(mut p, "PIVOT_WIDER") { val_need(mut p, "PIVOT")? }
+    if val_key(p) is "ON" | "USING" | "GROUP" { fail val_expected(p, "a pivot source") }
+    let source = p.i
+    let _ = val_joins(mut p)?
+    if unpivot {
+        val_need(mut p, "ON")?
+        val_pivot_values(mut p, true)?
+        if val_take(mut p, "INTO") {
+            val_need(mut p, "NAME")?
+            val_ident(mut p)?
+            if !val_take(mut p, "VALUES") { val_need(mut p, "VALUE")? }
+            val_pivot_columns(mut p)?
+        }
+        return
+    }
+    let start = p.i
+    if val_take(mut p, "ON") {
+        let dynamic = false
+        loop {
+            if val_key(p) is "USING" | "GROUP" { fail val_expected(p, "a pivot key") }
+            val_duck_pivot_key(mut p)?
+            if !val_take(mut p, "IN") || !val_pivot_in(mut p)? {
+                if p.duck_stored_query { fail val_expected(p, "a fixed PIVOT value list") }
+                dynamic = true
+            }
+            if !val_take(mut p, ",") { break }
+            if val_list_end(p) || val_matches(p, "USING") { break }
+        }
+        if dynamic { val_duck_pivot_source(p, source, start)? }
+    }
+    if val_take(mut p, "USING") { val_pivot_aggregates(mut p)? }
+    if val_pair(mut p, "GROUP", "BY") { val_pivot_columns(mut p)? }
+    if p.i == start { fail val_expected(p, "ON, USING or GROUP BY") }
+}
+
+// DuckDB discovers dynamic output columns before binding parameters.
+// Only the source is read at that point, excluding keys and measures.
+priv fn val_duck_pivot_source(p: ValParser, start: u64, end: u64) fails { ValError } {
+    let source = ValParser { t: p.t[..end], i: start, sql: p.sql, dialect: p.dialect }
+    while source.i < end {
+        if val_duck_parameter(source) { fail val_error(source, "A dynamic PIVOT source cannot contain parameters") }
+        source.i += 1
+    }
+}
+
+// A key cannot be constant or contain a subquery. Its IN list may
+// itself use a query to discover output values.
+priv fn val_duck_pivot_key(mut p: ValParser) fails { ValError } {
+    let previous = p.expression_context
+    p.expression_context = .DuckPivotKey
+    defer { p.expression_context = previous }
+    let start = p.i
+    let reserved = p.lint_extensions && val_duck_colid_reserved(p)
+    val_subexpr(mut p, 20)?
+    // A bare key gets SQLFluff's identifier rules on retry. A call
+    // or a qualified field still uses the expression grammar above.
+    if reserved && p.i == start + 1 && !val_lint_row_name(p.t[start], p.dialect) {
+        fail val_expected(p, "a pivot column")
+    }
+    if p.expression_context != .DuckPivotNonconstant { fail val_expected(p, "a nonconstant pivot key") }
+}
+
+// At the end of a primary, a name alone can be a column. A qualified
+// call contributes only its arguments. DuckDB treats column positions
+// and lambda bindings as references too.
+priv fn val_duck_pivot_operand(p: ValParser, start: u64) -> bool {
+    let token = p.t[start]
+    if token.upper is "#" | "LAMBDA" { return true }
+    if p.i != start + 1 || !token.ident() || (token.upper is "NULL" | "TRUE" | "FALSE") { return false }
+    !val_matches(p, ".") || val_duck_qualified_reference(p)
+}
+
+priv fn val_pivot_columns(mut p: ValParser) fails { ValError } {
+    let grouped = val_take(mut p, "(")
+    loop {
+        if val_reserved(p, true) { fail val_expected(p, "a column name") }
+        val_ident(mut p)?
+        if !val_take(mut p, ",") || val_list_end(p) { break }
+    }
+    if grouped { val_need(mut p, ")")? }
+}
+
+// Both engines pivot one aggregate over a single key. A scalar
+// subquery is legal in a Redshift aggregate argument, but a window,
+// expression over the aggregate, or second measure is not.
+priv fn val_single_pivot(p: ValParser) -> bool {
+    !p.lint_extensions && (p.dialect is "snowflake" | "redshift")
+}
+
+priv fn val_single_pivot_field(mut p: ValParser, qualified: bool = false) fails { ValError } {
+    loop {
+        if p.dialect == "snowflake" { val_snow_source_ident(mut p)? }
+        else { val_redshift_field(mut p)? }
+        if !qualified || !val_take(mut p, ".") { break }
+    }
+}
+
+priv fn val_single_pivot_measure(mut p: ValParser) fails { ValError } {
+    let count = val_matches(p, "COUNT")
+    if !count && !(val_key(p) is "AVG" | "MIN" | "MAX" | "SUM") { fail val_expected(p, "a PIVOT aggregate") }
+    p.i += 1
+    val_need(mut p, "(")?
+    if !count || !val_take(mut p, "*") {
+        if !val_take(mut p, "DISTINCT") { let _ = val_take(mut p, "ALL") }
+        if val_key(p) is ")" | "*" | "DISTINCT" | "ALL" { fail val_expected(p, "an aggregate argument") }
+        val_expr(mut p)?
+    }
+    val_need(mut p, ")")?
+    if val_take(mut p, "AS") || !val_matches(p, "FOR") && val_ident_at(p) {
+        if val_matches(p, "FOR") { fail val_expected(p, "a PIVOT aggregate alias") }
+        val_ident(mut p)?
+    }
+}
+
+priv fn val_pivot_aggregates(mut p: ValParser) fails { ValError } {
+    if val_single_pivot(p) { val_single_pivot_measure(mut p)?; return }
+    if p.dialect == "sparksql" {
+        loop {
+            val_spark_named_expr(mut p)?
+            if !val_matches(p, "FOR") { val_alias(mut p, false)? }
+            if !val_take(mut p, ",") { return }
+        }
+    }
+    loop {
+        let spark = val_in_family(p, "databricks")
+        let prefix = val_prefix_alias(p)
+        if prefix { p.i += 2 }
+        if (spark || p.dialect == "duckdb") && (val_matches(p, "(") ||
+            val_next_is(p, "(") || spark && (val_kind(p, "string") || val_kind(p, "number"))) {
+            // A field access, subscript, cast or calculation can follow the
+            // aggregate call. The expression parser stops before FOR.
+            val_expr(mut p)?
+        } else {
+            if !val_kind(p, "word") && !val_kind(p, "quoted") {
+                if p.dialect != "duckdb" && p.i < p.t.len() { p.i += 1 }
+                fail val_expected(p, "a function identifier")
+            }
+            val_name(mut p)?
+            val_arguments(mut p)?
+        }
+        if p.dialect == "duckdb" {
+            if !prefix { val_alias(mut p, false)? }
+        } else if val_take(mut p, "AS") || (spark || (p.dialect is "bigquery" | "snowflake" | "redshift" | "oracle")) &&
+            val_ident_at(p) && !val_reserved(p, true) { val_ident(mut p)? }
+        if !val_take(mut p, ",") { break }
+        if p.dialect == "duckdb" && (val_matches(p, "FOR") || val_list_end(p)) { break }
+    }
+}
+
 // FOR consumes the pivot keys only. Its IN belongs to the wrapper, not to
 // the last key expression, so stop at the binding power of the predicate.
 priv fn val_pivot(mut p: ValParser, pipe: bool = false) fails { ValError } {
+    if p.dialect == "oracle" { let _ = val_take(mut p, "XML") }
     val_need(mut p, "(")?
-    loop {
-        if !val_kind(p, "word") && !val_kind(p, "quoted") {
-            if p.i < p.t.len() { p.i += 1 }
-            fail val_expected(p, "a function identifier")
-        }
-        p.i += 1
-        val_arguments(mut p)?
-        if val_take(mut p, "AS") { val_ident(mut p)? }
-        if !val_take(mut p, ",") { break }
-        if p.dialect == "duckdb" && val_list_end(p) { break }
-    }
+    val_pivot_aggregates(mut p)?
     val_need(mut p, "FOR")?
-    if pipe { val_name(mut p)? }
-    else if val_take(mut p, "(") {
-        val_subexpr(mut p, 20)?
-        while val_take(mut p, ",") {
-            if p.dialect == "duckdb" && val_list_end(p) { break }
+    loop {
+        if val_single_pivot(p) { val_single_pivot_field(mut p, true)? }
+        else if pipe && p.dialect == "bigquery" { val_subexpr(mut p, 20)? }
+        else if pipe && val_in_family(p, "databricks") {
+            if val_matches(p, "(") { val_names(mut p)? } else { val_ident(mut p)? }
+        } else if pipe { val_name(mut p)? }
+        else {
+            let grouped = val_take(mut p, "(")
             val_subexpr(mut p, 20)?
+            while grouped && val_take(mut p, ",") {
+                if p.dialect == "duckdb" && val_list_end(p) { break }
+                val_subexpr(mut p, 20)?
+            }
+            if grouped { val_need(mut p, ")")? }
         }
-        val_need(mut p, ")")?
-    } else { val_subexpr(mut p, 20)? }
-    val_need(mut p, "IN")?
-    val_need(mut p, "(")?
-    if val_take(mut p, "ANY") {
-        if val_pair(mut p, "ORDER", "BY") { val_order_list(mut p)? }
-    } else if val_key(p) == "SELECT" || val_key(p) == "WITH" {
-        val_query(mut p)?
-    } else { val_pivot_values(mut p)? }
-    val_need(mut p, ")")?
-    if !pipe && val_key(p) == "DEFAULT" && val_next(p) == "ON" && val_at(p.t, p.i + 2) == "NULL" {
-        p.i += 3
+        val_need(mut p, "IN")?
+        let _ = val_pivot_in(mut p, false)?
+        if p.dialect != "duckdb" || val_matches(p, "GROUP") || !val_ident_at(p) { break }
+    }
+    if p.dialect == "duckdb" && val_pair(mut p, "GROUP", "BY") { val_pivot_columns(mut p)? }
+    if !pipe && (p.dialect is "snowflake" | "generic") && val_triple(mut p, "DEFAULT", "ON", "NULL") {
         val_need(mut p, "(")?
         val_expr(mut p)?
         val_need(mut p, ")")?
@@ -42,25 +211,142 @@ priv fn val_pivot(mut p: ValParser, pipe: bool = false) fails { ValError } {
     val_need(mut p, ")")?
 }
 
+// Report whether IN supplies a fixed set of output columns.
+priv fn val_pivot_in(mut p: ValParser, simplified: bool = true) -> bool fails { ValError } {
+    let duck = p.dialect == "duckdb"
+    if duck && !val_matches(p, "(") {
+        // An unquoted enum name is a static target. In the simplified
+        // grammar, a literal can instead complete an IN predicate.
+        if simplified && (val_kind(p, "string") || val_kind(p, "number") || val_question_param(p)) {
+            val_subexpr(mut p, 20)?
+            return false
+        }
+        val_duck_command_name(mut p)?
+        return true
+    }
+    val_need(mut p, "(")?
+    if p.dialect == "redshift" && !p.lint_extensions {
+        val_pivot_values(mut p, false)?
+        val_need(mut p, ")")?
+        return true
+    }
+    if duck && val_matches(p, "ANY") { fail val_expected(p, "a pivot value") }
+    if duck && simplified && val_take(mut p, ")") { return false }
+    if duck && simplified && val_matches(p, "(") {
+        // A grouped query supplies dynamic values only if it consumes
+        // the whole target. A scalar subquery may be one list item.
+        let .Err(error) = try val_query_alternative(mut p, true) else { return false }
+        if error.text == "recursion limit exceeded" { fail error }
+    }
+    if duck && ((val_key(p) is "SELECT" | "WITH" | "FROM" | "TABLE") || val_duck_relation_head(val_key(p)) ||
+        val_has_pair(p, "VALUES", "(")) {
+        if !simplified { fail val_expected(p, "a pivot value list") }
+        val_query(mut p)?
+    } else if val_take(mut p, "ANY") {
+        if val_pair(mut p, "ORDER", "BY") { val_order_list(mut p)? }
+    } else if val_matches(p, "SELECT") || val_matches(p, "WITH") {
+        let start = p.i
+        val_query(mut p)?
+        if p.dialect == "snowflake" && !p.lint_extensions { val_snow_pivot_query(mut p, start)? }
+    } else {
+        val_pivot_values(mut p, false)?
+        val_need(mut p, ")")?
+        return true
+    }
+    val_need(mut p, ")")?
+    false
+}
+
 priv fn val_unpivot(mut p: ValParser) fails { ValError } {
     val_need(mut p, "UNPIVOT")?
     if val_take(mut p, "INCLUDE") || val_take(mut p, "EXCLUDE") { val_need(mut p, "NULLS")? }
     val_need(mut p, "(")?
-    val_expr(mut p)?
+    let width: u64 = 1
+    if val_single_pivot(p) { val_single_pivot_field(mut p)? }
+    else if val_matches(p, "(") { width = val_unpivot_columns(mut p, false)? }
+    else {
+        val_ident(mut p)?
+        while p.dialect == "oracle" && val_take(mut p, ",") { val_ident(mut p)? }
+    }
     val_need(mut p, "FOR")?
-    val_ident(mut p)?
+    if val_single_pivot(p) { val_single_pivot_field(mut p)? } else { val_ident(mut p)? }
     val_need(mut p, "IN")?
     if !val_take(mut p, "(") { fail val_expected(p, "a list of columns in parentheses") }
-    val_pivot_values(mut p)?
+    val_pivot_values(mut p, true, width)?
     val_need(mut p, ")")?
     val_need(mut p, ")")?
 }
 
-priv fn val_pivot_values(mut p: ValParser) fails { ValError } {
+// SQLGlot qualifies input columns in BigQuery UNPIVOT tuples. The output
+// names remain simple identifiers, and neither list accepts expressions.
+priv fn val_unpivot_columns(mut p: ValParser, source: bool) -> u64 fails { ValError } {
+    val_need(mut p, "(")?
+    let width: u64 = 0
+    loop {
+        if source && (dialect_family(p.dialect) is "bigquery" | "databricks") { val_name(mut p)? }
+        else { val_ident(mut p)? }
+        width += 1
+        if !val_take(mut p, ",") || p.dialect == "duckdb" && val_list_end(p) { break }
+    }
+    val_need(mut p, ")")?
+    width
+}
+
+priv fn val_pivot_values(mut p: ValParser, unpivot: bool, width: u64 = 1) fails { ValError } {
+    if p.dialect == "duckdb" {
+        if unpivot && val_matches(p, "INTO") { fail val_expected(p, "an unpivot expression") }
+        val_projection(mut p)?
+        return
+    }
+    loop {
+        if unpivot && val_single_pivot(p) { val_single_pivot_field(mut p, true)? }
+        else if unpivot {
+            let count: u64 = 1
+            if val_matches(p, "(") { count = val_unpivot_columns(mut p, true)? } else { val_name(mut p)? }
+            if p.dialect == "bigquery" && count != width {
+                fail val_expected(p, "one input column per UNPIVOT value column")
+            }
+        } else if p.dialect == "redshift" && !p.lint_extensions {
+            let start = p.i
+            val_expr(mut p)?
+            val_redshift_constant(mut p, start, false)?
+        } else { val_expr(mut p)? }
+        if val_take(mut p, "AS") || p.dialect == "snowflake" && val_ident_at(p) ||
+            p.dialect == "redshift" && (unpivot || p.lint_extensions) && val_ident_at(p) ||
+            val_in_family(p, "databricks") && val_alias_ident(p, false) ||
+            unpivot && p.dialect == "bigquery" && (val_kind(p, "number") || val_kind(p, "string")) {
+            if unpivot && p.dialect == "bigquery" && (val_kind(p, "number") || val_take(mut p, "-")) {
+                val_uint(mut p)?
+            } else if unpivot && p.dialect == "oracle" { val_expr(mut p)? }
+            else { val_ident(mut p)? }
+        }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+// Trino permits calculations around the aggregate, tuple-valued IN
+// entries, and an explicit grouping specification inside the wrapper.
+priv fn val_trino_pivot(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    val_trino_pivot_items(mut p)?
+    val_need(mut p, "FOR")?
+    if val_take(mut p, "(") {
+        val_trino_name(mut p)?
+        while val_take(mut p, ",") { val_trino_name(mut p)? }
+        val_need(mut p, ")")?
+    } else { val_trino_name(mut p)? }
+    val_need(mut p, "IN")?
+    val_need(mut p, "(")?
+    val_trino_pivot_items(mut p)?
+    val_need(mut p, ")")?
+    if val_pair(mut p, "GROUP", "BY") { val_group_by(mut p)? }
+    val_need(mut p, ")")?
+}
+
+priv fn val_trino_pivot_items(mut p: ValParser) fails { ValError } {
     loop {
         val_expr(mut p)?
-        if val_take(mut p, "AS") { val_ident(mut p)? }
+        val_alias(mut p, false)?
         if !val_take(mut p, ",") { break }
-        if p.dialect == "duckdb" && val_list_end(p) { break }
     }
 }

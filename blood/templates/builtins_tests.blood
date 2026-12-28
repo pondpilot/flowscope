@@ -1,0 +1,40 @@
+namespace flowscope
+
+test "Jinja ranges support forward, reverse and empty loops and stop at signed limits" {
+    let jinja = r#"{"mode":"jinja"}"#
+    let sql = "{% for i in range(3) %}c{{i}}{% if not loop.last %}, {% endif %}{% endfor %}"
+    assert tmpl_test_render(sql, jinja)? == "c0, c1, c2"
+    assert tmpl_test_render("{{ range(1, 4) }} {{ range(4, -1, -2) }} {{ range(-1) }}", jinja)? ==
+        "[1, 2, 3] [4, 2, 0] []"
+    assert tmpl_test_render("{{ range(9223372036854775806,9223372036854775807,2) }}", jinja)? ==
+        "[9223372036854775806]"
+    assert tmpl_test_render("{{ range(-9223372036854775807,-9223372036854775808,-2) }}", jinja)? ==
+        "[-9223372036854775807]"
+    assert tmpl_test_error("{{ range(1,2,0) }}", "jinja")?.contains("step cannot be zero")
+    assert tmpl_test_error("{{ range(1.0) }}", "jinja")?.contains("expects integers")
+    assert tmpl_test_error("{{ range(1000000000) }}", "jinja")?.contains("template expansion limit exceeded")
+    assert tmpl_test_render("{{ range }}", r#"{"mode":"jinja","context":{"range":"column"}}"#)? == "column"
+}
+
+test "Jinja join filter converts values and the string method checks elements" {
+    let jinja = r#"{"mode":"jinja"}"#
+    assert tmpl_test_render("{{ range(3) | join(', ') }}:{{ ['λ','b']|join }}", jinja)? == "0, 1, 2:λb"
+    assert tmpl_test_render("{{ ', '.join(['foo', 'bar']) }}", jinja)? == "foo, bar"
+    assert tmpl_test_render("{{ ','.join([]) }}", jinja)? == ""
+    assert tmpl_test_error("{{ ':'.join([1]) }}", "jinja")?.contains("expects strings")
+    assert tmpl_test_error("{{ [missing] | join }}", "jinja")?.contains("undefined variable")
+    assert tmpl_test_error("{{ (['x' * 65536] * 200) | join }}", "jinja")?.contains("template expansion limit exceeded")
+}
+
+test "Jinja join filter binds separator and attribute arguments without calling methods" {
+    let jinja = r#"{"mode":"jinja","context":{"rows":[{"column":{"name":"id"}},{"column":{"name":"amount"}}]}}"#
+    assert tmpl_test_render("{{ rows | join(d=', ', attribute='column.name') }}", jinja)? == "id, amount"
+    assert tmpl_test_render("{{ rows | join(' + ', 'column.name') }}", jinja)? == "id + amount"
+    assert tmpl_test_render("{{ [[1,2], [3,4]] | join('-', attribute=0) }}", jinja)? == "1-3"
+    assert tmpl_test_render("{{ [[1,2], [3,4]] | join('.', attribute='1') }}", jinja)? == "2.4"
+    assert tmpl_test_render("{{ [1,2] | join(d=';') }}", jinja)? == "1;2"
+    assert tmpl_test_error("{{ [1] | join(missing=';') }}", "jinja")?.contains("unexpected join argument")
+    assert tmpl_test_error("{{ [1] | join(',', d=';') }}", "jinja")?.contains("multiple values")
+    assert tmpl_test_error("{{ '-'.join(items=['a']) }}", "jinja")?.contains("positional")
+    assert tmpl_test_error("{{ [{}] | join(attribute='missing') }}", "jinja")?.contains("undefined variable")
+}

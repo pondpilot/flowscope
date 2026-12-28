@@ -1,0 +1,126 @@
+namespace flowscope
+
+test "MySQL role names differ from user names and MariaDB roles have no host part" {
+    check_utility("CREATE ROLE 'event'@'localhost', app_reader@db.example", "mysql")?
+    check_utility("ALTER USER current_user() DEFAULT ROLE 'none', reader@'host'", "mysql")?
+    check_utility("CREATE USER u DEFAULT ROLE reader, writer@localhost REQUIRE SSL", "mysql")?
+    check_utility("CREATE OR REPLACE ROLE app_reader, event WITH ADMIN 'admin'@'host'", "mariadb")?
+    check_utility("CREATE ROLE IF NOT EXISTS a WITH ADMIN CURRENT_ROLE()", "mariadb")?
+    check_utility("CREATE ROLE a,b WITH ADMIN CURRENT_USER(); DROP ROLE CURRENT_ROLE, 'b'", "mariadb")?
+    for role in ["event", "none", "process", "super", "resource", "file", "proxy", "replication"] {
+        check_utility("CREATE USER $role", "mysql")?
+        check_val_error("CREATE ROLE $role", "mysql", "role name, found: $role")
+        check_val_error("DROP ROLE $role@localhost", "mysql", "role name")
+    }
+    for dialect in ["mysql", "mariadb"] {
+        for sql in [
+            "CREATE ROLE CURRENT_USER", "DROP ROLE CURRENT_USER()", "CREATE ROLE r WITH ADMIN",
+            "CREATE USER 'user'@'bad@host'", "CREATE USER u WITH MAX_QUERIES_PER_HOUR -1",
+            "CREATE USER u IDENTIFIED WITH @plugin AS 'x'", "CREATE USER u REQUIRE CIPHER 'a' CIPHER 'b'",
+            "CREATE USER u REQUIRE SUBJECT 's' AND", "CREATE USER u IDENTIFIED BY 0x4142",
+        ] {
+            assert (try parse_sql_input(sql, dialect, true)).is_err()
+        }
+    }
+    for sql in [
+        "CREATE ROLE r@host", "CREATE ROLE r, 'a'@'localhost'", "DROP ROLE IF EXISTS r@host",
+        "CREATE OR REPLACE ROLE IF NOT EXISTS r", "CREATE ROLE '  '", "DROP USER CURRENT_ROLE()",
+        "CREATE USER CURRENT_ROLE IDENTIFIED BY 'x'",
+    ] {
+        assert (try parse_sql_input(sql, "mariadb", true)).is_err()
+    }
+    for sql in [
+        "CREATE ROLE r WITH ADMIN u", "CREATE OR REPLACE ROLE r", "CREATE OR REPLACE USER u",
+        "CREATE USER u DEFAULT ROLE NONE", "CREATE USER u DEFAULT ROLE ALL",
+        "ALTER USER u, v DEFAULT ROLE r", "ALTER USER u IDENTIFIED BY 'p' DEFAULT ROLE r",
+    ] {
+        assert (try parse_sql_with_dialect(sql, "mysql")).is_err()
+    }
+}
+
+test "MySQL identification methods constrain factor counts, replacements and registration" {
+    for sql in [
+        "CREATE USER u IDENTIFIED WITH p AS X'0142' AND IDENTIFIED BY RANDOM PASSWORD AND IDENTIFIED WITH f",
+        "CREATE USER u IDENTIFIED WITH f INITIAL AUTHENTICATION IDENTIFIED WITH 'p' AS 0x01",
+        "CREATE USER u IDENTIFIED WITH f INITIAL AUTHENTICATION IDENTIFIED BY RANDOM PASSWORD",
+        "CREATE USER u AND IDENTIFIED WITH f",
+        "ALTER USER u IDENTIFIED WITH p BY 'a' REPLACE 'b' RETAIN CURRENT PASSWORD, v DISCARD OLD PASSWORD",
+        "ALTER USER u IDENTIFIED WITH p AS 'a' RETAIN CURRENT PASSWORD",
+        "ALTER USER USER() IDENTIFIED BY RANDOM PASSWORD REPLACE 'old' RETAIN CURRENT PASSWORD",
+        "ALTER USER USER() DISCARD OLD PASSWORD",
+        "ALTER USER u ADD 2 FACTOR IDENTIFIED WITH f ADD 3 FACTOR IDENTIFIED BY 'p'",
+        "ALTER USER u MODIFY 3 FACTOR IDENTIFIED WITH f",
+        "ALTER USER u DROP 3 FACTOR DROP 2 FACTOR",
+        "ALTER USER u 2 FACTOR UNREGISTER",
+        "ALTER USER USER() 2 FACTOR INITIATE REGISTRATION",
+        "ALTER USER u 3 FACTOR FINISH REGISTRATION SET CHALLENGE_RESPONSE AS 0x4142",
+    ] {
+        check_utility(sql, "mysql")?
+    }
+    for sql in [
+        "CREATE USER u IDENTIFIED VIA f", "CREATE USER u IDENTIFIED WITH f USING 'hash'",
+        "CREATE USER u IDENTIFIED WITH f AS X'1'", "CREATE USER u IDENTIFIED WITH f AS x'gg'",
+        "CREATE USER u IDENTIFIED BY 'x' INITIAL AUTHENTICATION IDENTIFIED BY 'y'",
+        "CREATE USER u IDENTIFIED WITH f INITIAL AUTHENTICATION IDENTIFIED WITH y BY 'p'",
+        "CREATE USER u IDENTIFIED BY 'a' AND IDENTIFIED BY 'b' AND IDENTIFIED BY 'c' AND IDENTIFIED WITH f",
+        "ALTER USER u IDENTIFIED BY 'x' AND IDENTIFIED BY 'y'",
+        "ALTER USER u IDENTIFIED WITH p AS 'hash' REPLACE 'x'",
+        "ALTER USER u IDENTIFIED WITH p BY RANDOM PASSWORD REPLACE 'x'",
+        "ALTER USER u IDENTIFIED BY 'x' RETAIN CURRENT", "ALTER USER u DISCARD PASSWORD",
+        "ALTER USER USER()", "ALTER USER USER() IDENTIFIED WITH p BY 'x'",
+        "ALTER USER USER() IDENTIFIED BY 'x' ACCOUNT LOCK",
+        "ALTER USER u 1 FACTOR UNREGISTER", "ALTER USER u DROP 2 FACTOR DROP 2 FACTOR",
+        "ALTER USER u ADD 3 FACTOR IDENTIFIED WITH a ADD 2 FACTOR IDENTIFIED WITH b",
+        "ALTER USER u ADD 2 FACTOR IDENTIFIED WITH a MODIFY 3 FACTOR IDENTIFIED WITH b",
+        "ALTER USER u 2 FACTOR FINISH REGISTRATION SET CHALLENGE_RESPONSE AS",
+        "ALTER USER u 3 FACTOR INITIATE REGISTRATION, v",
+    ] {
+        assert (try parse_sql_input(sql, "mysql", true)).is_err()
+    }
+}
+
+test "MySQL resource limits distinguish counters from fractional rates and expiration days" {
+    for dialect in ["mysql", "mariadb"] {
+        check_utility("CREATE USER u WITH MAX_QUERIES_PER_HOUR 1.5 MAX_UPDATES_PER_HOUR 0x10", dialect)?
+        check_utility("CREATE USER u REQUIRE CIPHER 'a' AND SUBJECT 's' ACCOUNT UNLOCK PASSWORD EXPIRE INTERVAL 1 DAY", dialect)?
+        check_val_error("ALTER USER u PASSWORD EXPIRE INTERVAL 0 DAY", dialect, "integer within limits")
+        check_val_error("ALTER USER u PASSWORD EXPIRE INTERVAL 1.5 DAY", dialect, "literal int")
+    }
+    check_utility("CREATE USER u WITH MAX_USER_CONNECTIONS X'10' PASSWORD EXPIRE INTERVAL 65535 DAY", "mysql")?
+    check_utility("CREATE USER u WITH MAX_USER_CONNECTIONS 1.5 FAILED_LOGIN_ATTEMPTS 32767 PASSWORD_LOCK_TIME UNBOUNDED", "mysql")?
+    check_utility("CREATE USER u WITH MAX_STATEMENT_TIME 0.5 MAX_USER_CONNECTIONS -1 PASSWORD EXPIRE INTERVAL 65536 DAY", "mariadb")?
+    check_val_error("ALTER USER u PASSWORD EXPIRE INTERVAL 65536 DAY", "mysql", "integer within limits")
+    check_val_error("ALTER USER u FAILED_LOGIN_ATTEMPTS 32768", "mysql", "integer within limits")
+    check_val_error("CREATE USER u WITH MAX_STATEMENT_TIME 1", "mysql", "resource limit")
+    check_val_error("CREATE USER u WITH MAX_USER_CONNECTIONS -1", "mysql", "numeric resource limit")
+    check_val_error("CREATE USER u WITH MAX_USER_CONNECTIONS 0.5", "mariadb", "literal int")
+    check_val_error("CREATE USER u WITH MAX_QUERIES_PER_HOUR X'01'", "mariadb", "numeric resource limit")
+}
+
+test "MariaDB authentication alternatives and SQLFluff-only MySQL user clauses stay separate" {
+    check_utility("CREATE OR REPLACE USER u IDENTIFIED VIA ed25519 USING PASSWORD('a') OR unix_socket, v IDENTIFIED BY PASSWORD 'b'", "mariadb")?
+    check_utility("ALTER USER u IDENTIFIED WITH 'auth' AS PASSWORD('x') OR p USING 's' ACCOUNT LOCK", "mariadb")?
+    for sql in [
+        "CREATE USER u IDENTIFIED VIA", "CREATE USER u IDENTIFIED VIA p OR", "ALTER USER u IDENTIFIED WITH p USING",
+        "ALTER USER u IDENTIFIED VIA p AS PASSWORD()", "CREATE USER u IDENTIFIED VIA p AS PASSWORD(1)",
+        "CREATE USER u IDENTIFIED VIA p BY 'x'", "CREATE USER u IDENTIFIED BY PASSWORD 'x' OR f",
+        "CREATE USER u IDENTIFIED WITH p BY", "CREATE USER u IDENTIFIED WITH p AS X'4142'",
+        "CREATE USER u IDENTIFIED BY 'p' AND", "CREATE USER u DEFAULT ROLE", "CREATE USER u PASSWORD HISTORY",
+        "CREATE USER u ACCOUNT LOCK ACCOUNT UNLOCK", "ALTER USER u PASSWORD HISTORY DEFAULT",
+        "ALTER USER u IDENTIFIED BY RANDOM PASSWORD", "ALTER USER u DEFAULT ROLE r",
+    ] {
+        assert (try parse_sql_input(sql, "mariadb", true)).is_err()
+    }
+    for sql in [
+        "CREATE OR REPLACE USER IF NOT EXISTS u",
+        "CREATE USER u IDENTIFIED WITH p BY 'x' PASSWORD EXPIRE INTERVAL 30 DAY FAILED_LOGIN_ATTEMPTS 3",
+        "CREATE USER u IDENTIFIED WITH p INITIAL AUTHENTICATION IDENTIFIED BY RANDOM PASSWORD",
+        "CREATE USER u IDENTIFIED WITH p AS 'x' AND IDENTIFIED WITH q",
+        "CREATE USER u DEFAULT ROLE r, s", "CREATE USER u PASSWORD HISTORY 1 COMMENT 'test'",
+        "CREATE USER u ATTRIBUTE '{}'",
+    ] {
+        assert (try parse_sql_with_dialect(sql, "mariadb")).is_err()
+        let _ = parse_sql_input(sql, "mariadb", true)?
+    }
+    let _ = parse_sql_input("CREATE USER u IDENTIFIED VIA unix_socket; CREATE USER v PASSWORD HISTORY DEFAULT", "mariadb", true)?
+}

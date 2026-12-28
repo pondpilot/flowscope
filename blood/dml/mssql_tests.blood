@@ -1,0 +1,452 @@
+namespace flowscope
+
+test "T-SQL function destinations keep scalar inputs without inventing a physical write" {
+    for dialect in ["mssql", "fabric"] {
+        for sql in [
+            "INSERT dbo.f(1,(SELECT a FROM src)) DEFAULT VALUES",
+            "INSERT dbo.f(DEFAULT,(SELECT a FROM src)) VALUES (1)",
+            "UPDATE dbo.f(1,(SELECT a FROM src)) SET n=1",
+            "DELETE FROM dbo.f(1,(SELECT a FROM src))",
+        ] {
+            // The strict list omits scalar subqueries. The graph still
+            // records their reads even when no physical target is known.
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?).is_empty()
+            let result = analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: dialect.clone() }, 0)
+            assert !result.summary.has_errors && result.nodes.count { n => n.node_type == "table" } == 1
+            assert result.nodes.any { n => n.id == node_id("table", "src") }
+        }
+        for (sql, expected) in [
+            ("INSERT dbo.f(a) SELECT a FROM src", "dbo.f,src"),
+            ("INSERT dbo.f(@arg) SELECT a FROM src", "src"),
+            ("INSERT dbo.f(1) OUTPUT inserted.a INTO dst SELECT a FROM src", "dst,src"),
+            ("UPDATE x WITH (ROWLOCK) SET n=1 FROM dbo.dst AS x", "dbo.dst"),
+            ("DELETE x WITH (ROWLOCK) FROM dbo.dst AS x", "dbo.dst"),
+            ("DELETE FROM db..dst WITH (ROWLOCK)", "db..dst"),
+            ("UPDATE @items SET v=1 WHERE CURRENT OF @cursor", "@items"),
+        ] {
+            assert std.text.join(extract_tables(parse_sql_with_dialect(sql, dialect)?), ",") == expected
+            let result = analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: dialect.clone() }, 0)
+            assert !result.summary.has_errors
+            assert !result.nodes.any { n => n.node_type == "table" && n.qualified_name == .Some("x") }
+            assert result.nodes.any { n => n.id == node_id("table", "dbo.f") } == expected.starts_with("dbo.f")
+        }
+    }
+}
+
+test "T-SQL MERGE separates joined sources from the match condition and output" {
+    for dialect in ["mssql", "fabric"] {
+        for source in ["src s JOIN other r ON s.id=r.id", "src s CROSS APPLY (SELECT id FROM other) r"] {
+            let sql = "MERGE INTO dbo.dst WITH (HOLDLOCK) AS t USING $source ON t.id=s.id AND r.id=(SELECT id FROM probe) WHEN MATCHED THEN UPDATE SET n=r.id OUTPUT inserted.n INTO audit;"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["dbo.dst", "src", "other", "audit"]
+            let result = analyze_at(AnalyzeRequest { sql, dialect: dialect.clone() }, 0)
+            assert !result.summary.has_errors
+            for name in ["dbo.dst", "src", "other", "probe", "audit"] {
+                assert result.nodes.any { n => n.id == node_id("table", name) }
+            }
+            assert !result.nodes.any { n => n.node_type == "table" && n.label is "t" | "s" | "r" }
+            assert result.edges.any { e =>
+                e.source == node_id("table", "dbo.dst") && e.target == node_id("table", "audit") }
+        }
+        for (target, inputs) in [
+            ("dbo.f(DEFAULT,(SELECT k FROM probe)) AS t", "src"),
+            ("OPENQUERY(s,'cmd') q AS t", "src"),
+            ("db..dst WITH (HOLDLOCK) AS t", "db..dst,src"),
+        ] {
+            let sql = "MERGE $target USING src s ON t.id=s.id WHEN MATCHED THEN DELETE;"
+            assert std.text.join(extract_tables(parse_sql_with_dialect(sql, dialect)?), ",") == inputs
+            let result = analyze_at(AnalyzeRequest { sql, dialect: dialect.clone() }, 0)
+            assert !result.summary.has_errors
+            assert !result.nodes.any { n => n.id == node_id("table", "dbo.f") }
+            assert result.nodes.any { n => n.id == node_id("table", "probe") } == target.starts_with("dbo.f")
+        }
+    }
+}
+
+test "T-SQL UPDATE targets named statistics are separate from statistics maintenance" {
+    for dialect in ["mssql", "fabric"] {
+        for target in ["statistics", "statistics.t"] {
+            let sql = "UPDATE $target SET x=1"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == [target.clone()]
+            let result = analyze_at(AnalyzeRequest { sql, dialect: dialect.clone() }, 0)
+            assert result.nodes.any { n => n.node_type == "table" && n.qualified_name == .Some(target.clone()) }
+        }
+        for sql in ["UPDATE STATISTICS .t", "UPDATE STATISTICS ..t s WITH FULLSCAN"] {
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?).is_empty()
+            assert analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: dialect.clone() }, 0).nodes.is_empty()
+        }
+    }
+}
+
+test "SQL Server OUTPUT aliases, destinations and similarly named source tables stay distinct" {
+    for dialect in ["mssql", "fabric"] {
+        let prefix = "WITH q AS (SELECT 1 AS y)"
+        for (body, tables) in [
+            ("INSERT t(x) OUTPUT inserted.x output INTO dst OUTPUT inserted.x AS returned SELECT x FROM src", "t,dst,src"),
+            ("UPDATE t SET x=1 OUTPUT x output INTO dst OUTPUT x AS returned", "t,dst"),
+            ("DELETE t OUTPUT deleted.x output INTO dst OUTPUT deleted.x AS returned", "t,dst"),
+            ("MERGE t USING src s ON t.x=s.x WHEN MATCHED THEN DELETE OUTPUT deleted.x output INTO dst OUTPUT deleted.x AS returned;", "t,src,dst"),
+        ] {
+            let sql = "$prefix $body"
+            assert std.text.join(extract_tables(parse_sql_with_dialect(sql, dialect)?), ",") == tables
+            let r = analyze_at(AnalyzeRequest { sql, dialect: dialect.clone() }, 0)
+            assert r.issues.is_empty()
+            assert r.edges.any { e => e.source == node_id("table", "t") && e.target == node_id("table", "dst") }
+            assert r.edges.any { e => e.target == column_id(.Some(output_id(0)), "returned") &&
+                e.edge_type == "data_flow" && r.nodes.any { n => n.id == e.source && n.label == "x" } }
+            assert r.edges.count { e => e.source == output_id(0) && e.edge_type == "ownership" } == 1
+        }
+        for body in ["UPDATE t SET x=1 OUTPUT x output INTO dst", "UPDATE t SET x=1 FROM output a WHERE x=1",
+            "DELETE t FROM output a WHERE x=1", "INSERT t SELECT x FROM output a"] {
+            let sql = "$prefix $body"
+            let r = analyze_at(AnalyzeRequest { sql, dialect: dialect.clone() }, 0)
+            assert !r.summary.has_errors && !r.nodes.any { n => n.node_type == "output" }
+            assert r.nodes.any { n => n.id == node_id("table", if body.contains("INTO") { "dst" } else { "output" }) }
+        }
+    }
+}
+
+test "SQL Server lint retries retain UPDATE and DELETE joins without changing strict ranges" {
+    for dialect in ["mssql", "fabric"] {
+        let source = "a JOIN b ON b.k=a.k"
+        let sql = "UPDATE a SET k = k=k FROM $source"
+        let update = lex(sql, dialect)
+        let delete = lex("DELETE TOP 1 a FROM $source", dialect)
+        assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        let strict = dml_update_ranges(update, 1, update.len(), dialect)?
+        assert strict.values.end == 6 && strict.source.start == strict.source.end
+        assert (try dml_delete_ranges(delete, 1, delete.len(), dialect)).is_err()
+        let changed = dml_update_ranges(update, 1, update.len(), dialect, true)?
+        let removed = dml_delete_ranges(delete, 1, delete.len(), dialect, true)?
+        assert changed.source == Span { start: 9, end: update.len() }
+        assert removed.source == Span { start: 5, end: delete.len() }
+    }
+}
+
+test "SQL Server INSERT query ranges stop before options and include all grouped branches" {
+    for dialect in ["mssql", "fabric"] {
+        for source in ["SELECT a FROM src ORDER BY a", "(SELECT a FROM src) ORDER BY a",
+            "SELECT a FROM src UNION ALL SELECT a FROM other ORDER BY a"] {
+            let sql = "INSERT INTO dst (a) $source OPTION (RECOMPILE)"
+            let parsed = parse_sql_with_dialect(sql, dialect)?
+            let names = extract_tables(parsed)
+            assert names[0] == "dst" && names[1] == "src"
+            assert names.contains("other") == source.contains("other")
+            let result = analyze_at(AnalyzeRequest { sql, dialect: dialect.clone() }, 0)
+            assert !result.summary.has_errors
+            for input in names {
+                if input == "dst" { continue }
+                assert result.edges.any { e => e.source == node_id("table", input) && e.target == node_id("table", "dst") }
+            }
+        }
+    }
+}
+
+test "T-SQL change tracking context preserves writes and optional CTE inputs" {
+    for dialect in ["mssql", "fabric"] {
+        for suffix in ["INSERT dst SELECT id FROM src", "UPDATE dst SET x=2", "DELETE FROM dst",
+            "MERGE dst USING src ON dst.id=src.id WHEN MATCHED THEN DELETE;"] {
+            let sql = "WITH CHANGE_TRACKING_CONTEXT (0xff) $suffix"
+            let tables = extract_tables(parse_sql_with_dialect(sql, dialect)?)
+            let result = analyze_at(AnalyzeRequest { sql, dialect: dialect.clone() }, 0)
+            assert !result.summary.has_errors && !result.nodes.any { n => n.node_type == "output" }
+            assert tables[0] == "dst" && !result.nodes.any { n => n.label == "change_tracking_context" }
+            if suffix.contains("src") {
+                assert tables == ["dst", "src"]
+                assert result.edges.any { e => e.source == node_id("table", "src") && e.target == node_id("table", "dst") }
+            } else { assert tables == ["dst"] }
+        }
+        for prefix in ["WITH", "WITH CHANGE_TRACKING_CONTEXT (@ctx),"] {
+            let sql = "$prefix q AS (SELECT id FROM src) INSERT dst SELECT id FROM q"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["dst", "q"]
+            let result = analyze_at(AnalyzeRequest { sql, dialect: dialect.clone() }, 0)
+            assert !result.summary.has_errors && !result.nodes.any { n => n.node_type == "output" }
+            assert result.edges.any { e => e.source == scoped_id("cte", 0, "q") && e.target == node_id("table", "dst") }
+            assert result.edges.any { e => e.source == node_id("table", "src") && e.target == scoped_id("cte", 0, "q") }
+        }
+        let sql = "WITH CHANGE_TRACKING_CONTEXT (0xff) INSERT dst OUTPUT inserted.id SELECT id FROM src"
+        let result = analyze_at(AnalyzeRequest { sql, dialect: dialect.clone() }, 0)
+        assert !result.summary.has_errors && result.nodes.any { n => n.node_type == "output" }
+        assert result.edges.any { e => e.source == node_id("table", "dst") && e.target == output_id(0) }
+    }
+}
+
+test "T-SQL values keep scalar dependencies distinct from defaults and destination fields" {
+    for dialect in ["mssql", "fabric"] {
+        for (sql, inputs) in [
+            ("INSERT dst(a, b) VALUES (DEFAULT, (SELECT k FROM src)), (1, DEFAULT)", "dst"),
+            ("MERGE dst USING u ON dst.i=u.i WHEN NOT MATCHED THEN INSERT (a,b) VALUES (DEFAULT, (SELECT k FROM src));", "dst,u"),
+        ] {
+            assert std.text.join(extract_tables(parse_sql_with_dialect(sql, dialect)?), ",") == inputs
+            let result = analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: dialect.clone() }, 0)
+            assert !result.summary.has_errors
+            let dst = node_id("table", "dst")
+            assert !result.nodes.any { n => n.id == column_id(.Some(dst.clone()), "k") || n.label == "default" }
+            assert result.nodes.any { n => n.label == "Subquery" &&
+                result.edges.any { e => e.source == node_id("table", "src") && e.target == n.id } &&
+                result.edges.any { e => e.source == n.id && e.target == dst } }
+        }
+        for sql in ["INSERT dst DEFAULT VALUES", "INSERT dst VALUES (DEFAULT), (DEFAULT)"] {
+            let result = analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: dialect.clone() }, 0)
+            assert !result.summary.has_errors && result.nodes.len() == 1 && result.nodes[0].label == "dst"
+        }
+    }
+}
+
+test "T-SQL scalar TOP queries constrain writes without becoming assigned columns" {
+    for dialect in ["mssql", "fabric"] {
+        let top = "TOP (SELECT k FROM limits)"
+        for sql in [
+            "INSERT $top dst SELECT a FROM src",
+            "UPDATE $top dst SET b=src.a FROM src",
+            "DELETE $top FROM dst WHERE b>0",
+            "MERGE $top dst d USING src s ON d.a=s.a WHEN MATCHED THEN DELETE;",
+        ] {
+            let tables = extract_tables(parse_sql_with_dialect(sql, dialect)?)
+            assert tables.contains("dst") && !tables.contains("limits")
+            let result = analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: dialect.clone() }, 0)
+            let dst = node_id("table", "dst")
+            assert !result.summary.has_errors && result.nodes.any { n => n.id == node_id("table", "limits") }
+            assert !result.nodes.any { n => n.id == column_id(.Some(dst.clone()), "k") }
+            assert result.edges.any { e => e.target == dst && e.edge_type == "data_flow" &&
+                result.nodes.any { n => n.id == e.source && n.label == "Subquery" } }
+        }
+    }
+}
+
+test "SQL Server INSERT OVER skips the modifier after an optional TOP" {
+    for dialect in ["mssql", "fabric"] {
+        for prefix in ["INSERT OVER", "INSERT TOP (5) OVER"] {
+            let sql = "$prefix db..dst SELECT a FROM src"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["db..dst", "src"]
+            let result = analyze_at(AnalyzeRequest { sql, dialect: dialect.clone() }, 0)
+            assert !result.summary.has_errors && result.edges.any { e =>
+                e.source == node_id("table", "src") && e.target == node_id("table", "db..dst") }
+        }
+    }
+}
+
+test "T-SQL bulk writes keep file names, batch options and field types out of the table list" {
+    for dialect in ["mssql", "fabric"] {
+        for (sql, name) in [
+            ("BULK INSERT ..dst FROM 11", "..dst"),
+            ("BULK INSERT dbo.dst FROM filename", "dbo.dst"),
+            ("BULK INSERT db..dst FROM 'records.csv' WITH (FIRSTROW = 2)", "db..dst"),
+            ("INSERT BULK db..dst(a INT) WITH (NO_TRIGGERS)", "db..dst"),
+            ("INSERT BULK .dbo.dst(a INT, b nvarchar(20) NULL) WITH (ORDER (a), ROWS_PER_BATCH = 100)", ".dbo.dst"),
+        ] {
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == [name.clone()]
+            let result = analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: dialect.clone() }, 0)
+            assert !result.summary.has_errors && result.statements[0].statement_type == "INSERT"
+            assert result.nodes.len() == 1 && result.nodes[0].qualified_name == .Some(name.clone())
+            let ctx = dml_test_context(dialect, .None)
+            dml_test_sql(mut ctx, sql, "INSERT")
+            assert ctx.tracker.produced.contains(name) && ctx.tracker.consumed.is_empty()
+        }
+    }
+}
+
+test "T-SQL OUTPUT INTO retains omitted components independently of INSERT column qualifiers" {
+    for dialect in ["mssql", "fabric"] {
+        for name in [".dbo.audit", "db..audit", "srv...audit", "..audit"] {
+            let sql = "INSERT dst (.a, ..b) OUTPUT inserted.a INTO $name SELECT a, b FROM src"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["dst", name.clone(), "src"]
+            let result = analyze_at(AnalyzeRequest { sql, dialect: dialect.clone() }, 0)
+            assert !result.summary.has_errors && result.nodes.count { n => n.node_type == "table" } == 3
+            assert result.edges.any { e => e.source == node_id("table", "dst") && e.target == node_id("table", name) }
+            assert result.edges.any { e => e.source == node_id("table", "src") && e.target == node_id("table", "dst") }
+        }
+    }
+}
+
+test "T-SQL captures and variable assignments do not write columns named after variables" {
+    for dialect in ["mssql", "fabric"] {
+        for op in ["=", "+=", "||="] {
+            let sql = "UPDATE dst SET @v = dst.b $op src.a, @w = src.x FROM src"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["dst", "src"]
+            let result = analyze_at(AnalyzeRequest { sql, dialect: dialect.clone() }, 0)
+            assert !result.summary.has_errors
+            assert result.nodes.any { n => n.id == column_id(.Some(node_id("table", "dst")), "b") }
+            assert !result.nodes.any { n => n.label.starts_with("@") }
+        }
+        for value in ["@v = b + 1", "@v += b", "@v = (SELECT x FROM src)"] {
+            let sql = "UPDATE dst SET $value"
+            let result = analyze_at(AnalyzeRequest { sql, dialect: dialect.clone() }, 0)
+            assert !result.summary.has_errors && !result.nodes.any { n => n.label == "@v" }
+            if value.contains("SELECT") { assert result.nodes.any { n => n.id == node_id("table", "src") } }
+        }
+        for (assignment, name) in [
+            ("[@v] = @rhs", "@v"),
+            ("@v = [@column] = 1", "@column"),
+            ("db..dst.b += @rhs", "b"),
+            ("body.WRITE(@value, 0, NULL)", "body"),
+        ] {
+            let sql = "UPDATE dst SET $assignment"
+            let result = analyze_at(AnalyzeRequest { sql, dialect: dialect.clone() }, 0)
+            assert !result.summary.has_errors
+            assert result.nodes.any { n => n.id == column_id(.Some(node_id("table", "dst")), name) }
+            assert result.nodes.count { n => n.node_type == "column" } == 1
+        }
+    }
+}
+
+test "T-SQL variables and system values do not read columns of the current source" {
+    for dialect in ["mssql", "fabric"] {
+        let sql = "SELECT @v AS local_value, @@version AS system_value, [@v] + @increment AS actual FROM src"
+        let result = analyze_at(AnalyzeRequest { sql, dialect: dialect.clone() }, 0)
+        assert !result.summary.has_errors
+        let column = node_id("column", "src.@v")
+        assert result.edges.any { e => e.source == column && e.target == column_id(.Some(output_id(0)), "actual") }
+        assert result.edges.count { e => e.source == column } == 1
+        assert !result.nodes.any { n => n.label == "@@version" || n.label == "@increment" }
+    }
+}
+
+test "T-SQL linked server tokens never resolve through a same-named schema table" {
+    for dialect in ["mssql", "fabric"] {
+        let schema = SchemaMetadata { tables: [SchemaTable {
+            name: "OPENQUERY", columns: [ColumnSchema { name: "OracleSvr" }]
+        }] }
+        for marker in ["|OracleSvr", "Ora|cleSvr", "OracleSvr|"] {
+            let request = completion_test_request("INSERT OPENQUERY ($marker, 'SELECT name FROM joe.titles') VALUES ('NewTitle')")
+            request.dialect = dialect.clone()
+            request.schema = .Some(schema.clone())
+            let result = completion_items(request)
+            let .Some(token) = result.token else { assert false; continue }
+            assert token.value == "OracleSvr" && request.sql[token.span.start..token.span.end] == "OracleSvr"
+            assert !result.should_show && result.items.is_empty()
+            assert completion_context(request).columns_in_scope.is_empty()
+        }
+        // Quoted identifiers retain their case. Fabric's schema lookup
+        // preserves case, SQL Server's unquoted lookup folds to lowercase.
+        let quoted = if dialect == "fabric" { "[OPENQUERY]" } else { "[openquery]" }
+        for name in [quoted.clone(), "dbo.$quoted"] {
+            assert extract_tables(parse_sql_with_dialect("INSERT $name (OracleSvr) VALUES ('NewTitle')", dialect)?) == [name.clone()]
+            let request = completion_test_request("INSERT $name (Ora|cleSvr) VALUES ('NewTitle')")
+            request.dialect = dialect.clone()
+            request.schema = .Some(SchemaMetadata { tables: [SchemaTable {
+                name: if name.starts_with("dbo.") { "dbo.OPENQUERY" } else { "OPENQUERY" }
+                columns: [ColumnSchema { name: "OracleSvr" }]
+            }] })
+            let result = completion_items(request)
+            assert result.items.map { i => i.insert_text.clone() } == ["OracleSvr"]
+            assert result.should_show
+        }
+        assert (try parse_sql_with_dialect("INSERT dbo.openquery (OracleSvr) VALUES ('NewTitle')", dialect)).is_err()
+    }
+}
+
+test "T-SQL write completions separate the provider arguments from destination columns" {
+    for dialect in ["mssql", "fabric"] {
+        for input in ["OPENROWSET('p', 'i', main..users)", "OPENDATASOURCE('p', 'i').main..users"] {
+            assert items_scoped_names(dialect, "INSERT INTO $input AS d (id, |) VALUES (1, 2)") == ["email"]
+            assert items_scoped_names(dialect, "INSERT INTO $input (|)") == ["email", "id"]
+            assert items_scoped_names(dialect, "UPDATE $input SET |") == ["email", "id"]
+            assert items_scoped_names(dialect, "DELETE FROM $input WHERE e|").contains("email")
+        }
+        for sql in [
+            "INSERT OPENQUERY(|OracleSvr, 'SELECT x FROM t') (k) VALUES (1)",
+            "INSERT OPENQUERY(OracleSvr, 'SELECT x FROM t') (|) VALUES (1)",
+            "INSERT OPENROWSET(|'p','i', main..users) (k) VALUES (1)",
+            "INSERT OPENDATASOURCE(|'p','i').main..users (k) VALUES (1)",
+        ] {
+            let items = items_scoped_names(dialect, sql)
+            assert !items.contains("id") && !items.contains("email")
+        }
+    }
+}
+
+test "T-SQL opaque remote mutations retain other physical inputs and OUTPUT tables only" {
+    for dialect in ["mssql", "fabric"] {
+        for provider in ["OPENQUERY(s, 'SELECT x FROM hidden')", "OPENROWSET('p','i','SELECT k FROM hidden')"] {
+            for (kind, sql) in [
+                ("UPDATE", "UPDATE $provider SET k=s.x FROM src s WHERE s.id=1"),
+                ("DELETE", "DELETE FROM $provider FROM src s WHERE s.id=1"),
+                ("MERGE", "MERGE INTO $provider AS d USING src s ON d.id=s.id WHEN MATCHED THEN DELETE"),
+            ] {
+                assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["src"]
+                let ctx = dml_test_context(dialect, .None)
+                dml_test_sql(mut ctx, sql, kind)
+                assert ctx.tracker.produced.is_empty()
+                assert ctx.tracker.consumed.map { s => s.canonical.clone() } == ["src"]
+                assert ctx.nodes.count { n => n.node_type == "table" } == 1
+            }
+            let sql = "INSERT $provider AS d (x) OUTPUT inserted.x INTO audit_log SELECT x FROM src"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["audit_log", "src"]
+            let ctx = dml_test_context(dialect, .None)
+            dml_test_sql(mut ctx, sql, "INSERT")
+            assert ctx.tracker.produced.len() == 1 && ctx.tracker.produced.contains("audit_log")
+            assert ctx.tracker.consumed.map { s => s.canonical.clone() } == ["src"]
+        }
+    }
+}
+
+test "T-SQL provider INSERT keeps named writes, OUTPUT destinations and physical query inputs" {
+    for dialect in ["mssql", "fabric"] {
+        for (destination, name) in [
+            ("OPENROWSET('p','server',db..t)", "db..t"),
+            ("OPENDATASOURCE('P','server')..dbo.t", ".dbo.t"),
+            ("OPENDATASOURCE('P','server').db.dbo.t", "db.dbo.t"),
+        ] {
+            let sql = "INSERT $destination AS d(k) OUTPUT inserted.k INTO @ids SELECT k FROM src"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == [name.clone(), "@ids", "src"]
+            let ctx = dml_test_context(dialect, .None)
+            dml_test_sql(mut ctx, sql, "INSERT")
+            assert ctx.tracker.produced.len() == 2 && ctx.tracker.produced.contains(name) && ctx.tracker.produced.contains("@ids")
+            assert ctx.tracker.consumed.map { s => s.canonical.clone() } == ["src"]
+            assert ctx.edge_ids.contains(edge_id(node_id("table", name), node_id("table", "@ids")))
+            assert ctx.edge_ids.contains(edge_id(node_id("table", "src"), node_id("table", name)))
+        }
+        for input in ["OPENQUERY(OracleSvr, 'SELECT x FROM t')(k)", "OPENROWSET('p','server','SELECT x FROM t') (k)",
+            "OPENDATASOURCE('p','server').'SELECT x FROM t' (k)",
+            "OPENROWSET(BULK 'rows.csv', SINGLE_CLOB) AS v(source_name)(k)"] {
+            let sql = "INSERT INTO $input SELECT x FROM src"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["src"]
+            let ctx = dml_test_context(dialect, .None)
+            dml_test_sql(mut ctx, sql, "INSERT")
+            assert ctx.tracker.produced.is_empty()
+            assert ctx.tracker.consumed.map { s => s.canonical.clone() } == ["src"]
+        }
+        for name in ["..dbo.t", "srv...t", "srv.db..t", "db..t"] {
+            let sql = "INSERT $name WITH (TABLOCK) (k) SELECT x FROM src"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == [name.clone(), "src"]
+            let ctx = dml_test_context(dialect, .None)
+            dml_test_sql(mut ctx, sql, "INSERT")
+            assert ctx.tracker.produced.contains(name)
+        }
+    }
+}
+
+test "T-SQL provider mutations bind the physical write through explicit and joined aliases" {
+    for dialect in ["mssql", "fabric"] {
+        for (provider, name) in [("OPENDATASOURCE('p','i').db..t", "db..t"),
+            ("OPENROWSET('p','server',db.dbo.t)", "db.dbo.t"), ("..dbo.t", "..dbo.t")] {
+            for (kind, sql) in [
+                ("UPDATE", "UPDATE $provider SET k=s.x FROM src s WHERE s.id=1"),
+                ("DELETE", "DELETE FROM $provider FROM src s WHERE s.id=1"),
+                ("DELETE", "DELETE d FROM $provider AS d JOIN src s ON d.id=s.id"),
+                ("UPDATE", "UPDATE d SET k=s.x FROM $provider AS d JOIN src s ON d.id=s.id"),
+                ("MERGE", "MERGE INTO $provider AS d USING src s ON d.id=s.id WHEN MATCHED THEN DELETE"),
+            ] {
+                assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == [name.clone(), "src"]
+                let ctx = dml_test_context(dialect, .None)
+                dml_test_sql(mut ctx, sql, kind)
+                assert ctx.tracker.produced.len() == 1 && ctx.tracker.produced.contains(name)
+                assert ctx.tracker.consumed.any { s => s.canonical == name }
+                assert ctx.tracker.consumed.any { s => s.canonical == "src" }
+                assert ctx.edge_ids.contains(edge_id(node_id("table", "src"), node_id("table", name)))
+                assert ctx.nodes.count { n => n.node_type == "table" } == 2
+            }
+        }
+    }
+}
+
+test "T-SQL INSERT remote target span never points to provider text" {
+    for prefix in ["INSERT OPENROWSET('p','表',", "INSERT OPENDATASOURCE('p','表')."] {
+        let tail = Span { start: prefix.len() + 1, end: prefix.len() + 1 + "表".len() }
+        let close = if prefix.ends_with(",") { ")" } else { "" }
+        let sql = "$prefix[表]$close (x) VALUES(1)"
+        assert extract_tables(parse_sql_with_dialect(sql, "mssql")?) == ["[表]"]
+        let result = analyze_at(AnalyzeRequest { dialect: "mssql", sql }, 0)
+        assert result.nodes.any { n => n.qualified_name == .Some("表") && n.name_spans == [tail] }
+    }
+}

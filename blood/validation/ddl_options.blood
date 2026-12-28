@@ -2,9 +2,9 @@ namespace flowscope
 
 priv fn val_create_secret(mut p: ValParser) fails { ValError } {
     val_if_not_exists(mut p)
-    if val_key(p) != "(" {
+    if !val_matches(p, "(") {
         // Both the secret name and the IN storage specifier are optional.
-        if val_key(p) != "IN" && p.i < p.t.len() { p.i += 1 }
+        if !val_matches(p, "IN") && p.i < p.t.len() { p.i += 1 }
         if val_take(mut p, "IN") && p.i < p.t.len() { p.i += 1 }
     }
     val_need(mut p, "(")?
@@ -22,14 +22,23 @@ priv fn val_create_secret(mut p: ValParser) fails { ValError } {
 
 priv fn val_create_server(mut p: ValParser) fails { ValError } {
     val_if_not_exists(mut p)
-    val_name(mut p)?
-    if val_take(mut p, "TYPE") { val_ident(mut p)? }
-    if val_take(mut p, "VERSION") { val_ident(mut p)? }
+    if p.dialect == "postgres" { val_pg_colid(mut p)? }
+    else { val_name(mut p)? }
+    let postgres = val_in_family(p, "postgres")
+    if postgres {
+        if val_take(mut p, "TYPE") { val_comment_value(mut p)? }
+        if val_take(mut p, "VERSION") && !val_take(mut p, "NULL") { val_comment_value(mut p)? }
+    } else {
+        if val_take(mut p, "TYPE") { val_ident(mut p)? }
+        if val_take(mut p, "VERSION") { val_ident(mut p)? }
+    }
     val_need(mut p, "FOREIGN")?
     val_need(mut p, "DATA")?
     val_need(mut p, "WRAPPER")?
-    val_name(mut p)?
+    if p.dialect == "postgres" { val_pg_colid(mut p)? }
+    else { val_name(mut p)? }
     if val_take(mut p, "OPTIONS") {
+        if postgres { val_pg_foreign_options(mut p, false)?; return }
         val_need(mut p, "(")?
         loop {
             val_ident(mut p)?
@@ -42,7 +51,22 @@ priv fn val_create_server(mut p: ValParser) fails { ValError } {
 
 priv fn val_create_database(mut p: ValParser) fails { ValError } {
     val_if_not_exists(mut p)
-    val_name(mut p)?
+    if p.dialect == "postgres" { val_pg_colid(mut p)? }
+    else if p.dialect is "mysql" | "mariadb" { val_mysql_identifier(mut p)? }
+    else if val_in_family(p, "databricks") { val_spark_relation_name(mut p)? }
+    else { val_name(mut p)? }
+    if val_in_family(p, "mysql") {
+        val_mysql_database_options(mut p, false)?
+        return
+    }
+    if val_hive_storage(p.dialect) {
+        val_spark_database(mut p)?
+        return
+    }
+    if val_in_family(p, "postgres") {
+        val_pg_database_options(mut p, false)?
+        return
+    }
     while val_take(mut p, "LOCATION") || val_take(mut p, "MANAGEDLOCATION") { val_literal_string(mut p)? }
     if val_take(mut p, "CLONE") { val_name(mut p)? }
     let charset = false
@@ -62,7 +86,24 @@ priv fn val_create_database(mut p: ValParser) fails { ValError } {
 
 priv fn val_create_user(mut p: ValParser) fails { ValError } {
     val_if_not_exists(mut p)
+    if val_in_family(p, "mysql") {
+        val_mysql_accounts(mut p, false)?
+        return
+    }
     val_ident(mut p)?
+    if p.dialect == "redshift" {
+        val_redshift_user(mut p, false)?
+        return
+    }
+    if p.dialect == "clickhouse" {
+        if val_pair(mut p, "ON", "CLUSTER") { val_ident(mut p)? }
+        if val_matches(p, "IDENTIFIED") { val_mysql_authentication(mut p)? }
+        return
+    }
+    if p.dialect == "exasol" {
+        val_exasol_user(mut p, false)?
+        return
+    }
     val_ddl_key_values(mut p, false, true)?
     let _ = val_take(mut p, "WITH")
     if val_take(mut p, "TAG") { val_ddl_key_values(mut p, true)? }
@@ -73,14 +114,13 @@ priv fn val_create_user(mut p: ValParser) fails { ValError } {
 priv fn val_ddl_key_values(mut p: ValParser, parens: bool, before_tags: bool = false) fails { ValError } {
     val_enter(mut p)?
     if parens { val_need(mut p, "(")? }
-    // This parser consumes a semicolon, unlike ordinary SQL option lists.
-    // A following statement requires the analyzer's per-statement recovery.
-    while p.i < p.t.len() && !val_take(mut p, ";") {
+    // Leave the outer delimiter to the statement loop in a strict batch.
+    while p.i < p.t.len() && !val_matches(p, ";") {
         if val_take(mut p, ")") {
             if !parens { fail val_expected(p, " another option or EOF") }
             break
         }
-        if before_tags && (val_key(p) == "WITH" || val_key(p) == "TAG") { break }
+        if before_tags && (val_matches(p, "WITH") || val_matches(p, "TAG")) { break }
         if val_take(mut p, ",") { continue }
         if !p.t[p.i].ident() {
             p.i += 1
@@ -105,14 +145,7 @@ priv fn val_ddl_values(mut p: ValParser) fails { ValError } {
 priv fn val_create_stage(mut p: ValParser) fails { ValError } {
     val_if_not_exists(mut p)
     val_name(mut p)?
-    val_stage_params(mut p)?
-    val_ddl_stage_options(mut p, "DIRECTORY")?
-    val_ddl_stage_options(mut p, "FILE_FORMAT")?
-    val_ddl_stage_options(mut p, "COPY_OPTIONS")?
-    if val_take(mut p, "COMMENT") {
-        val_need(mut p, "=")?
-        val_comment_value(mut p)?
-    }
+    val_snow_stage_options(mut p)?
 }
 
 priv fn val_ddl_stage_options(mut p: ValParser, keyword: str) fails { ValError } {
@@ -129,40 +162,49 @@ priv fn val_ddl_stage_string(mut p: ValParser, expected: str) fails { ValError }
     if !quoted { fail val_expected(p, expected) }
 }
 
-priv fn val_snow_database(mut p: ValParser) fails { ValError } {
+priv fn val_snow_database_property(key: str) -> bool {
+    key is "DATA_RETENTION_TIME_IN_DAYS" | "MAX_DATA_EXTENSION_TIME_IN_DAYS" |
+        "REPLACE_INVALID_CHARACTERS" | "STORAGE_SERIALIZATION_POLICY" | "ROW_TIMESTAMP_DEFAULT" |
+        "EXTERNAL_VOLUME" | "CATALOG" | "DEFAULT_DDL_COLLATION" | "COMMENT" | "EVENT_TABLE" |
+        "CATALOG_SYNC" | "CATALOG_SYNC_NAMESPACE_FLATTEN_DELIMITER" | "CATALOG_SYNC_NAMESPACE_MODE" |
+        "LOG_LEVEL" | "METRIC_LEVEL" | "TRACE_LEVEL" | "OBJECT_VISIBILITY" | "ENABLE_DATA_COMPACTION" |
+        "DEFAULT_NOTEBOOK_COMPUTE_POOL_CPU" | "DEFAULT_NOTEBOOK_COMPUTE_POOL_GPU" |
+        "DEFAULT_STREAMLIT_NOTEBOOK_WAREHOUSE" | "CLASSIFICATION_PROFILE" | "REPLICABLE_WITH_FAILOVER_GROUPS" |
+        "BASE_LOCATION_PREFIX" | "DATA_QUALITY_MONITORING_SETTINGS"
+}
+
+priv fn val_snow_database(mut p: ValParser, schema: bool) fails { ValError } {
     val_if_not_exists(mut p)
     val_name(mut p)?
-    while p.i < p.t.len() && !val_take(mut p, ";") {
-        let start = p.i
-        p.i += 1
-        match p.t[start].upper {
-            "CLONE" => val_name(mut p)?,
-            "DATA_RETENTION_TIME_IN_DAYS" | "MAX_DATA_EXTENSION_TIME_IN_DAYS" |
-            "REPLACE_INVALID_CHARACTERS" | "STORAGE_SERIALIZATION_POLICY" |
-            "EXTERNAL_VOLUME" | "CATALOG" | "DEFAULT_DDL_COLLATION" | "COMMENT" |
-            "CATALOG_SYNC" | "CATALOG_SYNC_NAMESPACE_FLATTEN_DELIMITER" |
-            "CATALOG_SYNC_NAMESPACE_MODE" => val_snow_property(mut p, start)?,
-            "WITH" => {
-                if val_take(mut p, "TAG") {
-                    val_snow_tags(mut p)?
-                } else if val_take(mut p, "CONTACT") {
-                    val_need(mut p, "(")?
-                    loop {
-                        val_ident(mut p)?
-                        val_need(mut p, "=")?
-                        val_ident(mut p)?
-                        if !val_take(mut p, ",") { break }
-                    }
-                    val_need(mut p, ")")?
-                } else {
-                    p.i = start
-                    fail val_expected(p, "TAG or CONTACT")
-                }
-            },
-            _ => {
-                p.i = start
-                fail val_expected(p, "end of statement")
-            },
+    if val_take(mut p, "CLONE") {
+        val_name(mut p)?
+        if val_key(p) is "AT" | "BEFORE" { val_table_version(mut p)? }
+        if val_pair(mut p, "IGNORE", "TABLES") {
+            val_need(mut p, "WITH")?
+            val_need(mut p, "INSUFFICIENT")?
+            val_need(mut p, "DATA")?
+            val_need(mut p, "RETENTION")?
         }
+        let _ = val_triple(mut p, "IGNORE", "HYBRID", "TABLES")
+    } else if !schema && val_take(mut p, "FROM") {
+        if val_take(mut p, "SHARE") { val_name(mut p)? }
+        else if val_take(mut p, "LISTING") { val_comment_value(mut p)? }
+        else {
+            val_need(mut p, "BACKUP")?
+            val_need(mut p, "SET")?
+            val_name(mut p)?
+            val_need(mut p, "IDENTIFIER")?
+            val_comment_value(mut p)?
+        }
+    } else if !schema && val_triple(mut p, "AS", "REPLICA", "OF") { val_name(mut p)? }
+    if schema { let _ = val_triple(mut p, "WITH", "MANAGED", "ACCESS") }
+    loop {
+        if val_snow_database_property(val_key(p)) {
+            let key = p.i
+            p.i += 1
+            val_snow_property(mut p, key)?
+        } else if val_key(p) is "WITH" | "TAG" | "CONTACT" {
+            val_snow_governance(mut p)?
+        } else { break }
     }
 }

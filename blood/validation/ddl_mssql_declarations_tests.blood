@@ -1,0 +1,85 @@
+namespace flowscope
+
+test "SQL Server checks constraints in the containing table declaration" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE TABLE t (x INT DEFAULT 1 NOT NULL, y AS x+2 PERSISTED NOT NULL UNIQUE)",
+            "ALTER TABLE t ADD x INT DEFAULT 1 WITH VALUES NOT NULL",
+            "CREATE TYPE ids AS TABLE (x INT, CHECK(x > 0), INDEX i(x) WITH (PAD_INDEX=ON))",
+            "DECLARE @t TABLE (x INT UNIQUE WITH (PAD_INDEX=ON))",
+            "CREATE EXTERNAL TABLE t (k INT NOT NULL, v CHAR(5) COLLATE lang NULL) WITH (DATA_SOURCE=d)",
+        ] { check_utility(sql, d)? }
+        for sql in [
+            "CREATE TABLE t (x INT ROWGUIDCOL ROWGUIDCOL)",
+            "CREATE TABLE t (x INT IDENTITY IDENTITY)",
+            "CREATE TABLE t (x INT IDENTITY(?,1))",
+            "CREATE TABLE t (x INT IDENTITY(1e3,1))",
+            "CREATE TABLE t (x INT CONSTRAINT c IDENTITY)",
+            "CREATE TABLE t (x INT CONSTRAINT c INDEX i)",
+            "CREATE TABLE t (x INT DEFAULT 1 DEFAULT 2)",
+            "CREATE TABLE t (x INT DEFAULT 1=1)",
+            "CREATE TABLE t (x AS 1 DEFAULT 2)",
+            "CREATE TABLE t (x AS 1 NOT NULL)",
+            "CREATE TABLE t (x INT, CONSTRAINT c DEFAULT 1 FOR x)",
+            "ALTER TABLE t ADD x INT WITH VALUES",
+            "DECLARE @t TABLE (x INT REFERENCES t(k))",
+            "CREATE TYPE t AS TABLE (x INT, CONSTRAINT c UNIQUE(x))",
+            "CREATE TYPE t AS TABLE (x INT SPARSE)",
+            "CREATE FUNCTION f() RETURNS @t TABLE (x INT CONSTRAINT c NOT NULL) AS BEGIN RETURN END",
+            "CREATE EXTERNAL TABLE t (k INT DEFAULT 1) WITH (DATA_SOURCE=d)",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+        let sql = "CREATE TABLE t (k VARCHAR(100) NULL NOT FOR REPLICATION)"
+        assert (try parse_sql_with_dialect(sql, d)).is_err()
+        let _ = parse_sql_input(sql, d, true)?
+    }
+    check_val_accept("CREATE TABLE t (id INT IDENTITY(+1.0, -2.5) NOT FOR REPLICATION)", "mssql")
+}
+
+test "SQL Server CHECK requires a search condition at column and table scope" {
+    for d in ["mssql", "fabric"] {
+        for head in ["CREATE TABLE t (x INT CHECK", "CREATE TABLE t (x INT, CHECK"] {
+            check_val_accept("$head ((x > 0 OR x IS NULL) AND x NOT IN (1,2)))", d)
+            for expression in ["1", "x", "x+1", "x = 1 AND x", "x IN (SELECT k FROM s)"] {
+                assert (try parse_sql_with_dialect("$head ($expression))", d)).is_err()
+            }
+        }
+        check_val_accept("ALTER TABLE t ADD CONSTRAINT c CHECK (x IS NOT DISTINCT FROM y)", d)
+        assert (try parse_sql_with_dialect("ALTER TABLE t ADD CONSTRAINT c CHECK (1)", d)).is_err()
+    }
+}
+
+test "SQL Server stored column expressions do not admit a nested query or leak their scope" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE TABLE t (x AS (SELECT 1))",
+            "CREATE TABLE t (x INT DEFAULT COALESCE((SELECT 1), 0))",
+            "CREATE TABLE t (x INT CHECK (x > (SELECT 1)))",
+            "CREATE TABLE t (x INT, CHECK (x IN (SELECT k FROM s)))",
+            "ALTER TABLE t ADD CONSTRAINT c DEFAULT (SELECT 1) FOR x",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+        let sql = "(SELECT 1)"
+        let p = ValParser { sql, t: lex(sql, d), dialect: d }
+        assert (try val_stored_column_expr(mut p)).is_err()
+        assert p.expression_context == .Ordinary
+        p.i = 0
+        p.level = 0
+        val_mssql_scalar(mut p)?
+        assert p.i == p.t.len()
+        let batch = "CREATE TABLE t (x INT DEFAULT (1), CHECK (x > 0)); SELECT (SELECT x FROM t)"
+        assert parse_sql_with_dialect(batch, d)?.len() == 2
+    }
+}
+
+test "Inline table functions own a query while CREATE TABLE AS can own query hints" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE FUNCTION f() RETURNS TABLE AS RETURN (WITH c AS (SELECT 1 AS n) SELECT n FROM c)",
+            "CREATE FUNCTION f() RETURNS TABLE AS RETURN WITH c AS (SELECT 1 AS n) SELECT n FROM c",
+            "CREATE FUNCTION f() RETURNS TABLE AS RETURN (SELECT TOP 1 n FROM t ORDER BY n)",
+            "CREATE TABLE dst WITH (DISTRIBUTION=ROUND_ROBIN) AS SELECT n FROM t ORDER BY n OPTION(RECOMPILE)",
+        ] { check_val_accept(sql, d) }
+        for body in ["(1)", "(SELECT n INTO t2 FROM t)", "(SELECT n FROM t ORDER BY n)", "(SELECT n FROM t OPTION(RECOMPILE))"] {
+            assert (try parse_sql_with_dialect("CREATE FUNCTION f() RETURNS TABLE AS RETURN $body", d)).is_err()
+        }
+    }
+}

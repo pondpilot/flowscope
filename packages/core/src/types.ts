@@ -64,18 +64,42 @@ export type {
 export const VALID_DIALECTS = [
   'generic',
   'ansi',
+  'athena',
   'bigquery',
   'clickhouse',
   'databricks',
+  'db2',
+  'doris',
+  'dremio',
+  'drill',
+  'druid',
   'duckdb',
+  'dune',
+  'exasol',
+  'fabric',
+  'flink',
+  'greenplum',
   'hive',
+  'impala',
+  'mariadb',
+  'materialize',
   'mssql',
   'mysql',
   'oracle',
   'postgres',
+  'presto',
   'redshift',
+  'risingwave',
+  'singlestore',
   'snowflake',
+  'solr',
+  'soql',
+  'sparksql',
   'sqlite',
+  'starrocks',
+  'teradata',
+  'trino',
+  'vertica',
 ] as const satisfies readonly Dialect[];
 
 /**
@@ -194,10 +218,9 @@ export interface StatementSplitRequest {
   /** The SQL code to split (UTF-8 string, multi-statement supported) */
   sql: string;
   /**
-   * SQL dialect (optional; reserved for future dialect-specific splitting).
-   *
-   * The current implementation uses a universal tokenizer that handles common SQL
-   * constructs (strings, comments, dollar-quoting) across all dialects. Defaults to 'generic'.
+   * Controls quoting, comments and statement boundaries, including SQL Server
+   * GO batches and PostgreSQL COPY data. Use the same dialect as analyzeSql.
+   * @default 'generic'
    */
   dialect?: Dialect;
   /**
@@ -229,6 +252,8 @@ export type CompletionClause =
 export type CompletionTokenKind =
   | 'keyword'
   | 'identifier'
+  | 'quotedIdentifier'
+  | 'comment'
   | 'literal'
   | 'operator'
   | 'symbol'

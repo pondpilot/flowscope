@@ -1,0 +1,61 @@
+namespace flowscope
+
+test "Flink table expressions and metadata stay inside the column list" {
+    let schema = "CREATE TEMPORARY TABLE events (id BIGINT, ts TIMESTAMP(3) METADATA FROM 'timestamp' VIRTUAL, tag AS CONCAT('id=', id), WATERMARK FOR ts AS ts - INTERVAL '5' SECOND, CONSTRAINT pk PRIMARY KEY (id) NOT ENFORCED) DISTRIBUTED BY HASH(id) INTO 4 BUCKETS PARTITIONED BY (tag) WITH ('connector'='kafka')"
+    let rows = parse_sql_with_dialect(schema, "flink")?
+    assert rows[0].kind == "CREATE_TABLE"
+    let ctas = "REPLACE TABLE result (tag, id) WITH ('connector'='print') AS SELECT tag, id FROM events"
+    let as_query = parse_sql_with_dialect(ctas, "flink")?
+    assert as_query[0].kind == "CREATE_TABLE_AS"
+    check_val_accept("CREATE TABLE dst LIKE src (INCLUDING ALL EXCLUDING METADATA OVERWRITING OPTIONS)", "flink")
+    check_val_accept("CREATE TABLE dst (id INT) PARTITIONED BY (id) DISTRIBUTED INTO 1 BUCKET", "flink")
+    check_val_error("CREATE TABLE t (id INT, WATERMARK FOR ts AS )", "flink", "an expression, found: )")
+    check_val_error("CREATE TABLE t (id INT, PRIMARY KEY (id))", "flink", "NOT, found: )")
+    check_val_error("CREATE TABLE t (id INT METADATA FROM id)", "flink", "string literal, found: id")
+    check_val_error("CREATE TABLE t (id INT) DISTRIBUTED BY HASH(id) INTO BUCKETS", "flink", "literal int, found: BUCKETS")
+    check_val_error("CREATE TABLE t (id, ts) WITH ('connector'='kafka')", "flink", "AS, found: EOF")
+    check_val_error("CREATE TABLE t LIKE src (OVERWRITING ALL)", "flink", "LIKE feature, found: ALL")
+    check_val_error("CREATE TABLE t (id INT) DISTRIBUTED INTO 4 BUCKETS", "postgres", "end of statement, found: DISTRIBUTED")
+}
+
+test "Flink materialized tables require a query with explicit refresh options" {
+    let sql = "CREATE OR ALTER MATERIALIZED TABLE mt START_MODE=FROM_NOW(INTERVAL '5' MINUTE) FRESHNESS=INTERVAL '1' HOUR REFRESH_MODE=FULL AS SELECT id FROM src"
+    let rows = parse_sql_with_dialect(sql, "flink")?
+    assert rows[0].kind == "CREATE_TABLE_AS"
+    check_utility("ALTER MATERIALIZED TABLE mt REFRESH PARTITION (dt='2026-01-01')", "flink")?
+    check_utility("ALTER MATERIALIZED TABLE mt START_MODE=RESUME_OR_FROM_TIMESTAMP(TIMESTAMP '2026-01-01 00:00:00') AS SELECT * FROM t", "flink")?
+    check_utility("ALTER MATERIALIZED TABLE mt RESUME WITH ('parallelism'='2')", "flink")?
+    check_utility("DROP MATERIALIZED TABLE IF EXISTS mt", "flink")?
+    check_val_error("CREATE MATERIALIZED TABLE mt (id INT)", "flink", "AS, found: EOF")
+    check_val_error("CREATE MATERIALIZED TABLE mt FRESHNESS=5 AS SELECT * FROM t", "flink", "INTERVAL, found: 5")
+    check_val_error("ALTER MATERIALIZED TABLE mt SET REFRESH_MODE=AUTOMATIC", "flink", "CONTINUOUS, found: AUTOMATIC")
+    check_val_error("ALTER MATERIALIZED TABLE mt SET START_MODE=FROM_NOW(INTERVAL '1')", "flink", "interval unit, found: )")
+    check_val_error("ALTER TABLE t SUSPEND", "flink", "ALTER TABLE action, found: SUSPEND")
+}
+
+test "Flink catalog, system connection and model properties validate each assignment" {
+    check_utility("CREATE CATALOG IF NOT EXISTS `my-cat` COMMENT 'catalog description' WITH ('type' = 'generic_in_memory')", "flink")?
+    check_utility("ALTER CATALOG c RESET ('key1', 'key2')", "flink")?
+    check_utility("CREATE TEMPORARY SYSTEM CONNECTION c WITH (type=http)", "flink")?
+    check_utility("DROP TEMPORARY SYSTEM CONNECTION IF EXISTS c", "flink")?
+    check_utility("CREATE MODEL m INPUT (x DOUBLE) OUTPUT (y DOUBLE) WITH ('provider'='local') AS SELECT x,y FROM train", "flink")?
+    check_utility("CREATE FUNCTION db.f AS 'com.acme.F' LANGUAGE JAVA USING JAR 'a', ARTIFACT 'b'", "flink")?
+    check_utility("ALTER TEMPORARY SYSTEM FUNCTION IF EXISTS f AS 'example.add' LANGUAGE PYTHON", "flink")?
+    check_val_error("CREATE CATALOG c WITH ('type' = )", "flink", "string literal, found: )")
+    check_val_error("ALTER MODEL m RESET ('provider'='local')", "flink", "), found: =")
+    check_val_error("CREATE CONNECTION c", "flink", "WITH, found: EOF")
+    check_val_error("CREATE TEMPORARY SYSTEM MODEL m", "flink", "FUNCTION or CONNECTION, found: MODEL")
+    check_val_error("CREATE FUNCTION f AS 'app.F' LANGUAGE R", "flink", "function language, found: R")
+    check_val_error("CREATE FUNCTION f AS 'app.F' USING JAR", "flink", "string literal, found: EOF")
+}
+
+test "Flink grouped schema and partition changes consume complete components" {
+    check_val_accept("ALTER TABLE t ADD (x DOUBLE COMMENT 'x' FIRST, total AS x * 2 AFTER x, WATERMARK FOR ts AS ts)", "flink")
+    check_val_accept("ALTER TABLE t ADD IF NOT EXISTS PARTITION (x=1) WITH ('k'='v') PARTITION (x=2)", "flink")
+    check_val_accept("ALTER TABLE t MODIFY DISTRIBUTION BY RANGE(x) INTO 4 BUCKETS", "flink")
+    check_val_accept("ALTER TABLE t DROP IF EXISTS PARTITION (x=1), PARTITION (x=2)", "flink")
+    check_val_error("ALTER TABLE t ADD (x INT, y AS )", "flink", "an expression, found: )")
+    check_val_error("ALTER TABLE t ADD PARTITION (x=)", "flink", "partition value, found: )")
+    check_val_error("ALTER TABLE t MODIFY DISTRIBUTION BY HASH()", "flink", "identifier, found: )")
+    check_val_error("ALTER TABLE t DROP (x,)", "flink", "identifier, found: )")
+}

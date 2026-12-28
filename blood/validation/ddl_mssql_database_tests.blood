@@ -1,0 +1,90 @@
+namespace flowscope
+
+test "T-SQL database files, filegroups and log files keep independent options" {
+    let sql = "CREATE DATABASE [Sales] CONTAINMENT=NONE ON PRIMARY (NAME=N'data', FILENAME=N'C:\\data.mdf', SIZE=5MB, MAXSIZE=UNLIMITED, FILEGROWTH=15%), FILEGROUP fs CONTAINS FILESTREAM DEFAULT (FILENAME='D:\\fs') LOG ON (NAME=l, FILENAME='E:\\l.ldf', SIZE=1 GB)"
+    check_val_accept(sql, "mssql")
+    check_val_accept("CREATE DATABASE [copy] ON (NAME=x,FILENAME='x.ss'),(NAME=y,FILENAME='y.ss') AS SNAPSHOT OF source_db", "mssql")
+    check_val_accept("CREATE DATABASE d ON (FILENAME='file.mdf') FOR ATTACH WITH FILESTREAM (DIRECTORY_NAME=NULL)", "mssql")
+    check_val_accept("CREATE DATABASE d ON (FILENAME='file.mdf') FOR ATTACH_REBUILD_LOG", "mssql")
+    check_val_accept("CREATE DATABASE d ON (FILENAME='file.mdf',SIZE=5MB) FOR ATTACH", "mssql")
+    check_val_error("CREATE DATABASE d ON (FILENAME='input',SIZE=1MB) AS SNAPSHOT OF other", "mssql", "end of statement, found: AS")
+    check_utility("ALTER DATABASE d ADD FILE (NAME=x), (NAME=y,FILENAME=N'file.ndf') TO FILEGROUP [archive]", "mssql")?
+    check_utility("ALTER DATABASE CURRENT ADD LOG FILE (NAME=x), (NAME=y)", "mssql")?
+    check_utility("ALTER DATABASE d MODIFY FILE (NAME=x, NEWNAME='new', FILENAME='x', SIZE=2GB, MAXSIZE=UNLIMITED, FILEGROWTH=10%)", "mssql")?
+    check_utility("ALTER DATABASE d MODIFY FILE (NAME=x, OFFLINE)", "mssql")?
+    check_utility("ALTER DATABASE d ADD FILEGROUP fg CONTAINS MEMORY_OPTIMIZED_DATA", "mssql")?
+    check_utility("ALTER DATABASE d MODIFY FILEGROUP [PRIMARY] AUTOGROW_ALL_FILES", "mssql")?
+    check_utility("ALTER DATABASE d MODIFY FILEGROUP fg NAME=[new group]", "mssql")?
+    check_utility("ALTER DATABASE d REMOVE FILEGROUP fg", "mssql")?
+    check_val_error("CREATE DATABASE d ON (NAME=x)", "mssql", "FILENAME, found: )")
+    check_val_error("CREATE DATABASE d ON (FILENAME=x)", "mssql", "string literal, found: x")
+    check_val_error("CREATE DATABASE d ON (FILENAME='f', SIZE=2%)", "mssql", "Expected: ), found: %")
+    check_val_error("ALTER DATABASE d ADD FILE (NAME=x,SIZE=1 GB,SIZE=2 GB)", "mssql", "distinct file option")
+    check_val_error("ALTER DATABASE d ADD FILE (SIZE=5MB)", "mssql", "NAME or FILENAME")
+    check_val_error("ALTER DATABASE d MODIFY FILE (SIZE=5MB)", "mssql", "NAME, found: )")
+    check_val_error("ALTER DATABASE d ADD FILE (NAME=x) TO FILEGROUP", "mssql", "identifier, found: EOF")
+    check_val_error("ALTER DATABASE d MODIFY FILEGROUP fg", "mssql", "filegroup option, found: EOF")
+    check_val_error("ALTER DATABASE d ADD FILEGROUP fg CONTAINS BAD", "mssql", "FILESTREAM, found: BAD")
+}
+
+test "T-SQL database SET and CREATE options validate values and termination clauses" {
+    check_val_accept("CREATE DATABASE d COLLATE French_CI_AI WITH TRUSTWORTHY ON, DB_CHAINING OFF, CATALOG_COLLATION=DATABASE_DEFAULT", "mssql")
+    check_val_accept("CREATE DATABASE d WITH FILESTREAM (DIRECTORY_NAME='d', NON_TRANSACTED_ACCESS=FULL), LEDGER=ON", "mssql")
+    check_utility("ALTER DATABASE d SET FILESTREAM (NON_TRANSACTED_ACCESS=OFF)", "mssql")?
+    check_utility("ALTER DATABASE CURRENT SET RECOVERY BULK_LOGGED", "mssql")?
+    check_utility("ALTER DATABASE d SET SINGLE_USER WITH ROLLBACK IMMEDIATE", "mssql")?
+    check_utility("ALTER DATABASE d SET RESTRICTED_USER WITH ROLLBACK AFTER 10 SECONDS", "mssql")?
+    check_utility("ALTER DATABASE d SET MULTI_USER WITH NO_WAIT", "mssql")?
+    check_utility("ALTER DATABASE d SET (AUTOGROW=ON, LOG_SIZE=3GB)", "fabric")?
+    check_utility("ALTER DATABASE d SET AUTO_CREATE_STATISTICS ON (INCREMENTAL=ON), PAGE_VERIFY CHECKSUM", "mssql")?
+    check_utility("ALTER DATABASE d SET COMPATIBILITY_LEVEL=160", "mssql")?
+    check_utility("ALTER DATABASE d SET ACCELERATED_DATABASE_RECOVERY ON (PERSISTENT_VERSION_STORE_FILEGROUP=fg)", "mssql")?
+    check_val_error("ALTER DATABASE d", "mssql", "ALTER DATABASE action, found: EOF")
+    check_val_error("ALTER DATABASE d SET RECOVERY FAST", "mssql", "FULL, SIMPLE or BULK_LOGGED")
+    check_val_error("ALTER DATABASE d SET MADE_UP_OPTION ON", "mssql", "ALTER DATABASE option, found: MADE_UP_OPTION")
+    check_val_error("ALTER DATABASE d SET (LOG_SIZE=2GB,)", "mssql", "database option, found: )")
+    check_val_error("ALTER DATABASE d SET SINGLE_USER WITH ROLLBACK AFTER", "mssql", "literal int, found: EOF")
+    check_val_error("CREATE DATABASE d WITH AUTO_SHRINK ON", "mssql", "CREATE DATABASE option, found: AUTO_SHRINK")
+    check_val_error("CREATE DATABASE d WITH TRUSTWORTHY ON, TRUSTWORTHY OFF", "mssql", "distinct database option")
+    check_val_error("CREATE DATABASE d WITH LEDGER=YES", "mssql", "ON or OFF, found: YES")
+}
+
+test "T-SQL database service and scoped configuration alternatives remain distinct" {
+    check_utility("ALTER DATABASE CURRENT MODIFY NAME=[next]", "mssql")?
+    check_utility("ALTER DATABASE d ADD SECONDARY ON SERVER s WITH (ALLOW_CONNECTIONS=READ_ONLY, SERVICE_OBJECTIVE='P6')", "mssql")?
+    check_utility("ALTER DATABASE d REMOVE SECONDARY ON SERVER s", "mssql")?
+    check_utility("ALTER DATABASE d MODIFY (MAXSIZE=250GB, EDITION='Premium', SERVICE_OBJECTIVE=ELASTIC_POOL(NAME=pool1)) WITH MANUAL_CUTOVER", "mssql")?
+    check_utility("ALTER DATABASE d MODIFY BACKUP_STORAGE_REDUNDANCY='ZONE'", "mssql")?
+    check_utility("ALTER DATABASE d FORCE_FAILOVER_ALLOW_DATA_LOSS", "mssql")?
+    check_utility("ALTER DATABASE SCOPED CONFIGURATION FOR SECONDARY SET MAXDOP=PRIMARY", "mssql")?
+    check_utility("ALTER DATABASE SCOPED CONFIGURATION SET ELEVATE_ONLINE=WHEN_SUPPORTED", "mssql")?
+    check_utility("ALTER DATABASE SCOPED CONFIGURATION CLEAR PROCEDURE_CACHE 0x06000500F443610F003B7CD12C02", "mssql")?
+    check_utility("ALTER DATABASE SCOPED CREDENTIAL app WITH IDENTITY='user'", "mssql")?
+    check_val_error("ALTER DATABASE d MODIFY (ALLOW_CONNECTIONS=NO)", "mssql", "database service option")
+    check_val_error("ALTER DATABASE d MODIFY (SERVICE_OBJECTIVE=ELASTIC_POOL())", "mssql", "NAME, found: )")
+    check_val_error("ALTER DATABASE d ADD SECONDARY ON SERVER s WITH (ALLOW_CONNECTIONS=BAD)", "mssql", "READ_WRITE, found: BAD")
+    check_val_error("ALTER DATABASE SCOPED CONFIGURATION SET MAXDOP=ON", "mssql", "literal int, found: ON")
+    check_val_error("ALTER DATABASE SCOPED CONFIGURATION SET ELEVATE_RESUMABLE=ALWAYS", "mssql", "FAIL_UNSUPPORTED, found: ALWAYS")
+    check_val_error("ALTER DATABASE SCOPED CONFIGURATION CLEAR PROCEDURE_CACHE 42", "mssql", "binary literal, found: 42")
+}
+
+test "T-SQL database commands stop at the next statement or batch" {
+    let first = "CREATE DATABASE [d] COLLATE SQL_Latin1_General_CP1_CS_AS"
+    let alter = "ALTER DATABASE [d] SET MULTI_USER"
+    let drop = "DROP DATABASE IF EXISTS [d], [old]"
+    let sql = "$first\n$alter;\nGO\n$drop;"
+    let rows = parse_sql_with_dialect(sql, "mssql")?
+    assert rows.len() == 3
+    let statements = [first, alter, drop]
+    for index in 0..statements.len() {
+        let span = rows[index].span
+        assert sql[span.start..span.end] == statements[index]
+    }
+    check_val_accept("DROP DATABASE SCOPED CREDENTIAL app", "mssql")
+    check_val_error("DROP DATABASE IF", "mssql", "EXISTS, found: EOF")
+    check_val_error("DROP DATABASE IF EXISTS", "mssql", "database name, found: EOF")
+    check_val_error("DROP DATABASE d,", "mssql", "database name, found: EOF")
+    check_val_accept("DROP DATABASE IF EXISTS d CASCADE", "mssql")
+    check_val_error("DROP DATABASE d CASCADE RESTRICT", "mssql", "end of statement, found: RESTRICT")
+    check_val_error("CREATE DATABASE d ON (FILENAME='x')", "postgres", "end of statement, found: ON")
+}

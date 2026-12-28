@@ -1,0 +1,62 @@
+namespace flowscope
+
+// A leading FROM and a SELECT pipe stage contribute expressions to the
+// stream. Neither introduces a SELECT statement for subquery analysis.
+priv fn st_stream_clause(t: Vec<Token>, query: StSelect) -> bool {
+    t[query.at].word("FROM") || (query.at > 0 && t[query.at - 1].text == "|>")
+}
+
+// UNNEST in a SELECT's own FROM list is private to that SELECT. In
+// a leading FROM or a pipe stage it is visible in the containing
+// table expression and contributes a standalone value alias.
+priv fn st_stream_info(t: Vec<Token>, start: u64, end: u64, dialect: str) -> (bool, bool) {
+    if dialect != "bigquery" || start >= end { return (false, false) }
+    let body = if t[start].word("WITH") { query_with_ranges(t, start, end, dialect, true).0 } else { start }
+    if body >= end { return (false, false) }
+    let stream = t[body].word("FROM")
+    for i in body..end {
+        if t[i].depth != t[body].depth { continue }
+        if t[i].text == "|>" { stream = true }
+        if stream && i + 1 < end && t[i].word("UNNEST") && t[i + 1].text == "(" &&
+            (i == body || t[i - 1].text != ".") { return (true, true) }
+    }
+    (stream, false)
+}
+
+priv struct StStreamTargets {
+    priv inputs: Set<u64> = []
+    priv values: Set<u64> = []
+    priv joins: Vec<StSource> = []
+}
+
+// A bracketed stream on the right of JOIN exposes its joins up to the
+// next SELECT statement. A value table function inside that same range
+// makes the stream's own alias a standalone column, not a table.
+priv fn st_stream_targets(t: Vec<Token>, query: StSelect, scopes: StScopes, dialect: str) -> StStreamTargets {
+    let result = StStreamTargets {}
+    if dialect != "bigquery" { return move result }
+    for source in query.sources {
+        if !source.derived || source.close >= source.constraint { continue }
+        let first = source.start + 1
+        let (stream, value) = st_stream_info(t, first, source.close, dialect)
+        if !stream { continue }
+        let _ = result.inputs.insert(source.start)
+        if value { let _ = result.values.insert(source.start) }
+        if !source.join { continue }
+        for child in scopes.selects {
+            if child.at >= source.close { break }
+            if child.scope != source.start || !t[child.at].word("FROM") { continue }
+            for item in child.sources {
+                if item.join { result.joins.push(item.clone()) }
+            }
+        }
+        for stage in scopes.pipe_stages {
+            if stage.start >= source.close { break }
+            if stage.start <= first || t[stage.start].depth != t[first].depth { continue }
+            let .Some(item) = query_pipe_join(t, stage, dialect) else { continue }
+            let child = st_source(t, item.start, stage.end, stage.start, false, false, dialect)
+            result.joins.push(move child)
+        }
+    }
+    move result
+}

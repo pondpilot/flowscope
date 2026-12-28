@@ -1,29 +1,181 @@
 namespace flowscope
 
-// The grammar omits PIVOT, UNPIVOT and MATCH_RECOGNIZE wrappers. Derived
-// queries and parenthesized joins start a new traversal at their own level.
-priv fn extract_sources(s: ParsedStatement, start: u64, end: u64, mut tables: Vec<str>) -> u64 {
+// A table alias can qualify a path. Only a collection value can also
+// be iterated directly (FROM t, t.arr AS arrays, arrays AS item).
+priv struct ExtractAliases {
+    priv ranges: Set<str> = []
+    priv values: Set<str> = []
+}
+
+// Preserve the generic extractor's opaque wrappers. Named dialects expose
+// the underlying relation, including DuckDB FROM ... PIVOT (...).
+priv fn extract_sources(s: ParsedStatement, start: u64, end: u64, mut tables: Vec<str>,
+                        pipes: bool = false) -> u64 {
     if start >= end { return end }
-    let p = extract_cursor(s, start, end)
-    let before = tables.len()
-    let visited = try val_visit_sources(mut p) { factor =>
-        extract_factor(s, factor.start, factor.end, mut tables)
-    }
+    let p = extract_cursor(s, start, rel_name_limit(s.tokens, start, end, s.dialect))
+    let factors: Vec<(Span, bool)> = []
+    let pivots: Vec<Span> = []
+    let visited = try val_walk_table_pivots(mut p, { factor, wrapped => factors.push((factor, wrapped)) },
+        { _, suffix => pivots.push(suffix) })
     // A caller can construct a ParsedStatement with incomplete tokens.
     // Never return a partial list or continue from inside a failed clause.
-    if visited.is_err() { tables.truncate(before); return end }
+    if visited.is_err() { return end }
+    let aliases = ExtractAliases {}
+    let track = s.dialect is "bigquery" | "redshift" || dialect_family(s.dialect) == "mssql" &&
+        s.tokens.any { token => token.word("PREDICT") }
+    let next: u64 = 0
+    for (factor, wrapped) in factors {
+        // IN subqueries attached to a complete join precede any later
+        // factor. A pivot on a single factor stays inside its own span.
+        while next < pivots.len() && pivots[next].start < factor.start {
+            extract_pivot_queries(s, pivots[next].start, pivots[next].end, mut tables)
+            next += 1
+        }
+        if (!wrapped || s.dialect != "generic") && (!track || !extract_path(s, factor, mut aliases)) {
+            extract_factor(s, factor.start, factor.end, mut tables)
+            if wrapped {
+                let modifiers = rel_modifiers(s.tokens, factor.start, factor.end, s.dialect)
+                for j in 1..modifiers.len() {
+                    extract_pivot_queries(s, modifiers[j - 1], modifiers[j], mut tables)
+                }
+            }
+        }
+    }
+    for i in next..pivots.len() { extract_pivot_queries(s, pivots[i].start, pivots[i].end, mut tables) }
+    if pipes && val_pipe_start(p.t, p.i, s.dialect) {
+        extract_pipe_stages(s, p.i, end, mut tables, track, mut aliases)
+    }
     p.i
+}
+
+priv fn extract_pipe_stages(s: ParsedStatement, start: u64, end: u64, mut tables: Vec<str>,
+                            track: bool, mut aliases: ExtractAliases) {
+    for stage in query_pipe_stages(s.tokens, start, end, s.dialect) {
+        if query_pipe_set(s.tokens, stage, s.dialect) is .Some(op) {
+            for operand in query_pipe_operands(s.tokens, op.end, stage.end) {
+                extract_body(s, operand.start, operand.end, mut tables)
+            }
+        } else if query_pipe_joins(s.tokens, stage, s.dialect) is .Some(joins) {
+            for join in joins {
+                if join.array { continue }
+                let factor = Span { start: join.start, end: join.end }
+                if !track || !extract_path(s, factor, mut aliases) {
+                    extract_factor(s, factor.start, factor.end, mut tables)
+                }
+            }
+        } else if s.dialect == "bigquery" && s.tokens[stage.start].word("AS") {
+            // The alias qualifies paths in subsequent joins. It never
+            // declares another table, even when the input is a SELECT.
+            let _ = aliases.ranges.insert(lower(projection_alias_name(s.tokens[stage.start + 1], s.dialect)))
+        } else if s.dialect == "bigquery" && s.tokens[stage.start].word("CALL") {
+            let call = rel_bigquery_call(s.tokens, stage.start, stage.end)
+            extract_inputs(s, call.inputs, mut tables)
+            if call.alias is .Some(i) { let _ = aliases.ranges.insert(lower(unquote(s.tokens[i].text))) }
+        } else if s.tokens[stage.start].word("PIVOT") {
+            extract_pivot_queries(s, stage.start, stage.end, mut tables)
+        }
+    }
+}
+
+priv fn extract_pivot_queries(s: ParsedStatement, start: u64, end: u64, mut tables: Vec<str>) {
+    if !s.tokens[start].word("PIVOT") { return }
+    let (open, close) = rel_pivot_bounds(s.tokens, start, end)
+    for input in rel_pivot_queries(s.tokens, open + 1, close, s.dialect) {
+        extract_body(s, input.start, input.end, mut tables)
+    }
+}
+
+// Keep range variables local to this FROM list. The referenced array
+// contributes a column, not a second table named after the path.
+priv fn extract_path(s: ParsedStatement, factor: Span, mut aliases: ExtractAliases) -> bool {
+    if factor.start >= factor.end { return false }
+    let first = factor.start
+    let t = s.tokens
+    if s.dialect == "redshift" {
+        if rel_redshift_unnest_value(t, first, factor.end) is .Some(value) {
+            let _ = aliases.values.insert(lower(value))
+        } else if rel_redshift_path(t, first, factor.end) is .Some(path) {
+            let key = lower(projection_alias_name(t[path.input.start], "redshift"))
+            if path.explicit || aliases.values.contains(key) || path.qualified && aliases.ranges.contains(key) {
+                let _ = aliases.values.insert(lower(projection_alias_name(t[path.value], "redshift")))
+                return true
+            }
+        }
+    }
+    let correlated = s.dialect == "bigquery" && rel_bigquery_path(t, first, factor.end) &&
+        aliases.ranges.contains(lower(projection_alias_name(t[first], s.dialect)))
+    if s.dialect == "bigquery" && t[first].word("UNNEST") && first + 1 < factor.end && t[first + 1].text == "(" &&
+        rel_bigquery_arrays(t, first + 2, matching_paren(t, first + 1)) is .Some(arrays) {
+        for (_, alias) in arrays.inputs {
+            if alias is .Some(index) { let _ = aliases.ranges.insert(lower(projection_alias_name(t[index], s.dialect))) }
+        }
+    }
+    if dialect_family(s.dialect) == "mssql" && (t[first].upper is "PREDICT" | "VECTOR_SEARCH") &&
+        first + 1 < factor.end && t[first + 1].text == "(" {
+        let close = matching_paren(t, first + 1)
+        if close < factor.end && rel_mssql_ai_call(t, first, close, s.dialect) is .Some(call) {
+            if t[first].word("PREDICT") && call.table is .Some(input) && input.start + 1 == input.end &&
+                t[input.start - 1].text == "=" {
+                correlated = aliases.ranges.contains(lower(projection_alias_name(t[input.start], s.dialect)))
+            }
+            if call.alias is .Some(i) { let _ = aliases.ranges.insert(lower(projection_alias_name(t[i], s.dialect))) }
+        }
+    }
+    let p = extract_cursor(s, first, factor.end)
+    let .Ok(info) = try val_factor(mut p) else { return correlated }
+    if info.alias is .Some(range) {
+        let at = if t[range.start].word("AS") { range.start + 1 } else { range.start }
+        if at < range.end { let _ = aliases.ranges.insert(lower(projection_alias_name(t[at], s.dialect))) }
+    } else if rel_mssql_rowset(t, first, factor.end, s.dialect) is .Some(rowset) {
+        if rowset.path is .Some(path) { let _ = aliases.ranges.insert(lower(projection_alias_name(t[path.end - 1], s.dialect))) }
+    } else if rel_name_part(t[first]) {
+        let stop = rel_name_end(t, first, factor.end, s.dialect)
+        if stop == factor.end || t[stop].text != "(" || dialect_family(s.dialect) == "mssql" &&
+            rel_parenthesized_suffix(t, stop, matching_paren(t, stop), s.dialect) {
+            // A single quoted BigQuery path still exposes only its final
+            // component as the implicit range variable.
+            let name = projection_alias_name(t[stop - 1], s.dialect)
+            let _ = aliases.ranges.insert(lower(if s.dialect == "bigquery" { simple_name(name) } else { name }))
+        }
+    }
+    correlated
 }
 
 priv fn extract_factor(s: ParsedStatement, start: u64, end: u64, mut tables: Vec<str>) {
     if start >= end { return }
     let t = s.tokens
-    let lateral = t[start].word("LATERAL")
-    let first = if lateral { start + 1 } else { start }
+    let base = if rel_prefix_alias(t, start, end, s.dialect) { start + 2 } else { start }
+    let lateral = val_lateral_prefix(t.view_of()[..end], base, s.dialect)
+    if s.dialect == "sparksql" && val_at(t.view_of(), if lateral { base + 1 } else { base }) == "STREAM" &&
+        rel_spark_source(t, base, end) is .Some(source) && source.stream {
+        let input = source.input
+        if source.call is .Some(open) {
+            extract_inputs(s, rel_call_inputs(t, input.start, open, input.end - 1, s.dialect) ?? [], mut tables)
+        } else if rel_spark_name(t, input.start, input.end, s.dialect) is .Some(name) { tables.push(move name) }
+        return
+    }
+    let first = rel_object_start(t, if lateral { base + 1 } else { base }, end, s.dialect)
     if first >= end { return }
+    if rel_mysql_dual(t, first, end, s.dialect) { return }
+    if rel_odbc_join(t, first, end, s.dialect) {
+        let _ = extract_sources(s, first + 2, end - 1, mut tables)
+        return
+    }
+    if s.dialect == "bigquery" && rel_bigquery_group_rows(t, first, end) { return }
+    if rel_mssql_rowset(t, first, end, s.dialect) is .Some(rowset) {
+        if rowset.path is .Some(path) { tables.push(rel_table_name(t, path.start, path.end, s.dialect)) }
+        return
+    }
+    if s.dialect == "trino" && t[first].word("NEAREST") {
+        let p = extract_cursor(s, first, end)
+        if (val_nearest_source(mut p) ?? .None) is .Some(source) {
+            let _ = extract_sources(s, source.start, source.end, mut tables)
+            return
+        }
+    }
     if t[first].text == "(" {
         let left = first + 1
-        let right = std.num.min(end, matching_paren(t, first))
+        let right = rel_derived_end(t, left, std.num.min(end, matching_paren(t, first)), s.dialect)
         if left >= right { return }
         if extract_group_is_query(s, left, right) {
             extract_body(s, left, right, mut tables)
@@ -32,24 +184,76 @@ priv fn extract_factor(s: ParsedStatement, start: u64, end: u64, mut tables: Vec
         }
         return
     }
-    if lateral { return }
-    // A plain name(args) is Table { args: ... } in sqlparser. Only the
-    // dedicated table-function variants are omitted by extract_tables.
-    if extract_key(t, first + 1, end) == "(" {
-        match t[first].upper {
-            "TABLE" | "JSON_TABLE" | "OPENJSON" | "XMLTABLE" => return
-            "UNNEST" if s.dialect is "generic" | "bigquery" | "postgres" => return
-            "VALUES" if s.dialect is "generic" | "snowflake" | "databricks" => return
-            "SEMANTIC_VIEW" if s.dialect == "snowflake" => return
-            _ => ()
+    if rel_values_factor(t, first, end, s.dialect) || rel_stage_source(t[first], s.dialect) ||
+        rel_rows_from(t, first, end, s.dialect) || val_pg_value_source(extract_cursor(s, first, end)) ||
+        (s.dialect == "redshift" && t[first].word("UNPIVOT")) { return }
+    let open = rel_factor_name_end(t, first, end, s.dialect)
+    if open < end && t[open].text == "(" {
+        if open == first + 1 {
+            match t[first].upper {
+                "UNNEST" => {
+                    if s.dialect != "generic" {
+                        let close = std.num.min(end, matching_paren(t, open))
+                        if s.dialect == "bigquery" && rel_bigquery_arrays(t, open + 1, close) is .Some(arrays) {
+                            for (expr, _) in arrays.inputs {
+                                extract_array_queries(s, expr, mut tables)
+                            }
+                            if arrays.mode is .Some(expr) { extract_array_queries(s, expr, mut tables) }
+                            return
+                        }
+                        for query in rel_expression_queries(t, open + 1, close, s.dialect) {
+                            extract_body(s, query.start, query.end, mut tables)
+                        }
+                    }
+                    return
+                }
+                "TABLE" => {
+                    let close = matching_paren(t, open)
+                    if close < end {
+                        let inputs = rel_wrapped_inputs(t, open + 1, close, s.dialect)
+                        extract_inputs(s, inputs, mut tables)
+                    }
+                    return
+                }
+                "JSON_TABLE" | "OPENJSON" | "XMLTABLE" => return
+                _ => ()
+            }
+        }
+        let close = matching_paren(t, open)
+        if close >= end { return }
+        if open == first + 1 && rel_mssql_ai_call(t, first, close, s.dialect) is .Some(call) {
+            if call.table is .Some(table) { tables.push(rel_table_name(t, table.start, table.end, s.dialect)) }
+            return
+        }
+        if rel_call_inputs(t, first, open, close, s.dialect) is .Some(inputs) {
+            extract_inputs(s, inputs, mut tables)
+            return
         }
     }
+    if lateral { return }
     let _ = extract_object(s, first, end, mut tables)
+}
+
+priv fn extract_array_queries(s: ParsedStatement, expr: Span, mut tables: Vec<str>) {
+    for query in rel_expression_queries(s.tokens, expr.start, expr.end, s.dialect) {
+        extract_body(s, query.start, query.end, mut tables)
+    }
+}
+
+priv fn extract_inputs(s: ParsedStatement, inputs: Vec<RelInput>, mut tables: Vec<str>) {
+    for input in inputs {
+        if input.modifier { continue }
+        if input.query {
+            extract_body(s, input.start, input.end, mut tables)
+        } else {
+            let _ = extract_object(s, input.start, input.end, mut tables)
+        }
+    }
 }
 
 priv fn extract_group_is_query(s: ParsedStatement, start: u64, end: u64) -> bool {
     // A joined table can itself be named SELECT, UPDATE, etc. As in
     // val_nested_table, a query must consume the entire parenthesized group.
     let p = extract_cursor(s, start, end)
-    val_query_start(p) && (try val_query(mut p)).is_ok() && p.i == end
+    rel_parsed_query(mut p, end)
 }

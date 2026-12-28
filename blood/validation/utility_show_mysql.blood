@@ -1,0 +1,120 @@
+namespace flowscope
+
+priv fn val_mysql_show_limit(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "LIMIT") { return }
+    if p.dialect is "mysql" | "mariadb" { val_mysql_limit(mut p)?; return }
+    val_uint(mut p)?
+    if val_take(mut p, ",") || val_take(mut p, "OFFSET") { val_uint(mut p)? }
+}
+
+priv fn val_mysql_show_profile(mut p: ValParser) fails { ValError } {
+    if !(val_key(p) is "FOR" | "LIMIT" | "OFFSET" | ";" | "") {
+        loop {
+            if val_key(p) is "ALL" | "CPU" | "IPC" | "MEMORY" | "SOURCE" | "SWAPS" { p.i += 1 }
+            else if !val_pair(mut p, "BLOCK", "IO") && !val_pair(mut p, "CONTEXT", "SWITCHES") &&
+                !val_pair(mut p, "PAGE", "FAULTS") { fail val_expected(p, "profile type") }
+            if !val_take(mut p, ",") { break }
+        }
+    }
+    if val_take(mut p, "FOR") { val_need(mut p, "QUERY")?; val_uint(mut p)? }
+    if val_take(mut p, "OFFSET") {
+        val_uint(mut p)?
+        if val_take(mut p, "LIMIT") { val_uint(mut p)? }
+    } else { val_mysql_show_limit(mut p)? }
+}
+
+// SHOW CREATE, INDEX, TABLES, COLUMNS and scoped session variables are
+// shared with other dialects and dispatched by val_show_kind.
+priv fn val_mysql_show(mut p: ValParser) fails { ValError } {
+    match val_key(p) {
+        "BINARY" => {
+            p.i += 1
+            if !val_take(mut p, "LOGS") { val_need(mut p, "LOG")?; val_need(mut p, "STATUS")? }
+        },
+        "BINLOG" | "RELAYLOG" => {
+            let relay = val_matches(p, "RELAYLOG")
+            p.i += 1
+            if !relay && p.dialect == "mariadb" && val_take(mut p, "STATUS") { return }
+            let named = relay && p.dialect == "mariadb" && val_plain_literal(p)
+            if named { p.i += 1 }
+            val_need(mut p, "EVENTS")?
+            if val_take(mut p, "IN") { val_ddl_quoted(mut p)? }
+            if val_take(mut p, "FROM") { let _ = val_mysql_ulong(mut p)? }
+            val_mysql_show_limit(mut p)?
+            if relay && !named && val_pair(mut p, "FOR", "CHANNEL") { val_ddl_quoted(mut p)? }
+        },
+        "COUNT" => {
+            p.i += 1
+            val_need(mut p, "(")?
+            val_need(mut p, "*")?
+            val_need(mut p, ")")?
+            if !val_take(mut p, "ERRORS") { val_need(mut p, "WARNINGS")? }
+        },
+        "ENGINE" => {
+            p.i += 1
+            val_ident(mut p)?
+            if !val_take(mut p, "STATUS") && !val_take(mut p, "LOGS") { val_need(mut p, "MUTEX")? }
+        },
+        "STORAGE" => { p.i += 1; val_need(mut p, "ENGINES")? },
+        "ENGINES" | "PRIVILEGES" | "PROFILES" | "REPLICAS" => p.i += 1,
+        "PLUGINS" => {
+            p.i += 1
+            if p.dialect == "mariadb" && val_take(mut p, "SONAME") {
+                if val_plain_literal(p) { p.i += 1 }
+                else { val_show_filter(mut p)? }
+            }
+        },
+        "AUTHORS" | "CONTRIBUTORS" if p.dialect == "mariadb" => p.i += 1,
+        "USER_STATISTICS" | "CLIENT_STATISTICS" | "TABLE_STATISTICS" | "INDEX_STATISTICS"
+            if p.dialect == "mariadb" => { p.i += 1; val_show_filter(mut p)? },
+        "EXPLAIN" | "ANALYZE" if p.dialect == "mariadb" => {
+            p.i += 1
+            if val_matches(p, "FORMAT") { val_mysql_plan_format(mut p)? }
+            val_need(mut p, "FOR")?
+            if val_matches(p, "CONNECTION") && !val_next_is(p, "(") { fail val_expected(p, "connection ID") }
+            val_expr(mut p)?
+        },
+        "ERRORS" | "WARNINGS" => { p.i += 1; val_mysql_show_limit(mut p)? },
+        "EVENTS" | "OPEN" | "TABLE" | "TRIGGERS" => {
+            if val_take(mut p, "OPEN") { val_need(mut p, "TABLES")? }
+            else if val_take(mut p, "TABLE") { val_need(mut p, "STATUS")? }
+            else { p.i += 1 }
+            if val_take(mut p, "FROM") || val_take(mut p, "IN") { val_ident(mut p)? }
+            val_show_filter(mut p)?
+        },
+        "FUNCTION" | "LIBRARY" | "PROCEDURE" | "PACKAGE" if !val_matches(p, "PACKAGE") || p.dialect == "mariadb" => {
+            let library = val_matches(p, "LIBRARY")
+            if val_take(mut p, "PACKAGE") { let _ = val_take(mut p, "BODY") }
+            else { p.i += 1 }
+            if !library && val_take(mut p, "CODE") { val_name(mut p)? }
+            else { val_need(mut p, "STATUS")?; val_show_filter(mut p)? }
+        },
+        "GRANTS" => {
+            p.i += 1
+            if val_take(mut p, "FOR") {
+                val_mysql_principal(mut p)?
+                if val_take(mut p, "USING") { val_mysql_principals(mut p)? }
+            }
+        },
+        "MASTER" => { p.i += 1; if !val_take(mut p, "LOGS") { val_need(mut p, "STATUS")? } },
+        "PARSE_TREE" => { p.i += 1; val_query(mut p)? },
+        "PROFILE" => { p.i += 1; val_mysql_show_profile(mut p)? },
+        "REPLICA" | "SLAVE" => {
+            let slave = val_matches(p, "SLAVE")
+            p.i += 1
+            if (slave || p.dialect == "mariadb") && val_take(mut p, "HOSTS") { return }
+            let named = p.dialect == "mariadb" && val_plain_literal(p)
+            if named { p.i += 1 }
+            val_need(mut p, "STATUS")?
+            if named { return }
+            if p.dialect == "mariadb" && val_plain_literal(p) { val_ddl_quoted(mut p)? }
+            else if val_take(mut p, "FOR") { val_need(mut p, "CHANNEL")?; val_ident(mut p)? }
+        },
+        "ALL" if p.dialect == "mariadb" => {
+            p.i += 1
+            if !val_take(mut p, "SLAVES") { val_need(mut p, "REPLICAS")? }
+            val_need(mut p, "STATUS")?
+        },
+        _ => fail val_expected(p, "MySQL SHOW command"),
+    }
+}

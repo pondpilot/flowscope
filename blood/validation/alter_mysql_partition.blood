@@ -1,0 +1,86 @@
+namespace flowscope
+
+priv fn val_mysql_validation(mut p: ValParser) -> bool fails { ValError } {
+    if !val_take(mut p, "WITH") && !val_take(mut p, "WITHOUT") { return false }
+    val_need(mut p, "VALIDATION")?
+    true
+}
+
+priv fn val_mysql_no_binlog(mut p: ValParser) {
+    if !val_take(mut p, "LOCAL") { let _ = val_take(mut p, "NO_WRITE_TO_BINLOG") }
+}
+
+// MariaDB can turn a standalone table into one partition and vice versa.
+// TO PARTITION is followed by a single definition, not a bracketed list.
+priv fn val_mariadb_convert_partition(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "TABLE") {
+        val_mysql_table_name(mut p)?
+        val_need(mut p, "TO")?
+        val_need(mut p, "PARTITION")?
+        let _ = val_take(mut p, "PARTITION")
+        val_mysql_identifier(mut p)?
+        let _ = val_mysql_partition_bound(mut p, "", 0)?
+        val_mysql_partition_attributes(mut p)?
+        let _ = val_mysql_subpartitions(mut p)?
+    } else {
+        val_need(mut p, "PARTITION")?
+        val_mysql_identifier(mut p)?
+        val_need(mut p, "TO")?
+        val_need(mut p, "TABLE")?
+        val_mysql_table_name(mut p)?
+    }
+    let _ = val_mysql_validation(mut p)?
+}
+
+priv fn val_mysql_maintenance_action(mut p: ValParser) -> bool fails { ValError } {
+    let maria = p.dialect == "mariadb"
+    if !maria && (val_take(mut p, "SECONDARY_LOAD") || val_take(mut p, "SECONDARY_UNLOAD")) { return true }
+    if val_take(mut p, "DISCARD") || val_take(mut p, "IMPORT") {
+        if (!maria || p.lint_extensions) && val_take(mut p, "PARTITION") && !val_take(mut p, "ALL") {
+            val_mysql_name_list(mut p)?
+        }
+        val_need(mut p, "TABLESPACE")?
+        return true
+    }
+    if maria && (val_next(p) is "PARTITION" | "TABLE") && val_take(mut p, "CONVERT") {
+        val_mariadb_convert_partition(mut p)?
+        return true
+    }
+    if !val_next_is(p, "PARTITION") || !(val_key(p) is "ADD" | "DROP" | "EXCHANGE" | "REORGANIZE" |
+        "COALESCE" | "REBUILD" | "OPTIMIZE" | "ANALYZE" | "REPAIR" | "CHECK" | "TRUNCATE") { return false }
+    let action = val_key(p).to_owned()
+    p.i += 2
+    if maria && action == "ADD" { val_if_not_exists(mut p) }
+    if !(action is "DROP" | "EXCHANGE" | "CHECK" | "TRUNCATE") { val_mysql_no_binlog(mut p) }
+    match action {
+        "EXCHANGE" => {
+            val_mysql_identifier(mut p)?
+            val_need(mut p, "WITH")?
+            val_need(mut p, "TABLE")?
+            val_mysql_table_name(mut p)?
+            let _ = val_mysql_validation(mut p)?
+        },
+        "ADD" => {
+            if val_take(mut p, "PARTITIONS") { let _ = val_mysql_partition_number(mut p, false)? }
+            else if val_matches(p, "(") { val_mysql_partitions(mut p, "")? }
+        },
+        "DROP" => {
+            if maria { let _ = val_pair(mut p, "IF", "EXISTS") }
+            val_mysql_name_list(mut p)?
+        },
+        "REORGANIZE" => {
+            if !(val_key(p) is "" | ";") {
+                val_mysql_name_list(mut p)?
+                val_need(mut p, "INTO")?
+                val_mysql_partitions(mut p, "")?
+            }
+        },
+        "COALESCE" => { let _ = val_mysql_partition_number(mut p, false)? },
+        _ => {
+            if !val_take(mut p, "ALL") { val_mysql_name_list(mut p)? }
+            if maria && action == "OPTIMIZE" { val_mysql_no_binlog(mut p) }
+            if action is "CHECK" | "REPAIR" { val_mysql_maintenance_options(mut p, action == "REPAIR")? }
+        },
+    }
+    true
+}

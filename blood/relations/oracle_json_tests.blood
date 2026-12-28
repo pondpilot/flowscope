@@ -1,0 +1,192 @@
+namespace flowscope
+
+test "Oracle JOIN TO ONE visits named inputs in order and keeps each join specification" {
+    let sql = "SELECT i.sku,o.name,c.email,r.state FROM items i JOIN TO ONE (orders o, customers c ON c.id=o.cid INNER JOIN regions@db.link r ON c.rid=r.id) JOIN mgr m ON m.id=r.mid"
+    assert extract_tables(parse_sql_with_dialect(sql, "oracle")?) == ["items", "orders", "customers", "regions@db.link", "mgr"]
+    for enabled in [false, true] {
+        let ctx = query_test_context("oracle")
+        ctx.column_lineage = enabled
+        let fields = query_test_sql(mut ctx, sql)
+        assert ctx.scopes.is_empty() && ctx.issues.is_empty()
+        assert ctx.tracker.consumed.map { r => r.canonical.clone() } == [
+            "ITEMS", "ORDERS", "CUSTOMERS", "REGIONS@DB.LINK", "MGR"
+        ]
+        assert !ctx.node_index.contains(node_id("table", "TO"))
+        assert ctx.joins.get(node_id("table", "ORDERS"))? == "LEFT"
+        assert !ctx.join_conditions.contains(node_id("table", "ORDERS"))
+        for (name, kind, condition) in [
+            ("CUSTOMERS", "LEFT", "c.id = o.cid"),
+            ("REGIONS@DB.LINK", "INNER", "c.rid = r.id"),
+            ("MGR", "INNER", "m.id = r.mid"),
+        ] {
+            let id = node_id("table", name)
+            assert ctx.joins.get(id)? == kind && ctx.join_conditions.get(id)? == condition
+        }
+        finish_joins(mut ctx)
+        assert ctx.edges.all { e => ctx.node_index.contains(e.source) && ctx.node_index.contains(e.target) }
+        if !enabled { assert fields.is_empty(); continue }
+        assert fields.map { c => c.name.clone() } == ["SKU", "NAME", "EMAIL", "STATE"]
+        for (name, field) in [("ITEMS", "SKU"), ("ORDERS", "NAME"), ("CUSTOMERS", "EMAIL"), ("REGIONS@DB.LINK", "STATE")] {
+            assert query_source_flow(ctx, name, field, field)
+        }
+    }
+}
+
+test "Oracle explicit JOIN TO ONE retains each alias and excludes flashback values from its conditions" {
+    for spec in ["LEFT OUTER JOIN", "OUTER JOIN", "INNER JOIN"] {
+        let sql = "SELECT oi.unit_price * oi.quantity AS line_val,o.order_id FROM oe.order_items oi JOIN TO ONE ($spec oe.orders AS OF SCN :snapshot o ON oi.order_id=o.order_id)"
+        assert extract_tables(parse_sql_with_dialect(sql, "oracle")?) == ["oe.order_items", "oe.orders"]
+        let ctx = query_test_context("oracle")
+        let _ = query_test_sql(mut ctx, sql)
+        let orders = node_id("table", "OE.ORDERS")
+        let kind = if spec == "INNER JOIN" { "INNER" } else { "LEFT" }
+        assert ctx.joins.get(orders)? == kind && ctx.join_conditions.get(orders)? == "oi.order_id = o.order_id"
+        assert query_source_flow(ctx, "OE.ORDERS", "ORDER_ID", "ORDER_ID")
+        for input in ["UNIT_PRICE", "QUANTITY"] { assert query_source_flow(ctx, "OE.ORDER_ITEMS", input, "LINE_VAL") }
+        assert ctx.issues.is_empty()
+    }
+}
+
+priv fn rel_oracle_json_schema() -> SchemaMetadata {
+    SchemaMetadata { tables: [SchemaTable { name: "orders", columns: [
+        ColumnSchema { name: "id", data_type: .Some("INTEGER") },
+        ColumnSchema { name: "doc", data_type: .Some("JSON") },
+        ColumnSchema { name: "posted", data_type: .Some("DATE") },
+    ] }] }
+}
+
+test "Oracle NESTED and JSON_TABLE expose generated fields and preserve the document lineage" {
+    let columns = "COLUMNS(k NUMBER, title, NESTED tags[*] COLUMNS (val, ord FOR ORDINALITY))"
+    for (source, star) in [
+        ("orders o NESTED o.doc.entries[*] $columns j", "ID POSTED K TITLE VAL ORD"),
+        ("orders o NESTED doc, '$.entries[*]' $columns j", "ID POSTED K TITLE VAL ORD"),
+        ("orders o LEFT OUTER JOIN JSON_TABLE(o.doc $columns) j ON 1=1", "ID DOC POSTED K TITLE VAL ORD"),
+    ] {
+        for (items, expected) in [
+            ("*", star.clone()), ("j.*", "K TITLE VAL ORD"), ("o.*", "ID DOC POSTED"),
+            ("j.k,j.title,j.val,j.ord", "K TITLE VAL ORD"), ("o.id,k,title,j.val,o.doc", "ID K TITLE VAL DOC")
+        ] {
+            let sql = "SELECT $items FROM $source"
+            assert extract_tables(parse_sql_with_dialect(sql, "oracle")?) == ["orders"]
+            let ctx = query_test_context("oracle")
+            ctx.reg = schema_new(.Some(rel_oracle_json_schema()), "oracle", mut ctx.issues)
+            let fields = query_test_sql(mut ctx, sql)
+            assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["ORDERS"]
+            assert fields.map { f => f.name.clone() } == expected.split(" ")
+            assert ctx.scopes.is_empty() && ctx.issues.is_empty()
+            for field in fields {
+                let generated = field.name is "K" | "TITLE" | "VAL" | "ORD"
+                let column = if generated { "DOC" } else { field.name.clone() }
+                assert query_source_flow(ctx, "ORDERS", column, field.name)
+                if generated {
+                    let ty = if field.name is "K" | "ORD" { "FLOAT" } else { "VARCHAR2(4000)" }
+                    assert field.data_type == .Some(ty.clone())
+                    assert !ctx.node_index.contains(column_id(.Some(node_id("table", "ORDERS")), field.name))
+                }
+            }
+        }
+    }
+}
+
+test "Oracle NESTED paths never introduce a physical table, even in table-only mode" {
+    for (head, table) in [
+        ("orders NESTED doc, '$.items[*]'", "orders"),
+        ("orders o NESTED PATH o.doc.items[0,2 TO 4]", "orders"),
+        ("orders@remote.site AS OF SCN :s o NESTED doc.items[*]", "orders@remote.site")
+    ] {
+        let sql = "SELECT j.qty FROM $head COLUMNS(qty NUMBER PATH '$.quantity') j"
+        assert extract_tables(parse_sql_with_dialect(sql, "oracle")?) == [table.clone()]
+        for enabled in [false, true] {
+            let ctx = query_test_context("oracle")
+            ctx.column_lineage = enabled
+            let fields = query_test_sql(mut ctx, sql)
+            assert ctx.tracker.consumed.map { r => lower(r.canonical) } == [table.clone()]
+            assert ctx.issues.is_empty() && ctx.scopes.is_empty()
+            if enabled { assert query_source_flow(ctx, upper(table), "DOC", "QTY") }
+            else { assert fields.is_empty() }
+        }
+    }
+    let ctx = query_test_context("oracle")
+    let _ = query_test_sql(mut ctx, "SELECT nested.id FROM orders nested WHERE nested.id > 0")
+    assert query_source_flow(ctx, "ORDERS", "ID", "ID")
+}
+
+test "Oracle JSON defaults read only their own expressions, including nested queries" {
+    for source in [
+        "orders o NESTED o.doc COLUMNS(id INTEGER,k NUMBER DEFAULT o.id ON EMPTY, x NUMBER DEFAULT (SELECT a FROM aux) ON ERROR) j",
+        "orders o, JSON_TABLE(o.doc COLUMNS(id INTEGER,k NUMBER DEFAULT o.id ON EMPTY, x NUMBER DEFAULT (SELECT a FROM aux) ON ERROR)) j"
+    ] {
+        let sql = "SELECT j.id AS ident, j.k, j.x FROM $source"
+        assert extract_tables(parse_sql_with_dialect(sql, "oracle")?) == ["orders"]
+        for enabled in [true, false] {
+            let ctx = query_test_context("oracle")
+            ctx.column_lineage = enabled
+            let fields = query_test_sql(mut ctx, sql)
+            assert ctx.scopes.is_empty() && ctx.issues.is_empty()
+            assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["ORDERS", "AUX"]
+            if !enabled { assert fields.is_empty(); continue }
+            assert fields.map { f => f.name.clone() } == ["IDENT", "K", "X"]
+            for name in ["IDENT", "K", "X"] { assert query_source_flow(ctx, "ORDERS", "DOC", name) }
+            assert query_source_flow(ctx, "ORDERS", "ID", "K")
+            assert !query_source_flow(ctx, "ORDERS", "ID", "IDENT") && !query_source_flow(ctx, "ORDERS", "ID", "X")
+            let a = column_id(.Some(node_id("table", "AUX")), "A")
+            assert ctx.edges.any { input => input.source == a && ctx.edges.any { e =>
+                e.source == input.target && e.target == fields[2].node_id
+            } }
+        }
+    }
+}
+
+test "Oracle JSON duplicates retain their positions while a bare ambiguous field stays unresolved" {
+    let source = "orders o NESTED o.doc COLUMNS(id, qty NUMBER) j"
+    let cases: Vec<(str, str, u64)> = [
+        ("*", "ID POSTED ID QTY", 2), ("o.id,j.id", "ID ID", 1)
+    ]
+    for (items, labels, generated) in cases {
+        let ctx = query_test_context("oracle")
+        ctx.reg = schema_new(.Some(rel_oracle_json_schema()), "oracle", mut ctx.issues)
+        let fields = query_test_sql(mut ctx, "SELECT $items FROM $source")
+        assert fields.map { f => f.name.clone() } == labels.split(" ") && ctx.issues.is_empty()
+        assert fields[0].node_id == column_id(ctx.sink, "ID") && fields[generated].node_id != fields[0].node_id
+        let owner: Option<str> = .Some(node_id("table", "ORDERS"))
+        let id = column_id(owner, "ID")
+        let doc = column_id(owner, "DOC")
+        assert ctx.edges.any { e => e.source == id && e.target == fields[0].node_id }
+        assert ctx.edges.any { e => e.source == doc && e.target == fields[generated].node_id }
+        assert !ctx.edges.any { e => e.source == id && e.target == fields[generated].node_id }
+        assert !ctx.edges.any { e => e.source == doc && e.target == fields[0].node_id }
+    }
+    for sql in ["SELECT id FROM $source", "SELECT d.id FROM (SELECT * FROM $source) d"] {
+        let result = analyze_at(AnalyzeRequest { dialect: "oracle", sql: sql.clone(), schema: .Some(rel_oracle_json_schema()) }, 0)
+        assert !result.summary.has_errors
+        assert result.issues.any { i => i.code == "UNRESOLVED_REFERENCE" }
+        assert !result.nodes.any { n => n.qualified_name == .Some("J.id") }
+    }
+    let plain = query_test_context("oracle")
+    let fields = query_test_sql(mut plain, "SELECT o.id,o.id FROM orders o")
+    assert fields.len() == 2 && fields[0].node_id == fields[1].node_id
+}
+
+test "anonymous Oracle JSON inputs keep their own source when names repeat" {
+    let source = "orders o NESTED o.doc COLUMNS(k), items i NESTED i.payload COLUMNS(k)"
+    let ctx = query_test_context("oracle")
+    let fields = query_test_sql(mut ctx, "SELECT * FROM $source")
+    assert fields.map { f => f.name.clone() } == ["K", "K"] && fields[0].node_id != fields[1].node_id
+    let sources: Vec<(u64, str, str)> = [(0, "ORDERS", "DOC"), (1, "ITEMS", "PAYLOAD")]
+    for (index, name, column) in sources {
+        let input = column_id(.Some(node_id("table", name)), column)
+        assert ctx.edges.any { e => e.source == input && e.target == fields[index].node_id }
+        assert !ctx.edges.any { e => e.source == input && e.target == fields[1 - index].node_id }
+    }
+    let ambiguous = analyze_at(AnalyzeRequest { dialect: "oracle", sql: "SELECT k FROM $source" }, 0)
+    assert ambiguous.issues.any { i => i.code == "UNRESOLVED_REFERENCE" }
+}
+
+test "Oracle NESTED treats a leading path component as a qualifier only for the bound table" {
+    for (source, field, other) in [("orders", "O", "DOC"), ("orders o", "DOC", "O")] {
+        let ctx = query_test_context("oracle")
+        let _ = query_test_sql(mut ctx, "SELECT j.qty FROM $source NESTED o.doc.lines[*] COLUMNS(qty NUMBER) j")
+        assert query_source_flow(ctx, "ORDERS", field, "QTY")
+        assert !query_source_flow(ctx, "ORDERS", other, "QTY")
+    }
+}

@@ -1,0 +1,189 @@
+namespace flowscope
+
+// A graph table's AS NODE or AS EDGE is part of its definition. Leave
+// the cursor on the query only for AS SELECT / AS WITH (including CETAS).
+priv fn val_mssql_table_body(mut p: ValParser, external: bool) -> bool fails { ValError } {
+    if p.dialect == "fabric" && !external && val_has_pair(p, "AS", "CLONE") {
+        let _ = val_fabric_clone(mut p)?
+        return false
+    }
+    let aliases = val_ctas_columns(p)
+    let columns = val_matches(p, "(")
+    if aliases { val_mssql_name_list(mut p)? }
+    else if columns && external { val_mssql_external_columns(mut p)? }
+    else if columns { val_mssql_columns(mut p, .Constraint)? }
+    if external {
+        val_need(mut p, "WITH")?
+        val_mssql_table_options(mut p, .External)?
+        if columns && !aliases { return false }
+        val_need(mut p, "AS")?
+        return true
+    }
+    let graph = !aliases && val_matches(p, "AS") && (columns && (val_next(p) is "NODE" | "EDGE") ||
+        val_next_is(p, "EDGE") && (p.dialect == "mssql" || p.lint_extensions))
+    let files = !columns && p.dialect == "mssql" && val_has_pair(p, "AS", "FILETABLE")
+    if graph || files { p.i += 2 }
+    val_mssql_filegroup(mut p)?
+    if val_pair(mut p, "FEDERATED", "ON") {
+        val_need(mut p, "(")?
+        val_mssql_source_ident(mut p)?
+        val_need(mut p, "=")?
+        val_mssql_source_ident(mut p)?
+        val_need(mut p, ")")?
+    }
+    let stream = val_take(mut p, "FILESTREAM_ON")
+    if stream { val_mssql_storage_name(mut p)? }
+    if val_take(mut p, "TEXTIMAGE_ON") { val_mssql_storage_name(mut p)? }
+    if !stream && val_take(mut p, "FILESTREAM_ON") { val_mssql_storage_name(mut p)? }
+    let definition = graph || files || (columns && !aliases)
+    if val_take(mut p, "WITH") { val_mssql_table_options(mut p, if definition { .Create } else { .Query })? }
+    else if aliases { fail val_expected(p, "WITH after column names") }
+    if definition { return false }
+    if !val_take(mut p, "AS") { fail val_expected(p, "a table definition or AS query") }
+    true
+}
+
+// A clone reads a source object, not a SELECT. Return just its token
+// range so extraction can resolve the name independently of AT.
+priv fn val_fabric_clone(mut p: ValParser) -> Span fails { ValError } {
+    val_need(mut p, "AS")?
+    val_need(mut p, "CLONE")?
+    val_need(mut p, "OF")?
+    let start = p.i
+    val_mssql_object_name(mut p)?
+    let source = Span { start, end: p.i }
+    if val_take(mut p, "AT") { val_mssql_text(mut p)? }
+    source
+}
+
+priv fn val_mssql_storage_name(mut p: ValParser) fails { ValError } {
+    if val_kind(p, "string") { val_mssql_text(mut p)? }
+    else { val_mssql_source_ident(mut p)? }
+}
+
+priv fn val_mssql_placement(mut p: ValParser) fails { ValError } {
+    val_mssql_storage_name(mut p)?
+    if val_matches(p, "(") { val_mssql_name_list(mut p)? }
+}
+
+priv fn val_mssql_filegroup(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "ON") { val_mssql_placement(mut p)? }
+}
+
+priv fn val_mssql_period(mut p: ValParser, drop: bool) fails { ValError } {
+    val_need(mut p, "FOR")?
+    val_need(mut p, "SYSTEM_TIME")?
+    if !drop {
+        val_need(mut p, "(")?
+        val_mssql_source_ident(mut p)?
+        val_need(mut p, ",")?
+        val_mssql_source_ident(mut p)?
+        val_need(mut p, ")")?
+    }
+}
+
+priv fn val_mssql_constraint(mut p: ValParser, context: ValMssqlIndex) -> bool fails { ValError } {
+    let table = context is .Constraint | .Add
+    let named = table && val_take(mut p, "CONSTRAINT")
+    if named { val_mssql_source_ident(mut p)? }
+    if !named && val_has_pair(p, "PERIOD", "FOR") {
+        p.i += 1
+        val_mssql_period(mut p, false)?
+    } else if !named && val_take(mut p, "INDEX") {
+        val_mssql_inline_index(mut p, true, true)?
+    } else if val_pair(mut p, "PRIMARY", "KEY") || val_take(mut p, "UNIQUE") {
+        val_mssql_inline_index(mut p, true, false, context)?
+    } else if table && val_has_pair(p, "CONNECTION", "(") {
+        p.i += 2
+        loop {
+            val_mssql_object_name(mut p)?
+            val_need(mut p, "TO")?
+            val_mssql_object_name(mut p)?
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+        if val_pair(mut p, "ON", "DELETE") && !val_take(mut p, "CASCADE") {
+            val_need(mut p, "NO")?
+            val_need(mut p, "ACTION")?
+        }
+    } else if context == .Add && val_take(mut p, "DEFAULT") {
+        val_stored_column_expr(mut p)?
+        val_need(mut p, "FOR")?
+        val_mssql_source_ident(mut p)?
+        let _ = val_pair(mut p, "WITH", "VALUES")
+    } else if val_take(mut p, "CHECK") {
+        if table { val_mssql_no_replication(mut p)? }
+        val_stored_column_expr(mut p, true)?
+    } else if table && val_pair(mut p, "FOREIGN", "KEY") {
+        val_mssql_foreign_key(mut p)?
+    } else if named { fail val_expected(p, "a table constraint") }
+    else { return false }
+    true
+}
+
+priv fn val_mssql_foreign_key(mut p: ValParser) fails { ValError } {
+    if val_matches(p, "(") { val_mssql_name_list(mut p)? }
+    val_need(mut p, "REFERENCES")?
+    val_references(mut p)?
+    let _ = val_pair(mut p, "NOT", "ENFORCED")
+    val_mssql_no_replication(mut p)?
+}
+
+priv fn val_mssql_no_replication(mut p: ValParser) fails { ValError } {
+    if val_pair(mut p, "NOT", "FOR") { val_need(mut p, "REPLICATION")? }
+}
+
+// Indexes declared on a column inherit that column as their key. At
+// table scope the key list is required, except for a clustered columnstore.
+priv fn val_mssql_inline_index(mut p: ValParser, table: bool, index: bool,
+        context: ValMssqlIndex = .Constraint) fails { ValError } {
+    if index { val_mssql_source_ident(mut p)? }
+    let unique = !index || val_take(mut p, "UNIQUE")
+    let clustered = val_take(mut p, "CLUSTERED")
+    let nonclustered = !clustered && val_take(mut p, "NONCLUSTERED")
+    let hash = !clustered && (index || nonclustered) && val_take(mut p, "HASH")
+    let store = table && !unique && !hash && val_take(mut p, "COLUMNSTORE")
+    let keys = !(clustered && store) && (table || val_matches(p, "("))
+    if keys { val_mssql_index_keys(mut p, true, table && index)? }
+    if index {
+        if (table || keys) && val_take(mut p, "INCLUDE") { val_mssql_index_keys(mut p, false, true)? }
+        if !clustered && !hash && val_take(mut p, "WHERE") { val_mssql_index_filter(mut p)? }
+    }
+    if !index && val_pair(mut p, "NOT", "ENFORCED") { return }
+    // The project requires an explicit option list on a named
+    // NONCLUSTERED HASH index at table scope.
+    if table && index && nonclustered && hash && !val_matches(p, "WITH") { fail val_expected(p, "WITH") }
+    let options = val_take(mut p, "WITH")
+    if options {
+        if index { val_mssql_index_options(mut p, if store { .InlineStore } else { .Inline })? }
+        else if !val_matches(p, "(") { val_mssql_legacy_constraint(mut p)? }
+        else { val_mssql_index_options(mut p, context)? }
+    }
+    let placed = (index || context != .TableType) && val_take(mut p, "ON")
+    if placed { val_mssql_placement(mut p)? }
+    // Without keys or options an unquoted identifier here competes
+    // with COLUMNSTORE (INDEX) or HASH (NONCLUSTERED constraint).
+    let filegroup = if index { p.i + 1 < p.t.len() && p.t[p.i + 1].kind != "word" } else { !nonclustered }
+    if (table || keys || options || placed || filegroup) && val_take(mut p, "FILESTREAM_ON") {
+        val_mssql_storage_name(mut p)?
+    }
+}
+
+priv fn val_mssql_bucket_count(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "WITH")?
+    val_need(mut p, "(")?
+    val_need(mut p, "BUCKET_COUNT")?
+    val_need(mut p, "=")?
+    val_mssql_integer(mut p)?
+    val_need(mut p, ")")?
+}
+
+// These legacy options are adjacent. A comma starts a new table element.
+priv fn val_mssql_legacy_constraint(mut p: ValParser) fails { ValError } {
+    let sorted = val_take(mut p, "SORTED_DATA") || val_take(mut p, "SORTED_DATA_REORG")
+    if sorted && !val_matches(p, "FILLFACTOR") { return }
+    val_need(mut p, "FILLFACTOR")?
+    val_need(mut p, "=")?
+    let _ = val_mssql_bounded_integer(mut p, 1, 100)?
+    if !sorted && (val_key(p) is "SORTED_DATA" | "SORTED_DATA_REORG") { p.i += 1 }
+}

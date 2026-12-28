@@ -1,0 +1,158 @@
+namespace flowscope
+
+priv fn rel_ai_context(dialect: str) -> Context {
+    let ctx = query_test_context(dialect)
+    ctx.reg = schema_new(.Some(SchemaMetadata { tables: [
+        SchemaTable { name: "docs", columns: [
+            ColumnSchema { name: "id", data_type: .Some("INT") },
+            ColumnSchema { name: "embedding", data_type: .Some("VECTOR(3)") },
+            ColumnSchema { name: "body", data_type: .Some("NVARCHAR(MAX)") },
+        ] },
+        SchemaTable { name: "models", columns: [ColumnSchema { name: "m" }] },
+        SchemaTable { name: "cfg", columns: [ColumnSchema { name: "v" }, ColumnSchema { name: "n" }] },
+    ] }), dialect, mut ctx.issues)
+    ctx
+}
+
+test "VECTOR_SEARCH splits base table and computed distance across their own aliases" {
+    let args = "TABLE=docs AS d, COLUMN=d.embedding, SIMILAR_TO=@q, METRIC='cosine', TOP_N=10"
+    for projection in ["d.*, r.*", "*", "id, embedding, body, distance"] {
+        let sql = "SELECT $projection FROM VECTOR_SEARCH($args) WITH (FORCE_ANN_ONLY) AS r"
+        assert extract_tables(parse_sql_with_dialect(sql, "mssql")?) == ["docs"]
+        let ctx = rel_ai_context("mssql")
+        let outputs = query_test_sql(mut ctx, sql)
+        assert outputs.map { c => c.name.clone() } == ["id", "embedding", "body", "distance"]
+        assert outputs[3].data_type == .Some("FLOAT")
+        assert query_source_flow(ctx, "docs", "id", "id")
+        let key = column_id(.Some(node_id("table", "docs")), "embedding")
+        let output = outputs[3].node_id
+        assert ctx.edges.any { e => e.source == key &&
+            ctx.edges.any { next => next.source == e.target && next.target == output } }
+        assert !ctx.nodes.any { n => n.qualified_name == .Some("docs.distance") }
+        assert ctx.issues.is_empty()
+    }
+}
+
+test "vector query expressions and count parameters bind to outer inputs without becoming table names" {
+    for value in ["k.v", "CAST((SELECT v FROM cfg) AS vector(3))"] {
+        let outer = if value == "k.v" { "cfg k CROSS APPLY " } else { "" }
+        let top = if value == "k.v" { ", TOP_N=k.n" } else { "" }
+        let args = "TABLE=docs AS d, COLUMN=embedding, SIMILAR_TO=$value, METRIC='dot'$top"
+        let sql = "SELECT d.id,r.distance FROM ${outer}VECTOR_SEARCH($args) AS r"
+        let expected: Vec<str> = if value == "k.v" { ["cfg", "docs"] } else { ["docs"] }
+        assert extract_tables(parse_sql_with_dialect(sql, "mssql")?) == expected
+        let ctx = rel_ai_context("mssql")
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["cfg", "docs"]
+        assert ctx.nodes.any { n => n.qualified_name == .Some("cfg.v") }
+        assert ctx.nodes.any { n => n.qualified_name == .Some("docs.embedding") }
+        assert !ctx.nodes.any { n => n.qualified_name == .Some("docs.v") }
+        if value == "k.v" {
+            let n = column_id(.Some(node_id("table", "cfg")), "n")
+            assert ctx.edges.any { e => e.source == n &&
+                ctx.nodes.any { node => node.id == e.target && node.label == "r" } }
+            assert !ctx.edges.any { e => e.source == n &&
+                ctx.nodes.any { node => node.id == e.target && node.label == "distance" } }
+        }
+        assert ctx.issues.is_empty()
+    }
+}
+
+test "PREDICT maps input aliases and prediction fields with a scalar model query" {
+    for dialect in ["mssql", "fabric"] {
+        for data in ["docs d", "docs WITH(NOLOCK) AS d", "s AS d"] {
+            let outer = if data == "s AS d" { "docs s CROSS APPLY " } else { "" }
+            let args = "MODEL=(SELECT m FROM models), DATA=$data, RUNTIME=[ONNX]"
+            let fields = "score FLOAT N'prediction' AS PREDICT, label NVARCHAR(10) 'label'"
+            let sql = "SELECT d.*, p.* FROM ${outer}PREDICT($args) WITH ($fields) AS p"
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["docs"]
+            let ctx = rel_ai_context(dialect)
+            let columns = query_test_sql(mut ctx, sql)
+            assert columns.map { c => c.name.clone() } == ["id", "embedding", "body", "score", "label"]
+            assert columns[3].data_type == .Some("FLOAT")
+            assert query_source_flow(ctx, "docs", "id", "id")
+            assert ctx.nodes.any { n => n.qualified_name == .Some("models.m") }
+            assert !ctx.nodes.any { n => n.qualified_name == .Some("docs.score") }
+            assert ctx.tracker.consumed.count { r => r.canonical == "docs" } == 1
+            assert ctx.issues.is_empty()
+        }
+    }
+}
+
+test "AI_GENERATE_CHUNKS expands its declared result and traces the text expression" {
+    for (tail, enabled) in [("", false), (", ENABLE_CHUNK_SET_ID=NULL", false),
+        (", OVERLAP=3, ENABLE_CHUNK_SET_ID=0", false), (", ENABLE_CHUNK_SET_ID=1", true)] {
+        let args = "SOURCE=d.body, CHUNK_TYPE=FIXED, CHUNK_SIZE=100$tail"
+        let sql = "SELECT c.* FROM docs d CROSS APPLY AI_GENERATE_CHUNKS($args) AS c"
+        assert extract_tables(parse_sql_with_dialect(sql, "mssql")?) == ["docs"]
+        let ctx = rel_ai_context("mssql")
+        let outputs = query_test_sql(mut ctx, sql)
+        let names: Vec<str> = ["chunk", "chunk_order", "chunk_offset", "chunk_length"]
+        if enabled { names.push("chunk_set_id") }
+        assert outputs.map { c => c.name.clone() } == names
+        assert outputs[0].data_type == .Some("NVARCHAR(MAX)")
+        assert outputs[1].data_type == .Some("BIGINT") && outputs[3].data_type == .Some("INT")
+        let body = column_id(.Some(node_id("table", "docs")), "body")
+        for output in outputs {
+            assert ctx.edges.any { e => e.source == body &&
+                ctx.edges.any { next => next.source == e.target && next.target == output.node_id } }
+        }
+        assert ctx.issues.is_empty()
+    }
+}
+
+test "SQL Server generated fields disambiguate only known result names" {
+    let vector = "VECTOR_SEARCH(TABLE=docs d, COLUMN=embedding, SIMILAR_TO=@v, METRIC='dot') r"
+    let sql = "SELECT id, distance FROM $vector"
+    assert extract_tables(parse_sql_with_dialect(sql, "mssql")?) == ["docs"]
+    let ctx = query_test_context("mssql")
+    let _ = query_test_sql(mut ctx, sql)
+    assert ctx.issues.is_empty() && query_source_flow(ctx, "docs", "id", "id")
+    assert !ctx.nodes.any { n => n.qualified_name == .Some("docs.distance") }
+
+    let other = query_test_context("mssql")
+    let _ = query_test_sql(mut other, "$sql CROSS JOIN other_docs")
+    assert !query_source_flow(other, "docs", "id", "id")
+    assert other.issues.any { i => i.code == "UNRESOLVED_REFERENCE" }
+
+    for projection in ["d.distance AS raw_value, r.distance AS computed", "distance"] {
+        let known = query_test_context("mssql")
+        known.reg = schema_new(.Some(SchemaMetadata { tables: [SchemaTable { name: "docs", columns: [
+            ColumnSchema { name: "embedding" }, ColumnSchema { name: "distance" },
+        ] }] }), "mssql", mut known.issues)
+        let _ = query_test_sql(mut known, "SELECT $projection FROM $vector")
+        if projection == "distance" {
+            assert known.issues.any { i => i.code == "UNRESOLVED_REFERENCE" }
+        } else {
+            assert query_source_flow(known, "docs", "distance", "raw_value")
+            assert !query_source_flow(known, "docs", "distance", "computed")
+            assert known.issues.is_empty()
+        }
+    }
+}
+
+test "PREDICT providers and table functions preserve opaque commands and named objects" {
+    for dialect in ["mssql", "fabric"] {
+        for (input, expected) in [
+            ("OPENROWSET('p','c',db.dbo.t) AS d", "db.dbo.t"),
+            ("OPENDATASOURCE('p','c')..dbo.src AS d", ".dbo.src"),
+            ("db..docs AS d", "db..docs"), ("@items d", "@items"),
+            ("OPENQUERY(server1, 'SELECT id FROM hidden') AS d", ""),
+            ("dbo.f(DEFAULT, (SELECT v FROM cfg)) AS d", ""),
+        ] {
+            let sql = "SELECT d.id, p.score FROM PREDICT(MODEL=@m, DATA=$input) WITH (score FLOAT) p"
+            let tables = extract_tables(parse_sql_with_dialect(sql, dialect)?)
+            let ctx = query_test_context(dialect)
+            let _ = query_test_sql(mut ctx, sql)
+            if expected.is_empty() {
+                assert tables.is_empty()
+                assert ctx.tracker.consumed.all { r => r.canonical == "cfg" }
+                assert ctx.nodes.any { n => n.qualified_name == .Some("cfg.v") } == input.starts_with("dbo.f")
+            } else {
+                assert tables == [expected.clone()]
+                assert query_source_flow(ctx, expected, "id", "id")
+            }
+            assert !ctx.nodes.any { n => n.qualified_name == .Some("d.id") }
+        }
+    }
+}

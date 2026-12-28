@@ -1,0 +1,216 @@
+namespace flowscope
+
+// MATCH_RECOGNIZE can apply to a table function, a derived relation or
+// the result of a join. Its alias describes the matched output rows.
+priv fn val_match_suffix(mut p: ValParser, mut info: ValFactorInfo) fails { ValError } {
+    if (dialect_family(p.dialect) is "generic" | "oracle" | "snowflake" | "trino" | "flink" |
+        "bigquery" | "databricks") && val_take(mut p, "MATCH_RECOGNIZE") {
+        val_match_recognize(mut p)?
+        if p.dialect == "bigquery" {
+            // The result may have a range variable, never a column alias list.
+            let start = p.i
+            val_bigquery_alias(mut p)?
+            info = ValFactorInfo { wrapped: true }
+            if p.i > start { info.alias = .Some(Span { start, end: p.i }) }
+        } else { info = val_wrapped_factor(mut p)? }
+        if p.dialect != "trino" && val_in_family(p, "trino") { val_trino_sample(mut p)? }
+    }
+}
+
+priv fn val_match_recognize(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    if val_hinted_by(mut p, "PARTITION")? { val_expr_list(mut p)? }
+    let order = p.i
+    let ordered = val_hinted_by(mut p, "ORDER")?
+    if ordered { val_order_list(mut p)? }
+    let measures = p.i
+    let measured = val_matches(p, "MEASURES")
+    val_match_measures(mut p)?
+    if p.dialect != "bigquery" && val_at(p.t, p.i + 2) == "PER" && val_at(p.t, p.i + 3) == "MATCH" {
+        if val_pair(mut p, "ONE", "ROW") { p.i += 2 }
+        else if val_pair(mut p, "ALL", "ROWS") {
+            p.i += 2
+            let _ = val_triple(mut p, "SHOW", "EMPTY", "MATCHES") ||
+                val_triple(mut p, "OMIT", "EMPTY", "MATCHES") || val_triple(mut p, "WITH", "UNMATCHED", "ROWS")
+        }
+    }
+    val_match_pattern(mut p, false, p.dialect == "bigquery" && ordered && measured)?
+    if p.dialect == "bigquery" {
+        if val_take(mut p, "OPTIONS") {
+            val_need(mut p, "(")?
+            if !val_take(mut p, ")") {
+                if !val_take(mut p, "`USE_LONGEST_MATCH`") { val_need(mut p, "USE_LONGEST_MATCH")? }
+                val_need(mut p, "=")?
+                val_expr(mut p)?
+                val_need(mut p, ")")?
+            }
+        }
+        // Keep the more specific pattern and option diagnostics when
+        // an incomplete relation also lacks a mandatory clause.
+        if !ordered { p.i = order; fail val_expected(p, "ORDER BY") }
+        if !measured { p.i = measures; fail val_expected(p, "MEASURES") }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_pattern_name(mut p: ValParser) fails { ValError } {
+    if p.dialect == "trino" { val_trino_ident(mut p)? }
+    else if p.dialect == "bigquery" {
+        if val_matches(p, "MATCH_RECOGNIZE") { fail val_expected(p, "a pattern identifier") }
+        val_bigquery_identifier(mut p)?
+    } else { val_ident(mut p)? }
+}
+
+// Trino windows share the measure and pattern clauses with a table
+// MATCH_RECOGNIZE. A window uses a frame in place of ROWS PER MATCH,
+// and its PATTERN and DEFINE clauses are independently optional.
+priv fn val_match_measures(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "MEASURES") {
+        loop {
+            // In Trino the expression grammar consumes processing modes
+            // only before routine calls. FINAL itself can be a column.
+            if !(p.dialect is "trino" | "bigquery") && (val_key(p) is "FINAL" | "RUNNING") && !val_next_is(p, "AS") { p.i += 1 }
+            val_expr(mut p)?
+            if !val_take(mut p, "AS") && ((p.dialect is "trino" | "bigquery") || (val_key(p) is "PATTERN" | "ONE" | "ALL" | "AFTER")) {
+                fail val_expected(p, "a measure alias")
+            }
+            val_pattern_name(mut p)?
+            if !val_take(mut p, ",") { break }
+        }
+    }
+}
+
+priv fn val_match_pattern(mut p: ValParser, window: bool, google_pattern: bool = false) fails { ValError } {
+    if val_triple(mut p, "AFTER", "MATCH", "SKIP") {
+        if !val_triple(mut p, "PAST", "LAST", "ROW") && !val_triple(mut p, "TO", "NEXT", "ROW") {
+            if p.dialect == "bigquery" { fail val_expected(p, "PAST LAST ROW or TO NEXT ROW") }
+            val_need(mut p, "TO")?
+            // FIRST and LAST can name the variable when the next token
+            // starts a clause or ends the enclosing Trino window.
+            let name = p.dialect == "trino" && (val_next_is(p, ")") ||
+                val_next_is(p, "PATTERN") && val_at(p.t, p.i + 2) == "(" ||
+                window && (val_next(p) is "SUBSET" | "DEFINE"))
+            if !name && !val_take(mut p, "FIRST") && !val_take(mut p, "LAST") &&
+                !(dialect_family(p.dialect) is "trino" | "oracle" | "snowflake") {
+                fail val_expected(p, "after match skip option")
+            }
+            val_pattern_name(mut p)?
+        }
+    }
+    if p.dialect == "trino" && !val_take(mut p, "INITIAL") { let _ = val_take(mut p, "SEEK") }
+    if !window || val_matches(p, "PATTERN") {
+        val_need(mut p, "PATTERN")?
+        val_need(mut p, "(")?
+        if google_pattern { val_bigquery_pattern(mut p)? }
+        else { val_pattern(mut p, .Group)? }
+    }
+    if p.dialect == "flink" && val_take(mut p, "WITHIN") {
+        if !val_matches(p, "INTERVAL") { fail val_expected(p, "INTERVAL") }
+        val_interval(mut p)?
+    }
+    if (dialect_family(p.dialect) is "trino" | "oracle") && val_take(mut p, "SUBSET") {
+        loop {
+            val_pattern_name(mut p)?
+            val_need(mut p, "=")?
+            val_need(mut p, "(")?
+            val_pattern_name(mut p)?
+            while val_take(mut p, ",") { val_pattern_name(mut p)? }
+            val_need(mut p, ")")?
+            if !val_take(mut p, ",") { break }
+        }
+    }
+    if window && !val_matches(p, "DEFINE") { return }
+    val_need(mut p, "DEFINE")?
+    loop {
+        val_pattern_name(mut p)?
+        val_need(mut p, "AS")?
+        val_expr(mut p)?
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ValPattern { Group, Permute, Exclusion }
+
+// Trino tokenizes {- and -} as indivisible exclusion delimiters.
+priv fn val_pattern_delimiter(mut p: ValParser, left: str, right: str) -> bool {
+    if p.dialect == "trino" && p.i + 1 < p.t.len() && p.t[p.i].end != p.t[p.i + 1].start { return false }
+    val_pair(mut p, left, right)
+}
+
+// The opening delimiter was consumed by the caller. Parse concatenation
+// and alternatives iteratively, counting only nested patterns against the
+// recursion budget. An exclusion starts with {- even after another symbol.
+priv fn val_pattern(mut p: ValParser, kind: ValPattern) fails { ValError } {
+    val_enter(mut p)?
+    let need_term = true
+    loop {
+        if !need_term {
+            if kind == .Exclusion {
+                if val_pattern_delimiter(mut p, "-", "}") { break }
+            } else if val_take(mut p, ")") { break }
+            if val_take(mut p, "|") || kind == .Permute && val_take(mut p, ",") {
+                need_term = true
+                continue
+            }
+        }
+        if val_take(mut p, "(") {
+            if !val_in_family(p, "trino") || !val_take(mut p, ")") {
+                val_pattern(mut p, .Group)?
+            }
+        } else if val_pattern_delimiter(mut p, "{", "-") { val_pattern(mut p, .Exclusion)? }
+        else if val_pair(mut p, "PERMUTE", "(") {
+            // PERMUTE can also be a variable followed by an empty group.
+            if p.dialect != "trino" || !val_take(mut p, ")") { val_pattern(mut p, .Permute)? }
+        } else if !val_take(mut p, "^") && !val_take(mut p, "$") {
+            if !val_kind(p, "word") && !val_kind(p, "quoted") ||
+                p.dialect == "trino" && val_trino_reserved(p) { fail val_expected(p, "a pattern term") }
+            p.i += 1
+        }
+        need_term = false
+        if val_matches(p, "{") && !val_next_is(p, "-") {
+            p.i += 1
+            val_quantifier(mut p)?
+        } else if val_key(p) is "*" | "+" | "?" { p.i += 1 }
+        else { continue }
+        let _ = val_take(mut p, "?")
+    }
+    p.level -= 1
+}
+
+priv fn val_quantifier(mut p: ValParser) fails { ValError } {
+    if p.dialect == "trino" {
+        if !val_matches(p, ",") { val_trino_integer(mut p, "a quantifier bound")? }
+        if val_take(mut p, ",") && !val_matches(p, "}") { val_trino_integer(mut p, "a quantifier bound")? }
+        val_need(mut p, "}")?
+        return
+    }
+    let start = p.i
+    if val_take(mut p, ",") {
+        if val_in_family(p, "trino") && val_take(mut p, "}") { return }
+        let _ = val_number_digits(p, "literal number")?
+        p.i += 1
+    } else {
+        let _ = val_number_digits(p, "quantifier range")?
+        p.i += 1
+        if val_take(mut p, ",") && !val_matches(p, "}") {
+            let _ = val_number_digits(p, "} or upper bound")?
+            p.i += 1
+        }
+    }
+    val_need(mut p, "}")?
+    // sqlparser converts both bounds after seeing the closing brace and
+    // attaches conversion errors to the start of the range.
+    for i in start..p.i - 1 {
+        if p.t[i].text == "," { continue }
+        let raw = p.t[i].text
+        let n = if raw.ends_with("L") { raw[0..raw.len() - 1] } else { raw }
+        let size = std.num.parse_u64(n) ?? 4294967296
+        if size <= 4294967295 { continue }
+        let reason = "number too large to fit in target type"
+        for j in 0..n.len() {
+            if !std.text.is_ascii_digit(n.byte(j)) { reason = "invalid digit found in string" }
+        }
+        fail ValError { text: "Could not parse '$n' as u32: $reason", offset: .Some(p.t[start].start) }
+    }
+}

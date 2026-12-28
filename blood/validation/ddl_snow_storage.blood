@@ -1,0 +1,116 @@
+namespace flowscope
+
+priv fn val_snow_secret_key(mode: str, key: str) -> bool {
+    if key == "COMMENT" { return true }
+    match key {
+        "USERNAME" | "PASSWORD" => mode == "" || mode == "PASSWORD",
+        "OAUTH_SCOPES" | "OAUTH_REFRESH_TOKEN" | "OAUTH_REFRESH_TOKEN_EXPIRY_TIME" => mode == "" || mode == "OAUTH2",
+        "API_AUTHENTICATION" => mode is "" | "OAUTH2" | "CLOUD_PROVIDER_TOKEN",
+        "ENABLED" => mode == "" || mode == "CLOUD_PROVIDER_TOKEN",
+        "SECRET_STRING" => mode == "" || mode == "GENERIC_STRING",
+        "ALGORITHM" => mode == "" || mode == "SYMMETRIC_KEY",
+        _ => false,
+    }
+}
+
+priv fn val_snow_secret(mut p: ValParser, alter: bool) fails { ValError } {
+    let mode = ""
+    if alter { val_need(mut p, "SET")? }
+    else {
+        val_need(mut p, "TYPE")?
+        val_need(mut p, "=")?
+        if !(val_key(p) is "OAUTH2" | "CLOUD_PROVIDER_TOKEN" | "PASSWORD" | "GENERIC_STRING" | "SYMMETRIC_KEY") {
+            fail val_expected(p, "secret type")
+        }
+        mode = val_key(p).to_owned()
+        p.i += 1
+    }
+    let start = p.i
+    let seen = Set.new<str>()
+    while val_snow_secret_key(mode, val_key(p)) {
+        let key = val_key(p).to_owned()
+        if !seen.insert(key.clone()) { fail val_expected(p, "distinct secret option") }
+        p.i += 1
+        val_need(mut p, "=")?
+        match key {
+            "API_AUTHENTICATION" => val_name(mut p)?,
+            "ENABLED" => val_snow_boolean(mut p)?,
+            "OAUTH_SCOPES" => val_snow_strings(mut p)?,
+            "ALGORITHM" => val_need(mut p, "GENERIC")?,
+            "COMMENT" => val_comment_value(mut p)?,
+            _ if val_matches(p, ":") => val_value(mut p)?,
+            _ => val_comment_value(mut p)?,
+        }
+    }
+    if alter {
+        if p.i == start { fail val_expected(p, "secret option") }
+        return
+    }
+    if mode == "PASSWORD" && (!seen.contains("USERNAME") || !seen.contains("PASSWORD")) {
+        fail val_expected(p, "USERNAME and PASSWORD")
+    }
+    if mode == "GENERIC_STRING" && !seen.contains("SECRET_STRING") { fail val_expected(p, "SECRET_STRING") }
+    if mode == "SYMMETRIC_KEY" && !seen.contains("ALGORITHM") { fail val_expected(p, "ALGORITHM") }
+    if (mode is "OAUTH2" | "CLOUD_PROVIDER_TOKEN") && !seen.contains("API_AUTHENTICATION") {
+        fail val_expected(p, "API_AUTHENTICATION")
+    }
+    if seen.contains("OAUTH_REFRESH_TOKEN") != seen.contains("OAUTH_REFRESH_TOKEN_EXPIRY_TIME") {
+        fail val_expected(p, "OAUTH_REFRESH_TOKEN and OAUTH_REFRESH_TOKEN_EXPIRY_TIME")
+    }
+}
+
+priv fn val_snow_volume(mut p: ValParser, alter: bool) fails { ValError } {
+    if alter {
+        if val_pair(mut p, "ADD", "STORAGE_LOCATION") {
+            val_need(mut p, "=")?
+            val_snow_storage_location(mut p)?
+            return
+        }
+        if val_pair(mut p, "REMOVE", "STORAGE_LOCATION") { val_comment_value(mut p)?; return }
+    } else {
+        val_need(mut p, "STORAGE_LOCATIONS")?
+        val_need(mut p, "=")?
+        val_need(mut p, "(")?
+        val_snow_storage_location(mut p)?
+        while val_take(mut p, ",") { val_snow_storage_location(mut p)? }
+        val_need(mut p, ")")?
+    }
+    val_snow_object_options(mut p, "EXTERNAL VOLUME", alter)?
+}
+
+priv fn val_snow_storage_location(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    val_need(mut p, "NAME")?
+    val_need(mut p, "=")?
+    val_comment_value(mut p)?
+    let seen = Set.new<str>()
+    while val_key(p) is "STORAGE_PROVIDER" | "STORAGE_BASE_URL" | "STORAGE_AWS_ROLE_ARN" |
+        "STORAGE_AWS_EXTERNAL_ID" | "AZURE_TENANT_ID" | "ENCRYPTION" | "USE_PRIVATELINK_ENDPOINT" {
+        let key = val_key(p).to_owned()
+        if !seen.insert(key.clone()) { fail val_expected(p, "distinct storage location option") }
+        p.i += 1
+        if key == "ENCRYPTION" {
+            val_need(mut p, "=")?
+            val_need(mut p, "(")?
+            val_need(mut p, "TYPE")?
+            val_need(mut p, "=")?
+            let mode = unquote(val_key(p).to_owned())
+            if !(mode is "AWS_SSE_S3" | "AWS_SSE_KMS" | "GCS_SSE_KMS" | "NONE") {
+                fail val_expected(p, "volume encryption type")
+            }
+            p.i += 1
+            if mode.ends_with("_KMS") && val_take(mut p, "KMS_KEY_ID") {
+                val_need(mut p, "=")?
+                val_comment_value(mut p)?
+            }
+            val_need(mut p, ")")?
+        } else if key == "STORAGE_BASE_URL" {
+            val_need(mut p, "=")?
+            val_comment_value(mut p)?
+        } else { val_snow_object_value(mut p, "STORAGE INTEGRATION", key)? }
+    }
+    if !seen.contains("STORAGE_PROVIDER") || !seen.contains("STORAGE_BASE_URL") {
+        fail val_expected(p, "STORAGE_PROVIDER and STORAGE_BASE_URL")
+    }
+    val_need(mut p, ")")?
+}

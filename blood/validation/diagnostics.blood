@@ -5,7 +5,8 @@ priv fn val_unclosed(t: Token, dialect: str) -> ValError {
         return ValError { text: "Unexpected EOF while in a multi-line comment", offset: .Some(t.end) }
     }
     if t.kind == "quoted" {
-        let delim = if t.text.starts_with("[") { "]" } else { t.text[0..1].clone() }
+        let delim = if t.text.starts_with("[") { "]" } else if t.text.starts_with("“") { "”" }
+            else { t.text[0..1].clone() }
         return ValError { text: "Expected close delimiter '$delim' before EOF.", offset: .Some(t.start) }
     }
     if t.text.starts_with("$") {
@@ -55,15 +56,15 @@ priv fn val_tail(sql: str, start: u64, dialect: str) -> (u64, bool) {
         }
         let next: u8 = if i + 1 < sql.len() { sql.byte(i + 1) } else { 0 }
         if b == '/' && next == '*' {
-            let block = lex_block(sql, i, lex_nested_comments(dialect))
+            let block = lex_sql_block(sql, i, dialect)
             end = block.end
-            if !block.closed {
+            if !lex_block_complete(block, i, dialect) {
                 while end > i && std.text.is_ascii_space(sql.byte(end - 1)) { end -= 1 }
                 return (end, false)
             }
             i = end
         } else if (b == '-' && next == '-') || b == '#' ||
-                  (dialect == "snowflake" && b == '/' && next == '/') {
+                  (b == '/' && next == '/' && lex_slash_comment(sql, i, dialect)) {
             i = lex_line_end(sql, i + 1)
             end = i
             while end > start && std.text.is_ascii_space(sql.byte(end - 1)) { end -= 1 }
@@ -83,15 +84,21 @@ priv fn val_lexical(p: ValParser) fails { ValError } {
         if (p.dialect == "hive" || p.dialect == "mysql") && tok.text.starts_with("$") { continue }
         // A tolerant token can combine multiple primary tokens. A final
         // backslash or a doubled delimiter alone does not imply a retry.
-        if tok.kind == "quoted" && (p.dialect == "bigquery" || p.dialect == "clickhouse") {
+        if tok.kind == "quoted" && (p.dialect == "bigquery" || p.dialect == "clickhouse" && !tok.text.starts_with("“")) {
             let original = lex_quoted(tok.text, 0, false)
             if !original.closed { fail val_unclosed(tok, p.dialect) }
-            if original.end == tok.text.len() { continue }
+            if original.end == tok.text.len() {
+                if p.dialect == "bigquery" && !p.lint_extensions { val_bigquery_quoted(p.sql, tok)? }
+                continue
+            }
             let error = val_unclosed(tok, p.dialect)
             if tok.end > tok.start { error.offset = .Some(tok.end - 1) }
             fail error
         }
         if tok.unterminated(p.dialect) { fail val_unclosed(tok, p.dialect) }
+        if p.dialect == "bigquery" && !p.lint_extensions && val_bigquery_chunk(tok) {
+            val_bigquery_quoted(p.sql, tok)?
+        }
         if p.dialect == "bigquery" && tok.upper.starts_with("R\"") &&
             lex_string(tok.text, 0, p.dialect).end < tok.text.len() {
             fail val_unclosed(tok, p.dialect)

@@ -1,17 +1,26 @@
 namespace flowscope
 
-/// The same catalog is offered for every dialect. Prefix filtering and scoring
-/// belong to the caller, which has the statement and cursor context.
-pub fn completion_functions(_dialect: str) -> Vec<CompletionItem> {
-    let items: Vec<CompletionItem> = Vec.with_capacity(HINT_SIGNATURES.len())
-    for (label, category, detail) in HINT_SIGNATURES {
+@derive(Copy, Eq)
+priv enum HintCategory { Scalar, Aggregate, Table, Both }
+
+/// Discard unsupported signatures before allocating labels and details. Some
+/// functions (e.g. PostgreSQL generate_series) work at either insertion site.
+pub fn completion_functions(dialect: str, prefix: str = "", relation: bool = false) -> Vec<CompletionItem> {
+    let mask = hints_dialect_mask(dialect)
+    let items: Vec<CompletionItem> = []
+    for (available, offset, size, name_size, category) in HINT_SIGNATURES {
+        if (available & mask) == 0 { continue }
+        if category != .Both && relation != (category == .Table) { continue }
+        let start = offset.to_u64()
+        let label = HINT_DETAILS[start..start + name_size.to_u64()]
+        if !prefix.is_empty() && !upper(label).starts_with(prefix) { continue }
         items.push(CompletionItem {
             label: label.clone(),
-            insert_text: if hints_keyword_style(label) { label.clone() } else { "$label(" },
+            insert_text: if hints_keyword_style(label, dialect) { label.clone() } else { "$label(" },
             kind: "function",
-            category: category.clone(),
+            category: if category == .Aggregate { "aggregate" } else { "function" },
             score: 0,
-            detail: .Some(detail.clone()),
+            detail: .Some(HINT_DETAILS[start..start + size.to_u64()].clone()),
         })
     }
     items
@@ -19,7 +28,17 @@ pub fn completion_functions(_dialect: str) -> Vec<CompletionItem> {
 
 // A zero-argument function such as PI still opens a parenthesis. Only
 // keyword-style calls use a bare identifier.
-priv fn hints_keyword_style(label: str) -> bool {
+priv fn hints_keyword_style(label: str, dialect: str) -> bool {
+    if label == "SYSDATE" { return dialect is "oracle" | "redshift" }
+    if label == "SYSTIMESTAMP" { return dialect is "oracle" | "exasol" }
+    // Only the keyword spellings work without an argument list. The same
+    // name can be a regular zero-argument function in another dialect.
+    if dialect == "bigquery" && label is "CURRENT_DATETIME" | "SESSION_USER" { return false }
+    if dialect == "snowflake" && label is "CURRENT_DATABASE" | "CURRENT_ROLE" | "CURRENT_SCHEMA" | "CURRENT_SESSION" { return false }
+    if dialect is "sparksql" | "databricks" && label is "CURRENT_CATALOG" | "CURRENT_SCHEMA" | "SESSION_USER" { return false }
+    if dialect == "hive" && label is "CURRENT_CATALOG" | "CURRENT_SCHEMA" { return false }
+    if dialect is "mysql" | "mariadb" && label is "CURRENT_ROLE" | "SESSION_USER" { return false }
+    if label == "CURRENT_DATABASE" && dialect is "duckdb" | "hive" | "sparksql" | "databricks" { return false }
     label is "CURRENT_CATALOG" | "CURRENT_DATE" | "CURRENT_DATETIME" | "CURRENT_DATABASE"
         | "CURRENT_PATH" | "CURRENT_ROLE" | "CURRENT_SCHEMA" | "CURRENT_SESSION"
         | "CURRENT_TIME" | "CURRENT_TIMESTAMP" | "CURRENT_TIMESTAMP_LTZ"

@@ -1,0 +1,171 @@
+namespace flowscope
+
+test "AL04 orders direct sources before their joined targets" {
+    let rule = "LINT_AL_004"
+    for dialect in ["ansi", "postgres", "mssql"] {
+        let mixed = "SELECT * FROM a JOIN b x ON 1=1, c x"
+        let first = lint_test_findings(mixed, dialect, rule)?
+        assert first.len() == 1 && first[0].span == .Some(Span { start: 23, end: 24 })
+        let joined = "SELECT * FROM a JOIN ((b JOIN x ON 1=1) JOIN (SELECT k FROM q) x ON 1=1) ON 1=1 JOIN (SELECT 2) ON 1=1"
+        let nested = lint_test_findings(joined, dialect, rule)?
+        assert nested.len() == 1 && nested[0].span == .Some(Span { start: 63, end: 64 })
+    }
+    let group = "SELECT * FROM a JOIN (b JOIN c x ON 1=1) x ON 1=1"
+    let labels = lint_test_findings(group, "mssql", rule)?
+    assert labels.len() == 1 && labels[0].span == .Some(Span { start: 31, end: 32 })
+    assert lint_test_findings(group.replace(") x", ") y"), "mssql", rule)?.is_empty()
+}
+
+test "AL05 resumes after a complete ON expression containing clause words" {
+    let rule = "LINT_AL_005"
+    for dialect in ["postgres", "duckdb", "db2", "mssql"] {
+        for condition in ["b.window=a.id", "a.id IS DISTINCT FROM b.id", "a.id IS NOT DISTINCT FROM b.id"] {
+            let sql = "SELECT 1 FROM t a JOIN u b ON $condition JOIN v c ON 1=1"
+            let labels = lint_test_findings(sql, dialect, rule)?
+            assert labels.len() == 1 && al_test_fix(sql, labels[0]) == sql.replace("v c", "v")
+            let used = sql.replace("SELECT 1", "SELECT c.id")
+            assert lint_test_findings(used, dialect, rule)?.is_empty()
+        }
+    }
+}
+
+test "AL protects native join modifiers that the lint grammar reads as labels" {
+    let cfg = r#"{"AL07":{"force_enable":true}}"#
+    let natural = "SELECT 1 FROM t NATURAL JOIN b"
+    for rule in ["LINT_AL_001", "LINT_AL_005", "LINT_AL_007"] {
+        let issues = lint_test_findings(natural, "db2", rule, cfg)?
+        assert issues.len() == 1 && issues[0].autofix.is_none()
+        assert lint_test_findings(natural, "postgres", rule, cfg)?.is_empty()
+        assert lint_test_findings("SELECT 1 FROM values SEMI JOIN b", "db2", rule, cfg)?.is_empty()
+    }
+    let sql = "SELECT 1 FROM t SEMI JOIN b ON t.k=b.k"
+    let label = lint_test_findings(sql, "postgres", "LINT_AL_005")?
+    assert label.len() == 1 && al_test_fix(sql, label[0]) == sql.replace(" SEMI", "")
+    assert lint_test_findings(sql, "duckdb", "LINT_AL_005")?.is_empty()
+}
+
+test "AL08 and RF03 visit separate branches of a lint MINUS set" {
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let rule = "LINT_RF_003"
+    for dialect in ["mysql", "mariadb", "postgres", "clickhouse", "duckdb"] {
+        let dup = "SELECT 1 MINUS SELECT 1 AS one, 2 AS one"
+        let labels = lint_test_findings(dup, dialect, "LINT_AL_008")?
+        assert labels.len() == 1 && labels[0].span == .Some(Span { start: 37, end: 40 })
+        let sql = "SELECT a FROM t MINUS SELECT b FROM u"
+        let refs = lint_test_findings(sql, dialect, rule, cfg)?
+        assert refs.len() == 1 && refs[0].span == .Some(Span { start: 7, end: 8 })
+        assert refs[0].autofix.is_none()
+    }
+}
+
+test "AL02 treats TOP calls as expressions and protects ambiguous row limits" {
+    let rule = "LINT_AL_002"
+    for dialect in ["ansi", "redshift", "postgres"] {
+        let sql = "SELECT TOP(v) score, y FROM t"
+        let labels = lint_test_findings(sql, dialect, rule)?
+        assert labels.len() == 1 && al_test_fix(sql, labels[0]) == sql.replace(") score", ") AS score")
+        assert lint_test_findings("SELECT TOP(v) * 2 AS x FROM t", dialect, rule)?.is_empty()
+    }
+    let implicit = r#"{"AL02":{"aliasing":"implicit"}}"#
+    let ambiguous = "SELECT TOP(3) AS score FROM t"
+    let blocked = lint_test_findings(ambiguous, "snowflake", rule, implicit)?
+    assert blocked.len() == 1 && blocked[0].autofix.is_none()
+    let call = "SELECT TOP(v) AS score FROM t"
+    let safe = lint_test_findings(call, "snowflake", rule, implicit)?
+    assert safe.len() == 1 && al_test_fix(call, safe[0]) == call.replace(" AS", "")
+}
+
+test "AL02 keeps numeric TOP boundaries stable in both alias styles" {
+    let rule = "LINT_AL_002"
+    let implicit = r#"{"AL02":{"aliasing":"implicit"}}"#
+    for value in ["1", "+1", "-1", "(2)", "(0.5)", "0x1"] {
+        let sql = "SELECT TOP $value number FROM numbers(5)"
+        let add = lint_test_findings(sql, "clickhouse", rule)?
+        assert add.len() == 1 && add[0].autofix.is_none()
+        let drop = lint_test_findings(sql.replace(" number FROM", " AS number FROM"), "clickhouse", rule, implicit)?
+        assert drop.len() == 1 && drop[0].autofix.is_none()
+    }
+    let arithmetic = "SELECT TOP 2 + 1 number FROM numbers(5)"
+    let edit = lint_test_findings(arithmetic, "clickhouse", rule)?
+    assert edit.len() == 1 && al_test_fix(arithmetic, edit[0]) == arithmetic.replace(" number FROM", " AS number FROM")
+    let later = "SELECT k, TOP(2) z FROM t"
+    let second = lint_test_findings(later, "clickhouse", rule)?
+    assert second.len() == 1 && al_test_fix(later, second[0]) == "SELECT k, TOP(2) AS z FROM t"
+}
+
+test "RF03 resolves operands in TOP expressions and typed counts" {
+    let rule = "LINT_RF_003"
+    let style = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    for dialect in ["ansi", "clickhouse"] {
+        let sql = "SELECT TOP 2 + 1, y FROM t"
+        let issues = lint_test_findings(sql, dialect, rule, style)?
+        assert rf_test_fix(sql, issues, rule) == sql.replace(", y", ", t.y")
+        let targets = lint_test_findings(sql, dialect, "LINT_AL_003")?
+        assert targets.len() == 1 && targets[0].span == .Some(Span { start: 7, end: 16 })
+    }
+    let count = "SELECT TOP (v) (int) y FROM t"
+    let refs = lint_test_findings(count, "teradata", rule, style)?
+    assert rf_test_fix(count, refs, rule) == "SELECT TOP (t.v) (int) t.y FROM t"
+    let call = "SELECT DISTINCT TOP (v) (int) y FROM t"
+    let args = lint_test_findings(call, "teradata", rule, style)?
+    assert rf_test_fix(call, args, rule) == "SELECT DISTINCT TOP (t.v) (int) y FROM t"
+    let aggregate = "SELECT quantile(level)(x) FROM t"
+    let both = lint_test_findings(aggregate, "clickhouse", rule, style)?
+    assert rf_test_fix(aggregate, both, rule) == "SELECT quantile(t.level)(t.x) FROM t"
+}
+
+test "RF02 visits a join predicate before classifying the next join or paging clause" {
+    let rule = "LINT_RF_002"
+    for column in ["semi", "anti", "asof", "global"] {
+        let sql = "SELECT u.k FROM u JOIN v ON u.k LIKE $column JOIN w ON w.k=v.k"
+        let refs = lint_test_findings(sql, "ansi", rule)?
+        assert refs.len() == 1 && refs[0].span == .Some(Span { start: 37, end: 37 + column.len() })
+    }
+    let sql = "SELECT u.x FROM u JOIN v ON u.x LIKE limit AND EXISTS (SELECT 1 FROM x JOIN y USING (k)) WHERE x=1 LIMIT 2"
+    let refs = lint_test_findings(sql, "ansi", rule)?
+    assert refs.len() == 2 && refs[0].span == .Some(Span { start: 37, end: 42 })
+    let qualified = sql.replace("LIKE limit", "LIKE u.lim").replace("WHERE x", "WHERE u.x")
+    assert lint_test_findings(qualified, "ansi", rule)?.is_empty()
+}
+
+test "A DISTINCT ON call and a DISTINCT ON clause bind different labels" {
+    let rule = "LINT_AL_002"
+    let sql = "SELECT DISTINCT ON(x) y FROM t"
+    for dialect in ["ansi", "mysql", "sqlite", "trino"] {
+        let labels = lint_test_findings(sql, dialect, rule)?
+        assert labels.len() == 1 && al_test_fix(sql, labels[0]) == "SELECT DISTINCT ON(x) AS y FROM t"
+    }
+    for dialect in ["postgres", "redshift", "duckdb"] {
+        assert lint_test_findings(sql, dialect, rule)?.is_empty()
+        let style = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+        let refs = lint_test_findings(sql, dialect, "LINT_RF_003", style)?
+        assert rf_test_fix(sql, refs, "LINT_RF_003") == "SELECT DISTINCT ON(t.x) t.y FROM t"
+    }
+}
+
+test "AL distinguishes a VALUES mapping from a following table label and a real join" {
+    for label in ["OUTER", "ASOF", "GLOBAL"] {
+        let sql = "SELECT 1 FROM VALUES (1) RIGHT $label JOIN b USING(k)"
+        for rule in ["LINT_AL_001", "LINT_AL_005"] {
+            let labels = lint_test_findings(sql, "materialize", rule)?
+            assert labels.len() == 1 && labels[0].span == .Some(Span { start: 31, end: 31 + label.len() })
+            assert labels[0].autofix.is_none()
+        }
+    }
+    let positional = "SELECT 1 FROM VALUES (1) RIGHT POSITIONAL JOIN b USING(k)"
+    let names = lint_test_findings(positional, "materialize", "LINT_AL_001")?
+    assert names.len() == 1 && al_test_fix(positional, names[0]) == positional.replace("POSITIONAL", "AS POSITIONAL")
+    for dialect in ["materialize", "snowflake", "databricks"] {
+        let sql = "SELECT 1 FROM t OUTER LEFT JOIN b USING(k)"
+        let hits = lint_test_findings(sql, dialect, "LINT_AL_001")?
+        assert hits.len() == 1 && al_test_fix(sql, hits[0]) == "SELECT 1 FROM t AS OUTER LEFT JOIN b USING(k)"
+        let left = "SELECT 1 FROM t LEFT OUTER JOIN b USING(k)"
+        assert lint_test_findings(left, dialect, "LINT_AL_001")?.is_empty()
+        assert lint_test_findings(left, dialect, "LINT_AL_005")?.is_empty()
+    }
+    for name in ["SEMI", "ANTI", "POSITIONAL"] {
+        let sql = "SELECT 1 FROM VALUES (1) $name JOIN b USING(k)"
+        assert lint_test_findings(sql, "duckdb", "LINT_AL_001")?.is_empty()
+        assert lint_test_findings(sql, "duckdb", "LINT_AL_005")?.is_empty()
+    }
+}

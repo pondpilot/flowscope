@@ -1,0 +1,156 @@
+namespace flowscope
+
+test "ST02 applies the selected keyword policy only to the boolean fallback it generates" {
+    let combined = fix_config(["LINT_CP_001", "LINT_ST_002"])
+    let standalone = fix_config(["LINT_ST_002"])
+    let literal = fix_config(["LINT_CP_004", "LINT_ST_002"])
+    let ignored = std.json.Value.parse(r#"{"enabledRules":["ST02","CP01"],
+        "ruleConfigs":{"CP01":{"ignore_words":"false"}}}"#)?
+    let unstyled = [standalone, literal, ignored]
+    let sql = "SELECT CASE WHEN x > 0 THEN True ELSE False END AS flag FROM t"
+    let upper_sql = "SELECT coalesce(x > 0, FALSE) AS flag FROM t"
+    for dialect in ["bigquery", "postgres", "ansi"] {
+        assert fix_sql(sql, dialect, combined, FixOptions {}).sql == upper_sql
+        assert !fix_sql(upper_sql, dialect, combined, FixOptions {}).changed
+        for config in unstyled {
+            assert fix_sql(sql, dialect, config, FixOptions {}).sql == upper_sql.replace("FALSE", "false")
+        }
+        let user = "SELECT CASE WHEN a IS NOT NULL THEN a ELSE false END FROM t"
+        assert fix_sql(user, dialect, combined, FixOptions {}).sql == "SELECT coalesce(a, false) FROM t"
+    }
+    let inverse = "Select Case When x > 0 Then False Else True End As flag From t"
+    assert fix_sql(inverse, "ansi", combined, FixOptions {}).sql == "Select Not coalesce(x > 0, False) As flag From t"
+}
+
+test "ST02 preserves truth coercion in SQLite and MySQL CASE results" {
+    let config = fix_config(["LINT_ST_002"])
+    for dialect in ["sqlite", "mysql", "mariadb"] {
+        for term in ["2", "-1", "'abc'", "v", "t.v", "v+1", "abs(v)", "coalesce(v, 0)",
+            "(SELECT 2)", "CASE WHEN v=1 THEN 2 ELSE 0 END", "(v > 1) + 1", "coalesce(v=1, 2)"] {
+            let sql = "SELECT CASE WHEN $term THEN TRUE ELSE FALSE END FROM t"
+            let hits = lint_test_findings(sql, dialect, "LINT_ST_002")?
+            assert hits.len() == 1 && hits[0].span == .Some(Span { start: 17, end: sql.rfind(" THEN TRUE")? })
+            assert hits[0].autofix.is_none()
+            assert !fix_sql(sql, dialect, config, FixOptions {}).changed
+            assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: true }).changed
+        }
+        for term in ["v=1", "(v<>2)", "v IS NULL", "v IS NOT NULL", "v IN (1,2)", "v BETWEEN 0 AND 3",
+            "v LIKE 'a%'", "NOT v", "v=1 OR v=2", "EXISTS (SELECT 1)", "TRUE", "NULL", "coalesce(v=1, false)"] {
+            let sql = "SELECT CASE WHEN $term THEN TRUE ELSE FALSE END FROM t"
+            let result = fix_sql(sql, dialect, config, FixOptions {})
+            assert result.sql == "SELECT coalesce($term, false) FROM t"
+            assert !fix_sql(result.sql, dialect, config, FixOptions {}).changed
+        }
+        let inverse = "SELECT CASE WHEN 2 THEN FALSE ELSE TRUE END"
+        assert fix_sql(inverse, dialect, config, FixOptions {}).sql == "SELECT not coalesce(2, false)"
+        let nested = "SELECT CASE WHEN CASE WHEN a=b THEN true ELSE false END THEN TRUE ELSE FALSE END FROM t"
+        let combined = fix_sql(nested, dialect, config, FixOptions {})
+        assert combined.sql == "SELECT coalesce(coalesce(a=b, false), false) FROM t"
+        assert !fix_sql(combined.sql, dialect, config, FixOptions {}).changed
+    }
+}
+
+test "ST04 retains positional parameters and repeated evaluations of volatile operands" {
+    let config = fix_config(["LINT_ST_004"])
+    let unsafe = FixOptions { include_unsafe: true }
+    for (dialect, operand) in [
+        ("sqlite", "?"), ("postgres", "random()"), ("sqlite", "abs(random())"),
+        ("mysql", "rand()"), ("mariadb", "uuid()"), ("postgres", "nextval('counter')"),
+        ("sqlite", "custom_fn(x)"), ("postgres", "(SELECT max(x) FROM t)"),
+    ] {
+        let sql = "SELECT CASE $operand WHEN 0 THEN 1 ELSE CASE $operand WHEN 1 THEN 2 ELSE 3 END END FROM t"
+        let issues = lint_test_findings(sql, dialect, "LINT_ST_004")?
+        let start = sql.find("ELSE CASE")? + 5
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: sql.rfind(" END FROM")? })
+        assert issues[0].autofix.is_none()
+        assert !fix_sql(sql, dialect, config, FixOptions {}).changed
+        assert !fix_sql(sql, dialect, config, unsafe).changed
+    }
+    let searched = "SELECT CASE WHEN x=? THEN 0 ELSE CASE WHEN y=? THEN 1 ELSE 2 END END"
+    let fixed = fix_sql(searched, "sqlite", config, unsafe)
+    assert fixed.sql == "SELECT CASE WHEN x=? THEN 0\n        WHEN y=? THEN 1\n        ELSE 2 END"
+    assert !fix_sql(fixed.sql, "sqlite", config, unsafe).changed
+}
+
+test "ST02 compares reference parts using the dialect and retains case sensitive spellings" {
+    let config = fix_config(["LINT_ST_002"])
+    for (dialect, left, right) in [
+        ("mysql", "Foo", "foo"), ("postgres", "t.select", "t.SELECT"), ("redshift", "[x]", "[x]"),
+        ("mssql", "@v", "@v"), ("snowflake", "v[:2]", "v[:2]"), ("bigquery", "x[0][1]", "x[0][1]"),
+        ("materialize", "t.end", "t.end"), ("sparksql", ":x.f", ":x.f"), ("athena", "\"x\"", "\"x\""),
+    ] {
+        let sql = "SELECT CASE WHEN $left IS NOT NULL THEN $right ELSE 2 END FROM t"
+        assert lint_test_findings(sql, dialect, "LINT_ST_002")?.is_empty()
+        assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: true }).changed
+    }
+    for (dialect, left, right) in [
+        ("postgres", "t.foo", "t.FOO"), ("sqlite", "\"x\"", "\"X\""), ("mssql", "@v.f", "@v.f"),
+        ("databricks", ":x.f", ":x.f"), ("materialize", "end", "end"), ("snowflake", "v[0]", "v[0]"),
+    ] {
+        let sql = "SELECT CASE WHEN $left IS NOT NULL THEN $right ELSE 2 END FROM t"
+        let issues = lint_test_findings(sql, dialect, "LINT_ST_002")?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: 17, end: sql.find(" THEN")? })
+        assert st_test_fixed(sql, issues[0]) == "SELECT coalesce($right, 2) FROM t"
+    }
+    for dialect in ["mssql", "fabric"] {
+        let sql = "SELECT CASE WHEN t.[Foo] IS NOT NULL THEN t.[foo] END FROM t"
+        let hits = lint_test_findings(sql, dialect, "LINT_ST_002")?
+        assert hits.len() == 1 && hits[0].autofix.is_none()
+        assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: true }).changed
+    }
+}
+
+test "ST04 distinguishes keyword types and functions from case sensitive operand names" {
+    let fallback = "SELECT CASE WHEN x=1 THEN 0 ELSE CASE ELSE 'other' END END"
+    let config = fix_config(["LINT_ST_004"])
+    let fixed = fix_sql(fallback, "ansi", config, FixOptions { include_unsafe: true })
+    assert fixed.sql == "SELECT CASE WHEN x=1 THEN 0\n        ELSE 'other' END"
+    assert !fix_sql(fixed.sql, "ansi", config, FixOptions { include_unsafe: true }).changed
+    for (dialect, left, right) in [
+        ("postgres", "CAST(x AS int)", "CAST(x AS INT)"), ("ansi", "x::double precision", "x::DOUBLE PRECISION"),
+        ("mysql", "CAST(x AS unsigned)", "CAST(x AS UNSIGNED)"), ("mssql", "coalesce(x,0)", "COALESCE(x,0)"),
+        ("sqlite", "end", "END"), ("duckdb", "@x", "@X"), ("databricks", "v[:x]", "V[:X]"),
+    ] {
+        let sql = "SELECT CASE $left WHEN 0 THEN 1 ELSE CASE $right WHEN 2 THEN 3 END END FROM t"
+        let issues = lint_test_findings(sql, dialect, "LINT_ST_004")?
+        let start = sql.find("ELSE CASE")? + 5
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: sql.rfind(" END FROM")? })
+    }
+    for (dialect, left, right) in [
+        ("ansi", "CAST(x AS int)", "CAST(x AS INT)"), ("postgres", "x::string", "x::STRING"),
+        ("mssql", "f(x)", "F(x)"), ("mysql", "t.X", "t.x"), ("mysql", "end", "END"),
+        ("postgres", "x + 1", "x+1"),
+        ("postgres", "x /*one*/ + 1", "x /*two*/ + 1"), ("bigquery", "f(x)", "F(x)"),
+        ("exasol", "[x]", "\"x\""), ("snowflake", "v[0].code", "v[0].CODE"),
+    ] {
+        let sql = "SELECT CASE $left WHEN 0 THEN 1 ELSE CASE $right WHEN 2 THEN 3 END END FROM t"
+        assert lint_test_findings(sql, dialect, "LINT_ST_004")?.is_empty()
+    }
+}
+
+test "ST04 compares the type of a literal separately from its qualifier and value" {
+    let config = fix_config(["LINT_ST_004"])
+    let unsafe = FixOptions { include_unsafe: true }
+    for (dialect, left, right) in [
+        ("postgres", "int '1'", "INT '1'"), ("ansi", "t.id 1", "T.id 1"),
+        ("sqlite", "datetime '2021-03-04 05:06:07'", "DATETIME '2021-03-04 05:06:07'"),
+    ] {
+        let sql = "SELECT CASE $left WHEN 0 THEN 1 ELSE CASE $right WHEN 2 THEN 3 END END FROM t"
+        let hits = lint_test_findings(sql, dialect, "LINT_ST_004")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: sql.find("ELSE CASE")? + 5,
+            end: sql.rfind(" END FROM")? })
+        let expected = "SELECT CASE $left WHEN 0 THEN 1\n        WHEN 2 THEN 3 END FROM t"
+        assert !fix_sql(sql, dialect, config, FixOptions {}).changed
+        assert fix_sql(sql, dialect, config, unsafe).sql == expected
+        assert !fix_sql(expected, dialect, config, unsafe).changed
+    }
+    for (dialect, left, right) in [
+        ("ansi", "custom '1'", "CUSTOM '1'"), ("ansi", "t.id 1", "t.ID 1"),
+        ("postgres", "int '1'", "INT '2'"), ("sqlite", "time '05:06:07'", "TIME '05:06:07'"),
+        ("sqlite", "timestamp '2021-03-04 05:06:07'", "TIMESTAMP '2021-03-04 05:06:07'"),
+    ] {
+        let sql = "SELECT CASE $left WHEN 0 THEN 1 ELSE CASE $right WHEN 2 THEN 3 END END FROM t"
+        assert lint_test_findings(sql, dialect, "LINT_ST_004")?.is_empty()
+        assert !fix_sql(sql, dialect, config, unsafe).changed
+    }
+}

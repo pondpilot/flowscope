@@ -10,7 +10,7 @@ test('external fixtures preserve whole documents and map supported dialects', (t
   const root = mkdtempSync(join(tmpdir(), 'flowscope-fixtures-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const sql = '-- sample\r\nSELECT 1;\r\nGO\r\nSELECT * FROM;';
-  for (const dialect of ['tsql', 'postgres', 'sparksql', 'unrecognized']) {
+  for (const dialect of ['tsql', 'postgres', 'sparksql', 'databricks', 'unrecognized']) {
     const folder = join(root, 'test', 'fixtures', 'dialects', dialect);
     mkdirSync(folder, { recursive: true });
     writeFileSync(join(folder, 'example.sql'), sql);
@@ -20,17 +20,19 @@ test('external fixtures preserve whole documents and map supported dialects', (t
   assert.deepEqual(
     results.map(({ id, request }) => [id, request.dialect]),
     [
+      ['analyze/sqlfluff/databricks/example.sql', 'databricks'],
+      ['split/sqlfluff/databricks/example.sql', 'databricks'],
       ['analyze/sqlfluff/postgres/example.sql', 'postgres'],
       ['split/sqlfluff/postgres/example.sql', 'postgres'],
-      ['analyze/sqlfluff/sparksql/example.sql', 'databricks'],
-      ['split/sqlfluff/sparksql/example.sql', 'databricks'],
+      ['analyze/sqlfluff/sparksql/example.sql', 'sparksql'],
+      ['split/sqlfluff/sparksql/example.sql', 'sparksql'],
       ['analyze/sqlfluff/tsql/example.sql', 'mssql'],
       ['split/sqlfluff/tsql/example.sql', 'mssql'],
     ]
   );
   for (const { request } of results) assert.equal(request.sql, sql);
   const lint = [...sqlfluffCases(root, true)];
-  assert.equal(lint.length, 3);
+  assert.equal(lint.length, 4);
   for (const [i, { id, request }] of lint.entries()) {
     assert.equal(id, results[2 * i].id.replace('/sqlfluff/', '/sqlfluff-lint/'));
     assert.deepEqual(request, { ...results[2 * i].request, options: { lint: { enabled: true } } });

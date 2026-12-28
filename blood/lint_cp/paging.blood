@@ -1,0 +1,97 @@
+namespace flowscope
+
+priv fn cp_page_label(key: str) -> bool {
+    key is "LIMIT" | "OFFSET" | "FETCH" | "FIRST" | "NEXT" | "LAST" | "NULLS" | "ASC" | "DESC"
+}
+
+priv fn cp_fetch_count(t: [Token], i: u64) -> bool {
+    i >= 2 && t[i - 2].word("FETCH") && (t[i - 1].upper is "FIRST" | "NEXT")
+}
+
+// A count clause follows a complete projection or FROM item. In a
+// fresh expression these same spellings can denote ordinary columns.
+priv fn cp_page_operand(t: [Token], i: u64) -> bool {
+    if i == 0 || t[i].word("NEXT") && val_at(t, i + 1) == "VALUE" { return false }
+    let prev = t[i - 1]
+    // ORDER BY key USING < NULLS FIRST ends the sort expression with
+    // an operator name. No right-hand operand follows it.
+    if i > 1 && prev.kind == "operator" && t[i - 2].word("USING") { return false }
+    if prev.upper is "ALL" | "DISTINCT" {
+        return i > 1 && (t[i - 2].upper is "SELECT" | "(")
+    }
+    if prev.text == "*" { return i > 1 && !(t[i - 2].upper is "SELECT" | "ALL" | "DISTINCT" | "," | ".") }
+    prev.kind == "operator" || (prev.upper is "SELECT" | "WHERE" | "HAVING" | "AND" | "OR" |
+        "WHEN" | "THEN" | "ELSE" | "ON" | "(" | "," | "=" | "+" | "-" | "/" | "%")
+}
+
+// Consult the ordinary projection and table visitor only for names
+// that can actually occupy an alias slot. Reuse its result throughout
+// the statement, including embedded queries and their output lists.
+priv fn cp_paging(t: [Token], i: u64, dialect: str, mut roles: Vec<CpRole>, mut words: Map<u64, CpWord>) {
+    let key = t[i].upper
+    let next = val_at(t, i + 1)
+    if !words.contains(t[i].start) && !cp_reserved_word(key, dialect) {
+        if cp_page_operand(t, i) && next != "(" {
+            if dialect == "sqlite" && cp_fallback_operand(t, i, dialect, mut words) { return }
+            words.insert(t[i].start, .Identifier)
+            return
+        }
+        if roles.is_empty() { roles = cp_identifier_roles(t, dialect) }
+        if roles[i] == .CteName {
+            words.insert(t[i].start, .Identifier)
+            return
+        }
+        if roles[i] is .TableAlias | .ColumnAlias {
+            words.insert(t[i].start, if roles[i] == .TableAlias { .TableAlias } else { .ColumnAlias })
+            if next == "(" { cp_mark_words(t[i + 2..cp_group_end(t, i + 1)], .Identifier, mut words) }
+            return
+        }
+    }
+    if !(key is "LIMIT" | "OFFSET" | "FETCH") { return }
+    // DuckDB permits a trailing comma and an empty projection before
+    // these two clauses, even when the count is a FROM-first query.
+    if dialect == "duckdb" && (key is "LIMIT" | "OFFSET") && (t[i - 1].upper is "SELECT" | ",") {
+        words.insert(t[i].start, .Keyword)
+    }
+    cp_page_count(t, i, dialect, mut words)
+}
+
+// In the ANSI paging grammar the row count is an expression. A word
+// like NULLS in this position is a column name unless the dialect
+// reserves it. FETCH can also omit the expression before ROW(S).
+priv fn cp_page_count(t: [Token], at: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    let prev = t[at - 1]
+    if (cp_expression_boundary(prev.upper) && !prev.word("END")) || (prev.upper is "WITH" | "(" | "=") { return }
+    let start = at + 1
+    if t[at].word("FETCH") {
+        if !(val_at(t, start) is "FIRST" | "NEXT") { return }
+        start += 1
+        if (val_at(t, start) is "ROW" | "ROWS") && (val_at(t, start + 1) is "ONLY" | "WITH") { return }
+    }
+    if start >= t.len() || (t[start].word("ALL") && dialect == "databricks") { return }
+    let p = ValParser { t, i: start, dialect, sql: "", lint_extensions: true }
+    let end = if (try val_expr(mut p)).is_ok() { p.i } else { start + 1 }
+    // T-SQL has OFFSET ... ROWS but no LIMIT clause. In an ORDER BY
+    // list, LIMIT and a bare OFFSET can instead be object references.
+    let tsql = dialect_family(dialect) == "mssql"
+    if tsql && (t[at].word("LIMIT") || t[at].word("OFFSET") && !(val_at(t, end) is "ROW" | "ROWS")) {
+        words.insert(t[at].start, .Identifier)
+    }
+    if t[at].word("FETCH") && (val_at(t, end) is "ROW" | "ROWS") ||
+        !tsql && t[at].word("LIMIT") && val_at(t, end) == "OFFSET" {
+        words.insert(t[end].start, .Keyword)
+    }
+    for i in start..end {
+        if t[i].kind != "word" { continue }
+        let key = t[i].upper
+        if (key is "SELECT" | "WITH" | "CASE") { return }
+        if i > start && !(t[i - 1].upper is "(" | "+" | "-" | "*" | "/" | "%") { continue }
+        if cp_reserved_word(key, dialect) || cp_value_word(key, dialect) || cp_bare_function(key, dialect) ||
+            !(cp_keyword_at(t, i, dialect) || cp_syntax_word(t, i)) { continue }
+        if val_at(t, i + 1) == "(" { words.insert(t[i].start, .Function) }
+        else if val_at(t, i + 1) == "." && val_at(t, cp_path_end(t, i)) == "(" {
+            words.insert(t[i].start, .Protected)
+        }
+        else { words.insert(t[i].start, .Identifier) }
+    }
+}

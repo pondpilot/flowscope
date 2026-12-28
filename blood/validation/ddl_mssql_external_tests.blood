@@ -1,0 +1,106 @@
+namespace flowscope
+
+test "External data sources, streams and file formats keep separate options" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE EXTERNAL DATA SOURCE s WITH (LOCATION=N'file:///in')",
+            "ALTER EXTERNAL DATA SOURCE [s] SET LOCATION='dir'",
+            "DROP EXTERNAL DATA SOURCE [s]",
+            "CREATE EXTERNAL STREAM s WITH (DATA_SOURCE=ds, FILE_FORMAT='json', LOCATION='dir', INPUT_OPTIONS='{}')",
+            "CREATE EXTERNAL FILE FORMAT csv WITH (FORMAT_TYPE=DELIMITEDTEXT, FORMAT_OPTIONS (FIRST_ROW=2, USE_TYPE_DEFAULT=FALSE, ENCODING='UTF8'))",
+            "CREATE EXTERNAL FILE FORMAT f WITH (FORMAT_TYPE=RCFILE, SERDE_METHOD='serde', DATA_COMPRESSION='gzip')",
+            "DROP EXTERNAL FILE FORMAT f",
+            "DROP EXTERNAL TABLE db..t, dbo.[u]",
+        ] { check_utility(sql, d)? }
+        for sql in [
+            "ALTER EXTERNAL DATA SOURCE s SET (LOCATION='dir')",
+            "ALTER EXTERNAL DATA SOURCE s SET TYPE=HADOOP",
+            "ALTER EXTERNAL DATA SOURCE s SET LOCATION='x',",
+            "CREATE EXTERNAL DATA SOURCE dbo.s WITH (LOCATION='x')",
+            "CREATE EXTERNAL FILE FORMAT f WITH (SERDE_METHOD='s', FORMAT_TYPE=RCFILE)",
+            "CREATE EXTERNAL FILE FORMAT f WITH (FORMAT_TYPE=JSON, FORMAT_OPTIONS(HEADER_ROW=TRUE))",
+            "CREATE EXTERNAL FILE FORMAT f WITH (FORMAT_TYPE=ORC, FORMAT_OPTIONS(FIRST_ROW=1,FIRST_ROW=2))",
+            "CREATE EXTERNAL FILE FORMAT f WITH (FORMAT_TYPE=ORC, FORMAT_OPTIONS(FIRST_ROW=0x01))",
+            "CREATE EXTERNAL STREAM s WITH (INPUT_OPTIONS=identifier)",
+            "CREATE EXTERNAL STREAM s WITH (DATA_SOURCE=src,DATA_SOURCE=other)",
+            "DROP EXTERNAL DATA SOURCE IF EXISTS [s]",
+            "DROP EXTERNAL FILE FORMAT a, b",
+            "DROP EXTERNAL TABLE db.dbo.t.u",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+    }
+}
+
+test "External library and language payloads require their own file headers" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE EXTERNAL LIBRARY [lib] AUTHORIZATION dbo FROM (CONTENT=0x01, PLATFORM=WINDOWS), (CONTENT=N'zip', PLATFORM=LINUX) WITH (LANGUAGE='R')",
+            "ALTER EXTERNAL LIBRARY lib SET (CONTENT=0x) WITH (LANGUAGE=N'Python')",
+            "CREATE EXTERNAL LANGUAGE lang FROM (CONTENT=0x01, FILE_NAME='lib', PARAMETERS='{}', ENVIRONMENT_VARIABLES='{}')",
+            "ALTER EXTERNAL LANGUAGE lang ADD (CONTENT='zip', FILE_NAME=N'f', PLATFORM=LINUX)",
+            "ALTER EXTERNAL LANGUAGE lang AUTHORIZATION dbo REMOVE PLATFORM [WINDOWS]",
+            "DROP EXTERNAL LANGUAGE lang AUTHORIZATION dbo",
+            "DROP EXTERNAL LIBRARY lib",
+        ] { check_utility(sql, d)? }
+        for sql in [
+            "CREATE EXTERNAL LIBRARY lib FROM (CONTENT=1) WITH (LANGUAGE='R')",
+            "CREATE EXTERNAL LIBRARY lib FROM (CONTENT=0x01) WITH (LANGUAGE=N'')",
+            "CREATE EXTERNAL LIBRARY lib FROM (CONTENT=0x01)",
+            "ALTER EXTERNAL LIBRARY lib ADD (CONTENT=0x01) WITH (LANGUAGE='R')",
+            "ALTER EXTERNAL LANGUAGE lang SET (CONTENT=0x01, FILE_NAME='a'), (CONTENT=0x02, FILE_NAME='b')",
+            "CREATE EXTERNAL LANGUAGE lang FROM (CONTENT='zip', FILE_NAME='')",
+            "CREATE EXTERNAL LANGUAGE lang FROM (CONTENT='zip', PLATFORM=LINUX, FILE_NAME='f')",
+            "ALTER EXTERNAL LANGUAGE lang REMOVE PLATFORM 'linux'",
+            "DROP EXTERNAL LIBRARY dbo.lib",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+    }
+}
+
+test "SQL Server external data source options and models are gated from Fabric" {
+    for sql in [
+        "CREATE EXTERNAL DATA SOURCE s WITH (TYPE=HADOOP, LOCATION='dir', CREDENTIAL=[cred], PUSHDOWN=ON)",
+        "ALTER EXTERNAL DATA SOURCE s SET LOCATION='dir', CREDENTIAL=reader, CONNECTION_OPTIONS='tls'",
+        "CREATE EXTERNAL MODEL m AUTHORIZATION dbo WITH (MODEL='model', LOCATION='dir', API_FORMAT='api', MODEL_TYPE=EMBEDDINGS)",
+        "ALTER EXTERNAL MODEL m SET (MODEL_TYPE=EMBEDDINGS)",
+        "DROP EXTERNAL MODEL m",
+    ] {
+        check_utility(sql, "mssql")?
+        assert (try parse_sql_with_dialect(sql, "fabric")).is_err()
+    }
+    for sql in [
+        "CREATE EXTERNAL DATA SOURCE s WITH (LOCATION='dir', TYPE=[HADOOP])",
+        "ALTER EXTERNAL DATA SOURCE s SET CREDENTIAL=db.reader",
+        "ALTER EXTERNAL MODEL m SET (MODEL_TYPE=CHAT_COMPLETION)",
+        "ALTER EXTERNAL MODEL m SET MODEL='model'",
+        "CREATE EXTERNAL MODEL m WITH (MODEL='model')",
+    ] { assert (try parse_sql_with_dialect(sql, "mssql")).is_err() }
+}
+
+test "T-SQL database and external utility prefixes preserve the actual object kind" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE DATABASE SCOPED CREDENTIAL c WITH IDENTITY='sample'",
+            "CREATE DATABASE ENCRYPTION KEY WITH ALGORITHM=AES_256 ENCRYPTION BY SERVER CERTIFICATE c",
+            "ALTER EXTERNAL RESOURCE POOL p WITH (MAX_CPU_PERCENT=20)",
+            "ALTER EXTERNAL DATA SOURCE s SET LOCATION='dir'",
+            "ALTER EXTERNAL LANGUAGE lang REMOVE PLATFORM LINUX",
+        ] {
+            let statements = parse_sql_with_dialect(sql, d)?
+            assert statements.len() == 1 && statements[0].kind == "UNKNOWN"
+        }
+        for sql in [
+            "CREATE DATABASE ENCRYPTION",
+            "CREATE DATABASE [ENCRYPTION]",
+            "CREATE DATABASE SCOPED",
+            "CREATE DATABASE [SCOPED]",
+            "CREATE DATABASE AUDIT",
+            "CREATE DATABASE [AUDIT]",
+        ] {
+            let statements = parse_sql_with_dialect(sql, d)?
+            assert statements.len() == 1 && statements[0].kind == "CREATE_DATABASE"
+        }
+        assert val_statement_type(lex("CREATE DATABASE AUDIT SPECIFICATION s FOR SERVER AUDIT a", d), d) == "UNKNOWN"
+        assert val_statement_type(lex("ALTER EXTERNAL TABLE t", d), d) == "ALTER_TABLE"
+    }
+    assert val_statement_type(lex("ALTER EXTERNAL MODEL m SET (MODEL='m')", "mssql"), "mssql") == "UNKNOWN"
+    assert val_statement_type(lex("ALTER EXTERNAL TABLE t REFRESH", "snowflake"), "snowflake") == "ALTER_TABLE"
+}

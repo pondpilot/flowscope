@@ -1,0 +1,64 @@
+namespace flowscope
+
+test "ClickHouse backup and restore keep direction, aliases and partitions with their object" {
+    for sql in [
+        "BACKUP TABLE t TO Null FORMAT Null", "RESTORE TABLE db.t AS ds.t FROM Memory('copy')",
+        "BACKUP TABLE a PARTITIONS 1, ID 'part', TABLE b, VIEW v AS w PARTITION (1,2) TO File('copy.zip')",
+        "RESTORE DICTIONARY d.dict PARTITION {p:String}, TEMPORARY TABLE tmp AS tmp2 FROM db.storage(1)",
+        "BACKUP DATABASE d AS archive EXCEPT TABLES d.scratch, tmp ON CLUSTER 'west' TO Disk('data','one')",
+        "RESTORE ALL EXCEPT DATABASES system, tmp EXCEPT TABLES a.t, b.t FROM S3('bucket') ASYNC",
+        "BACKUP FROM SNAPSHOT File('src') ON CLUSTER c TO Memory('dest') SYNC",
+        "EXPLAIN AST BACKUP ALL TO Null", "BACKUP TABLE t TO Null PARALLEL WITH RESTORE TABLE u FROM Null",
+    ] { check_utility(sql, "clickhouse")? }
+    check_val_error("BACKUP TABLE t FROM Null", "clickhouse", "TO, found: FROM")
+    check_val_error("RESTORE TABLE t TO Null", "clickhouse", "FROM, found: TO")
+    check_val_error("BACKUP TABLE t TO", "clickhouse", "function name, found: EOF")
+    check_val_error("BACKUP DATABASE d EXCEPT TABLE e.t TO Null", "clickhouse", "EXCEPT must refer")
+    for sql in [
+        "BACKUP t TO Null", "BACKUP TABLE 't' TO Null", "BACKUP TABLE d.s.t TO Null",
+        "BACKUP TABLE {t:Identifier} TO Null", "BACKUP TABLE t PARTITION key TO Null",
+        "BACKUP TEMPORARY TABLE d.t TO Null", "RESTORE TEMPORARY TABLE t AS d.t FROM Null",
+        "BACKUP TEMPORARY TABLE t PARTITION 1 TO Null", "RESTORE FROM SNAPSHOT Null FROM Null",
+        "BACKUP ALL EXCEPT TABLES d.t EXCEPT DATABASE d TO Null", "BACKUP TABLE t, TO Null",
+        "BACKUP TABLE t TO 'path'", "RESTORE TABLE t FROM db.storage", "BACKUP TABLE t TO Null ON CLUSTER c",
+        "EXPLAIN SYNTAX RESTORE TABLE t FROM Null",
+    ] { assert (try check_utility(sql, "clickhouse")).is_err() }
+    check_val_error("BACKUP TABLE x TO Null", "postgres", "an SQL statement")
+}
+
+test "ClickHouse EXCEPT DATA is scoped to each original backup element" {
+    for element in [
+        "TABLE db.t AS other.u EXCEPT DATA FROM TABLE t", "VIEW t EXCEPT DATA FROM TABLES d.t,t,d.t",
+        "DICTIONARY d.x EXCEPT DATA FROM TABLE d.x, TEMPORARY TABLE u EXCEPT DATA FROM TABLE u",
+        "DATABASE d EXCEPT TABLE x EXCEPT DATA FROM TABLES d.y, z, TABLE other.u",
+        "ALL EXCEPT DATABASE tmp EXCEPT TABLES x.t, z.t EXCEPT DATA FROM TABLES x.b,y.t",
+        "ALL EXCEPT DATA FROM TABLES all, `view`, TABLE t", "TABLE `D`.`T` EXCEPT DATA FROM TABLE D.T",
+    ] { check_utility("BACKUP $element TO Null", "clickhouse")? }
+    for element in [
+        "TABLE db.t AS other.u EXCEPT DATA FROM TABLE u", "TABLE d.t EXCEPT DATA FROM TABLE e.t",
+        "TABLE t EXCEPT DATA FROM TABLES d.t, e.t", "TABLE t EXCEPT DATA FROM TABLE T",
+        "DATABASE d AS x EXCEPT DATA FROM TABLE x.t", "TEMPORARY TABLE t EXCEPT DATA FROM TABLE d.t",
+    ] { check_val_error("BACKUP $element TO Null", "clickhouse", "EXCEPT must refer") }
+    check_val_error("RESTORE TABLE t EXCEPT DATA FROM TABLE t FROM Null", "clickhouse", "FROM, found: EXCEPT")
+    check_val_error("BACKUP ALL EXCEPT DATA FROM TABLES x, TO Null", "clickhouse", "TO, found: Null")
+}
+
+test "ClickHouse backup settings stay separate from output settings" {
+    for tail in [
+        "SETTINGS base_backup=Memory('old'), async=0 ASYNC FORMAT TSV",
+        "SETTINGS cluster_host_ids=['one','two'], a.b=1, limit=DEFAULT SYNC",
+        "SETTINGS CLUSTER_HOST_IDS=array('one','two'), base_backup=DEFAULT",
+        "SETTINGS base_backup=DEFAULT,base_backup=File('old')",
+        "SETTINGS a={'key':'value'}, b=map('k','v'), c=disk(name)",
+        "SETTINGS x=1 ASYNC FORMAT TSV SETTINGS y=1", "SETTINGS x=1 SETTINGS y",
+        "ASYNC SETTINGS a,b", "INTO OUTFILE 'backup.log' FORMAT Null SETTINGS a=1",
+        "SETTINGS x={v:String}", "SETTINGS param_x=1 ASYNC",
+    ] { check_utility("BACKUP ALL TO Null $tail", "clickhouse")? }
+    for tail in [
+        "SETTINGS", "SETTINGS key=", "SETTINGS a=1,", "SETTINGS a=1,b", "SETTINGS a=f()",
+        "SETTINGS a={x:UInt64} ASYNC", "SETTINGS a=1, b={x:UInt64}", "SETTINGS param_x=1,b=DEFAULT",
+        "SETTINGS cluster_host_ids=ARRAY('host')", "SETTINGS cluster_host_ids=[1],cluster_host_ids=[2]",
+        "SETTINGS base_backup=Memory('one'), base_backup=Memory('two')",
+        "SYNC ASYNC", "FORMAT Null ASYNC", "ASYNC SETTINGS a=1 SYNC",
+    ] { assert (try check_utility("BACKUP ALL TO Null $tail", "clickhouse")).is_err() }
+}

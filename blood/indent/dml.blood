@@ -1,0 +1,263 @@
+namespace flowscope
+
+// DELETE ... USING gives a comma-separated list one shared margin.
+// Each alias still opens its own level, just as for a single relation.
+priv fn indent_delete_list(mut plan: IndentLayout, part: IndentPart, end: u64, level: u64, depth: u64) -> bool {
+    let body = part.body
+    let table = body
+    let nested = level
+    while table < end {
+        let last = table
+        while last < end && plan.t[last].text != "," { last = indent_after(plan, last, end) }
+        if table == body {
+            if last == end { return false }
+            plan.points[part.first].level = level
+            // A multiline first subquery already supplies the opening.
+            if plan.t[body].text != "(" || indent_broken(plan, body) ||
+                (plan.points[body].row == plan.points[last].row && last + 1 < end && indent_broken(plan, last + 1)) {
+                nested = indent_operand(mut plan, body, end, level, false, false)
+            }
+        }
+        if table < last {
+            indent_expr(mut plan, table, last, nested, depth)
+            indent_relation_margin(mut plan, table, last, nested)
+        }
+        if last < end { plan.points[last].level = nested }
+        table = last + 1
+    }
+    indent_child_breaks(mut plan, body, end)
+    true
+}
+
+// MySQL UPDATE accepts a list of plain names and FROM expressions.
+// Only an alias, subquery or join opens the second table margin.
+priv fn indent_update_tables(mut plan: IndentLayout, first: u64, end: u64, base: u64, depth: u64) {
+    let body = first + 1
+    if body < end && plan.t[body].word("LOW_PRIORITY") { body += 1 }
+    if body < end && plan.t[body].word("IGNORE") { body += 1 }
+    indent_levels(mut plan, first, body, base)
+    if body == end { return }
+    let level = base
+    let table = body
+    while table < end {
+        let last = table
+        while last < end && plan.t[last].text != "," { last = indent_after(plan, last, end) }
+        let join = indent_next_word(plan, table, last, ["JOIN"])
+        while join < last && join > table && indent_join_modifier(plan.t[join - 1].upper) { join -= 1 }
+        let name = if plan.t[table].text == "(" { indent_after(plan, table, join) }
+            else { indent_after_name(plan, table, join) }
+        let relation = name < join || join < last || plan.t[table].text == "("
+        if table == body {
+            if relation {
+                if indent_broken(plan, body) { level += 1 }
+            } else { level = indent_operand(mut plan, body, end, base, false, false) }
+        }
+        let nested = if relation && indent_broken(plan, table) { level + 1 } else { level }
+        indent_expr(mut plan, table, join, nested, depth)
+        if name < join && (indent_broken(plan, name) || indent_split_name(plan, name, join)) {
+            indent_line_break(mut plan, name, .Split)
+            indent_alias_margin(mut plan, name, join, nested)
+            let close = name - 1
+            if plan.t[close].text == ")" && plan.points[close].mode == .Split {
+                if plan.points[close - 1].level <= nested + 1 { plan.points[close].mode = .Keep }
+                if plan.points[table + 1].mode == .Split {
+                    plan.source.insert(name, IndentSource { level: nested + 2, trigger: table + 1 })
+                }
+            }
+        }
+        if join < last { indent_query(mut plan, join, last, level, depth + 1) }
+        if last < end { plan.points[last].level = level }
+        table = last + 1
+    }
+    indent_child_breaks(mut plan, body, end)
+}
+
+// A wrapped alias opens an additional margin. It must close at SET
+// even when a multiline assignment list could otherwise hang from
+// the UPDATE line. Limit implicit alias detection to the target
+// because SET lies outside the relation.
+priv fn indent_update_end(mut plan: IndentLayout, target: u64, set: u64, limit: u64, level: u64, tables: bool) {
+    let margin = plan.points[target].level
+    let name = indent_after_name(plan, target, set)
+    let implicit = name + 1 == set && indent_broken(plan, name) && lt_implicit_alias(plan.t[..set], name, true) &&
+        plan.t[name].text == plan.sql[plan.t[name].start..plan.t[name].end]
+    let alias = implicit || (name + 2 == set && plan.t[name].word("AS") &&
+        (indent_broken(plan, name) || indent_broken(plan, name + 1)))
+    if !tables && margin > level {
+        if implicit { indent_alias_margin(mut plan, name, set, margin) }
+        else { indent_relation_margin(mut plan, target, set, margin) }
+    }
+    if !indent_multiline(plan, target, set) || (plan.points[set].row != plan.points[limit - 1].row &&
+        !alias && !(tables && margin > level + 1)) { return }
+    if tables && margin <= level + 1 && limit + 1 < plan.t.len() && plan.t[limit].word("WHERE") &&
+        !indent_broken(plan, limit) && indent_broken(plan, limit + 1) && !indent_multiline(plan, target + 1, set) {
+        return
+    }
+    indent_line_break(mut plan, set, .Split)
+    if !tables && plan.points[set].mode == .Split && plan.points[target].mode == .Split {
+        plan.source.insert(target, IndentSource { level, trigger: set, visible: false })
+        indent_source_margin(mut plan, target + 1, set, set, false, true)
+    }
+}
+
+// When both the target and the assignment list need closing, the
+// original line exposes just one of those two breaks. A following
+// clause on its own line exposes the list opening first.
+priv fn indent_assignment_source(mut plan: IndentLayout, part: IndentPart, limit: u64, end: u64) {
+    if limit < end && indent_broken(plan, limit) {
+        plan.source.insert(part.first, IndentSource { level: 0, trigger: part.body, visible: false })
+        if part.first > 1 && indent_split_name(plan, part.first - 2, part.first) &&
+            plan.points[part.first - 2].mode == .Split {
+            indent_source_margin(mut plan, part.body + 1, limit, part.body, true)
+        }
+    } else {
+        plan.source.insert(part.body, IndentSource { level: 0, trigger: part.first, visible: false })
+        indent_source_margin(mut plan, part.body + 1, limit, part.first, false)
+        if limit < end && plan.t[limit].word("WHERE") && plan.points[limit].mode == .Split {
+            plan.source.insert(limit, IndentSource { level: 0, trigger: part.first, visible: false })
+        }
+    }
+}
+
+priv fn indent_flat_insert(plan: IndentLayout) -> bool {
+    plan.dialect is "databricks" | "flink" | "clickhouse"
+}
+
+// A bracketed SELECT is the source of the INSERT. Its indentation is
+// independent of the target and optional column list. Some dialects
+// give that list an indent of its own, while others group it with the
+// table name or omit both indents.
+priv fn indent_insert(mut plan: IndentLayout, body: u64, end: u64, level: u64, depth: u64) {
+    let stop = body
+    while stop < end {
+        if stop + 1 < end && plan.t[stop].text == "(" &&
+            (plan.t[stop + 1].upper is "SELECT" | "WITH" | "VALUES" | "FROM") { break }
+        stop = indent_after(plan, stop, end)
+    }
+    let query = stop < end && plan.points[stop].row != plan.points[end - 1].row
+    let follows = (stop < end && !query) || (stop == end && end < plan.t.len() &&
+        (plan.t[end].upper is "VALUES" | "SELECT" | "WITH" | "SET" | "DEFAULT"))
+    let separate = plan.dialect is "ansi" | "mssql" | "sparksql" | "redshift" | "athena" | "trino" | "exasol"
+    let flat = indent_flat_insert(plan)
+    let columns = if separate { indent_after_name(plan, body, stop) } else { body }
+    if columns > body {
+        let target = if indent_broken(plan, body) { level + 1 } else { level }
+        indent_expr(mut plan, body, columns, target, depth)
+    }
+    if columns < stop {
+        let grouped = !separate && follows && indent_broken(plan, stop) &&
+            plan.points[columns].row != plan.points[stop - 1].row
+        let nested = if flat { level } else { indent_operand(mut plan, columns, stop, level, false, false, grouped) }
+        if follows && nested > level && indent_multiline(plan, columns, stop) { indent_line_break(mut plan, stop, .Split) }
+        indent_expr(mut plan, columns, stop, nested, depth)
+        indent_child_breaks(mut plan, columns, stop)
+        if plan.points[columns].mode == .Split { indent_hanging_calls(mut plan, columns, stop) }
+    } else if follows && indent_broken(plan, body) { indent_line_break(mut plan, stop, .Split) }
+    if stop < end {
+        indent_expr(mut plan, stop, end, level, depth)
+        if query && !indent_broken(plan, stop) && plan.points[body].mode == .Split {
+            indent_source_margin(mut plan, stop + 1, plan.points[stop].close, body, true)
+        }
+    }
+}
+
+// PostgreSQL puts SET and the optional WHERE inside DO UPDATE. SQLite
+// opens just the assignment list. Neither WHERE has an operand indent.
+// Keep the clause boundary at RETURNING (or the next SQLite conflict).
+priv fn indent_conflict(mut plan: IndentLayout, parts: [IndentPart], j: u64, end: u64,
+                        base: u64, depth: u64) -> u64 {
+    let pg = plan.dialect == "postgres"
+    let first = parts[j].first
+    let set = parts[j + 1].first
+    let body = parts[j + 1].body
+    let resume = j + 2
+    let predicate = if resume < parts.len() { parts[resume].first } else { end }
+    if predicate < end && plan.t[predicate].word("WHERE") { resume += 1 }
+    let stop = if resume < parts.len() { parts[resume].first } else { end }
+    indent_expr(mut plan, first, set, base, depth)
+    let list = indent_multiline(plan, body, predicate)
+    let wrapped = list || indent_multiline(plan, predicate, stop)
+    let closed = stop < plan.t.len() && indent_broken(plan, stop)
+    let returning = stop < end && plan.t[stop].word("RETURNING") && !closed
+    let open = first + 2
+    let close = if open < set && plan.t[open].text == "(" { plan.points[open].close } else { set }
+    let target = close > open + 1 && close < set && !indent_broken(plan, close) &&
+        plan.points[close].row == plan.points[set - 1].row
+    // The target can hand its indent to the action on the same line.
+    // A final continuation opens at the earliest bracket of that depth.
+    // When the action closes on a separate line the break must instead
+    // be at the action itself.
+    let list_closed = predicate < plan.t.len() && indent_broken(plan, predicate)
+    let hanging = target && !indent_broken(plan, set) && wrapped &&
+        (if pg { !list && !closed } else { list && !indent_broken(plan, body) && !list_closed })
+    if target && ((pg && (wrapped || indent_broken(plan, set))) || (!pg && list)) &&
+        plan.points[close].mode == .Split { plan.points[close].mode = .Keep }
+    if hanging {
+        indent_line_break(mut plan, open + 1, .Split)
+        plan.points[open + 1].level = base + 1
+    } else if pg && wrapped && (closed || !list) { indent_line_break(mut plan, set, .Split) }
+    // A final inline RETURNING closes the active assignment or action.
+    // Once it moves, PostgreSQL also needs an explicit action break.
+    if returning && ((list && predicate == stop && (pg || !indent_multiline(plan, stop + 1, end))) ||
+        (pg && (indent_broken(plan, set) || (!list && wrapped)) && !indent_multiline(plan, stop + 1, end))) {
+        indent_line_break(mut plan, stop, .Split)
+        if pg && plan.points[stop].mode == .Split && plan.points[set].mode != .Split {
+            indent_line_break(mut plan, set, .Split)
+        }
+    }
+    let deferred = returning && plan.points[stop].mode == .Split && plan.points[set].mode == .Split && (list || hanging)
+    let level = if pg && (indent_broken(plan, set) || plan.points[set].mode == .Split) { base + 1 } else { base }
+    plan.points[set].level = level
+    if list && predicate < stop { indent_line_break(mut plan, predicate, .Split) }
+    let nested = if !pg && hanging && predicate == stop &&
+        (predicate == plan.t.len() || plan.points[predicate].mode != .Split) { level }
+        else { indent_operand(mut plan, body, predicate, level, pg, false) }
+    indent_expr(mut plan, body, predicate, nested, depth)
+    if body < predicate { indent_child_breaks(mut plan, body, predicate) }
+    indent_expr(mut plan, predicate, stop, level, depth)
+    if deferred {
+        plan.source.insert(set, IndentSource { level: 0, trigger: stop, visible: false })
+        if list { indent_source_margin(mut plan, body, stop, stop, false, true) }
+    } else if target && plan.points[open + 1].mode == .Split && plan.points[close].mode == .Keep {
+        if !pg && hanging && predicate < plan.t.len() && plan.points[predicate].mode == .Split {
+            plan.source.insert(body, IndentSource { level, trigger: predicate, visible: false })
+        } else { indent_source_margin(mut plan, body, stop, open + 1, true) }
+    }
+    resume
+}
+
+// T-SQL includes THEN in the action scope. An explicitly opened
+// action can keep SET inline. A final SET can also hang until the
+// end of the statement, but has to close before another branch.
+priv fn indent_merge_action(mut plan: IndentLayout, action: u64, end: u64, base: u64) -> u64 {
+    if action >= end || plan.dialect == "exasol" { return base }
+    let anchor = if plan.dialect == "mssql" { action - 1 } else { action }
+    if indent_broken(plan, anchor) { return base + 1 }
+    if indent_broken(plan, action) {
+        indent_line_break(mut plan, anchor, .Split)
+        return base + 1
+    }
+    let stop = if plan.dialect == "oracle" { indent_next_word(plan, action + 1, end, ["WHEN"]) }
+        else { indent_next_word(plan, action + 1, end, ["WHEN", "OUTPUT", "OPTION", "RETURNING"]) }
+    if plan.t[action].word("INSERT") {
+        let values = indent_next_word(plan, action + 1, stop, ["VALUES", "SELECT", "DEFAULT"])
+        if values == stop || !indent_broken(plan, values) ||
+            plan.points[values - 1].row != plan.points[action].row { return base }
+    } else if plan.t[action].word("UPDATE") && action + 1 < stop && plan.t[action + 1].word("SET") {
+        let set = action + 1
+        let tail = indent_next_word(plan, set + 1, stop, ["WHERE", "DELETE", "RETURNING", "RETURN"])
+        if tail == end && !(plan.dialect == "snowflake" && indent_broken(plan, set)) { return base }
+        let multiline = indent_multiline(plan, set + 1, tail)
+        // Oracle's RETURNING, like WHERE, belongs to the UPDATE
+        // action. Its final line can hang from an open SET instead
+        // of also breaking the action away from THEN.
+        if plan.dialect == "oracle" && tail < stop && stop == end &&
+            (end == plan.t.len() || !indent_broken(plan, end)) {
+            if multiline { indent_line_break(mut plan, set, .Split) }
+            if multiline || indent_broken(plan, set) || !indent_multiline(plan, tail, stop) { return base }
+        } else if !indent_broken(plan, set) && !multiline && !(tail < stop && indent_broken(plan, tail)) { return base }
+        if multiline && plan.dialect != "snowflake" { indent_line_break(mut plan, set, .Split) }
+    } else { return base }
+    indent_line_break(mut plan, anchor, .Split)
+    base + 1
+}

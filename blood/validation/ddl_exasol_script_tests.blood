@@ -1,0 +1,39 @@
+namespace flowscope
+
+test "Exasol script signatures distinguish scripting, UDF and adapter scripts" {
+    let valid = [
+        "CREATE OR REPLACE LUA SCRIPT math.demo(ARRAY rows, divisor) RETURNS TABLE AS return rows",
+        "CREATE SCRIPT s RETURNS ROWCOUNT AS return 1",
+        "CREATE PYTHON3 SCALAR SCRIPT s(a DECIMAL(10,2), b INT ORDER BY 1 DESC) RETURNS DOUBLE AS def run(c): pass",
+        "CREATE SET SCRIPT s(...) EMITS (...) AS return 1",
+        "CREATE R SET SCRIPT s() EMITS (k INT, v VARCHAR(20)) AS emit(1, 'sample')",
+        "CREATE JAVA ADAPTER SCRIPT utils.s AS %jar driver.jar;",
+    ]
+    for sql in valid {
+        let parsed = parse_sql_with_dialect(sql, "exasol") ?? []
+        assert parsed.len() == 1 && parsed[0].span == Span { start: 0, end: sql.len() }
+    }
+    check_val_error("CREATE SCRIPT x(ARRAY) AS body", "exasol", "identifier, found: )")
+    check_val_error("CREATE SCRIPT x RETURNS INT AS body", "exasol", "ROWCOUNT, found: INT")
+    check_val_error("CREATE PYTHON SCALAR SCRIPT s(a) RETURNS INT AS body", "exasol", "a data type name")
+    check_val_error("CREATE SET SCRIPT s(...) EMITS () AS body", "exasol", "identifier, found: )")
+    check_val_error("CREATE R SCALAR SCRIPT s() AS body", "exasol", "EMITS, found: AS")
+    check_val_error("CREATE JAVA ADAPTER SCRIPT s(a INT) AS body", "exasol", "AS, found: (")
+    check_val_error("CREATE SCRIPT s AS\n/", "exasol", "script body, found: /")
+    check_val_error("CREATE SCRIPT s AS ; SELECT 1", "exasol", "script body, found: ;")
+    assert (try parse_sql_with_dialect("CREATE SCRIPT s AS\r\n/\r\nSELECT 1;", "exasol")).is_err()
+    check_val_error("CREATE SCRIPT s AS", "exasol", "script body")
+    check_val_error("CREATE LUA SCRIPT s AS return 1", "ansi", "an object type after CREATE")
+}
+
+test "Exasol validates SQL after scripts without inspecting the foreign program" {
+    let sql = "CREATE JAVA SCALAR SCRIPT s() RETURNS INT AS\nclass S { int f() { return 1; } }\n/\n"
+    let good = "${sql}CREATE LUA SCRIPT x AS\nreturn 1\n/\nSELECT 2;"
+    let ranges: Vec<Span> = []
+    let t = lex(good, "exasol")
+    assert (try val_parse_ranges(good, t, "exasol", mut ranges)).is_ok()
+    assert ranges.len() == 3
+    assert t[ranges[0].end].kind == "batch" && t[ranges[1].end].kind == "batch"
+    assert t[ranges[2].start].word("SELECT")
+    assert (try parse_sql_with_dialect("${sql}SELECT * FROM", "exasol")).is_err()
+}

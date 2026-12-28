@@ -26,6 +26,21 @@ test "projection lists keep nested commas in arrays, structs, subqueries and wil
     assert start == end + 1
 }
 
+test "generic CONNECT_BY_ROOT prefixes leave aliases distinct from calls and ordinary names" {
+    for expr in ["CONNECT_BY_ROOT x", "connect_by_root(t.x)", "connect_by_root"] {
+        let sql = "SELECT $expr AS y FROM t"
+        let parsed = parse_sql(sql)?
+        let tokens = parsed[0].tokens
+        let item = projection_item(tokens, 1, tokens.len() - 2, "generic")
+        assert item.alias == .Some(tokens.len() - 3) && item.end == tokens.len() - 4
+        let ctx = query_test_context("generic")
+        let outputs = query_test_sql(mut ctx, sql)
+        assert outputs.len() == 1 && outputs[0].name == "y"
+        let column = if expr == "connect_by_root" { "connect_by_root" } else { "x" }
+        assert query_source_flow(ctx, "t", column, "y")
+    }
+}
+
 test "projection aliases leave operation arguments and type names inside expressions" {
     for sql in [
         "qualified.name", "a + b", "a * b", "a BETWEEN b AND c", "a IS NOT NULL", "x IS FALSE",
@@ -36,7 +51,7 @@ test "projection aliases leave operation arguments and type names inside express
         "a OVERLAPS b", "s.data ? key", "s.data ? 'key'", "x ILIKE ANY y", "x NOT LIKE ANY y",
         "x IS NFKC NORMALIZED", "x IS NOT NFC NORMALIZED", "x OPERATOR(+) y",
         "FIRST_VALUE(s.x) RESPECT NULLS", "LAST_VALUE(x) IGNORE NULLS", "arr[1] 'value'",
-        r#"TIME(3) "12:34:56""#,
+        r#"TIME(3) "12:34:56""#, "x 'result'", "DATE(a) 'result'", "BINARY(a) 'result'",
     ] {
         let tokens = lex(sql, "postgres")
         let item = projection_item(tokens, 0, tokens.len(), "postgres")
@@ -45,9 +60,9 @@ test "projection aliases leave operation arguments and type names inside express
     for sql in [
         "a result", "a AS result", "a * price result", "CASE WHEN x THEN y END result",
         "over result", "to result", "interval '3' day result", "id! result",
-        "CAST(amount AS DECIMAL(10,2)) result", "DATE '2024-12-01' AS result", "x 'result'",
+        "CAST(amount AS DECIMAL(10,2)) result", "DATE '2024-12-01' AS result", r#"x "result""#,
         "a::timestamp with time zone result", r#"t."Mixed Case" "result""#,
-        "DATE(a) 'result'", "BINARY(a) 'result'", "a::integer unsigned 'result'",
+        r#"DATE(a) "result""#, r#"BINARY(a) "result""#,
         "ARRAY[1] 'result'", "x OPERATOR(+) y result", "s.AS result",
     ] {
         let tokens = lex(sql, "postgres")
@@ -55,6 +70,16 @@ test "projection aliases leave operation arguments and type names inside express
         assert item.start == 0 && item.end < tokens.len()
         assert item.alias is .Some(i) && unquote(tokens[i].text) == "result"
     }
+}
+
+test "PostgreSQL leaves UNSIGNED after an integer cast for the projection alias" {
+    let pg = lex("a::integer unsigned", "postgres")
+    let alias = projection_item(pg, 0, pg.len(), "postgres")
+    assert alias.end == 3 && alias.alias == .Some(3)
+    check_val_error("SELECT a::integer unsigned 'result'", "postgres", "end of statement, found: 'result'")
+    let generic = lex("a::integer unsigned 'result'", "generic")
+    let signed = projection_item(generic, 0, generic.len(), "generic")
+    assert signed.end == 4 && signed.alias == .Some(4) && unquote(generic[4].text) == "result"
 }
 
 test "the lexer determines string prefixes and projection aliases respect dialect operators" {
@@ -163,7 +188,12 @@ test "interval qualifiers consume a full value only where the unit is required" 
         }
         let cast = lex("cost::INTERVAL DAY", dialect)
         let modifier = dialect is "generic" | "postgres"
-        assert projection_item(cast, 0, cast.len(), dialect).alias.is_none() == modifier
+        // DuckDB accepts a trailing interval field in a cast, while
+        // INTERVAL(3) still leaves the next name as a projection alias.
+        let cast_modifier = modifier || dialect == "duckdb"
+        assert projection_item(cast, 0, cast.len(), dialect).alias.is_none() == cast_modifier
+        let named = lex("cost::INTERVAL AS DAY", dialect)
+        assert projection_item(named, 0, named.len(), dialect).alias == .Some(named.len() - 1)
         if !required {
             let precision = lex("INTERVAL(3) value", dialect)
             assert projection_item(precision, 0, precision.len(), dialect).alias.is_none() == modifier
@@ -175,11 +205,14 @@ test "interval qualifiers consume a full value only where the unit is required" 
     }
     let power = lex("INTERVAL -s.qty ^ s.x DAY", "postgres")
     assert projection_item(power, 0, power.len(), "postgres").alias.is_none()
+    let spark = lex("cost::INTERVAL DAY", "sparksql")
+    assert projection_item(spark, 0, spark.len(), "sparksql").alias.is_none()
 }
 
 test "T-SQL assignment uses only an outer equality with a bare identifier" {
     for sql in ["[Amount due] = price * units", "tag = CASE WHEN a = b THEN x ELSE y END",
-        "label == s.id", "[NULL] == s.x", "TRUE = s.x"] {
+        "label == s.id", "[NULL] == s.x", "TRUE = s.x", "INTERVAL = NULL", "TRIM = NULL"] {
+        check_val_accept("SELECT $sql FROM t", "mssql")
         let tokens = lex(sql, "mssql")
         let item = projection_item(tokens, 0, tokens.len(), "mssql")
         assert item.alias == .Some(0) && item.start == 2 && item.end == tokens.len()
@@ -205,6 +238,20 @@ test "Snowflake accepts END as an alias outside a CASE expression" {
         assert projection_item(tokens, 0, tokens.len(), "snowflake").alias.is_none()
         let named = lex("$expr END", "snowflake")
         assert projection_item(named, 0, named.len(), "snowflake").alias == .Some(tokens.len())
+    }
+}
+
+test "SQLite and Trino leave bare window keywords for projection aliases" {
+    for dialect in ["sqlite", "trino"] {
+        for sql in ["b() OVER", "max(d) FILTER", "max(d) FILTER (WHERE ok) OVER"] {
+            let tokens = lex(sql, dialect)
+            let item = projection_item(tokens, 0, tokens.len(), dialect)
+            assert item.alias == .Some(tokens.len() - 1) && item.end == tokens.len() - 1
+        }
+        for sql in ["dense_rank() OVER d", "max(d) FILTER (WHERE ok) OVER (ORDER BY d)"] {
+            let tokens = lex(sql, dialect)
+            assert projection_item(tokens, 0, tokens.len(), dialect).alias.is_none()
+        }
     }
 }
 
@@ -255,4 +302,15 @@ test "grouping operations differ from function calls and trailing GROUPING SETS 
     let call = lex("ROLLUP(a, b)", "postgres")
     assert !groups.contains(projection_group_key(pg, call, 0, call.len(), false))
     assert projection_test_groups("mysql", "ROLLUP(a, b)").contains("rollup(a, b)")
+}
+
+test "ClickHouse stars expand only when they are the complete projection" {
+    for expr in ["*", "t.*", "(*)", "(t.*)", "t.* EXCEPT (x)", "COLUMNS('a')"] {
+        let t = lex(expr, "clickhouse")
+        assert projection_item(t, 0, t.len(), "clickhouse").wildcard
+    }
+    for expr in ["x + *", "(x + t.*)", "(x, t.*)", "t.*.x", "*[1]", "t.*[1]", "t.* EXCEPT (x)[1]", "sum(*)"] {
+        let t = lex(expr, "clickhouse")
+        assert !projection_item(t, 0, t.len(), "clickhouse").wildcard
+    }
 }

@@ -1,0 +1,264 @@
+namespace flowscope
+
+test "Oracle flashback and sample values precede the table alias" {
+    for suffix in [
+        "VERSIONS BETWEEN SCN 1 AND MAXVALUE",
+        "VERSIONS PERIOD FOR business_time BETWEEN TIMESTAMP '2026-01-01 11:30:00' AND MAXVALUE",
+        "AS OF PERIOD FOR \"Period\" :when_time",
+        "PARTITION FOR (1,2) VERSIONS BETWEEN SCN MINVALUE AND 10 AS OF SCN :snapshot",
+        "SUBPARTITION (q1) SAMPLE BLOCK (10) SEED (42) AS OF TIMESTAMP SYSTIMESTAMP - 1",
+    ] {
+        let sql = "SELECT s.k AS picked FROM sales $suffix s JOIN dims d ON s.k=d.k"
+        assert extract_tables(parse_sql_with_dialect(sql, "oracle")?) == ["sales", "dims"]
+        let ctx = query_test_context("oracle")
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.issues.is_empty() && ctx.tracker.consumed.len() == 2
+        assert query_source_flow(ctx, "SALES", "K", "PICKED")
+        assert !query_source_flow(ctx, "DIMS", "K", "PICKED")
+        let req = completion_test_request("SELECT s.| FROM sales $suffix s")
+        req.dialect = "oracle"
+        let tables = completion_context(req).tables_in_scope
+        assert tables.len() == 1 && tables[0].name == "sales" && tables[0].alias == .Some("s")
+    }
+    let ctx = query_test_context("oracle")
+    let _ = query_test_sql(mut ctx, "SELECT versions.k FROM sales versions WHERE versions.id=1")
+    assert query_source_flow(ctx, "SALES", "K", "K")
+}
+
+test "Oracle remote names retain the database link across whitespace and comments" {
+    for table in ["sales@origin.site", "sales @origin.site", "sales /* link */ @ origin.site", "sales@ origin.site"] {
+        for (alias, qualifier) in [(" s", "s"), ("", "sales")] {
+            let sql = "SELECT $qualifier.k FROM $table AS OF SCN 1$alias"
+            assert extract_tables(parse_sql_with_dialect(sql, "oracle")?) == ["sales@origin.site"]
+            let ctx = query_test_context("oracle")
+            let _ = query_test_sql(mut ctx, sql)
+            assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["SALES@ORIGIN.SITE"]
+            assert query_source_flow(ctx, "SALES@ORIGIN.SITE", "K", "K")
+            assert !query_source_flow(ctx, "SALES", "K", "K")
+        }
+        let req = completion_test_request("SELECT s.| FROM $table AS OF SCN 1 s")
+        req.dialect = "oracle"
+        let tables = completion_context(req).tables_in_scope
+        assert tables.len() == 1 && tables[0].name == "sales@origin.site" && tables[0].alias == .Some("s")
+    }
+    let sql = "SELECT * FROM \"sales@home\""
+    assert extract_tables(parse_sql_with_dialect(sql, "oracle")?) == ["\"sales@home\""]
+}
+
+test "Oracle quoted links end at the same place in analysis, extraction and completion" {
+    for object in ["hr.sales", "hr.\"S.A\"", "hr.\"Sales@HQ\""] {
+        for separator in ["@", " @", "@ ", " /* gap */ @ "] {
+            let source = "$object$separator\"origin.site\""
+            let path = "$object@\"origin.site\""
+            let sql = "SELECT s.k FROM $source AS OF SCN 1 s"
+            assert extract_tables(parse_sql_with_dialect(sql, "oracle")?) == [path.clone()]
+            let ctx = query_test_context("oracle")
+            let _ = query_test_sql(mut ctx, sql)
+            let canonical = normalize_table(ctx.reg, path)
+            assert ctx.tracker.consumed.len() == 1 && query_source_flow(ctx, canonical, "K", "K")
+            let req = completion_test_request("SELECT s.| FROM $source AS OF SCN 1 s")
+            req.dialect = "oracle"
+            req.schema = .Some(SchemaMetadata { tables: [
+                SchemaTable { name: path.clone(), columns: [ColumnSchema { name: "linked_key" }] },
+            ] })
+            let tables = completion_context(req).tables_in_scope
+            assert tables.len() == 1 && tables[0].name == path && tables[0].alias == .Some("s")
+            assert completion_items(req).items.map { i => i.label.clone() } == ["linked_key"]
+        }
+    }
+}
+
+test "Oracle INSERT includes the complete database link and excludes the target columns" {
+    for (path, extracted, canonical) in [
+        ("sales @origin.site", "sales@origin.site", "SALES@ORIGIN.SITE"),
+        ("sales@ /* link */ origin.site", "sales@origin.site", "SALES@ORIGIN.SITE"),
+        ("\"表\" /* link */ @ origin.site", "\"表\"@origin.site", "表@ORIGIN.SITE"),
+        ("\"Sales\"@\"origin.site\"", "\"Sales\"@\"origin.site\"", "Sales@origin.site"),
+    ] {
+        let sql = "INSERT INTO hr.$path(k) SELECT k FROM src"
+        assert extract_tables(parse_sql_with_dialect(sql, "oracle")?) == ["hr.$extracted", "src"]
+        for enabled in [true, false] {
+            let ctx = query_test_context("oracle")
+            ctx.column_lineage = enabled
+            analyze_dml(mut ctx, lex(sql, "oracle"), "INSERT")
+            let target = node_id("table", "HR.$canonical")
+            assert ctx.tracker.produced.contains("HR.$canonical")
+            assert ctx.edge_ids.contains(edge_id(node_id("table", "SRC"), target))
+            assert ctx.nodes.any { n => n.id == target && n.label == canonical &&
+                n.canonical_name == .Some(CanonicalName { schema: .Some("HR"), name: canonical.clone() }) }
+            if enabled {
+                assert ctx.edge_ids.contains(edge_id(column_id(.Some(node_id("table", "SRC")), "K"),
+                    column_id(.Some(target), "K")))
+            }
+        }
+    }
+}
+
+test "Oracle write targets keep linked object metadata and point to the table token" {
+    for (prefix, rest) in [
+        ("INSERT INTO hr.", "(k) SELECT k FROM src"),
+        ("UPDATE hr.", " SET k=1 WHERE k=2"),
+        ("DELETE FROM hr.", " WHERE k=2"),
+        ("MERGE INTO hr.", " t USING src s ON (t.k=s.k) WHEN MATCHED THEN UPDATE SET k=s.k"),
+    ] {
+        let sql = "${prefix}sales@origin.site$rest"
+        let schema = SchemaMetadata { tables: [
+            SchemaTable { name: "hr.sales@origin.site", columns: [ColumnSchema { name: "k" }] },
+            SchemaTable { name: "src", columns: [ColumnSchema { name: "k" }] },
+        ] }
+        let result = analyze_at(AnalyzeRequest { dialect: "oracle", sql: sql.clone(), schema: .Some(schema) }, 0)
+        assert extract_tables(parse_sql_with_dialect(sql, "oracle")?)[0] == "hr.sales@origin.site"
+        assert result.issues.is_empty()
+        let span = Span { start: prefix.len(), end: prefix.len() + "sales".len() }
+        assert result.nodes.any { n => n.qualified_name == .Some("HR.SALES@ORIGIN.SITE") && n.name_spans == [span] &&
+            n.canonical_name == .Some(CanonicalName { schema: .Some("HR"), name: "SALES@ORIGIN.SITE" }) }
+        if !prefix.starts_with("INSERT") {
+            assert result.nodes.any { n => n.qualified_name == .Some("HR.SALES@ORIGIN.SITE.k") &&
+                n.canonical_name == .Some(CanonicalName { catalog: .Some("HR"), schema: .Some("SALES@ORIGIN.SITE"), name: "k" }) }
+        }
+    }
+}
+
+priv fn rel_oracle_catalog() -> SchemaMetadata {
+    SchemaMetadata { tables: [
+        SchemaTable { name: "sales", columns: [ColumnSchema { name: "local_key" }] },
+        SchemaTable { name: "sales@origin.site", columns: [ColumnSchema { name: "remote_key" }] },
+        SchemaTable { name: "\"Sales@Archive\"", columns: [ColumnSchema { name: "quoted_key" }] },
+        SchemaTable { name: "\"SALES@ORIGIN\"", columns: [ColumnSchema { name: "quoted_upper" }] },
+        SchemaTable { name: "sales@origin", columns: [ColumnSchema { name: "remote_short" }] },
+        SchemaTable { name: "\"Sales\"@origin", columns: [ColumnSchema { name: "remote_mixed" }] },
+        SchemaTable { name: "sales@other.site", columns: [ColumnSchema { name: "other_key" }] },
+    ] }
+}
+
+test "Oracle remote object bindings cannot shadow a local table or split a quoted at sign" {
+    for (qualified, expected) in [
+        ("SELECT sales.| FROM sales @origin.site", "remote_key"),
+        ("SELECT sales.| FROM sales@origin.site", "remote_key"),
+        ("SELECT sales.| FROM sales, sales@origin.site", ""),
+        ("SELECT sales.| FROM sales @origin.site, sales", ""),
+        ("SELECT sales.| FROM sales, sales@origin.site r", "local_key"),
+        ("SELECT r.| FROM sales, sales@origin.site r", "remote_key"),
+        ("SELECT \"Sales@Archive\".| FROM \"Sales@Archive\"", "quoted_key"),
+        ("SELECT \"SALES@ORIGIN\".| FROM \"SALES@ORIGIN\", sales@origin", "quoted_upper"),
+        ("SELECT sales.| FROM \"SALES@ORIGIN\", sales@origin", "remote_short"),
+        ("SELECT sales.| FROM \"Sales@Archive\"", ""),
+        ("SELECT \"SALES@ORIGIN\".| FROM sales@origin", ""),
+        ("SELECT \"Sales\".| FROM \"Sales\"@origin, sales@origin", "remote_mixed"),
+        ("SELECT sales.| FROM \"Sales\"@origin, sales@origin", "remote_short"),
+        ("SELECT sales.| FROM sales@origin.site, sales@other.site", ""),
+        ("SELECT o.| FROM sales@origin.site, sales@other.site o", "other_key"),
+    ] {
+        let request = completion_test_request(qualified)
+        request.dialect = "oracle"
+        request.schema = .Some(rel_oracle_catalog())
+        let labels = completion_items(request).items.map { item => item.label.clone() }
+        if expected.is_empty() { assert labels.is_empty() }
+        else { assert labels == [expected.clone()] }
+    }
+    for source in ["sales, sales@origin.site", "sales @origin.site, sales"] {
+        let ctx = query_test_context("oracle")
+        let _ = query_test_sql(mut ctx, "SELECT sales.k FROM $source")
+        assert ctx.issues.any { issue => issue.message.contains("ambiguous") }
+        assert !query_source_flow(ctx, "SALES", "K", "K") && !query_source_flow(ctx, "SALES@ORIGIN.SITE", "K", "K")
+    }
+    let ctx = query_test_context("oracle")
+    let _ = query_test_sql(mut ctx, "SELECT l.k local_k, r.k remote_k FROM sales l JOIN sales@origin.site r ON l.k=r.k")
+    assert query_source_flow(ctx, "SALES", "K", "LOCAL_K") && query_source_flow(ctx, "SALES@ORIGIN.SITE", "K", "REMOTE_K")
+    let quoted = query_test_context("oracle")
+    let _ = query_test_sql(mut quoted, "SELECT \"SALES@ORIGIN\".k literal_k, sales.k remote_k FROM \"SALES@ORIGIN\", sales@origin")
+    assert query_source_flow(quoted, "\"SALES@ORIGIN\"", "K", "LITERAL_K")
+    assert query_source_flow(quoted, "SALES@ORIGIN", "K", "REMOTE_K")
+    assert !query_source_flow(quoted, "SALES@ORIGIN", "K", "LITERAL_K")
+    for sql in [
+        "SELECT sales.k FROM \"Sales@Archive\"",
+        "SELECT site.k FROM sales@origin.site",
+        "SELECT sales.k FROM sales@origin.site r",
+        "SELECT \"SALES@ORIGIN\".k FROM sales@origin",
+    ] {
+        let missing = query_test_context("oracle")
+        let _ = query_test_sql(mut missing, sql)
+        assert missing.issues.any { issue => issue.code == "UNRESOLVED_REFERENCE" }
+        assert !missing.nodes.any { n => n.node_type == "column" && n.qualified_name.is_some() }
+    }
+}
+
+test "Oracle local and linked stars keep their original owners" {
+    for source in ["sales, sales@origin.site", "sales@origin.site, sales"] {
+        let ctx = query_test_context("oracle")
+        ctx.reg = schema_new(.Some(rel_oracle_catalog()), "oracle", mut ctx.issues)
+        let fields = query_test_sql(mut ctx, "SELECT * FROM $source")
+        assert fields.len() == 2 && ctx.issues.is_empty()
+        assert query_source_flow(ctx, "SALES", "LOCAL_KEY", "LOCAL_KEY")
+        assert query_source_flow(ctx, "SALES@ORIGIN.SITE", "REMOTE_KEY", "REMOTE_KEY")
+        let amb = query_test_context("oracle")
+        amb.reg = schema_new(.Some(rel_oracle_catalog()), "oracle", mut amb.issues)
+        assert query_test_sql(mut amb, "SELECT sales.* FROM $source").is_empty()
+        assert amb.issues.any { issue => issue.message.contains("ambiguous") }
+    }
+}
+
+test "Oracle link components stay with the object in table and column metadata" {
+    let prefix = "SELECT 'π' FROM dual; SELECT a.k AS l, b.k AS r FROM hr."
+    let path = "\"表\" /* link */ @ origin.site"
+    let sql = "$prefix$path a JOIN hr.\"表\"@other.site b ON a.k=b.k"
+    let result = analyze_at(AnalyzeRequest { dialect: "oracle", sql }, 0)
+    assert result.issues.is_empty()
+    let owner = "HR.表@ORIGIN.SITE"
+    let tail = Span { start: prefix.len() + 1, end: prefix.len() + 1 + "表".len() }
+    assert result.nodes.any { n => n.id == node_id("table", owner) && n.label == "表@ORIGIN.SITE" &&
+        n.name_spans == [tail] && n.canonical_name == .Some(CanonicalName { schema: .Some("HR"), name: "表@ORIGIN.SITE" }) }
+    for link in ["ORIGIN.SITE", "OTHER.SITE"] {
+        let name = "表@$link"
+        let id = node_id("column", "HR.$name.k")
+        assert result.nodes.any { n => n.id == id &&
+            n.canonical_name == .Some(CanonicalName { catalog: .Some("HR"), schema: .Some(name.clone()), name: "k" }) }
+        assert result.edges.any { e => e.source == node_id("table", "HR.$name") && e.target == id }
+        assert result.resolved_schema is .Some(schema) &&
+            schema.tables.any { t => t.name == name && t.schema == .Some("HR") && t.catalog.is_none() }
+    }
+}
+
+test "Oracle partitioned outer joins keep keys separate from aliases and constraints" {
+    for (source, kind, condition) in [
+        ("src a PARTITION BY (a.k) LEFT JOIN dst b ON a.k=b.k", "LEFT", "a.k = b.k"),
+        ("src a RIGHT OUTER JOIN dst b PARTITION BY (TRUNC(b.d), NVL(b.k, 0)) USING(k)", "RIGHT", "USING (k)"),
+        ("src a NATURAL RIGHT JOIN dst b PARTITION BY (b.k)", "RIGHT", "NATURAL"),
+    ] {
+        let sql = "SELECT a.k, b.x FROM $source"
+        assert extract_tables(parse_sql_with_dialect(sql, "oracle")?) == ["src", "dst"]
+        let ctx = query_test_context("oracle")
+        let _ = query_test_sql(mut ctx, sql)
+        let dst = node_id("table", "DST")
+        assert ctx.joins.lookup(dst) == .Some(kind.clone())
+        assert ctx.join_conditions.lookup(dst) == .Some(condition.clone())
+        assert query_source_flow(ctx, "SRC", "K", "K") && query_source_flow(ctx, "DST", "X", "X")
+    }
+    let sql = "SELECT b.x FROM src a JOIN dst b ON a.k=b.k PARTITION BY (b.x) RIGHT JOIN q ON b.k=q.k"
+    let _ = parse_sql_with_dialect(sql, "oracle")?
+    let ctx = query_test_context("oracle")
+    let _ = query_test_sql(mut ctx, sql)
+    assert ctx.join_conditions.lookup(node_id("table", "DST")) == .Some("a.k = b.k")
+    assert ctx.join_conditions.lookup(node_id("table", "Q")) == .Some("b.k = q.k")
+}
+
+test "Oracle version and partition scalar subqueries are independent reads" {
+    let version = "VERSIONS BETWEEN SCN (SELECT min(k) FROM low_bound) AND (SELECT max(k) FROM high_bound)"
+    let keys = "PARTITION BY (b.k, (SELECT k FROM partition_keys))"
+    let sql = "SELECT a.k, b.x FROM src a LEFT JOIN dst $version b $keys ON a.k=b.k"
+    assert extract_tables(parse_sql_with_dialect(sql, "oracle")?) == ["src", "dst"]
+    for enabled in [true, false] {
+        let ctx = query_test_context("oracle")
+        ctx.column_lineage = enabled
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.tracker.consumed.map { r => r.canonical.clone() } ==
+            ["SRC", "DST", "LOW_BOUND", "HIGH_BOUND", "PARTITION_KEYS"]
+        assert ctx.joins.len() == 1 && ctx.joins.lookup(node_id("table","DST")) == .Some("LEFT")
+        assert ctx.join_conditions.lookup(node_id("table","DST")) == .Some("a.k = b.k")
+        assert ctx.edges.all { e => ctx.node_index.contains(e.source) && ctx.node_index.contains(e.target) }
+        if enabled {
+            assert query_source_flow(ctx, "SRC", "K", "K") && query_source_flow(ctx, "DST", "X", "X")
+            assert !query_source_flow(ctx, "PARTITION_KEYS", "K", "K")
+        } else { assert !ctx.nodes.any { n => n.node_type == "column" } }
+    }
+}

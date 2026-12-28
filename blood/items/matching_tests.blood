@@ -1,14 +1,22 @@
 namespace flowscope
 
-test "completion qualifiers use the last quoted or bare name at a UTF-8 boundary" {
-    let quoted = "SELECT \"Mi Tabla 東京\" .   "
-    assert items_qualifier(quoted, quoted.len()) == .Some("Mi Tabla 東京")
-    assert items_qualifier("schema.table.", 13) == .Some("table")
-    assert items_qualifier("SELECT u.em", 11) == .Some("u")
-    assert items_qualifier("SELECT u. em", 12).is_none()
-    assert items_qualifier("users", 7).is_none()
-    assert items_qualifier("SELECT 🎉.", 8).is_none()
-    assert items_qualifier("SELECT 🎉.", 12).is_none()
+priv fn items_test_qualifier(sql: str, dialect: str = "generic") -> Vec<str> {
+    items_qualifier(lex(sql, dialect), sql.len())
+}
+
+test "completion qualifiers preserve catalog paths, delimiters and Unicode" {
+    assert items_test_qualifier("SELECT \"Mi Tabla 東京\" .   ") == ["Mi Tabla 東京"]
+    assert items_test_qualifier("schema.table.") == ["schema", "table"]
+    assert items_test_qualifier("SELECT u.em") == ["u"]
+    assert items_test_qualifier("SELECT u. em") == ["u"]
+    assert items_test_qualifier("SELECT u./* note */em") == ["u"]
+    assert items_test_qualifier("users").is_empty()
+    assert items_test_qualifier("SELECT 🎉.").is_empty()
+    assert items_test_qualifier("SELECT ü.", "postgres") == ["ü"]
+    assert items_test_qualifier("SELECT [a]] b].", "mssql") == ["a] b"]
+    assert items_test_qualifier("SELECT `a`` b`.e", "mysql") == ["a` b"]
+    assert items_test_qualifier("SELECT 1.2").is_empty()
+    assert items_test_qualifier("SELECT 'u.id'").is_empty()
 }
 
 test "completion triggers honor token interiors and Unicode whitespace" {

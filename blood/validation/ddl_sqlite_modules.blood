@@ -1,0 +1,162 @@
+namespace flowscope
+
+// Virtual table modules have independent argument grammars. A module
+// supplied by an extension can still declare a plain list of names.
+priv fn val_sqlite_module(mut p: ValParser, table: u64, temporary: bool) fails { ValError } {
+    let at = p.i
+    val_sqlite_ident(mut p)?
+    let module = upper(unquote(p.t[at].text))
+    if module is "RTREE" | "RTREE_I32" { val_sqlite_rtree(mut p)? }
+    else if module == "FTS5VOCAB" { val_sqlite_vocab(mut p, temporary)? }
+    else if val_matches(p, "(") {
+        if module == "FTS5" {
+            if upper(unquote(p.t[table].text)) == "RANK" {
+                p.i = table
+                fail val_expected(p, "a non-reserved FTS5 table name")
+            }
+            val_sqlite_fts5(mut p)?
+        } else if module is "FTS3" | "FTS4" { val_sqlite_fts34(mut p, module == "FTS4")? }
+        else { val_names(mut p)? }
+    }
+}
+
+// The older modules also allow column declarations with a type or key.
+// FTS5's UNINDEXED marker does not belong to these column definitions.
+priv fn val_sqlite_module_column(mut p: ValParser, rtree: bool = false) fails { ValError } {
+    if rtree { val_sqlite_ident(mut p)? }
+    else { val_ident(mut p)? }
+    if val_kind(p, "word") && val_builtin_type(p.t, p.i, "sqlite") { val_type(mut p)? }
+    if val_take(mut p, "PRIMARY") { val_need(mut p, "KEY")? }
+    else { let _ = val_take(mut p, "UNIQUE") }
+}
+
+// RTree indexes have a row id, one to five coordinate pairs and then
+// optional auxiliary columns. Once a '+' appears every column needs one.
+priv fn val_sqlite_rtree(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    val_sqlite_module_column(mut p, true)?
+    let dimensions: u64 = 0
+    let auxiliary: u64 = 0
+    while val_take(mut p, ",") {
+        if val_take(mut p, "+") {
+            if dimensions == 0 { fail val_expected(p, "a coordinate pair before auxiliary columns") }
+            if p.i >= p.t.len() || p.t[p.i - 1].end != p.t[p.i].start {
+                fail val_expected(p, "an auxiliary column name immediately after +")
+            }
+            auxiliary += 1
+            if 1 + dimensions * 2 + auxiliary > 100 { fail val_expected(p, "at most 100 RTree columns") }
+        } else {
+            if auxiliary > 0 { fail val_expected(p, "+ before an auxiliary column") }
+            if dimensions == 5 { fail val_expected(p, "at most five RTree dimensions") }
+            dimensions += 1
+            val_sqlite_module_column(mut p, true)?
+            val_need(mut p, ",")?
+        }
+        val_sqlite_module_column(mut p, true)?
+    }
+    if dimensions == 0 { fail val_expected(p, "a coordinate pair") }
+    val_need(mut p, ")")?
+}
+
+// Only a TEMP vocabulary table can name a database explicitly.
+priv fn val_sqlite_vocab(mut p: ValParser, temporary: bool) fails { ValError } {
+    val_need(mut p, "(")?
+    val_ident(mut p)?
+    val_need(mut p, ",")?
+    if temporary && val_next_is(p, ",") {
+        val_ident(mut p)?
+        p.i += 1
+    }
+    if !val_ident_at(p) || !(upper(unquote(p.t[p.i].text)) is "ROW" | "COL" | "INSTANCE") {
+        fail val_expected(p, "ROW, COL or INSTANCE")
+    }
+    p.i += 1
+    val_need(mut p, ")")?
+}
+
+// Prefix lengths are decimal lists inside one module argument. FTS4
+// permits zero and uses commas. FTS5 also accepts spaces and limits each
+// index to 1..999 characters and the sum of all directives to 31 indexes.
+priv fn val_sqlite_prefixes(mut p: ValParser, fts5: bool, mut count: u64) fails { ValError } {
+    if !(val_kind(p, "string") || val_kind(p, "quoted") || val_kind(p, "number")) {
+        fail val_expected(p, if fts5 { "integer or quoted FTS5 prefix lengths" } else { "integer or quoted FTS4 prefix lengths" })
+    }
+    let text = unquote(p.t[p.i].text)
+    let i: u64 = 0
+    if fts5 { while i < text.len() && text.byte(i) == ' ' { i += 1 } }
+    while i < text.len() {
+        let start = i
+        while i < text.len() && std.text.is_ascii_digit(text.byte(i)) { i += 1 }
+        if i == start { fail val_expected(p, "decimal prefix lengths") }
+        count += 1
+        if fts5 {
+            let length = std.num.parse_u64(text[start..i]) ?? 0
+            if length == 0 || length > 999 { fail val_expected(p, "an FTS5 prefix length from 1 to 999") }
+            if count > 31 { fail val_expected(p, "at most 31 FTS5 prefixes") }
+        }
+        if i == text.len() { break }
+        let spaces = fts5 && text.byte(i) == ' '
+        if spaces { while i < text.len() && text.byte(i) == ' ' { i += 1 } }
+        if i < text.len() && text.byte(i) == ',' {
+            i += 1
+            if fts5 { while i < text.len() && text.byte(i) == ' ' { i += 1 } }
+            if i == text.len() { fail val_expected(p, "a prefix length after the comma") }
+        } else if !spaces { fail val_expected(p, "a prefix length separator") }
+    }
+    p.i += 1
+}
+
+priv fn val_sqlite_fts34(mut p: ValParser, fts4: bool) fails { ValError } {
+    val_need(mut p, "(")?
+    let tokenizer = false
+    let compress = false
+    let uncompress = false
+    let prefixes: u64 = 0
+    loop {
+        if !val_next_is(p, "=") { val_sqlite_module_column(mut p)? }
+        else if val_matches(p, "TOKENIZE") {
+            if tokenizer { fail val_expected(p, "a single TOKENIZE directive") }
+            tokenizer = true
+            p.i += 2
+            val_sqlite_fts34_tokenizer(mut p)?
+        } else if fts4 {
+            let at = p.i
+            if !(val_key(p) is "MATCHINFO" | "ORDER" | "PREFIX" | "CONTENT" | "LANGUAGEID" |
+                "COMPRESS" | "UNCOMPRESS" | "NOTINDEXED") { fail val_expected(p, "FTS4 option") }
+            p.i += 2
+            if p.t[at].word("PREFIX") { val_sqlite_prefixes(mut p, false, mut prefixes)? }
+            else {
+                if !val_ident_at(p) { fail val_expected(p, "an FTS4 option value") }
+                if p.t[at].word("MATCHINFO") && upper(unquote(p.t[p.i].text)) != "FTS3" { fail val_expected(p, "FTS3") }
+                if p.t[at].word("ORDER") && !(upper(unquote(p.t[p.i].text)) is "ASC" | "DESC") {
+                    fail val_expected(p, "ASC or DESC")
+                }
+                if p.t[at].word("COMPRESS") { compress = true }
+                if p.t[at].word("UNCOMPRESS") { uncompress = true }
+                val_ident(mut p)?
+            }
+        } else { fail val_expected(p, "FTS3 column or TOKENIZE") }
+        if !val_take(mut p, ",") { break }
+    }
+    if compress != uncompress { fail val_expected(p, "both COMPRESS and UNCOMPRESS") }
+    val_need(mut p, ")")?
+}
+
+// unicode61 accepts a list of separately quoted name=value arguments.
+priv fn val_sqlite_fts34_tokenizer(mut p: ValParser) fails { ValError } {
+    if !val_ident_at(p) || unquote(p.t[p.i].text).trim().is_empty() {
+        fail val_expected(p, "a tokenizer name")
+    }
+    let unicode = upper(unquote(p.t[p.i].text)) == "UNICODE61"
+    val_ident(mut p)?
+    while val_kind(p, "quoted") || val_plain_literal(p) {
+        let argument = unquote(p.t[p.i].text)
+        if unicode {
+            if !argument.starts_with("tokenchars=") && !argument.starts_with("separators=") &&
+                !(argument is "remove_diacritics=0" | "remove_diacritics=1" | "remove_diacritics=2") {
+                fail val_expected(p, "a unicode61 tokenizer option")
+            }
+        } else if argument.is_empty() { fail val_expected(p, "a tokenizer argument") }
+        p.i += 1
+    }
+}

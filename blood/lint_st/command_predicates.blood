@@ -1,0 +1,252 @@
+namespace flowscope
+
+// The statement has already passed lint validation. Revisit its
+// expression boundaries with the same dialect extensions, including
+// chained comparisons and postfix casts unavailable in strict SQL.
+priv fn st_command_cursor(doc: LintInput, start: u64, end: u64) -> ValParser {
+    ValParser { t: doc.tokens.view_of()[..end], i: start, sql: doc.sql, dialect: doc.dialect,
+        lint_extensions: val_lint_extensions(doc.dialect) }
+}
+
+// Expressions can end before a second assignment, a MERGE action, a
+// procedural keyword or a DDL option. Ask the same grammar that parsed
+// the command for the boundary, including any nested CASE expressions.
+priv fn st_predicate_expr(
+    doc: LintInput, start: u64, end: u64, index: u64, mut issues: Vec<Issue>
+) -> u64 {
+    if start >= end { return start }
+    let p = st_command_cursor(doc, start, end)
+    if (try val_expr(mut p)).is_err() || p.i <= start { return start }
+    st_constant_range(doc, start, p.i, index, mut issues)
+    p.i
+}
+
+// SET x = x is an assignment. In SET x = y = y only the second equals
+// sign belongs to a comparison. Tuple and subscript targets can contain
+// commas and nested expressions of their own.
+priv fn st_assignment_predicates(
+    doc: LintInput, start: u64, end: u64, index: u64, mut issues: Vec<Issue>
+) -> u64 {
+    let p = st_command_cursor(doc, start, end)
+    let last = start
+    while p.i < end {
+        if dialect_family(doc.dialect) == "mssql" {
+            // A capture such as @v = k += expr is a single assignment.
+            // The first operator belongs to SET. A second equals sign
+            // can still be a comparison in the lint grammar.
+            let target = p.i
+            if (try val_mssql_assignment(mut p)).is_err() { break }
+            let first = st_qualified_end(doc.tokens, target, p.i, doc.dialect)
+            let rhs = st_command_cursor(doc, first, p.i)
+            if !val_take(mut rhs, "=") { let _ = val_mssql_compound_assignment(mut rhs) }
+            st_constant_range(doc, rhs.i, p.i, index, mut issues)
+            last = p.i
+            if !val_take(mut p, ",") { break }
+            continue
+        }
+        if val_key(p) == "(" {
+            if (try val_dml_columns(mut p)).is_err() { break }
+        } else if (try val_dml_column(mut p)).is_err() { break }
+        if !val_take(mut p, "=") && !val_take(mut p, ":=") { break }
+        let first = p.i
+        p.i = st_predicate_expr(doc, first, end, index, mut issues)
+        if p.i == first { break }
+        last = p.i
+        if !val_take(mut p, ",") { break }
+    }
+    last
+}
+
+// MySQL SET accepts scoped system settings, user variables and
+// character-set options in one list. Parse the complete command and
+// visit only the value after each top-level assignment operator.
+priv fn st_mysql_settings(
+    doc: LintInput, start: u64, end: u64, index: u64, mut issues: Vec<Issue>
+) -> u64 {
+    let p = st_command_cursor(doc, start, end)
+    if (try val_set(mut p)).is_err() { return start + 1 }
+    let t = doc.tokens
+    let value = p.i
+    for i in start + 1..p.i {
+        if t[i].depth != t[start].depth { continue }
+        if t[i].text == "," {
+            if value < i { st_constant_range(doc, value, i, index, mut issues) }
+            value = p.i
+        } else if value == p.i && (t[i].upper is "=" | ":=" | "TO") { value = i + 1 }
+    }
+    if value < p.i { st_constant_range(doc, value, p.i, index, mut issues) }
+    p.i
+}
+
+priv fn st_mutation_predicates(
+    doc: LintInput, start: u64, end: u64, index: u64, mut issues: Vec<Issue>
+) {
+    let t = doc.tokens
+    let merge = t[start].word("MERGE")
+    let insert = t[start].upper is "INSERT" | "REPLACE"
+    let mssql = dialect_family(doc.dialect) == "mssql"
+    let second_output = end
+    let i = start + 1
+    if mssql {
+        let target = st_mssql_dml_target(t, start, end, doc.dialect)
+        if target < end {
+            if t[i].word("TOP") { st_constant_range(doc, i + 1, target, index, mut issues) }
+            i = target + 1
+        }
+    }
+    while i < end {
+        let at = i
+        i += 1
+        if t[at].depth != t[start].depth || t[at - 1].text == "." { continue }
+        if insert && (lint_select_keyword(t[at], doc.dialect) || t[at].word("WITH")) &&
+            lint_command_query(doc, start, at, end) is .Some(query) {
+            // The SELECT visitor owns expressions up to ON CONFLICT,
+            // ON DUPLICATE KEY UPDATE or RETURNING.
+            i = query.end
+            continue
+        }
+        if t[at].word("SET") || (insert && t[at].word("UPDATE") && t[at - 1].word("KEY")) {
+            i = st_assignment_predicates(doc, i, end, index, mut issues)
+        } else if mssql && t[at].word("OUTPUT") {
+            let p = st_command_cursor(doc, i, end)
+            if (try val_mssql_output_list(mut p)).is_err() { continue }
+            let first = i
+            for part in i..=p.i {
+                if part < p.i && (t[part].depth != t[at].depth || t[part].text != ",") { continue }
+                // After INTO the lint grammar treats a second list as
+                // command arguments. A leading @parameter = is a binding.
+                let begin = if at == second_output { st_mssql_assignment(t, first, part, doc.dialect) } else { first }
+                st_constant_range(doc, begin, st_projection_end(t, begin, part, doc.dialect), index, mut issues)
+                first = part + 1
+            }
+            // The destination can itself be named output. Only a
+            // following OUTPUT starts a second list of expressions.
+            if val_take(mut p, "INTO") && (try val_mssql_output_target(mut p)).is_ok() &&
+                (val_key(p) != "(" || (try val_names(mut p)).is_ok()) {
+                second_output = p.i
+            }
+            i = p.i
+        } else if insert && t[at].word("CONFLICT") && t[at - 1].word("ON") && i < end && t[i].text == "(" {
+            let close = std.num.min(matching_paren(t, i), end)
+            st_constant_range(doc, i + 1, close, index, mut issues)
+            i = close
+        } else if t[at].word("WHERE") || (t[at].word("ON") && !insert) {
+            i = st_predicate_expr(doc, i, end, index, mut issues)
+        } else if merge && t[at].word("WHEN") {
+            let p = st_command_cursor(doc, i, end)
+            let _ = val_take(mut p, "NOT")
+            if !val_take(mut p, "MATCHED") { continue }
+            if val_take(mut p, "BY") && (val_key(p) is "SOURCE" | "TARGET") { p.i += 1 }
+            if val_take(mut p, "AND") { i = st_predicate_expr(doc, p.i, end, index, mut issues) }
+        } else if t[at].word("RETURNING") || (i < end && t[at].word("ORDER") && t[i].word("BY")) {
+            let first = if t[at].word("ORDER") { i + 1 } else { i }
+            let p = st_command_cursor(doc, first, end)
+            let parsed = if t[at].word("ORDER") { try val_order_terms(mut p, true) } else { try val_projection(mut p) }
+            if parsed.is_ok() {
+                st_constant_range(doc, first, p.i, index, mut issues)
+                i = p.i
+            }
+        }
+    }
+}
+
+// EXECUTE can invoke a prepared statement, bind parameters to dynamic
+// SQL, or run a task with configuration options. Only arguments are
+// expressions. In particular, T-SQL argument names can be assignments.
+priv fn st_execute_predicates(
+    doc: LintInput, start: u64, end: u64, index: u64, mut issues: Vec<Issue>
+) {
+    let t = doc.tokens
+    let p = st_command_cursor(doc, start + 1, end)
+    let mssql = dialect_family(doc.dialect) == "mssql"
+    if mssql && val_mssql_variable(p) && val_next(p) == "=" { p.i += 2 }
+    if val_key(p) == "IMMEDIATE" && val_next(p) != "(" {
+        while p.i < end && val_key(p) != ";" &&
+            (t[p.i].depth != t[start].depth || val_key(p) != "USING") { p.i += 1 }
+        if !val_take(mut p, "USING") { return }
+    } else {
+        if val_key(p) != "(" && (try val_name(mut p)).is_err() { return }
+        if !val_take(mut p, "(") && !val_take(mut p, "USING") && !mssql { return }
+    }
+    while p.i < end {
+        if mssql && val_mssql_variable(p) && val_next(p) == "=" { p.i += 2 }
+        let first = p.i
+        p.i = st_predicate_expr(doc, first, end, index, mut issues)
+        if first == p.i { break }
+        if mssql && (val_key(p) is "OUTPUT" | "OUT") { p.i += 1 }
+        if val_take(mut p, "AS") && val_ident_at(p) { p.i += 1 }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+// SELECT stages already have ordinary query scopes. Here each other
+// stage ends where the pipe grammar resumes, including in nested pipes.
+priv fn st_pipe_predicates(doc: LintInput, stage: Span, index: u64, mut issues: Vec<Issue>) {
+    let t = doc.tokens
+    let first = stage.start + 1
+    match t[stage.start].upper {
+        "SET" => { let _ = st_assignment_predicates(doc, first, stage.end, index, mut issues) },
+        "WHERE" | "LIMIT" | "ORDER" | "CALL" => st_constant_range(doc, first, stage.end, index, mut issues),
+        "EXTEND" | "AGGREGATE" => {
+            let p = st_command_cursor(doc, first, stage.end)
+            while p.i < stage.end {
+                if val_take(mut p, "GROUP") {
+                    let _ = val_pair(mut p, "AND", "ORDER")
+                    if !val_take(mut p, "BY") { break }
+                }
+                let begin = p.i
+                if (try val_pipe_item(mut p)).is_err() { break }
+                st_constant_range(doc, begin, st_projection_end(t, begin, p.i, doc.dialect), index, mut issues)
+                if !val_take(mut p, ",") && val_key(p) != "GROUP" { break }
+            }
+        },
+        _ => {
+            if query_pipe_join(t, stage, doc.dialect) is .Some(join) &&
+                join.clause < join.clause_end && t[join.clause].word("ON") {
+                st_constant_range(doc, join.clause + 1, join.clause_end, index, mut issues)
+            }
+        },
+    }
+}
+
+// Some commands contain expressions outside a SELECT or mutation.
+// VALUES rows can also occur as derived sources or as CTE bodies.
+priv fn st_command_predicates(
+    doc: LintInput, start: u64, end: u64, object: u64, index: u64, mut issues: Vec<Issue>
+) {
+    let t = doc.tokens
+    let head = t[start]
+    let has_op = for i in start + 1..end {
+        if t[i].text is "=" | "!=" | "<>" { break true }
+    } else { false }
+    if !has_op { return }
+    if head.word("REPLACE") { st_mutation_predicates(doc, start, end, index, mut issues) }
+    if head.upper is "CALL" | "DO" {
+        st_constant_range(doc, start + 1, end, index, mut issues)
+    }
+    let routine = object < end && (t[object].upper is "FUNCTION" | "MACRO")
+    let index_ddl = object < end && t[object].word("INDEX")
+    let keys = index_ddl
+    let i = start
+    while i < end {
+        let at = i
+        i += 1
+        if at > start && t[at - 1].text == "." { continue }
+        if lint_values_keyword(t, at, end, doc.dialect) && (at == start || !t[at - 1].word("DEFAULT")) {
+            let p = st_command_cursor(doc, i, end)
+            if (try val_values(mut p)).is_ok() { st_constant_range(doc, i, p.i, index, mut issues) }
+        }
+        if t[at].depth != head.depth { continue }
+        if keys && t[at].text == "(" {
+            keys = false
+            st_constant_range(doc, i, std.num.min(matching_paren(t, at), end), index, mut issues)
+        } else if ((index_ddl || head.word("COPY")) && t[at].word("WHERE")) ||
+            (routine && t[at].word("AS") && (doc.dialect is "bigquery" | "duckdb")) ||
+            (at == start && (t[at].word("ASSERT") || dialect_family(doc.dialect) == "mssql" &&
+                (t[at].upper is "PRINT" | "RETURN"))) {
+            i = st_predicate_expr(doc, i, end, index, mut issues)
+        } else if at == start && (head.upper is "EXEC" | "EXECUTE") {
+            st_execute_predicates(doc, at, end, index, mut issues)
+        }
+    }
+}

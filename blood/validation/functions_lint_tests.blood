@@ -1,0 +1,199 @@
+namespace flowscope
+
+test "lint keeps NOT predicates distinct from a new expression after PRIOR or a call argument" {
+    for (dialect, sql) in [
+        ("sqlite", "SELECT PRIOR @p, PRIOR 1 FROM t"),
+        ("bigquery", "SELECT PRIOR NOT t.valid FROM t"),
+        ("postgres", "SELECT PRIOR NOT t.valid FROM t"),
+        ("ansi", "SELECT f(CONNECT_BY_ROOT CURRENT_DATE, v NOT t.valid, v PRIOR t.id) FROM t"),
+    ] { check_query_lint_only(sql, dialect) }
+    let config = fix_config(["LINT_LT_001"])
+    for sql in ["SELECT prior NOT IN (1, 2)", "SELECT f(x NOT LIKE 'n%')", "SELECT prior NOT BETWEEN 1 AND 2"] {
+        assert !fix_errors(lint_source(sql, "ansi", config, .None), "PARSE_ERROR")
+    }
+    for (dialect, sql) in [
+        ("bigquery", "SELECT PRIOR NOT FROM t"),
+        ("ansi", "SELECT f(x NOT)"),
+        ("ansi", "SELECT f(x NOT +)"),
+        ("postgres", "SELECT PRIOR NOT + FROM t"),
+    ] { assert fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR") }
+}
+
+test "SQLFluff reads whole SELECT arguments and delimits nested calls at their own depth" {
+    for dialect in ["ansi", "postgres", "trino", "bigquery", "sqlite", "mssql", "clickhouse", "mysql", "sparksql"] {
+        check_query_lint_only("SELECT f(SELECT k FROM q) FROM t", dialect)
+        check_query_lint_only("SELECT f(x, SELECT g(k, v) FROM q WHERE k > 4) FROM t", dialect)
+        check_query_lint_only("SELECT f(SELECT k FROM q, 0) FROM t", dialect)
+    }
+    for (dialect, body) in [
+        ("postgres", "SELECT 1 UNION ALL SELECT 2"),
+        ("postgres", "SELECT 1 FROM q ORDER BY k"),
+        ("mssql", "SELECT 1 FROM q ORDER BY k"),
+        ("sqlite", "WITH a AS (SELECT k FROM q) SELECT k FROM a"),
+        ("ansi", "SELECT k, v FROM q WHERE k > 4"),
+        ("bigquery", "SELECT 1, SELECT 2"),
+    ] { check_query_lint_only("SELECT f($body) FROM t", dialect) }
+    check_query_lint_only("SELECT window(SELECT 1), fetch(SELECT 1), offset(SELECT 1) FROM t", "postgres")
+}
+
+test "commas in SELECT arguments respect projection, source and ordering scopes" {
+    for (d, body, inner) in [
+        ("databricks", "SELECT * EXCEPT (pos), k", "SELECT * EXCEPT (pos)"),
+        ("bigquery", "SELECT t.* EXCEPT (a, b), k", "SELECT t.* EXCEPT (a, b)"),
+        ("ansi", "SELECT id, id", "SELECT id"),
+        ("mssql", "SELECT id, id", "SELECT id, id"),
+        ("postgres", "SELECT f(k, 1) FROM t, id", "SELECT f(k, 1) FROM t"),
+        ("duckdb", "SELECT k FROM t, u", "SELECT k FROM t, u"),
+        ("sqlite", "SELECT k FROM t, 0", "SELECT k FROM t"),
+        ("trino", "SELECT k FROM t ORDER BY k, v", "SELECT k FROM t ORDER BY k, v"),
+        ("trino", "SELECT a ORDER BY t.k, 2, SELECT 1", "SELECT a ORDER BY t.k, 2, SELECT 1"),
+        ("sqlite", "SELECT a ORDER BY t.k, 2, SELECT 1", "SELECT a ORDER BY t.k, 2, SELECT 1"),
+        ("mssql", "SELECT a GROUP BY t.k, 2, SELECT 1", "SELECT a GROUP BY t.k, 2"),
+        ("mssql", "SELECT a FROM s, SELECT 1", "SELECT a FROM s"),
+        ("trino", "SELECT k FROM t, id + 1", "SELECT k FROM t, id"),
+        ("mssql", "SELECT k FROM t WHERE id > 0, id", "SELECT k FROM t WHERE id > 0"),
+    ] {
+        let t = lex("f($body)", d)
+        let end = val_lint_call_query_end(t.view_of(), 2, t.len(), d)
+        assert t[end - 1].end == 2 + inner.len()
+    }
+}
+
+test "lint distinguishes set operands from repeated expressions in function arguments" {
+    for (dialect, body) in [
+        ("postgres", "SELECT x, y UNION SELECT a, b FROM src"),
+        ("redshift", "SELECT a FROM x, y UNION (SELECT 1, 2)"),
+        ("ansi", "SELECT x UNION (SELECT y, 2)"),
+        ("sqlite", "SELECT COUNT(*) UNION (SELECT y, 2)"),
+        ("ansi", "t.x EXCEPT (SELECT a FROM b)"),
+        ("mssql", "SELECT a MINUS (SELECT b)"),
+        ("bigquery", "x UNION (SELECT a)"),
+        ("trino", "t.x MINUS (SELECT b, c FROM w)"),
+    ] { check_query_lint_only("SELECT f($body) FROM root", dialect) }
+    let config = fix_config(["LINT_LT_001"])
+    for (dialect, expr) in [
+        ("ansi", "f(SELECT x UNION SELECT 1)"),
+        ("mssql", "f(SELECT x UNION (SELECT y))"),
+        ("bigquery", "f(SELECT x UNION (SELECT y))"),
+        ("bigquery", "ARRAY(SELECT x, y UNION (SELECT 1, 2))"),
+        ("trino", "f(SELECT x MINUS (SELECT y))"),
+        ("duckdb", "f(SELECT x, y EXCEPT (SELECT 1))"),
+        ("duckdb", "f(x MINUS (SELECT 1, x AS k))"),
+        ("duckdb", "f(0, SELECT x MINUS (SELECT a, b WHERE x=1))"),
+        ("ansi", "f(SELECT x UNION (SELECT))"),
+        ("ansi", "f(SELECT x UNION (SELECT 1 INTO dest))"),
+        ("ansi", "f(SELECT x UNION (DELETE FROM dest))"),
+        ("postgres", "f(SELECT x, y UNION (DELETE FROM dest))"),
+    ] { assert fix_errors(lint_source("SELECT $expr FROM root", dialect, config, .None), "PARSE_ERROR") }
+    let nested = "SELECT 1"
+    for _ in 0..60 { nested = "SELECT x UNION ($nested)" }
+    let sql = "SELECT f($nested)"
+    let t = lex(sql, "ansi")
+    let p = ValParser { t: t.view_of(), sql, dialect: "ansi", lint_extensions: true }
+    let .Err(err) = try val_query(mut p) else { assert false; return }
+    assert err.text == "recursion limit exceeded"
+}
+
+test "standalone lint delimits DuckDB FROM arguments and sibling predicate subqueries" {
+    for (d, expr) in [
+        ("duckdb", "f(FROM src SELECT id)"),
+        ("duckdb", "f(x, FROM src WHERE id > 0)"),
+        ("duckdb", "f(FROM src, sum(y) OVER (ORDER BY id))"),
+        ("duckdb", "avg(x) OVER (PARTITION BY row_number() OVER ())"),
+        ("ansi", "x IN (SELECT id FROM src WHERE id = 1, SELECT 2)"),
+        ("ansi", "x IN (SELECT 1 WHERE x = 1, (SELECT 2))"),
+        ("ansi", "x = ANY(SELECT id FROM src WHERE id = 1, SELECT 2)"),
+        ("sqlite", "NOT EXISTS(SELECT x FROM t WHERE x = 1, SELECT 1)"),
+    ] { check_query_lint_only("SELECT $expr", d) }
+    let config = fix_config(["LINT_LT_001"])
+    for (d, expr) in [
+        ("duckdb", "f(FROM)"), ("duckdb", "f(FROM, 1)"), ("duckdb", "f(FROM t JOIN)"),
+        ("duckdb", "x IN (SELECT x FROM t WHERE x = 1, SELECT 1)"),
+        ("ansi", "NOT EXISTS(SELECT x FROM t WHERE x = 1, SELECT 1)"),
+        ("ansi", "x IN (SELECT 1 WHERE x = 1, SELECT 2 FROM)"),
+        ("ansi", "x IN (SELECT 1 WHERE x = 1, DELETE FROM src)"),
+    ] {
+        assert fix_errors(lint_source("SELECT $expr", d, config, .None), "PARSE_ERROR")
+    }
+}
+
+test "standalone lint admits a typed argument only with a complete target and closing delimiter" {
+    for (d, expr) in [
+        ("ansi", "f(1 AS INT)"), ("postgres", "f(x + y AS decimal(10,2))"),
+        ("trino", "f(x AS VARCHAR(24))"), ("mssql", "t.* REPLACE(1 AS x) FROM t"),
+    ] { check_query_lint_only("SELECT $expr", d) }
+    let config = fix_config(["LINT_LT_001"])
+    for expr in ["f(1 AS )", "f(1 AS", "f(1 AS INT, x)", "f(1 AS a.b.c)", "f(1 AS y(,))",
+        "f(1 AS DECIMAL(10,))", "f(1 AS WHERE)", "f(1 AS SELECT 1)"] {
+        assert fix_errors(lint_source("SELECT $expr", "ansi", config, .None), "PARSE_ERROR")
+    }
+    assert fix_errors(lint_source("SELECT f(1, 2 AS INT)", "sqlite", config, .None), "PARSE_ERROR")
+}
+
+test "SQLFluff function argument recovery preserves query boundaries and the recursion limit" {
+    let config = fix_config(["LINT_LT_001"])
+    for dialect in ["ansi", "postgres", "trino", "bigquery", "sqlite", "mssql", "clickhouse", "mysql", "sparksql"] {
+        for body in ["SELECT FROM", "SELECT 1 FROM", "SELECT 1 WHERE", "SELECT 1 UNION",
+            "SELECT 1;", "SELECT 1,", "SELECT 1,,2", "WITH w AS (SELECT 1) DELETE FROM t"] {
+            let sql = "SELECT f(x, $body) FROM t"
+            assert fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+    for (dialect, body) in [
+        ("sqlite", "SELECT 1 UNION ALL SELECT 2"), ("ansi", "SELECT 1 OFFSET 2"),
+        ("postgres", "x, SELECT 1 UNION ALL SELECT 2"), ("postgres", "SELECT k, v FROM q"),
+        ("trino", "WITH a AS (SELECT 1) SELECT * FROM a"),
+        ("snowflake", "SELECT"), ("duckdb", "SELECT 1 FROM q,"), ("duckdb", "SELECT id FROM src, id + 1"),
+    ] {
+        assert fix_errors(lint_source("SELECT f($body)", dialect, config, .None), "PARSE_ERROR")
+    }
+    let deep = "SELECT 1"
+    for _ in 0..60 { deep = "SELECT f($deep)" }
+    let t = lex(deep, "ansi")
+    let p = ValParser { t: t.view_of(), sql: deep, dialect: "ansi", lint_extensions: true }
+    let .Err(err) = try val_query(mut p) else { assert false; return }
+    assert err.text == "recursion limit exceeded"
+}
+
+test "standalone lint separates adjacent function expressions from typed constants and aliases" {
+    let config = fix_config(["LINT_LT_001"])
+    for (dialect, sql) in [
+        ("mysql", "SELECT f(t.x TRUE, price 1) FROM t"),
+        ("bigquery", "SELECT f(custom @p), CAST(custom 1 AS INT64) FROM t"),
+        ("sqlite", "SELECT f(t.x 1, [x] @p), ISNULL(t.y, 0) FROM t"),
+        ("duckdb", "SELECT f(date \"a\"), f(DISTINCT interval \"n\") FROM t"),
+        ("duckdb", "SELECT COALESCE(row /* λ */ 2 * b.z, bigint \"2\", row NULL) FROM b"),
+        ("duckdb", "SELECT f(\"array\" @v), f(array [1] @v), f(date @v) FROM t"),
+        ("trino", "SELECT f(v N'en'), f(x 1e2) FROM t"),
+        ("sparksql", "SELECT f(custom 'name', t.k FALSE) FROM t"),
+        ("ansi", "SELECT f(x 1, g(t.x TRUE)) FROM t"),
+        ("mssql", "SELECT CAST(dbo.udt(1) N'en' AS INT), f(@p 1) FROM t"),
+        ("sqlite", "SELECT DATE '2024-01-01' + INTERVAL 2 DAY"),
+    ] {
+        assert !fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+    }
+    for (dialect, sql) in [
+        ("ansi", "SELECT custom 1 2"), ("ansi", "SELECT f(a +)"), ("ansi", "SELECT f(x 1,)"),
+        ("bigquery", "SELECT f(x @)"), ("sqlite", "SELECT x @ p"),
+        ("duckdb", "SELECT f(row 2 *, x)"), ("duckdb", "SELECT f(array @v)"),
+        ("duckdb", "SELECT f(date \"n\" TO minute)"),
+        ("sparksql", "SELECT f(DATE '2023-02-29')"), ("sparksql", "SELECT f(X'zz')"),
+    ] {
+        assert fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+    }
+}
+
+test "typed constants consume only parameters and national strings in the matching SQLFluff grammar" {
+    for (dialect, sql) in [
+        ("sqlite", "SELECT custom @p AS x FROM t"),
+        ("sqlite", r"SELECT custom:id, custom :1, custom ?1, custom $key FROM t"),
+        ("bigquery", "SELECT INT64 @p AS x FROM t"),
+        ("mssql", "SELECT u.x N'en' AS x, nvarchar(10) @p AS y, varchar(max) @@ROWCOUNT AS z FROM t"),
+    ] {
+        assert !fix_errors(lint_source(sql, dialect, fix_config(["LINT_LT_001"]), .None), "PARSE_ERROR")
+    }
+    for dialect in ["postgres", "greenplum", "duckdb", "redshift", "ansi"] {
+        let t = lex("x @p", dialect)
+        assert val_lint_typed_end(t.view_of(), 0, dialect) == 0
+    }
+}

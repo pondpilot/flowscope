@@ -14,10 +14,13 @@ priv fn ddl_index_columns(tokens: Vec<Token>, open: u64, dialect: str) -> Vec<st
 
 // Both sides of a table-level foreign key and explicit view columns use
 // parsed identifier values. A view column can also have a default expression.
-priv fn ddl_identifiers(tokens: Vec<Token>, open: u64, dialect: str) -> Vec<str> {
+priv fn ddl_identifiers(tokens: Vec<Token>, open: u64, dialect: str, reference: bool = false) -> Vec<str> {
     let names: Vec<str> = []
-    for (start, _) in ddl_items(tokens, open, dialect) {
-        names.push(unquote(tokens[start].text))
+    for (start, end) in ddl_items(tokens, open, dialect) {
+        // PERIOD can also be the name of a column in the same key.
+        let temporal = reference && dialect_family(dialect) == "postgres" &&
+            start + 2 == end && tokens[start].word("PERIOD")
+        names.push(unquote(tokens[if temporal { start + 1 } else { start }].text))
     }
     names
 }
@@ -26,7 +29,7 @@ priv fn ddl_reference(tokens: Vec<Token>, start: u64, end: u64, dialect: str) ->
     let stop = ddl_name_end(tokens, start, dialect)
     if start >= stop || stop > end { return .None }
     let table = ddl_name(tokens, start, stop, dialect)
-    let columns = if stop < end { ddl_identifiers(tokens, stop, dialect) } else { [] }
+    let columns = if stop < end { ddl_identifiers(tokens, stop, dialect, true) } else { [] }
     .Some((table, columns))
 }
 
@@ -52,27 +55,70 @@ priv fn ddl_table_constraint(tokens: Vec<Token>, start: u64, end: u64,
     let .Some((table, columns)) = ddl_reference(tokens, at + 1, end, dialect) else { return .None }
     .Some(TableConstraintInfo {
         constraint_type: kind
-        columns: ddl_identifiers(tokens, open, dialect)
+        columns: ddl_identifiers(tokens, open, dialect, true)
         referenced_table: .Some(table)
         referenced_columns: .Some(columns)
     })
 }
 
+// Schema extraction and reference lint must start reading constraints
+// at the same point. SQLite permits multiword types. DuckDB permits
+// mixed array dimensions and generated fields without a declared type.
+priv fn ddl_read_column_type(mut p: ValParser, tokens: Vec<Token>) {
+    let start = p.i
+    if p.dialect == "sqlite" && (try val_sqlite_declared_type(mut p)).is_ok() { return }
+    if p.dialect == "duckdb" {
+        if val_key(p) == "AS" || (val_key(p) == "GENERATED" && val_next(p) == "ALWAYS" &&
+            val_at(p.t, start + 2) == "AS") { return }
+        if (try val_type(mut p)).is_ok() { return }
+    }
+    // Incomplete editor input can still contain a recognizable type.
+    p.i = fmt_type_end(tokens, start, p.t.len(), p.dialect)
+}
+
 priv fn ddl_column(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> ColumnSchema {
     let first = start + 1
+    if first < end && tokens[first].word("AS") && (dialect_family(dialect) is "flink" | "mssql") {
+        return ColumnSchema { name: unquote(tokens[start].text) }
+    }
     let p = ValParser { t: tokens.view_of()[..end], sql: "", dialect, i: first }
-    // SQLite permits a missing type, including when an option follows the name.
-    p.i = if val_sqlite_untyped(p) { first } else { fmt_type_end(tokens, first, end, dialect) }
+    // MariaDB permits t.field, db.t.field and .field declarations.
+    // Only the final component belongs in the table's column list.
+    if dialect == "mariadb" {
+        p.i = start
+        if (try val_mysql_field_name(mut p)).is_ok() { first = p.i }
+        p.i = first
+    }
+    // SQL Server storage attributes precede the constraints, but stay
+    // outside the displayed type. A bare TIMESTAMP supplies both names.
+    let mssql = dialect_family(dialect) == "mssql"
+    let timestamp = mssql && val_mssql_implicit_timestamp(p)
+    let stop = if mssql && (try val_mssql_column_type(mut p)) is .Ok(at) { at }
+    else {
+        // MySQL numeric and character modifiers such as ZEROFILL
+        // belong to the declared type.
+        if !(dialect is "mysql" | "mariadb") || (try val_mysql_scalar_type(mut p, .Column)).is_err() {
+            p.i = first
+            ddl_read_column_type(mut p, tokens)
+        }
+        p.i
+    }
     let column = ColumnSchema {
-        name: unquote(tokens[start].text)
-        data_type: .Some(format_data_type(tokens, first, p.i, dialect))
+        name: unquote(tokens[first - 1].text)
+        data_type: if dialect == "duckdb" && stop == first { .None }
+            else if timestamp { .Some("TIMESTAMP") }
+            else { .Some(format_data_type(tokens, first, stop, dialect)) }
     }
     // Only the start of an option can declare a key. In particular, a
     // masking policy named "references" can be followed by USING (cols).
     // Consume the same options as validation, keeping keys parsed before
     // any incomplete clause left by recovery.
     while p.i < end {
-        if val_take(mut p, "CONSTRAINT") && (try val_ident(mut p)).is_err() { break }
+        if val_take(mut p, "CONSTRAINT") {
+            if dialect == "duckdb" {
+                if (try val_duck_command_name(mut p, true)).is_err() { break }
+            } else if (try val_ident(mut p)).is_err() { break }
+        }
         let at = p.i
         if !(val_column_option(mut p) ?? false) { break }
         if tokens[at].word("PRIMARY") {
@@ -87,6 +133,19 @@ priv fn ddl_column(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> Co
     column
 }
 
+// Table items such as an index or a projection are not columns. Keep the
+// delimiter in the lookahead: ClickHouse also accepts INDEX as a column name.
+priv fn ddl_table_item(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
+    let p = ValParser { t: tokens.view_of()[..std.num.min(tokens.len(), end + 1)], sql: "", dialect, i: start }
+    if dialect == "flink" && val_pair(mut p, "WATERMARK", "FOR") { return true }
+    if dialect_family(dialect) == "mssql" {
+        if val_pair(mut p, "PERIOD", "FOR") || val_pair(mut p, "CONNECTION", "(") { return true }
+        if tokens[start].word("INDEX") && start + 2 < end &&
+            (tokens[start + 2].upper is "(" | "UNIQUE" | "CLUSTERED" | "NONCLUSTERED") { return true }
+    }
+    val_table_constraint(mut p) ?? false
+}
+
 /// Use the same layout for precollection and the defining statement. A
 /// table-level key can appear before or after the columns it describes.
 priv fn ddl_columns(mut table: ResolvedSchemaTable, tokens: Vec<Token>, open: u64, dialect: str) {
@@ -96,7 +155,7 @@ priv fn ddl_columns(mut table: ResolvedSchemaTable, tokens: Vec<Token>, open: u6
         let at = start
         if named {
             at += 1
-            if at < end && !((dialect is "generic" | "mysql") &&
+            if at < end && !((dialect_family(dialect) is "generic" | "mysql" | "exasol") &&
                 (tokens[at].upper is "PRIMARY" | "FOREIGN" | "UNIQUE" | "CHECK")) {
                 at += 1
             }
@@ -107,8 +166,7 @@ priv fn ddl_columns(mut table: ResolvedSchemaTable, tokens: Vec<Token>, open: u6
                 for name in constraint.columns { let _ = primary.insert(name.clone()) }
             }
             table.constraints.push(move constraint)
-        } else if !named && !tokens[start].word("CHECK") &&
-            !((dialect is "mysql" | "generic") && (tokens[start].upper is "KEY" | "INDEX" | "FULLTEXT" | "SPATIAL")) {
+        } else if !named && !ddl_table_item(tokens, start, end, dialect) {
             table.columns.push(ddl_column(tokens, start, end, dialect))
         }
     }

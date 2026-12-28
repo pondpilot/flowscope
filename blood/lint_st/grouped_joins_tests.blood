@@ -1,0 +1,403 @@
+namespace flowscope
+
+test "ST05 keeps the complete bracketed input of a nested join as the diagnostic anchor" {
+    let config = fix_config(["LINT_ST_005"])
+    let opts = FixOptions { include_unsafe: true }
+    for dialect in ["snowflake", "sparksql", "clickhouse", "databricks", "hive"] {
+        for input in ["((SELECT 1))", "(((SELECT 1)))", "(VALUES ((SELECT 1)))"] {
+            let sql = "SELECT u.k FROM u LEFT JOIN ($input y JOIN b ON b.k=y.k) ON u.k=y.k"
+            let hits = lint_test_findings(sql, dialect, "LINT_ST_005")?
+            let start = sql.find(input)?
+            assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + 1 })
+            assert hits[0].autofix.is_none()
+            assert !fix_sql(sql, dialect, config, opts).changed
+        }
+    }
+    let two = "SELECT u.k FROM u LEFT JOIN (((SELECT 1)) y JOIN (SELECT k FROM q) x ON y.k=x.k) ON u.k=y.k"
+    let expected = "WITH x AS (SELECT k FROM q)\nSELECT u.k FROM u LEFT JOIN (((SELECT 1)) y JOIN x ON y.k=x.k) ON u.k=y.k"
+    assert fix_sql(two, "snowflake", config, opts).sql == expected
+    assert !fix_sql(expected, "snowflake", config, opts).changed
+}
+
+test "ST05 checks correlation and wrapper ownership separately for adjacent derived inputs" {
+    let config = fix_config(["LINT_ST_005"])
+    let opts = FixOptions { include_unsafe: true }
+    for dialect in ["ansi", "postgres", "mssql"] {
+        let group = "((((SELECT k FROM t))) y JOIN b ON y.k=b.k)"
+        let sql = "SELECT u.k FROM u LEFT JOIN $group ON u.k=y.k"
+        let hits = lint_test_findings(sql, dialect, "LINT_ST_005")?
+        let start = sql.find(group)?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + 1 })
+        assert !fix_sql(sql, dialect, config, opts).changed
+        let correlated = "SELECT u.k FROM u LEFT JOIN ((SELECT u.k FROM z) y JOIN (SELECT k FROM q) x ON y.k=x.k) ON u.k=y.k"
+        let local = lint_test_findings(correlated, dialect, "LINT_ST_005")?
+        let x = correlated.find("(SELECT k FROM q")?
+        assert local.len() == 1 && local[0].span == .Some(Span { start: x, end: x + 1 })
+    }
+    let body = "((((SELECT k FROM t)) JOIN b ON b.k=k))"
+    let sql = "SELECT u.k FROM u LEFT JOIN $body ON u.k=b.k"
+    let start = sql.find(body)?
+    let hits = lint_test_findings(sql, "mssql", "LINT_ST_005")?
+    assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + 1 })
+    let other = lint_test_findings(sql, "postgres", "LINT_ST_005")?
+    assert other.len() == 1 && other[0].span == .Some(Span { start: start + 2, end: start + 3 })
+}
+
+test "ST05 keeps overlapping targets inside a bracketed group in place" {
+    let config = fix_config(["LINT_ST_005"])
+    for (dialect, group) in [
+        ("ansi", "((a) JOIN (SELECT k FROM q) x ON a.k=x.k)"),
+        ("ansi", "((t) a JOIN (SELECT k FROM q) x ON a.k=x.k)"),
+        ("postgres", "((t) AS a JOIN (SELECT k FROM q) x ON a.k=x.k)"),
+        ("mssql", "(((SELECT k FROM t)) a JOIN (SELECT k FROM q) x ON a.k=x.k)"),
+        ("mssql", "(((a JOIN (SELECT k FROM q) x ON a.k=x.k)))"),
+    ] {
+        let sql = "SELECT u.k FROM u LEFT JOIN $group ON u.k=a.k"
+        let hits = lint_test_findings(sql, dialect, "LINT_ST_005")?
+        let at = sql.find(group)?
+        let inner = sql.find("(SELECT k FROM q")?
+        assert hits.len() == 2 && hits[0].span == .Some(Span { start: at, end: at + 1 })
+        assert hits[1].span == .Some(Span { start: inner, end: inner + 1 })
+        assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: true }).changed
+    }
+}
+
+test "ST09 retains explicit aliases on a bracketed table without repeating its join list" {
+    let config = fix_config(["LINT_ST_009"])
+    for dialect in ["ansi", "mysql", "postgres", "mssql"] {
+        let sql = "SELECT y.k FROM ((b) y) LEFT JOIN a ON a.k=y.k"
+        assert fix_sql(sql, dialect, config, FixOptions {}).sql == sql.replace("a.k=y.k", "y.k=a.k")
+        let nested = "SELECT y.k FROM ((a) y JOIN b ON y.k=b.k JOIN c ON c.k=b.k) LEFT JOIN u ON u.k=y.k"
+        let hits = lint_test_findings(nested, dialect, "LINT_ST_009")?
+        let start = nested.find("c.k")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + 3 })
+        let fixed = fix_sql(nested, dialect, config, FixOptions {})
+        assert fixed.sql == nested.replace("c.k=b.k", "b.k=c.k").replace("u.k=y.k", "y.k=u.k")
+    }
+}
+
+test "ST09 respects the alias exposed by a bracketed table element" {
+    let config = fix_config(["LINT_ST_009"])
+    for dialect in ["ansi", "postgres", "mysql", "mssql", "fabric"] {
+        let direct = "SELECT a.k FROM a LEFT JOIN (b) ON b.k=a.k"
+        let hits = lint_test_findings(direct, dialect, "LINT_ST_009")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: 35, end: 38 })
+        let fixed = fix_sql(direct, dialect, config, FixOptions {})
+        assert fixed.sql == direct.replace("b.k=a.k", "a.k=b.k")
+        assert !fix_sql(fixed.sql, dialect, config, FixOptions {}).changed
+        for hidden in ["SELECT a.k FROM a LEFT JOIN ((b)) ON b.k=a.k",
+            "SELECT a.k FROM ((a) JOIN b ON b.k=a.k) LEFT JOIN u ON u.k=a.k"] {
+            assert lint_source(hidden, dialect, config, .None).is_empty()
+            assert !fix_sql(hidden, dialect, config, FixOptions { include_unsafe: true }).changed
+        }
+    }
+}
+
+test "ST11 expands the wildcard names of a JOIN target without flattening its first element" {
+    let head = "SELECT * FROM a LEFT JOIN "
+    let simple = "((b JOIN c ON c.k=b.k))"
+    let nested = "(((b JOIN c ON c.k=b.k) JOIN d ON d.k=c.k))"
+    let on = " ON b.k=a.k"
+    for dialect in ["ansi", "postgres", "mssql", "fabric"] {
+        let hits = lint_test_findings("$head$nested$on", dialect, "LINT_ST_011")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: head.len(), end: head.len() + nested.len() })
+        assert hits[0].message == "Joined table '$nested' not referenced elsewhere in query"
+        assert hits[0].autofix.is_none()
+        let plain = lint_test_findings("$head$simple$on", dialect, "LINT_ST_011")?
+        assert plain.is_empty() == (dialect_family(dialect) != "mssql")
+    }
+    for dialect in ["snowflake", "sparksql"] {
+        assert lint_source("$head$nested$on", dialect, fix_config(["LINT_ST_011"]), .None).is_empty()
+        let bracketed = "((b) JOIN c ON c.k=b.k)"
+        let hits = lint_test_findings("$head$bracketed$on", dialect, "LINT_ST_011")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: head.len(), end: head.len() + bracketed.len() })
+    }
+}
+
+test "ST09 and ST11 see the Redshift UNNEST alias after WITH OFFSET" {
+    let source = "UNNEST(o.products) WITH OFFSET AS up(product, idx)"
+    let sql = "SELECT * FROM orders o LEFT JOIN $source ON up.id=o.id"
+    check_utility(sql, "redshift")?
+    let hits = lint_test_findings(sql, "redshift", "LINT_ST_011")?
+    let start = sql.find("UNNEST")?
+    assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + source.len() })
+    assert lint_test_findings(sql.replace("*", "up.product"), "redshift", "LINT_ST_011")?.is_empty()
+    let config = fix_config(["LINT_ST_009"])
+    let fixed = fix_sql(sql, "redshift", config, FixOptions {})
+    assert fixed.sql == sql.replace("up.id=o.id", "o.id=up.id")
+    assert !fix_sql(fixed.sql, "redshift", config, FixOptions {}).changed
+}
+
+test "ST03 sees relations inside grouped mutation sources but excludes aliases and USING keys" {
+    let config = fix_config(["LINT_ST_003"])
+    let prefix = "WITH b AS (SELECT 1 k) "
+    for (dialect, head, tail) in [
+        ("postgres", "UPDATE t SET k=1 FROM", ""),
+        ("mssql", "DELETE t FROM", ""),
+        ("fabric", "UPDATE t SET k=1 FROM", ""),
+        ("mysql", "UPDATE", " SET a.k=1"),
+    ] {
+        let sql = "$prefix$head (a JOIN b ON b.k=a.k)$tail"
+        assert lint_source(sql, dialect, config, .None).is_empty()
+        for source in ["z b", "s.b", "(SELECT k FROM z) b"] {
+            let unused = sql.replace("JOIN b", "JOIN $source")
+            let hits = lint_test_findings(unused, dialect, "LINT_ST_003")?
+            assert hits.len() == 1 && hits[0].span == .Some(Span { start: 5, end: 6 })
+            assert hits[0].autofix.is_none()
+        }
+    }
+    let key = "WITH b AS (SELECT 1) UPDATE t SET k=1 FROM (a JOIN z USING(b))"
+    assert lint_test_findings(key, "postgres", "LINT_ST_003")?.len() == 1
+}
+
+test "ST07 keeps the merged columns of grouped UPDATE and DELETE joins intact" {
+    let config = fix_config(["LINT_ST_007"])
+    for (dialect, sql) in [
+        ("postgres", "UPDATE t SET k=1 FROM (a JOIN b USING(k))"),
+        ("oracle", "UPDATE t SET k=1 FROM (a JOIN b USING(k))"),
+        ("mysql", "UPDATE (a JOIN b USING(k)) SET a.k=1"),
+        ("mysql", "DELETE FROM t USING (a JOIN b USING(k)) WHERE t.k=a.k"),
+    ] {
+        let hits = lint_test_findings(sql, dialect, "LINT_ST_007")?
+        let start = sql.find("USING(k)")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + 5 })
+        assert hits[0].autofix.is_none()
+        assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: true }).changed
+        assert lint_source(sql.replace("USING(k)", "ON a.k=b.k"), dialect, config, .None).is_empty()
+    }
+}
+
+test "ST07 protects transformed qualifiers and rows that consume merged keys" {
+    let config = fix_config(["LINT_ST_007"])
+    let pivot = "PIVOT (SUM(v) FOR k IN (1,2)) p"
+    let unpivot = "UNPIVOT (v FOR k IN (x,y)) p"
+    let pattern = "MATCH_RECOGNIZE (PARTITION BY id ORDER BY v PATTERN (A+) DEFINE A AS v > 0) p"
+    for (dialect, sql) in [
+        ("oracle", "SELECT p.id FROM a $pivot JOIN b USING(id)"),
+        ("bigquery", "SELECT p.id FROM a $unpivot JOIN b USING(id)"),
+        ("duckdb", "SELECT a.id FROM a JOIN b $pivot USING(id)"),
+        ("duckdb", "SELECT p.id FROM (a JOIN b USING(id)) $unpivot"),
+        ("sparksql", "SELECT p.id FROM a JOIN b USING(id) JOIN c ON c.k=a.k $pivot"),
+        ("trino", "SELECT p.id FROM a $pattern JOIN b USING(id)"),
+        ("snowflake", "SELECT p.id FROM (a JOIN b USING(id)) $pattern"),
+    ] {
+        let hits = lint_test_findings(sql, dialect, "LINT_ST_007")?
+        let start = sql.find("USING(id)")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + 5 })
+        assert hits[0].autofix.is_none()
+        assert !fix_sql(sql, dialect, config, FixOptions {}).changed
+        assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: true }).changed
+        let plain = "SELECT p.id FROM a p JOIN b USING(id)"
+        assert fix_sql(plain, dialect, config, FixOptions {}).sql == "SELECT p.id FROM a p JOIN b ON p.id = b.id"
+    }
+    for dialect in ["trino", "snowflake"] {
+        let sql = "SELECT p.id FROM a $pattern LEFT JOIN b ON b.id=p.id"
+        let hits = lint_test_findings(sql, dialect, "LINT_ST_011")?
+        assert hits.len() == 2 && hits[0].span == .Some(Span { start: 17, end: 18 })
+        assert hits[0].message == "Joined table 'a' not referenced elsewhere in query"
+        let start = sql.find("b ON")?
+        assert hits[1].span == .Some(Span { start, end: start + 1 })
+    }
+}
+
+test "ST09 and ST10 visit each grouped mutation predicate in its own scope" {
+    let config = fix_config(["LINT_ST_009"])
+    for dialect in ["postgres", "mssql", "fabric", "oracle"] {
+        let nested = "UPDATE a SET k=1 FROM (a JOIN (SELECT k FROM c JOIN d ON d.k=c.k) b ON b.k=a.k)"
+        let hits = lint_test_findings(nested, dialect, "LINT_ST_009")?
+        assert hits.len() == 2
+        let inner = nested.find("d.k=")?
+        let outer = nested.find("b.k=")?
+        assert hits[0].span == .Some(Span { start: inner, end: inner + 3 })
+        assert hits[1].span == .Some(Span { start: outer, end: outer + 3 })
+        let fixed = fix_sql(nested, dialect, config, FixOptions {})
+        assert fixed.sql == nested.replace("b.k=a.k", "a.k=b.k").replace("d.k=c.k", "c.k=d.k")
+        assert !fix_sql(fixed.sql, dialect, config, FixOptions {}).changed
+        let constant = nested.replace("d.k=c.k", "d.k=d.k").replace("b.k=a.k", "b.k=b.k")
+        let expressions = lint_test_findings(constant, dialect, "LINT_ST_010")?
+        assert expressions.len() == 2
+        assert expressions[0].span == .Some(Span { start: inner + 3, end: inner + 4 })
+        assert expressions[1].span == .Some(Span { start: outer + 3, end: outer + 4 })
+        assert lint_source(constant, dialect, config, .None).is_empty()
+    }
+    let using = "DELETE FROM t USING a JOIN b ON b.k=a.k"
+    for dialect in ["postgres", "duckdb"] {
+        assert lint_source(using, dialect, config, .None).is_empty()
+        assert !fix_sql(using, dialect, config, FixOptions { include_unsafe: true }).changed
+    }
+}
+
+test "ST09 and ST11 keep a T-SQL deferred ON with the enclosing outer join" {
+    let config = fix_config(["LINT_ST_009"])
+    for dialect in ["mssql", "fabric"] {
+        for child in ["CROSS JOIN c", "CROSS APPLY (SELECT 1 k) c", "OUTER APPLY (SELECT 1 k) c"] {
+            let sql = "SELECT b.k FROM a LEFT JOIN b $child ON c.k=a.k"
+            assert lint_test_findings(sql, dialect, "LINT_ST_011")?.is_empty()
+            let fixed = fix_sql(sql, dialect, config, FixOptions {})
+            assert fixed.sql == sql.replace("c.k=a.k", "a.k=c.k")
+            assert !fix_sql(fixed.sql, dialect, config, FixOptions {}).changed
+        }
+        // The child JOIN owns the first ON, so its use of a doesn't
+        // count as a reference from the direct outer join.
+        let inner = "SELECT b.k FROM a LEFT JOIN b JOIN c ON c.k=a.k ON c.k=b.k"
+        let unused = lint_test_findings(inner, dialect, "LINT_ST_011")?
+        assert unused.len() == 1 && unused[0].span == .Some(Span { start: 16, end: 17 })
+        let alias = "SELECT z.k FROM u LEFT JOIN (a JOIN b ON b.k=a.k) z ON z.k=u.k"
+        let hits = lint_test_findings(alias, dialect, "LINT_ST_009")?
+        let start = alias.find("z.k=")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + 3 })
+        assert fix_sql(alias, dialect, config, FixOptions {}).sql == alias.replace("z.k=u.k", "u.k=z.k")
+        let wrapped = "SELECT z.k FROM u LEFT JOIN ((a JOIN b ON b.k=a.k)) z ON z.k=u.k"
+        assert fix_sql(wrapped, dialect, config, FixOptions {}).sql == wrapped.replace("z.k=u.k", "u.k=z.k")
+        let single = "SELECT u.id FROM u LEFT JOIN (b) AS z ON b.id=u.id"
+        assert lint_source(single, dialect, config, .None).is_empty()
+        let visible = single.replace("b.id=u.id", "z.id=u.id")
+        assert fix_sql(visible, dialect, config, FixOptions {}).sql == visible.replace("z.id=u.id", "u.id=z.id")
+        let transform = "SELECT p.id FROM a JOIN b USING(id) JOIN c ON c.k=a.k PIVOT (SUM(v) FOR k IN (x,y)) p LEFT JOIN d ON d.id=p.id"
+        let direct = lint_test_findings(transform, dialect, "LINT_ST_011")?
+        assert direct.len() == 2 && direct[0].span == .Some(Span { start: 17, end: 18 })
+        assert direct[1].span == .Some(Span { start: 96, end: 97 })
+    }
+}
+
+test "ST09 ST10 and ST11 stop at PIVOT and UNPIVOT boundaries" {
+    let config = fix_config(["LINT_ST_009"])
+    for (dialect, transform) in [
+        ("mssql", "PIVOT (SUM(b.v) FOR a.k IN (x,y)) p"),
+        ("fabric", "PIVOT (SUM(b.v) FOR a.k IN (x,y)) p"),
+        ("duckdb", "UNPIVOT (v FOR k IN (x,y)) p"),
+        ("oracle", "PIVOT (SUM(v) FOR k IN (1,2))"),
+        ("sparksql", "PIVOT (SUM(v) FOR k IN (x,y)) p"),
+    ] {
+        let sql = "SELECT b.k FROM a LEFT JOIN b ON b.k=a.k $transform"
+        let start = sql.find("b.k=")?
+        let hits = lint_test_findings(sql, dialect, "LINT_ST_009")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + 3 })
+        let fixed = fix_sql(sql, dialect, config, FixOptions {})
+        assert fixed.sql == sql.replace("b.k=a.k", "a.k=b.k")
+        assert !fix_sql(fixed.sql, dialect, config, FixOptions {}).changed
+        let constant = sql.replace("b.k=a.k", "b.k=b.k")
+        let expressions = lint_test_findings(constant, dialect, "LINT_ST_010")?
+        assert expressions.len() == 1 && expressions[0].span == .Some(Span { start: start + 3, end: start + 4 })
+        let unused = lint_test_findings(constant, dialect, "LINT_ST_011")?
+        assert unused.len() == 1 && unused[0].span == .Some(Span { start: 16, end: 17 })
+    }
+    let pivot = "SELECT p.k FROM a PIVOT (SUM(v) FOR k IN (x,y)) p LEFT JOIN c ON c.k=p.k"
+    for dialect in ["mssql", "fabric", "redshift"] {
+        let unused = lint_test_findings(pivot, dialect, "LINT_ST_011")?
+        assert unused.len() == 2 && unused[0].span == .Some(Span { start: 16, end: 17 })
+        assert unused[0].message == "Joined table 'a' not referenced elsewhere in query"
+        assert unused[1].span == .Some(Span { start: 60, end: 61 })
+        assert lint_test_findings(pivot.replace("SELECT p.k", "SELECT *"), dialect, "LINT_ST_011")?.is_empty()
+    }
+}
+
+test "ST05 follows redundant JOIN wrappers to the first derived table" {
+    let config = fix_config(["LINT_ST_005"])
+    let unsafe = FixOptions { include_unsafe: true }
+    let group = "((SELECT k FROM vv) a JOIN b ON b.k=a.k)"
+    for dialect in ["mssql", "fabric", "postgres"] {
+        let sql = "SELECT a.k FROM u LEFT JOIN ($group) ON a.k=u.k"
+        let hits = lint_test_findings(sql, dialect, "LINT_ST_005")?
+        let start = sql.find("(SELECT")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + 1 })
+        assert !fix_sql(sql, dialect, config, FixOptions {}).changed
+        let fixed = fix_sql(sql, dialect, config, unsafe)
+        assert fixed.sql == "WITH a AS (SELECT k FROM vv)\nSELECT a.k FROM u LEFT JOIN ((a JOIN b ON b.k=a.k)) ON a.k=u.k"
+        assert !fix_sql(fixed.sql, dialect, config, unsafe).changed
+        let plain = "SELECT a.k FROM u LEFT JOIN $group ON a.k=u.k"
+        let unfixable = lint_test_findings(plain, dialect, "LINT_ST_005")?
+        let at = plain.find("((")?
+        assert unfixable.len() == 1 && unfixable[0].span == .Some(Span { start: at, end: at + 1 })
+        assert unfixable[0].autofix.is_none()
+        assert !fix_sql(plain, dialect, config, unsafe).changed
+    }
+}
+
+test "ST05 and ST11 preserve the outer anchor for a wrapped single relation" {
+    for (dialect, factor) in [
+        ("sparksql", "(fn((SELECT 1)))"),
+        ("mssql", "((VALUES ((SELECT 1))))"),
+        ("postgres", "((SELECT 1))"),
+    ] {
+        let sql = "SELECT q.id FROM q JOIN $factor AS a ON q.id=a.id"
+        let issues = lint_test_findings(sql, dialect, "LINT_ST_005")?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: 24, end: 25 })
+        assert issues[0].autofix.is_none()
+        assert !fix_sql(sql, dialect, fix_config(["LINT_ST_005"]), FixOptions { include_unsafe: true }).changed
+    }
+    for dialect in ["snowflake", "sparksql"] {
+        let sql = "SELECT * FROM a LEFT JOIN (b) USING(id)"
+        let hits = lint_test_findings(sql, dialect, "LINT_ST_011")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: 26, end: 29 })
+        let double = "SELECT b.id FROM ((b)) LEFT JOIN a ON a.id=b.id"
+        assert lint_test_findings(double, dialect, "LINT_ST_011")?.is_empty()
+        assert lint_test_findings(double.replace("((b))", "(b)"), dialect, "LINT_ST_011")?.len() == 1
+    }
+    for dialect in ["ansi", "mysql", "trino"] {
+        let sql = "SELECT b.id FROM ((b)) LEFT JOIN a ON a.id=b.id"
+        let unused = lint_test_findings(sql, dialect, "LINT_ST_011")?
+        assert unused.len() == 1 && unused[0].span == .Some(Span { start: 33, end: 34 })
+        assert lint_test_findings(sql, dialect, "LINT_ST_009")?.is_empty()
+        let single = sql.replace("((b))", "(b)")
+        let fixed = fix_sql(single, dialect, fix_config(["LINT_ST_009"]), FixOptions {})
+        assert fixed.sql == single.replace("a.id=b.id", "b.id=a.id")
+    }
+}
+
+test "ST03 and ST05 protect the first relation in ODBC join escapes" {
+    for dialect in ["mssql", "fabric", "mysql", "mariadb"] {
+        let escaped = "WITH a AS (SELECT 1 id), b AS (SELECT 1 id) SELECT a.id FROM {OJ a LEFT JOIN b ON b.id=a.id}"
+        check_utility(escaped, dialect)?
+        assert lint_test_findings(escaped, dialect, "LINT_ST_003")?.is_empty()
+        let hidden = escaped.replace("OJ a LEFT", "OJ s.a LEFT")
+        let unused = lint_test_findings(hidden, dialect, "LINT_ST_003")?
+        assert unused.len() == 1 && unused[0].span == .Some(Span { start: 5, end: 6 })
+        // Lifting the derived b would also redirect the input of x.
+        let sql = "SELECT x.id FROM {OJ b AS x JOIN (SELECT id FROM z) b ON b.id=x.id}"
+        let config = fix_config(["LINT_ST_005"])
+        let hits = lint_test_findings(sql, dialect, "LINT_ST_005")?
+        let start = sql.find("(SELECT")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + 1 })
+        assert hits[0].autofix.is_none()
+        assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: true }).changed
+        let correlated = sql.replace("SELECT id", "SELECT x.id")
+        assert lint_source(correlated, dialect, config, .None).is_empty()
+        let independent = sql.replace("OJ b AS x", "OJ t AS x")
+        let fixed = fix_sql(independent, dialect, config, FixOptions { include_unsafe: true })
+        assert fixed.sql == "WITH b AS (SELECT id FROM z)\nSELECT x.id FROM {OJ t AS x JOIN b ON b.id=x.id}"
+        check_utility(fixed.sql, dialect)?
+    }
+}
+
+test "ST09 and ST10 keep each ODBC condition inside its braces" {
+    for dialect in ["mssql", "fabric", "mysql"] {
+        let sql = "SELECT a.id FROM z LEFT JOIN {OJ a LEFT JOIN b ON b.id=a.id} ON a.id=z.id"
+        let fixed = fix_sql(sql, dialect, fix_config(["LINT_ST_009"]), FixOptions {})
+        assert fixed.sql == sql.replace("b.id=a.id", "a.id=b.id").replace("a.id=z.id", "z.id=a.id")
+        check_utility(fixed.sql, dialect)?
+        let constants = sql.replace("b.id=a.id", "b.id=b.id").replace("a.id=z.id", "z.id=z.id")
+        let hits = lint_test_findings(constants, dialect, "LINT_ST_010")?
+        let inner = constants.find("=b.id")?
+        let outer = constants.find("=z.id")?
+        assert hits.len() == 2 && hits[0].span == .Some(Span { start: inner, end: inner + 1 })
+        assert hits[1].span == .Some(Span { start: outer, end: outer + 1 })
+    }
+}
+
+test "ST09 and ST11 keep the full native strategy hint outside the preceding table or condition" {
+    let config = fix_config(["LINT_ST_009"])
+    for (dialect, hint) in [
+        ("mssql", "LOCAL HASH"), ("mssql", "LOCAL LOOP"), ("fabric", "REPLICATE"), ("fabric", "REDISTRIBUTE(2)"),
+    ] {
+        let sql = "SELECT a.k FROM a LEFT $hint JOIN b ON b.k=a.k"
+        let unused = lint_test_findings(sql, dialect, "LINT_ST_011")?
+        let start = sql.find("b ON")?
+        assert unused.len() == 1 && unused[0].span == .Some(Span { start, end: start + 1 })
+        let both = "SELECT a.k FROM a JOIN b ON b.k=a.k LEFT OUTER $hint JOIN c ON c.k=b.k"
+        let fixed = fix_sql(both, dialect, config, FixOptions {})
+        assert fixed.sql == both.replace("b.k=a.k", "a.k=b.k").replace("c.k=b.k", "b.k=c.k")
+        check_utility(fixed.sql, dialect)?
+        assert !fix_sql(fixed.sql, dialect, config, FixOptions {}).changed
+    }
+}

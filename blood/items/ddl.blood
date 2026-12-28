@@ -1,0 +1,222 @@
+namespace flowscope
+
+// Expressions in a column definition end at the next constraint or
+// definition. Nested argument lists have their own commas and AS clauses.
+// A default has no row to read, unlike a CHECK or a generated column.
+priv fn items_definition_expression(t: Vec<Token>, end: u64, dialect: str) -> Option<WriteScope> {
+    if end < 3 || !(t[0].upper is "CREATE" | "ALTER" || dialect == "bigquery" && t[0].word("EXPORT")) {
+        return .None
+    }
+    let family = dialect_family(dialect)
+    if dialect == "bigquery" && t[0].word("CREATE") && items_value_start(t[end - 1]) {
+        // A model's TRANSFORM is a projection. The option names, output
+        // aliases and a function called transform in a table DDL are not.
+        let model: u64 = if t[1].word("OR") && t[2].word("REPLACE") { 3 } else { 1 }
+        if model < end && t[model].word("MODEL") && items_write_open(t, model + 2, end) is .Some(open) &&
+            t[open - 1].word("TRANSFORM") && t[open - 2].text != "." {
+            return .Some(.Both)
+        }
+    }
+    let table = false
+    let function = false
+    let options = false
+    let grouped = false
+    let scope: Option<WriteScope> = .None
+    let depth: u64 = 0
+    for i in 1..end {
+        let tok = t[i]
+        if scope.is_some() {
+            if tok.depth > depth || grouped && tok.depth == depth { continue }
+            if tok.depth < depth || tok.text == "," && !(depth == 0 && dialect == "starrocks") ||
+                tok.upper is "CONSTRAINT" | "PRIMARY" | "REFERENCES" | "NOT" | "UNIQUE" | "COLLATE" | "COMMENT" |
+                    "STORED" | "PERSISTED" | "VIRTUAL" | "ENGINE" | "CLUSTER" | "ORDER" | "SETTINGS" | "AS" {
+                scope = .None
+                grouped = false
+            }
+        }
+        if tok.text == "(" {
+            if tok.depth == 0 { options = dialect == "bigquery" && t[i - 1].word("OPTIONS") }
+            if table && tok.depth <= 1 && (t[i - 1].word("CHECK") ||
+                family == "postgres" && (t[i - 1].word("EXCLUDE") ||
+                    i >= 3 && t[i - 3].word("EXCLUDE") && t[i - 2].word("USING")) ||
+                t[i - 1].word("AS") && (tok.depth == 1 || t[0].word("ALTER"))) {
+                depth = tok.depth + 1
+                grouped = true
+                scope = .Some(.Target)
+            }
+        }
+        if tok.depth == 1 && (options && tok.text == "=" ||
+            dialect == "snowflake" && tok.text == "=>" && (t[i - 1].upper is "TIMESTAMP" | "OFFSET")) {
+            depth = tok.depth
+            scope = .Some(.Neither)
+        }
+        if tok.depth > 1 || tok.kind != "word" || t[i - 1].text == "." ||
+            i + 1 < end && t[i + 1].text == "." { continue }
+        if tok.depth == 0 {
+            if tok.word("SELECT") { return .None }
+            if tok.word("TABLE") || (tok.word("VIEW") && (t[i - 1].word("MATERIALIZED") ||
+                family == "postgres" && t[0].word("ALTER"))) { table = true }
+            if tok.word("FUNCTION") || (dialect == "duckdb" && tok.word("MACRO")) { function = true }
+        }
+        if table && tok.word("BY") && tok.depth == 0 &&
+            (t[i - 1].word("PARTITION") || dialect == "snowflake" && t[i - 1].word("CLUSTER")) ||
+            table && dialect == "clickhouse" && (tok.upper is "ALIAS" | "TTL" | "MATERIALIZED" ||
+                tok.word("KEY") && t[i - 1].word("PRIMARY") || tok.word("PARTITION") && t[0].word("ALTER")) ||
+            table && family == "mssql" && tok.word("AS") && tok.depth == 1 {
+            depth = tok.depth
+            scope = .Some(.Target)
+        } else if (table || function) && tok.word("DEFAULT") && !t[i - 1].word("DROP") ||
+            table && family == "mysql" && tok.word("UPDATE") && t[i - 1].word("ON") ||
+            function && tok.depth == 0 && (tok.word("RETURN") || dialect == "duckdb" && tok.word("AS")) {
+            depth = tok.depth
+            scope = if function && dialect == "duckdb" && tok.depth == 0 { .Some(.Both) } else { .Some(.Neither) }
+        }
+    }
+    scope
+}
+
+// Include expression keys only where the dialect accepts them. INCLUDE,
+// foreign keys and ordinary INSERT destinations are name lists.
+priv fn items_index_expression(t: Vec<Token>, end: u64, write: CompletionWrite, dialect: str) -> bool {
+    if !(write.command is .Index | .Insert) { return false }
+    let .Some(open) = items_write_open(t, write.target, end) else { return false }
+    let family = dialect_family(dialect)
+    if write.command is .Insert {
+        return (family is "postgres" | "sqlite") && open > 1 &&
+            t[open - 1].word("CONFLICT") && t[open - 2].word("ON")
+    }
+    if t[open - 1].upper is "INCLUDE" | "WITH" { return false }
+    family is "postgres" | "sqlite" | "oracle" | "duckdb" | "db2" ||
+        dialect == "mysql" && open + 1 < end && t[open + 1].text == "("
+}
+
+/// Existing catalog names are not candidates for a new column. Restrict
+/// the type position to the current definition, excluding nested commas in
+/// types and expressions as well as a following CREATE TABLE AS query.
+priv fn items_create_column(tokens: Vec<Token>, end: u64, dialect: str) -> Option<WriteSlot> {
+    if end < 4 || !tokens[0].word("CREATE") { return .None }
+    let p = ValParser { t: tokens.view_of()[..end], i: 1, sql: "", dialect }
+    if (try val_create_prefix(mut p)).is_err() || !val_take(mut p, "TABLE") { return .None }
+    val_if_not_exists(mut p)
+    if (try val_table_name(mut p)).is_err() || !val_take(mut p, "(") { return .None }
+    let first = p.i
+    for i in first..end {
+        if tokens[i].depth == 0 { return .None }
+        if tokens[i].depth == 1 && tokens[i].text == "," { first = i + 1 }
+    }
+    if first == end { return .Some(.Words([])) }
+    if first + 1 != end || !tokens[first].ident() || tokens[first].upper is
+        "CONSTRAINT" | "PRIMARY" | "FOREIGN" | "UNIQUE" | "CHECK" | "LIKE" | "INDEX" | "KEY" { return .None }
+    .Some(.ColumnType)
+}
+
+/// CAST accepts a narrower set of names than a MySQL column declaration.
+priv fn items_column_types(dialect: str) -> Vec<str> {
+    if dialect_family(dialect) == "mysql" {
+        return ["TINYINT", "SMALLINT", "MEDIUMINT", "INT", "INTEGER", "BIGINT", "DECIMAL",
+            "FLOAT", "DOUBLE", "BOOLEAN", "DATE", "DATETIME", "TIMESTAMP", "TIME", "YEAR",
+            "CHAR", "VARCHAR", "BINARY", "VARBINARY", "BLOB", "TEXT", "JSON", "ENUM", "SET"]
+    }
+    hints_types(dialect)
+}
+
+/// SQL Server and Snowflake allow a single DROP COLUMN to introduce
+/// multiple names. As in an INSERT list, skip both earlier and later names.
+priv fn items_drop_columns(
+    tokens: Vec<Token>, first: u64, end: u64, reg: Registry,
+) -> Option<WriteSlot> {
+    let p = ValParser { t: tokens.view_of(), i: first, sql: "", dialect: reg.dialect }
+    if !val_pair(mut p, "DROP", "COLUMN") { return .None }
+    let used: Set<str> = []
+    let active = false
+    loop {
+        let _ = val_pair(mut p, "IF", "EXISTS")
+        if p.i == end { active = true }
+        if val_ident_at(p) {
+            if p.i != end { let _ = used.insert(normalize_identifier(reg, unquote(tokens[p.i].text))) }
+            p.i += 1
+        }
+        if !val_take(mut p, ",") { break }
+        if val_key(p) is "ADD" | "ALTER" | "DROP" | "RENAME" | "MODIFY" | "CONSTRAINT" { break }
+        let _ = val_take(mut p, "COLUMN")
+    }
+    if active { .Some(.Columns(used)) } else { .None }
+}
+
+priv fn items_ddl_slot(
+    tokens: Vec<Token>, write: CompletionWrite, end: u64, open: Option<u64>, reg: Registry,
+) -> WriteSlot {
+    let family = dialect_family(reg.dialect)
+    let first = qualified_end(tokens, write.target)
+    if write.command is .Alter {
+        if family == "clickhouse" && first + 3 <= end && tokens[first].word("ON") &&
+            tokens[first + 1].word("CLUSTER") { first += 3 }
+        if family == "postgres" && first < end && tokens[first].text == "*" { first += 1 }
+        if family is "mssql" | "snowflake" {
+            if items_drop_columns(tokens, first, end, reg) is .Some(slot) { return slot }
+        }
+    }
+    let after = first
+    for i in first..end {
+        if tokens[i].depth == 0 && tokens[i].text == "," { after = i + 1 }
+    }
+    if write.command is .Drop | .Truncate {
+        if after != first && (after == end || (family == "postgres" && after + 1 == end &&
+            tokens[after].word("ONLY"))) { return .Tables(false, []) }
+        if family == "postgres" { return .Words(["CASCADE", "RESTRICT"]) }
+        return .Words([])
+    }
+    if open is .Some(i) && (write.command is .Index || tokens[write.target - 1].word("REFERENCES") ||
+        tokens[i - 1].upper is "KEY" | "UNIQUE" | "INCLUDE") {
+        return .Columns(items_used_columns(tokens, i, end, reg))
+    }
+    if write.command is .Index || tokens[write.target - 1].word("REFERENCES") {
+        return .Expression(.Target, [])
+    }
+    if end <= after {
+        let actions: Vec<str> = ["ADD", "DROP", "RENAME"]
+        if family != "sqlite" { actions.push("ALTER") }
+        if family is "mysql" | "snowflake" | "oracle" | "clickhouse" { actions.push("MODIFY") }
+        if family == "mysql" { actions.push("CHANGE") }
+        return .Words(actions)
+    }
+    let action = tokens[after].upper
+    if family == "clickhouse" && action is "DELETE" | "UPDATE" {
+        for i in after + 1..end {
+            if tokens[i].depth == 0 && tokens[i].word("WHERE") { return .Expression(.Target, []) }
+        }
+    }
+    let p = ValParser { t: tokens.view_of()[..end], i: after + 1, sql: "", dialect: reg.dialect }
+    if !(action is "ADD" | "ALTER" | "DROP" | "RENAME" | "MODIFY" | "CHANGE") { return .Words([]) }
+    if p.i == end && action == "ADD" {
+        return .Words(if family == "sqlite" { ["COLUMN"] } else { ["COLUMN", "CONSTRAINT"] })
+    }
+    if val_take(mut p, "CONSTRAINT") { return .Words([]) }
+    let _ = val_take(mut p, "COLUMN")
+    if action == "ADD" { val_if_not_exists(mut p) }
+    else { let _ = val_pair(mut p, "IF", "EXISTS") }
+    if p.i == end {
+        if action == "ADD" { return .Words([]) }
+        return .Columns([])
+    }
+    p.i += 1
+    if action == "RENAME" { return .Words(if p.i == end { ["TO"] } else { [] }) }
+    if action == "CHANGE" {
+        if p.i == end { return .Words([]) }
+        p.i += 1
+    }
+    if action == "ALTER" && family != "mssql" {
+        if p.i == end {
+            if family == "bigquery" { return .Words(["SET", "DROP"]) }
+            return .Words(["TYPE", "SET", "DROP"])
+        }
+        if val_take(mut p, "SET") {
+            if p.i == end { return .Words(["DATA", "DEFAULT", "NOT"]) }
+            if !val_take(mut p, "DATA") { return .Words([]) }
+            if p.i == end { return .Words(["TYPE"]) }
+        }
+        if !val_take(mut p, "TYPE") { return .Words([]) }
+    }
+    if action != "DROP" && p.i == end { return .ColumnType }
+    .Words([])
+}

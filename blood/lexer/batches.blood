@@ -2,7 +2,7 @@ namespace flowscope
 
 /// SQL Server batch splitting runs after semicolon splitting. The parser
 /// recognizes a separator only on a complete token stream and only when the
-/// line contains a single GO word, possibly surrounded by Unicode whitespace.
+/// line starts with GO or a semicolon immediately precedes the separator.
 priv fn lex_mssql_batches(sql: str, move spans: Vec<Span>) -> Vec<Span> {
     if spans.is_empty() || !lex_possible_go(sql) { return move spans }
     let lines = lex_batch_lines(sql)
@@ -41,7 +41,7 @@ priv fn lex_batch_lines(sql: str) -> Vec<Span> {
         if kind == "symbol" && b == '.' && end == i + 2 { return [] }
         if end == sql.len() && lex_unterminated(sql[i..end], kind, "mssql") { return [] }
         if kind == "word" && end == i + 2 && std.text.eq_ignore_ascii_case(sql[i..end], "GO") {
-            if lex_batch_line(sql, i) is .Some(line) { lines.push(line) }
+            if lex_go_line(sql, i) is .Some(batch) { lines.push(batch.0) }
         }
         prev = lex_previous(b, kind)
         i = end
@@ -49,20 +49,80 @@ priv fn lex_batch_lines(sql: str) -> Vec<Span> {
     move lines
 }
 
-priv fn lex_batch_line(sql: str, at: u64) -> Option<Span> {
+priv fn lex_batch_start(sql: str, at: u64, after_terminator: bool = false, mssql: bool = false) -> Option<u64> {
     let start = at
-    while start > 0 && sql.byte(start - 1) != '\n' {
+    while start > 0 && !lex_at_line_end(sql, start - 1) {
+        if after_terminator && sql.byte(start - 1) == ';' { break }
         start = sql.floor_char_boundary(start - 1)
-        if !std.text.is_whitespace(std.text.decode_char(sql, start).c) { return .None }
+        if !lex_sql_space(std.text.decode_char(sql, start).c, mssql) { return .None }
     }
-    let end = at + 2
-    while end < sql.len() && sql.byte(end) != '\n' {
+    .Some(start)
+}
+
+priv fn lex_batch_space(sql: str, at: u64, mssql: bool = false) -> u64 {
+    let end = at
+    while !lex_at_line_end(sql, end) {
         let ch = std.text.decode_char(sql, end)
-        if !std.text.is_whitespace(ch.c) { return .None }
+        if !lex_sql_space(ch.c, mssql) { break }
         end += ch.len
     }
-    if end < sql.len() { end += 1 }
+    end
+}
+
+priv fn lex_batch_line(sql: str, at: u64, width: u64 = 2) -> Option<Span> {
+    let start = lex_batch_start(sql, at, false, true) ?? return .None
+    let end = lex_batch_space(sql, at + width, true)
+    if !lex_at_line_end(sql, end) { return .None }
+    end = lex_after_newline(sql, end)
     .Some(Span { start, end })
+}
+
+// SQL Server clients can repeat a batch with GO n. Retain the count
+// without replaying SQL. Keep trailing comments out of the delimiter
+// token so lint and source edits still see the original comment bytes.
+priv fn lex_go_line(sql: str, at: u64) -> Option<(Span, u64)> {
+    let start = lex_batch_start(sql, at, true, true) ?? return .None
+    let token_end = at + 2
+    let end = lex_batch_space(sql, token_end, true)
+    if end > token_end && end < sql.len() && std.text.is_ascii_digit(sql.byte(end)) {
+        token_end = lex_digits(sql, end, 10, false)
+        end = lex_batch_space(sql, token_end, true)
+    }
+    end = lex_batch_suffix(sql, end, true, true) ?? return .None
+    end = lex_after_newline(sql, end)
+    .Some((Span { start, end }, token_end))
+}
+
+// A closed block comment can span lines after a batch delimiter. Check
+// the rest of the line after its closing marker. Comments remain separate
+// tokens, so deleting an empty batch cannot delete its comments.
+priv fn lex_batch_suffix(sql: str, start: u64, nested: bool, mssql: bool = false) -> Option<u64> {
+    let end = start
+    while !lex_at_line_end(sql, end) {
+        if sql[end..].starts_with("--") {
+            end = lex_line_end(sql, end)
+            break
+        }
+        if !sql[end..].starts_with("/*") { return .None }
+        let block = lex_block(sql, end, nested)
+        if !block.closed { return .None }
+        end = lex_batch_space(sql, block.end, mssql)
+    }
+    .Some(end)
+}
+
+// SQLCMD input and variable directives are client commands. Keep paths
+// and values opaque, without opening files or expanding any variables.
+priv fn lex_sqlcmd_end(sql: str, start: u64) -> u64 {
+    if lex_batch_start(sql, start).is_none() { return start }
+    let end = start + 1
+    while end < sql.len() && std.text.is_ascii_alpha(sql.byte(end)) { end += 1 }
+    if end >= sql.len() || !(sql.byte(end) is ' ' | '\t') { return start }
+    let op = sql[start + 1..end]
+    if !std.text.eq_ignore_ascii_case(op, "r") && !std.text.eq_ignore_ascii_case(op, "setvar") { return start }
+    let value = lex_batch_space(sql, end)
+    if lex_at_line_end(sql, value) { return start }
+    lex_line_end(sql, value)
 }
 
 /// Reapply leading-trivia trimming to the newly exposed statement.
@@ -71,12 +131,13 @@ priv fn lex_after_batch(sql: str, start: u64, end: u64) -> u64 {
     while i < end {
         let b = sql.byte(i)
         let next: u8 = if i + 1 < end { sql.byte(i + 1) } else { 0 }
-        if lex_trim_byte(b) {
-            i += 1
-        } else if b == '#' || (b == '-' && next == '-') {
+        let ch = std.text.decode_char(sql, i)
+        if lex_sql_space(ch.c, true) {
+            i += ch.len
+        } else if b == '-' && next == '-' {
             i = lex_line_end(sql[..end], i + 1)
         } else if b == '/' && next == '*' {
-            i = lex_block(sql[..end], i, false).end
+            i = lex_block(sql[..end], i, true).end
         } else {
             break
         }

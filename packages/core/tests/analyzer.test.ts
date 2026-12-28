@@ -56,10 +56,12 @@ describe('analyzer', () => {
   it('calls into wasm and returns typed results', async () => {
     const { analyzeSql } = await loadAnalyzer();
 
-    const result = await analyzeSql({ sql: 'SELECT 1', dialect: 'generic' });
+    const request = { sql: 'SELECT 1', dialect: 'generic' } as const;
+    const result = await analyzeSql(request);
 
     expect(result.summary.hasErrors).toBe(false);
     expect(wasmModuleMock.analyze_sql_json).toHaveBeenCalledTimes(1);
+    expect(wasmModuleMock.analyze_sql_json).toHaveBeenCalledWith(JSON.stringify(request), request);
     const payloadJson = wasmModuleMock.analyze_sql_json.mock.calls[0]?.[0];
     expect(payloadJson).toBeDefined();
     const payload = JSON.parse(payloadJson as string);
@@ -85,6 +87,13 @@ describe('analyzer', () => {
     expect(completions.items).toEqual([]);
     expect(JSON.parse(exported)).toEqual(baseResult);
     expect(wasmModuleMock.default).toHaveBeenCalledTimes(2);
+  });
+
+  it('passes compact JSON options to the response size estimator', async () => {
+    const { exportJson } = await loadAnalyzer();
+    const request = { result: baseResult, compact: true };
+    await exportJson(baseResult, { compact: true });
+    expect(wasmModuleMock.export_json).toHaveBeenCalledWith(JSON.stringify(request), request);
   });
 
   it('uses current wasm exports after reset instead of cached function references', async () => {

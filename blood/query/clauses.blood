@@ -1,5 +1,18 @@
 namespace flowscope
 
+// WINDOW, QUALIFY and LIMIT affect the chosen rows, but none of their
+// scalar subqueries contributes columns to this SELECT's output list.
+priv fn query_clause_queries(mut ctx: Context, tokens: Vec<Token>, range: QueryRange, target: Option<str>) {
+    if range.start + 2 >= range.end || ctx.reg.dialect == "generic" { return }
+    let scan = ExprScan { pass: .Subqueries }
+    expr_grouped_queries(mut scan, tokens, range.start, range.end, ctx.reg.dialect)
+    let sink = if target.is_some() { target.clone() } else { ctx.sink.clone() }
+    for query in scan.queries {
+        let input = rel_derived_query(mut ctx, tokens, query.start, query.end, .None)
+        if sink is .Some(id) { column_flow(mut ctx, input.id, id, .None, false) }
+    }
+}
+
 // GROUP BY and HAVING use the same dialect matrix. ORDER BY allows
 // aliases in all supported dialects.
 priv fn query_allows_alias(dialect: str) -> bool {
@@ -57,15 +70,17 @@ priv fn query_order_expr_end(tokens: Vec<Token>, start: u64, end: u64) -> u64 {
 
 // GROUP BY is visited before the projection. Only columns that already
 // exist (e.g. from a previous set operand) can trigger an alias warning.
-priv fn query_expression_list(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64, clause: str) {
+// The map records the end of each explicitly labelled ClickHouse value.
+priv fn query_expression_list(mut ctx: Context, tokens: Vec<Token>, start: u64, end: u64, clause: str,
+                              aliases: Map<u64, u64> = [], target: Option<str> = .None) {
     if start >= end { return }
-    if tokens[start].word("ALL") && (clause == "GROUP BY" ||
-        (clause == "ORDER BY" && (ctx.reg.dialect is "duckdb" | "clickhouse"))) { return }
+    if tokens[start].word("ALL") && (clause == "GROUP BY" && (ctx.reg.dialect != "sparksql" || start + 1 == end) ||
+        (clause == "ORDER BY" && (ctx.reg.dialect is "duckdb" | "clickhouse" | "fabric"))) { return }
     let seen: Set<str> = Set.new()
     let i = start
     while i < end {
         let next = projection_item_end(tokens, i, end, ctx.reg.dialect)
-        let stop = if clause == "ORDER BY" { query_order_expr_end(tokens, i, next) } else { next }
+        let stop = aliases.lookup(i) ?? if clause == "ORDER BY" { query_order_expr_end(tokens, i, next) } else { next }
         if i < stop && clause == "GROUP BY" {
             let key = projection_group_key(ctx.reg, tokens, i, stop)
             if !query_allows_alias(ctx.reg.dialect) && (ctx.query_columns.any { col => col.name == key }) {
@@ -78,8 +93,24 @@ priv fn query_expression_list(mut ctx: Context, tokens: Vec<Token>, start: u64, 
                 continue
             }
             let _ = ctx.grouping_columns.insert(move key)
+            if stop + 1 < next && tokens[stop].word("AS") && tokens[stop + 1].ident() {
+                let _ = ctx.grouping_columns.insert(projection_group_key(ctx.reg, tokens, stop + 1, stop + 2))
+            }
         }
-        if i < stop { analyze_expression(mut ctx, tokens, i, stop, "") }
+        if i < stop && clause == "ORDER BY" && ctx.reg.dialect == "oracle" {
+            // A vector ordering or scalar sort key is a row dependency.
+            // Its subquery's columns cannot change the FETCH result.
+            query_clause_queries(mut ctx, tokens, QueryRange { start: i, end: stop }, target)
+            expr_validate(mut ctx, tokens, i, stop, "")
+        } else if i < stop { query_clause_expression(mut ctx, tokens, i, stop, "", aliases) }
         i = next + 1
     }
+}
+
+// Alias binding has already materialized any scalar queries in its value.
+// Check the predicate itself without visiting those inputs a second time.
+priv fn query_clause_expression(mut ctx: Context, t: Vec<Token>, start: u64, end: u64, clause: str,
+                                aliases: Map<u64, u64>) {
+    if aliases.lookup(start) is .Some(stop) { expr_validate(mut ctx, t, start, stop, clause) }
+    else { analyze_expression(mut ctx, t, start, end, clause) }
 }

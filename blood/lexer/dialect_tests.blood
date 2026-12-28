@@ -1,0 +1,476 @@
+namespace flowscope
+
+test "Spark distinguishes hexadecimal-looking identifiers from literals and numeric suffixes" {
+    for name in ["0x", "0xx", "0x42", "0X3A", "0xff", "0x33_a", "0x1e4", "0x3p1", "0x33L", "0x_dead"] {
+        let sql = "SELECT $name.id FROM db.$name"
+        let tokens = lex_primary(sql, "sparksql")
+        assert tokens[1].kind == "word" && tokens[1].text == name && tokens[1].end == 7 + name.len()
+        assert extract_tables(parse_sql_with_dialect(sql, "sparksql")?) == ["db.$name"]
+    }
+    for raw in ["12L", "1e2", "3BD", "1D", "1F", "1Y", "1s"] {
+        assert lex(raw, "sparksql")[0].kind == "number"
+        assert (try parse_sql_with_dialect("SELECT * FROM $raw", "sparksql")).is_err()
+    }
+    assert lex("X'42'", "sparksql")[0].kind == "string"
+    assert lex("0x42", "mysql")[0].kind == "number"
+    let tokens = lex("?1x ?1", "sparksql")
+    assert tokens.map { t => t.text.clone() } == ["?", "1x", "?", "1"]
+    assert tokens[1].kind == "word" && tokens[3].kind == "number"
+    assert lex("?1", "databricks")[0].text == "?1"
+}
+
+test "DuckDB names preserve UTF8 and distinguish word separators and empty quotes" {
+    let sql = "SELECT 🦆.🍞, {'_1': 42}._1 FROM 🦆🍞 AS 🦆"
+    assert parse_sql_with_dialect(sql, "duckdb")?.len() == 1
+    let t = lex(sql, "duckdb")
+    assert t[1].text == "🦆" && t[1].start == 7 && t[1].end == 11 && t[3].text == "🍞"
+    assert t[t.len() - 3].text == "🦆🍞"
+    for gap in ["\u{a0}", "\u{200b}", "\u{202f}", "\u{2060}", "\u{3000}", "\u{feff}"] {
+        let source = "SELECT$gap🦆$gap AS x"
+        let words = lex(source, "duckdb")
+        assert words.len() == 4 && words[0].word("SELECT") && words[1].text == "🦆"
+        assert lex("a$gap🍞", "duckdb").len() == 2
+    }
+    for bad in ["SELECT \"\"", "SELECT ``", "SELECT t.\"\" FROM t", "SELECT ._x"] {
+        assert (try parse_sql_with_dialect(bad, "duckdb")).is_err()
+    }
+    assert parse_sql_with_dialect("SELECT '', \"\"\"\" FROM t", "duckdb")?.len() == 1
+}
+
+test "DuckDB nested comments and adjacent division signs retain token boundaries" {
+    let sql = "SELECT 8//**/2, 7///**/2, a<->b /* outer /* inner */ ; */ FROM t;"
+    let t = lex(sql, "duckdb")
+    assert t[2].text == "/" && t[6].text == "//" && t[10].text == "<->"
+    lex_assert_split(sql, "duckdb", [sql[..sql.len() - 1].clone()])
+    assert parse_sql_with_dialect("SELECT 1 /* a /* b */ c */ + 2", "duckdb")?.len() == 1
+    assert (try parse_sql_with_dialect("SELECT 1 /* a /* b */", "duckdb")).is_err()
+    assert parse_sql_with_dialect("SELECT 1 /* a /* b */", "sqlite")?.len() == 1
+}
+test "generic coalescing and range operators remain distinct from placeholders" {
+    let t = lex("x??y -|- z, ?12", "generic")
+    assert t.len() == 7
+    assert t[1].kind == "operator" && t[1].upper == "??" && t[1].text == "??"
+    assert t[3].kind == "operator" && t[3].upper == "-|-" && t[3].text == "-|-"
+    assert t[6].text == "?12"
+    assert lex("a??b", "mysql").len() == 4
+    assert lex("x -|- y", "ansi").len() == 5
+}
+
+test "dialect batch delimiters retain spelling and separate only complete lines" {
+    let sql = "SELECT 4 / 2 FROM dual;\r\n  /\r\n/\nSELECT q'[one\n/\ntwo]' FROM dual\n/"
+    let tokens = lex(sql, "oracle")
+    assert tokens[2].text == "/" && tokens[2].kind == "operator"
+    assert tokens[7].text == "/" && tokens[7].upper == ";" && tokens[7].kind == "batch"
+    assert tokens[8].kind == "batch"
+    assert tokens[10].text == "q'[one\n/\ntwo]'"
+    lex_assert_split(sql, "oracle", ["SELECT 4 / 2 FROM dual", "SELECT q'[one\n/\ntwo]' FROM dual"])
+    assert parse_sql_with_dialect(sql, "oracle")?.len() == 2
+    let batch = "SELECT [GO] FROM #items\nGo\nSELECT 'x\nGO\ny';"
+    lex_assert_split(batch, "mssql", ["SELECT [GO] FROM #items", "SELECT 'x\nGO\ny'"])
+    assert parse_sql_with_dialect(batch, "mssql")?.len() == 2
+    assert lex_primary(batch, "mssql")[4].kind == "batch"
+    assert lex("SELECT go FROM t", "mssql")[1].word("GO")
+    assert lex("SELECT 1\nGO", "ansi")[2].word("GO")
+}
+
+test "dialect client delimiters are stateful outside quoted strings and comments" {
+    let sql = r#"DELIMITER $$
+SELECT '$$' AS v$$SELECT 42$$
+DELIMITER //
+SELECT 3 /* // */ //
+DELIMITER ;
+SELECT 4;"#
+    for dialect in ["mysql", "mariadb"] {
+        lex_assert_split(sql, dialect, [r"SELECT '$$' AS v", "SELECT 42", "SELECT 3 /* // */", "SELECT 4"])
+        let stmts = parse_sql_with_dialect(sql, dialect)?
+        assert stmts.len() == 4
+        assert stmts[1].tokens[1].kind == "number" && stmts[1].tokens[1].text == "42"
+        for stmt in stmts {
+            for token in stmt.tokens { assert sql[token.start..token.end] == token.text }
+        }
+        let procedure = r#"delimiter ';;'
+CREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2; END;;
+delimiter ;
+SELECT 'a\';b';"#
+        lex_assert_split(procedure, dialect, ["CREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2; END", r"SELECT 'a\';b'"])
+        assert lex("SELECT\ndelimiter FROM t", dialect)[1].word("DELIMITER")
+        assert lex("DELIMITER\nSELECT 1", dialect)[0].word("DELIMITER")
+    }
+    assert lex(sql, "postgres")[0].word("DELIMITER")
+}
+
+test "DuckDB positional parameters allow a single underscore between digits" {
+    for prefix in ["?", "$"] {
+        let token = lex("${prefix}0_1_2", "duckdb")
+        assert token.len() == 1 && token[0].text == "${prefix}0_1_2" && token[0].end == 6
+        for suffix in ["1.5", "1e2", "1_2E-3", "1.2e+3"] {
+            let digits = lex("$prefix$suffix", "duckdb")
+            assert digits.len() == 1 && digits[0].text == "$prefix$suffix"
+        }
+        for tail in ["_", "__2", "_name"] {
+            let split = lex("${prefix}1$tail", "duckdb")
+            assert split.len() == 2 && split[0].text == "${prefix}1" && split[1].text == tail
+        }
+    }
+    assert lex("?1_0", "generic")[0].text == "?1"
+    assert lex(r"$1_0", "postgres")[0].text == r"$1_0"
+}
+
+test "DuckDB quoted parameters and escaped literals keep their byte ranges" {
+    let name = r#"$"x;""列""#
+    let escaped = r"e'a\';b'"
+    let sql = "SELECT $name[1], $escaped"
+    let tokens = lex(sql, "duckdb")
+    assert tokens[1].kind == "string" && tokens[1].text == name && tokens[1].end == 7 + name.len()
+    assert tokens[6].kind == "string" && tokens[6].text == escaped
+    lex_assert_split("$sql; SELECT 2", "duckdb", [sql, "SELECT 2"])
+    assert lex_failed(lex(r#"$"my var"#, "duckdb"), "duckdb")
+    assert lex_failed(lex(r"E'x\'", "duckdb"), "duckdb")
+    assert lex(name, "postgres").len() == 2
+}
+
+test "dialect lexer distinguishes postfix tuple access, math and positional references" {
+    let ch = lex("x?1:2 t.1 f().2 .3", "clickhouse")
+    assert ch[1].text == "?" && ch[2].text == "1"
+    assert ch[6].text == "." && ch[7].text == "1" && ch[11].text == "."
+    assert ch[13].text == "." && ch[14].text == "3"
+    for dialect in ["duckdb", "teradata", "oracle"] {
+        assert lex("2**3", dialect)[1].text == "**"
+    }
+    for dialect in ["oracle", "exasol"] {
+        assert lex("1..10", dialect)[1].text == ".."
+        assert lex("SELECT 1\n/\nSELECT 2", dialect)[2].kind == "batch"
+        lex_assert_split("SELECT 1\n/\nSELECT 2", dialect, ["SELECT 1", "SELECT 2"])
+    }
+    assert lex("2**3", "sqlite").len() == 4
+    assert lex("1_000", "duckdb")[0].text == "1_000"
+    assert lex("x |> SELECT 1", "sparksql")[1].text == "|>"
+    assert lex("SELECT #3 FROM t", "duckdb")[1].text == "#"
+    lex_assert_split("SELECT #3 FROM t;SELECT #1 FROM u;", "duckdb", ["SELECT #3 FROM t", "SELECT #1 FROM u"])
+}
+
+test "dialect lexer preserves family quoting, Unicode identifiers and SOQL dates" {
+    assert lex("SELECT café FROM 市場", "vertica")[3].ident()
+    assert lex("SELECT 1 # trailing comment", "mariadb").len() == 2
+    assert lex("SELECT E'abc'", "greenplum")[1].kind == "string"
+    assert lex("SELECT E'abc'", "materialize")[1].kind == "string"
+    for value in ["2023-01-01", "2022-08-28T00:00:00Z", "2023-03-04T01:02:03-05:30",
+        "NEXT_90_DAYS", "last_n_weeks:5", "THIS_FISCAL_YEAR"] {
+        let tokens = lex(value, "soql")
+        assert tokens.len() == 1 && tokens[0].kind == "string" && tokens[0].text == value
+        assert parse_sql_with_dialect("SELECT Id FROM Account WHERE CreatedDate >= $value", "soql")?.len() == 1
+    }
+    assert lex("2023-01-01", "ansi").len() == 5
+    assert lex("t.Today", "soql")[2].ident()
+    assert lex("LAST_N_WEEKS:abc", "soql")[0].kind == "word"
+}
+
+test "dialect client commands preserve line-specific terminators and opaque SOURCE paths" {
+    for sql in ["SELECT 1; DELIMITER // ;\nSELECT 2 //\n", "SELECT 1; DELIMITER //;\nSELECT 2 //\n"] {
+        let tokens = lex(sql, "mysql")
+        assert tokens.len() == 8 && tokens[3].text == "DELIMITER //" && tokens[4].text == ";"
+        assert tokens[7].kind == "batch" && tokens[7].text == "//"
+        assert parse_sql_with_dialect(sql, "mysql")?.len() == 2
+        lex_assert_split(sql, "mysql", ["SELECT 1", "SELECT 2"])
+    }
+    let sql = "DELIMITER //;\nSELECT 1 //;\nDELIMITER ;\nSOURCE schema/tables.sql;\nSELECT source FROM t;"
+    let tokens = lex(sql, "mysql")
+    assert tokens[3].text == "//;" && tokens[5].text == "SOURCE schema/tables.sql"
+    assert tokens[6].text == ";" && tokens[8].word("SOURCE")
+    assert parse_sql_with_dialect(sql, "mysql")?.len() == 2
+    lex_assert_split(sql, "mysql", ["SELECT 1", "SELECT source FROM t"])
+    let paths = "SOURCE C:\\dir with spaces\\x.sql\n\\. schema/tables.sql\nSELECT 3;"
+    assert parse_sql_with_dialect(paths, "mariadb")?.len() == 1
+    assert (try parse_sql_with_dialect("SOURCE", "mysql")).is_err()
+}
+
+test "dialect operators, identifier styles and comments retain their source spelling" {
+    let single = lex(r"a::b a::$c a::%d a::?e f:>INT g!:>JSON", "singlestore")
+    assert single.len() == 18
+    assert single[1].text == "::" && single[4].text == r"::$"
+    assert single[7].text == "::%" && single[10].text == "::?"
+    assert single[13].text == ":>" && single[16].text == "!:>"
+    assert lex("x!:>TEXT", "mysql")[1].text == "!"
+    assert lex("E'abc'", "singlestore")[0].kind == "string"
+    assert lex("E'abc", "singlestore")[0].unterminated("singlestore")
+    assert lex("SELECT 1 // trailing", "dremio").len() == 2
+    assert lex("SELECT 1 // 2", "duckdb").len() == 4
+    assert lex("a || b", "solr")[1].upper == "OR"
+    assert lex("a || b", "drill")[1].upper == "||"
+    assert lex("SELECT [a] FROM [t]", "fabric")[1].kind == "quoted"
+    for dialect in ["solr", "drill"] {
+        assert lex("SELECT `col`", dialect)[1].kind == "quoted"
+        assert (try parse_sql_with_dialect("SELECT \"col\" FROM t", dialect)).is_err()
+    }
+    for dialect in ["druid", "dremio", "risingwave"] {
+        assert lex("SELECT \"col\"", dialect)[1].kind == "quoted"
+        assert (try parse_sql_with_dialect("SELECT `col` FROM t", dialect)).is_err()
+    }
+}
+
+test "SQL Server script separators accept control bytes and zero-width spaces outside names" {
+    for dialect in ["mssql", "fabric"] {
+        for gap in ["\u{0}", "\u{1}", "\u{1f}", "\u{200b}"] {
+            let sql = "SELECT${gap}1\n${gap}GO${gap}2 /* keep */${gap}\n${gap}SELECT [a${gap}b] FROM t"
+            let t = lex(sql, dialect)
+            assert t[1].start == 6 + gap.len() && t[1].text == "1"
+            assert t[2].kind == "batch" && t[2].text == "GO${gap}2"
+            assert t[4].text == "[a${gap}b]" && t[4].kind == "quoted"
+            lex_assert_split(sql, dialect, ["SELECT${gap}1", "SELECT [a${gap}b] FROM t"])
+            assert parse_sql_with_dialect(sql, dialect)?.len() == 2
+        }
+    }
+    assert (try parse_sql_with_dialect("SELECT\u{1}1", "ansi")).is_err()
+    assert (try parse_sql_with_dialect("SELECT \u{200b} 1", "ansi")).is_err()
+}
+
+test "SQL Server GO counts stay attached and trailing comments remain independent" {
+    for dialect in ["mssql", "fabric"] {
+        let sql = "SELECT 1\n Go  300 /* keep */ -- semicolon ;\r\nSELECT 2\nGO -- tail"
+        let tokens = lex_with_comments(sql, dialect)
+        assert tokens[2].kind == "batch" && tokens[2].text == "Go  300"
+        assert tokens[3].kind == "comment" && tokens[3].text == "/* keep */"
+        assert tokens[4].kind == "comment" && tokens[4].text == "-- semicolon ;"
+        assert tokens[7].kind == "batch" && tokens[7].text == "GO"
+        lex_assert_split(sql, dialect, ["SELECT 1", "SELECT 2"])
+        assert parse_sql_with_dialect(sql, dialect)?.len() == 2
+        for statement in ["GO 1.2", "GO 1 extra", "GO 2 SELECT", "SELECT 1 GO 2", "GO /*x*/ x"] {
+            let parts = lex(statement, dialect)
+            assert !parts.any { t => t.kind == "batch" }
+        }
+    }
+}
+
+test "ClickHouse numeric prefixes can start names while tuple ordinals remain individual components" {
+    for word in ["0x", "0B", "0b2", "0x_1", "0x2_p2", "0x1p_2", "0x2p2_", "1e5_", "0b12x"] {
+        let tokens = lex(word, "clickhouse")
+        assert tokens.len() == 1 && tokens[0].kind == "word" && tokens[0].text == word
+    }
+    let fields = lex("t.1.2.1e2, x.0x1, 1.2e3, 0x1.2p3", "clickhouse")
+    assert fields[2].text == "1" && fields[4].text == "2" && fields[6].kind == "word"
+    assert fields[10].kind == "word" && fields[12].kind == "number" && fields[14].kind == "number"
+}
+
+test "ClickHouse subscript tuple access and decimal separators keep token boundaries" {
+    let fields = lex("arr[1].2", "clickhouse")
+    assert fields[4].text == "." && fields[5].text == "2"
+    for dialect in ["postgres", "duckdb", "sqlite", "clickhouse"] {
+        let first = lex("123_age", dialect)
+        if dialect == "clickhouse" {
+            assert first.len() == 1 && first[0].kind == "word" && first[0].text == "123_age"
+        } else { assert first[0].text == "123" }
+        assert lex("1_000.1_2", dialect)[0].text == "1_000.1_2"
+    }
+}
+
+test "script commands stay outside SQL and preserve the following statement" {
+    let sql = "@foo.sql arg1\n  @@dir/bar.sql x\nSELECT x FROM t@remote;\n/\nSELECT 1 FROM dual; /"
+    lex_assert_split(sql, "oracle", ["SELECT x FROM t@remote", "SELECT 1 FROM dual"])
+    let tokens = lex(sql, "oracle")
+    assert tokens[0].kind == "batch" && tokens[0].text == "@foo.sql arg1"
+    assert tokens[1].kind == "batch" && tokens[1].text == "@@dir/bar.sql x"
+    assert tokens[5].text == "t@remote" && tokens[tokens.len() - 1].kind == "batch"
+    assert lex("SELECT a /\n b FROM dual", "oracle")[2].kind == "operator"
+    assert lex("@", "oracle")[0].kind != "batch"
+    assert lex("@foo.sql", "postgres")[0].kind != "batch"
+    assert parse_sql_with_dialect("@a.sql\n@@b.sql\nSELECT 1 FROM dual;", "oracle")?.len() == 1
+}
+
+test "dialect variables, numeric suffixes and identifiers retain their spelling" {
+    for dialect in ["databricks", "sparksql", "hive"] {
+        let sql = r"SELECT ${x} FROM ${hiveconf:schema}.${hivevar:table}"
+        let tokens = lex(sql, dialect)
+        assert tokens.len() == 6 && tokens[1].ident() && tokens[3].ident() && tokens[5].ident()
+        assert tokens[5].text == r"${hivevar:table}"
+        assert parse_sql_with_dialect(sql, dialect)?.len() == 1
+        assert lex(r"${broken:}", dialect).len() > 1
+        assert lex(r"${x;SELECT 1}", dialect).len() > 1
+    }
+    assert lex(r"${x}", "postgres").len() > 1
+    assert lex("1BD 2y 1.2d 3.0F 4s 1L", "sparksql").len() == 6
+    assert lex("1Date", "databricks")[0].text == "1Date"
+    assert lex("1BD", "ansi")[0].kind == "word"
+    for dialect in ["hive", "ansi"] {
+        assert lex("SELECT _x FROM _y # comment", dialect).len() == 4
+    }
+}
+
+test "dialect scanner and editor agree on escaped strings, comments and hash operators" {
+    let bq = r"SELECT MAKE_INTERVAL(1, day => '2\'; SELECT 1; --')"
+    let sf = r"SELECT INTERVAL '1\' SECOND; SELECT 1; --'"
+    lex_assert_split("$bq; SELECT 2", "bigquery", [bq.clone(), "SELECT 2"])
+    lex_assert_split("$sf; SELECT 2", "snowflake", [sf.clone(), "SELECT 2"])
+    lex_assert_split("SELECT 1 // comment;\n; SELECT 2", "snowflake", ["SELECT 1 // comment;", "SELECT 2"])
+    lex_assert_split(r"SELECT $🦆$a;b$🦆$; SELECT 2", "duckdb", [r"SELECT $🦆$a;b$🦆$", "SELECT 2"])
+    lex_assert_split("SELECT payload #>> '{id}' FROM t; SELECT 2", "postgres", ["SELECT payload #>> '{id}' FROM t", "SELECT 2"])
+    lex_assert_split("SELECT 1 /* a /* b */; c */;SELECT 2", "postgres", ["SELECT 1 /* a /* b */; c */", "SELECT 2"])
+    lex_assert_split(r"SELECT E'a\';b'; SELECT 2", "greenplum", [r"SELECT E'a\';b'", "SELECT 2"])
+    lex_assert_split(r"SELECT r'a\';b'; SELECT 2", "bigquery", [r"SELECT r'a\';b'", "SELECT 2"])
+    lex_assert_split(r#"SELECT r"\\foo.bar\"; SELECT 2"#, "databricks", [r#"SELECT r"\\foo.bar\""#, "SELECT 2"])
+    let ddl = r"CREATE EXTERNAL TABLE t (n INT COMMENT 'owner\'s id')"
+    lex_assert_split("SELECT '\\'; $ddl; SELECT '\\'", "athena", [r"SELECT '\'", ddl.clone(), r"SELECT '\'"])
+    assert lex(ddl, "athena")[8].text == r"'owner\'s id'"
+    assert !lex_failed(lex(r"SELECT '\'", "athena"), "athena")
+    assert !lex_failed(lex(r#"SELECT r"\\foo.bar\""#, "databricks"), "databricks")
+}
+
+test "Unicode delimited identifiers decode without losing the original token" {
+    for dialect in ["postgres", "trino", "presto", "greenplum"] {
+        let tokens = lex(r#"SELECT U&"\0061""\+01F34F", u&'b\0061r'"#, dialect)
+        assert tokens.len() == 4 && tokens[1].kind == "quoted" && tokens[3].kind == "string"
+        assert unquote(tokens[1].text) == "a\"🍏"
+        assert tokens[1].start == 7 && tokens[1].text == r#"U&"\0061""\+01F34F""#
+        assert lex_failed(lex("SELECT U&\"ab", dialect), dialect)
+    }
+    assert unicode_identifier(r#"u&"!!a!0042""#, "!") == "!aB"
+    assert unicode_identifier(r#"U&"🍏0062🍏🍏""#, "🍏") == "b🍏"
+    assert unicode_identifier(r#"u&"\D800""#) == r"\D800"
+    assert lex("U&\"name\"", "mysql").len() == 3
+}
+
+test "Snowflake file URIs are opaque only in staged transfer statements" {
+    let sql = r#"PUT file:///a--b/a".csv @stage; GET @~ FILE://C:\dir\data; SELECT file FROM src;"#
+    let t = lex(sql, "snowflake")
+    assert t[1].kind == "string" && t[1].text == r#"file:///a--b/a".csv"#
+    assert t.any { v => v.kind == "string" && v.text == r"FILE://C:\dir\data" }
+    lex_assert_split(sql, "snowflake", [r#"PUT file:///a--b/a".csv @stage"#, r"GET @~ FILE://C:\dir\data", "SELECT file FROM src"])
+    assert lex("SELECT file://note", "snowflake")[1].kind == "word"
+    assert lex("PUT file:///a @stage", "ansi")[1].kind == "word"
+    assert lex("/ -- extra\nSELECT 1", "oracle")[0].kind == "batch"
+    assert lex("SELECT 1 / -- ratio\n 2 FROM dual", "oracle")[2].kind == "operator"
+}
+
+test "MySQL hexadecimal and binary literals become names when a suffix continues them" {
+    for dialect in ["mysql", "mariadb"] {
+        let t = lex(r"0x1f 0x1F$ 0x1Fg 0b1 0b12 0b1$ 1.5$x 1e5$", dialect)
+        assert t.len() == 10 && t[0].kind == "number" && t[3].kind == "number"
+        for i in [1u64, 2u64, 4u64, 5u64] { assert t[i].kind == "word" }
+        assert t[6].text == "1.5" && t[7].text == r"$x" && t[8].text == "1e5"
+    }
+    assert lex("0x1Fg", "postgres").len() == 2
+}
+
+test "SQLCMD paths, values and GO after semicolons belong to the client" {
+    let sql = ":r some/path#x;v.sql\n:setvar title \"GO;GO\"\nSELECT 1; GO -- one\nSELECT 2;GO 3"
+    for d in ["mssql", "fabric"] {
+        let t = lex(sql, d)
+        assert t[0].kind == "batch" && t[1].kind == "batch" && t[1].text == ":setvar title \"GO;GO\""
+        assert t[5].kind == "batch" && t[9].kind == "batch"
+        lex_assert_split(sql, d, ["SELECT 1", "SELECT 2"])
+        assert parse_sql_with_dialect(sql, d)?.len() == 2
+        for bad in [":r", ":setvar  \r\n", ":reader file", "select :r title", "select 1 GO"] {
+            assert !lex(bad, d).any { x => x.kind == "batch" }
+        }
+    }
+    assert !lex(sql, "postgres").any { x => x.kind == "batch" }
+}
+
+test "a line-leading slash followed by a comment can continue a division" {
+    let stmt = "SELECT 1\n/ -- ratio\n/* divisor */\n2 AS ratio FROM dual"
+    let sql = "$stmt\n/ -- end\n-- more\nCREATE VIEW v AS SELECT 1 FROM dual\n/ -- done"
+    assert lex(sql, "oracle")[2].kind == "operator"
+    lex_assert_split(sql, "oracle", [stmt.clone(), "CREATE VIEW v AS SELECT 1 FROM dual"])
+    assert parse_sql_with_dialect(sql, "oracle")?.len() == 2
+}
+
+test "Unicode marker validation follows the entire literal and preserves byte offsets" {
+    for d in ["postgres", "trino"] {
+        for sql in [r"SELECT U&'\folder!0061!!' /*ok*/ UESCAPE /*x*/ '!'",
+            r#"SELECT U&"U0061\ka" UESCAPE 'U'"#, r"SELECT U&'🍏🍏🍏0061' UESCAPE '🍏'"] {
+            assert !lex_failed(lex(sql, d), d)
+            assert !lex_failed(lex_primary(sql, d), d)
+            assert parse_sql_with_dialect(sql, d)?.len() == 1
+        }
+        let invalid = r#"SELECT U&"🍏00é" UESCAPE '🍏'"#
+        assert lex_invalid(lex(invalid, d), d) == .Some((18, "Invalid hex digit in escaped unicode string: é"))
+        assert lex_failed(lex(r"SELECT U&'!00ZZ' UESCAPE '!'", d), d)
+        assert lex_failed(lex(r#"SELECT U&"bad\zzzz""#, d), d)
+    }
+    assert !lex_failed(lex("SELECT U&'\\\\files'\n'!+01F34F' UESCAPE E'\\x21'", "postgres"), "postgres")
+    assert lex_failed(lex("SELECT U&'ok'\n'!+110000' UESCAPE '!'", "postgres"), "postgres")
+}
+
+test "hash comments and identifier alphabets stay dialect specific" {
+    for sql in ["SELECT 1 AS a # hello", "SELECT 1#2", "SELECT 3 #> 2", "SELECT 3 #>> 2"] {
+        assert !lex_with_comments(sql, "starrocks").any { t => t.kind == "comment" }
+        assert (try parse_sql_with_dialect(sql, "starrocks")).is_err()
+    }
+    assert lex("SELECT 'a#b' AS a", "starrocks").len() == 4
+    assert lex("SELECT 1 # hello", "doris").len() == 2
+    assert lex("SELECT 1 # comment", "clickhouse").len() == 2
+    assert lex("#!/usr/bin/clickhouse\nSELECT 1", "clickhouse").len() == 2
+    assert lex("SELECT 1#2", "clickhouse").len() > 2
+    assert (try parse_sql_with_dialect("SELECT 1#2", "clickhouse")).is_err()
+    assert lex("SELECT 1//2", "clickhouse").len() == 2
+    assert parse_sql_with_dialect("SELECT 1 // ; ignored\nFROM t", "clickhouse")?.len() == 1
+    assert lex(r"f# #f # @a a@ $a", "db2").len() == 6
+    assert parse_sql_with_dialect("CREATE TABLE t (f# int, #f int, # int)", "db2")?.len() == 1
+    assert parse_sql_with_dialect("SELECT [day] FROM t", "exasol")?.len() == 1
+    assert lex("[day]", "exasol")[0].kind == "quoted"
+    assert lex("[a b]", "exasol")[0].kind == "symbol"
+}
+
+test "BigQuery path suffixes and Spark binary literals preserve token boundaries" {
+    let path = lex("SELECT t.1foo, .45, t.2.3z FROM t", "bigquery")
+    assert path[2].text == "." && path[3].kind == "word" && path[3].text == "1foo"
+    assert path[5].text == ".45" && path[5].kind == "number"
+    assert parse_sql_with_dialect("SELECT t.1a FROM t", "bigquery")?.len() == 1
+    assert lex("1a", "bigquery").len() == 2
+    for d in ["sparksql", "databricks"] {
+        assert lex(r#"X"123456""#, d).len() == 1 && lex(r#"X"123456""#, d)[0].kind == "string"
+    }
+    assert lex(r#"X"123456""#, "postgres").len() == 2
+}
+
+test "ANSI embedded apostrophes and literal backslash escapes keep their boundaries" {
+    let sql = r#"SELECT "it\"s" LIKE 'it\'s%' FROM t WHERE x LIKE 'abc' ESCAPE '\'"#
+    let tokens = lex(sql, "ansi")
+    assert tokens[1].kind == "quoted" && tokens[1].text == r#""it\"s""#
+    assert tokens[3].text == r"'it\'s%'"
+    assert parse_sql_with_dialect(sql, "ansi")?.len() == 1
+    lex_assert_split(r"SELECT '\'; SELECT 'next'", "ansi", [r"SELECT '\'", "SELECT 'next'"])
+}
+
+test "PostgreSQL decodes consecutive Unicode code units as one scalar" {
+    for d in ["postgres", "greenplum", "materialize", "risingwave"] {
+        for sql in [r#"SELECT U&"a""b!c\D83D\DE00" FROM t"#,
+            r"SELECT U&'\D83D\DE00', U&'q!D83D!DE00' UESCAPE '!', E'\ud83d\ude00'",
+            r#"SELECT U&"a🍏D83D🍏DE00" UESCAPE '🍏'"#] {
+            assert !lex_failed(lex_primary(sql, d), d)
+            assert parse_sql_with_dialect(sql, d)?.len() == 1
+        }
+        for sql in [r#"SELECT U&"\D800""#, r"SELECT U&'\DE00'", r"SELECT U&'\d83dX\de00'",
+            r"SELECT U&'!D83D!0061' UESCAPE '!'", r#"SELECT U&"\0000""#, r"SELECT U&'\D800\D800'"] {
+            assert lex_failed(lex(sql, d), d)
+            assert (try parse_sql_with_dialect(sql, d)).is_err()
+        }
+    }
+    assert unicode_identifier(r#"U&"a""b!c\D83D\DE00""#) == "a\"b!c😀"
+    assert unicode_identifier(r#"U&"a🍏D83D🍏DE00""#, "🍏") == "a😀"
+    assert unicode_identifier(r#"U&"a\D800\DC00\D83D\DE00""#) == "a𐀀😀"
+}
+
+test "ClickHouse bit and hex strings accept partial octets and require contiguous digits" {
+    let valid = "SELECT x'aa', X'0', x'', B'01101', b''"
+    assert parse_sql_with_dialect(valid, "clickhouse")?.len() == 1
+    for literal in ["B'102'", "b'01 1'", "B'1_0'", "X'AB CD'", "x'0x'", "x'FG'"] {
+        let sql = "SELECT $literal"
+        assert lex_invalid(lex(sql, "clickhouse"), "clickhouse").is_some()
+        assert (try parse_sql_with_dialect(sql, "clickhouse")).is_err()
+    }
+    assert (try parse_sql_with_dialect("SELECT N'abc' AS x", "clickhouse")).is_err()
+}
+
+test "Spark decimals yield to a longer field name after a dot" {
+    for sql in ["1.2foo", "1.2e3x", "1.0x3", "1.2f_", "1.2e3L"] {
+        let t = lex(sql, "sparksql")
+        assert t.len() == 3 && t[0].text == "1" && t[1].text == "."
+        assert t[2].kind == "word" && t[2].text == sql[2..]
+    }
+    for sql in [".125", ".125f", "1.23D", "1.2e3", "1.2e-3BD"] {
+        let t = lex(sql, "sparksql")
+        assert t.len() == 1 && t[0].kind == "number" && t[0].text == sql
+    }
+    let f = lex("f().2id", "sparksql")
+    assert f.len() == 5 && f[3].text == "." && f[4].text == "2id"
+}

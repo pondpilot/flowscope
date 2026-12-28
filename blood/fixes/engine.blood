@@ -5,6 +5,10 @@ priv struct FixState {
     counts: Map<str, u64> = Map.new()
     total: u64 = 0
     errors: u64 = 0
+    native_errors: u64 = 0
+    raw_spans: Vec<Span> = []
+    // Keep the effective Jinja or dbt configuration across a layout trial.
+    active_template: Option<std.json.Value> = .None
 }
 
 priv fn fix_errors(issues: Vec<Issue>, code: str) -> bool {
@@ -16,34 +20,66 @@ priv fn fix_has_templates(sql: str) -> bool {
     sql.contains("{{") || sql.contains("{%") || sql.contains("{#")
 }
 
-priv fn fix_template_mode(mode: str) -> std.json.Value {
-    let obj = std.json.object()
-    obj.push("mode", .Str(mode.clone()))
-    obj.finish()
-}
-
-/// Lint reporting can retry templated SQL. The fixer normally needs raw
-/// positions, even when the report is based on a rendered template.
+/// Lint and fix use the same template and retry policy. All actionable edits
+/// refer to source bytes, including those produced by rendered visitors.
 pub fn lint_source(sql: str, dialect: str, config: std.json.Value, template: Option<std.json.Value>,
                    retry: bool = true) -> Vec<Issue> {
+    fix_lint(sql, dialect, config, template, retry, true)
+}
+
+priv fn fix_lint(sql: str, dialect: str, config: std.json.Value, template: Option<std.json.Value>,
+                 retry: bool, lint_only: bool) -> Vec<Issue> {
+    fix_lint_context(sql, dialect, config, template, retry, lint_only).issues
+}
+
+priv fn fix_lint_context(sql: str, dialect: str, config: std.json.Value, template: Option<std.json.Value>,
+                         retry: bool, lint_only: bool) -> LintPass {
+    // An empty file is a valid lint input. The analysis API distinguishes
+    // an omitted request body from an explicitly supplied source file.
+    if sql.len() <= MAX_SOURCE_BYTES && sql.trim_view().is_empty() {
+        return LintPass { issues: lint_document(sql, dialect, config, [], 0, .None) }
+    }
     let request = AnalyzeRequest {
         sql: sql.clone(), dialect: dialect.clone(), template_config: template.clone(),
         options: .Some(AnalysisOptions { lint: .Some(config.clone()) })
     }
-    let result = analyze_at(request, 0)
-    if retry && template.is_none() && fix_has_templates(sql) && fix_errors(result.issues, "PARSE_ERROR") {
-        request.template_config = .Some(fix_template_mode("jinja"))
-        result = analyze_at(request, 0)
-        if fix_errors(result.issues, "TEMPLATE_ERROR") {
-            request.template_config = .Some(fix_template_mode("dbt"))
-            result = analyze_at(request, 0)
+    let pass = lint_workload(request, lint_only)
+    if retry && template.is_none() && fix_has_templates(sql) && fix_errors(pass.issues, "PARSE_ERROR") &&
+        !(tmpl_lint_templater(config) is "raw" | "jinja" | "placeholder" | "python") {
+        request.template_config = .Some(tmpl_mode_config("jinja"))
+        pass = lint_workload(request, lint_only)
+        if fix_errors(pass.issues, "TEMPLATE_ERROR") {
+            request.template_config = .Some(tmpl_mode_config("dbt"))
+            pass = lint_workload(request, lint_only)
         }
     }
-    result.issues
+    // Use the mode that produced these findings, including automatic
+    // retries. An explicit raw templater always means literal SQL.
+    pass.active_template = if fix_has_templates(sql) {
+        if request.template_config is .Some(value) {
+            if value.get_view("mode") is .Some(mode) && (mode.as_str() is .Some("jinja") | .Some("dbt")) {
+                move request.template_config
+            } else { .None }
+        } else if tmpl_lint_templater(config) == "jinja" { .Some(tmpl_mode_config("jinja")) } else { .None }
+    } else { .None }
+    pass
 }
 
-priv fn fix_state(sql: str, dialect: str, config: std.json.Value, retry: bool) -> FixState {
-    let state = FixState { issues: lint_source(sql, dialect, config, .None, retry) }
+priv fn fix_state(sql: str, dialect: str, config: std.json.Value, template: Option<std.json.Value>) -> FixState {
+    // Only fall back to lint extensions when the native grammar needs
+    // them. A fix must not introduce a dialect error hidden by that retry.
+    let strict = val_lint_extensions(dialect)
+    let pass = fix_lint_context(sql, dialect, config, template, true, !strict)
+    let native_errors: u64 = 0
+    if strict {
+        for issue in pass.issues {
+            if issue.code is "PARSE_ERROR" | "TEMPLATE_ERROR" { native_errors += 1 }
+        }
+        if native_errors > 0 { pass = fix_lint_context(sql, dialect, config, template, true, true) }
+    }
+    let state = FixState {
+        issues: move pass.issues, active_template: move pass.active_template, raw_spans: move pass.raw_spans, native_errors
+    }
     for issue in state.issues {
         if issue.severity == "error" { state.errors += 1 }
         if !issue.code.starts_with("LINT_") && issue.code != "PARSE_ERROR" { continue }
@@ -54,28 +90,42 @@ priv fn fix_state(sql: str, dialect: str, config: std.json.Value, retry: bool) -
     state
 }
 
-priv fn fix_comments(sql: str, dialect: str) -> Vec<str> {
-    let comments: Vec<str> = []
-    for token in lex_with_comments(sql, dialect) {
-        if token.kind == "comment" { comments.push(token.text.clone()) }
-    }
-    comments
-}
-
 priv fn fix_decrease(before: FixState, after: FixState, code: str) -> u64 {
     let a = before.counts.get(code) ?? 0
     let b = after.counts.get(code) ?? 0
     if a > b { a - b } else { 0 }
 }
 
+priv fn fix_actionable(issues: Vec<Issue>, code: str = "") -> u64 {
+    let count: u64 = 0
+    for issue in issues {
+        if !code.is_empty() && issue.code != code { continue }
+        let .Some(fix) = issue.autofix else { continue }
+        if fix.edits.is_empty() { continue }
+        if fix.applicability is "safe" | "unsafe" {
+            count += 1
+        }
+    }
+    count
+}
+
 // A pass must improve at least one of its targeted rules. An unrelated
 // decrease never compensates for a new parse error or a lost comment.
 priv fn fix_progress(before: FixState, after: FixState, rules: Set<str>) -> u64 {
-    if after.errors > before.errors || after.total > before.total ||
+    if after.native_errors > before.native_errors || after.errors > before.errors || after.total > before.total ||
         (after.counts.get("PARSE_ERROR") ?? 0) > (before.counts.get("PARSE_ERROR") ?? 0) { return 0 }
     let improved: u64 = 0
     for code in rules.items_view() {
         let delta = fix_decrease(before, after, code)
+        // A line break, extracted CTE or semicolon next to a comment
+        // or template can leave a finding that admits no further edit.
+        if delta == 0 && rules.len() == 1 &&
+            (code is "LINT_LT_005" | "LINT_LT_012" | "LINT_LT_014" | "LINT_ST_005" | "LINT_CV_006") &&
+            before.counts.lookup(code) == after.counts.lookup(code) {
+            let a = fix_actionable(before.issues, code)
+            let b = fix_actionable(after.issues, code)
+            if a > b { delta = a - b }
+        }
         if delta == 0 && after.total == before.total &&
             !(code == "LINT_LT_005" && fix_decrease(before, after, "LINT_LT_003") > 0) { return 0 }
         improved += delta
@@ -83,27 +133,124 @@ priv fn fix_progress(before: FixState, after: FixState, rules: Set<str>) -> u64 
     improved
 }
 
-priv fn fix_retry(sql: str, dialect: str, config: std.json.Value) -> bool {
-    if !fix_has_templates(sql) { return false }
-    let rules = lint_schedule(config, dialect, true).rules
-    rules.len() == 1 && (rules.contains("LINT_LT_004") || rules.contains("LINT_LT_007") || rules.contains("LINT_CP_003"))
+// Moving a CTE delimiter, projection, set operator or clause can expose LT02
+// findings. Try the eligible indentation edits once, on their own fresh
+// ranges. Only the original rule set can earn progress for this step.
+priv fn fix_indent_trial(sql: str, dialect: str, before: FixState, after: FixState,
+                         rules: Set<str>, config: std.json.Value = .Null) -> Option<str> {
+    if after.errors > before.errors || fix_decrease(after, before, "PARSE_ERROR") > 0 ||
+        fix_decrease(after, before, "LINT_LT_002") == 0 { return .None }
+    let changed = for code in rules.items_view() {
+        if code is "LINT_LT_007" | "LINT_LT_008" | "LINT_LT_009" | "LINT_LT_010" | "LINT_LT_011" | "LINT_LT_014" &&
+            fix_decrease(before, after, code) > 0 { break true }
+    } else { false }
+    if !changed { return .None }
+    let issues = after.issues.filter { issue => issue.code == "LINT_LT_002" }
+    let skipped = SkippedFixes {}
+    let groups = fix_plan(sql, dialect, issues, FixOptions {}, mut skipped)
+    if groups.is_empty() { return .None }
+    let adjusted = fix_apply(sql, groups, .None)
+    if adjusted == sql || adjusted.trim_view().is_empty() { return .None }
+    let check = fix_compare_source(sql, adjusted, dialect, after.active_template, config, true, false, true)
+    if !check.tokens || !check.comments { return .None }
+    .Some(move adjusted)
 }
 
-priv fn fix_step(mut report: FixResult, dialect: str, config: std.json.Value, retry: bool,
+// One :: can introduce two case findings on CAST and AS. Try the
+// active capitalization rules on the new tokens before measuring the
+// conversion. Do not change identifiers or count this as CV11 progress.
+priv fn fix_cast_trial(sql: str, dialect: str, before: FixState, after: FixState) -> Option<str> {
+    if after.native_errors > before.native_errors || after.errors > before.errors ||
+        fix_decrease(after, before, "PARSE_ERROR") > 0 || fix_decrease(before, after, "LINT_CV_011") == 0 ||
+        fix_decrease(after, before, "LINT_CP_001") == 0 && fix_decrease(after, before, "LINT_CP_003") == 0 {
+        return .None
+    }
+    let issues = after.issues.filter { issue => issue.code is "LINT_CP_001" | "LINT_CP_003" }
+    let skipped = SkippedFixes {}
+    let groups = fix_plan(sql, dialect, issues, FixOptions {}, mut skipped)
+    groups.retain { group =>
+        group.edits.all { edit =>
+            let original = sql[edit.span.start..edit.span.end]
+            (original is "cast" | "convert" | "as") && lower(edit.replacement) == original
+        }
+    }
+    if groups.is_empty() { return .None }
+    .Some(fix_apply(sql, groups, .None))
+}
+
+priv struct FixHistory {
+    priv seen: Set<str> = []
+    priv checkpoint: Option<FixResult> = .None
+    priv actionable: u64 = 0
+}
+
+// Removing quotes can expose a capitalization issue. Allow the next pass
+// to fix it, but retain the previous result until the new set of findings
+// is strictly smaller. Otherwise two rules proposing inverse edits could
+// make successive invocations oscillate even with a per-run cycle guard.
+priv fn fix_checkpoint(mut history: FixHistory, report: FixResult, before: FixState, after: FixState) {
+    if after.total < before.total || after.errors < before.errors {
+        history.checkpoint = .None
+        return
+    }
+    if history.checkpoint.is_none() { history.actionable = fix_actionable(before.issues) }
+    if fix_actionable(after.issues) < history.actionable {
+        history.checkpoint = .None
+    } else if history.checkpoint.is_none() {
+        history.checkpoint = .Some(report.clone())
+    }
+}
+
+priv fn fix_step(mut report: FixResult, dialect: str, config: std.json.Value, template: Option<std.json.Value>,
                  mut before: FixState, groups: Vec<Replacement>, selected: Option<str>,
-                 rules: Set<str>, mut visited: Set<str>) -> bool {
+                 rules: Set<str>, mut history: FixHistory, deadline: u64) -> bool {
     let next = fix_apply(report.sql, groups, selected)
-    if visited.contains(next) { return false }
-    let after = fix_state(next, dialect, config, retry)
-    let applied = fix_progress(before, after, rules)
-    if applied == 0 { return false }
-    if report.sql.contains("--") || report.sql.contains("/*") || report.sql.contains("#") {
-        if fix_comments(report.sql, dialect) != fix_comments(next, dialect) {
+    if history.seen.contains(next) { return false }
+    if next.trim_view().is_empty() && !fix_can_empty(report.sql, dialect, rules) { return false }
+    let layout: u64 = 0
+    for code in rules.items_view() {
+        if code.starts_with("LINT_LT_") { layout += 1 }
+    }
+    let spacing = rules.contains("LINT_LT_001")
+    let indent = rules.contains("LINT_LT_002")
+    let check = fix_compare_source(report.sql, next, dialect, before.active_template, config,
+                                   layout == rules.len(), spacing, indent)
+    if !check.tokens { return false }
+    if layout > 0 && layout < rules.len() {
+        let layout_sql = fix_apply(report.sql, groups, selected, true)
+        let only = fix_compare_source(report.sql, layout_sql, dialect, before.active_template, config, true, spacing, indent)
+        if !only.tokens || !only.comments { return false }
+    }
+    let after = fix_state(next, dialect, config, template)
+    if fix_errors(after.issues, "TEMPLATE_ERROR") { return false }
+    if after.total > before.total && rules.contains("LINT_CV_011") && std.perf.now_ns() < deadline {
+        let .Some(adjusted) = fix_cast_trial(next, dialect, before, after) else { return false }
+        if history.seen.contains(adjusted) || !check.comments { return false }
+        next = move adjusted
+        after = fix_state(next, dialect, config, template)
+        if fix_errors(after.issues, "TEMPLATE_ERROR") || fix_decrease(after, before, "LINT_CP_001") > 0 ||
+            fix_decrease(after, before, "LINT_CP_003") > 0 { return false }
+        check = fix_compare_source(report.sql, next, dialect, before.active_template, config, false, false, indent)
+    } else if after.total > before.total && layout == rules.len() && std.perf.now_ns() < deadline {
+        let .Some(adjusted) = fix_indent_trial(next, dialect, before, after, rules, config) else { return false }
+        if history.seen.contains(adjusted) { return false }
+        if !indent && !check.comments {
             report.skipped_due_to_comments = true
             return false
         }
+        next = move adjusted
+        after = fix_state(next, dialect, config, template)
+        if fix_errors(after.issues, "TEMPLATE_ERROR") || fix_decrease(after, before, "LINT_LT_002") > 0 { return false }
+        check = fix_compare_source(report.sql, next, dialect, before.active_template, config, false, false, true)
     }
-    visited.insert(next.clone())
+    let applied = fix_progress(before, after, rules)
+    if applied == 0 { return false }
+    if before.active_template.is_some() != after.active_template.is_some() || !check.comments {
+        report.skipped_due_to_comments = true
+        return false
+    }
+    fix_checkpoint(mut history, report, before, after)
+    history.seen.insert(next.clone())
     report.sql = move next
     report.changed = true
     report.fix_counts.total += applied
@@ -114,32 +261,69 @@ priv fn fix_step(mut report: FixResult, dialect: str, config: std.json.Value, re
 /// Plan against original byte ranges, reparse the result, then discard all
 /// ranges before the next pass. Stopping on repeated SQL also bounds cycles
 /// between individually valid layout rules.
-pub fn fix_sql(sql: str, dialect: str, config: std.json.Value, options: FixOptions) -> FixResult {
+pub fn fix_sql(sql: str, dialect: str, config: std.json.Value, options: FixOptions,
+               template: Option<std.json.Value> = .None) -> FixResult {
+    let (report, _) = fix_passes(sql, dialect, config, options, template)
+    move report
+}
+
+// An extension retry already used the standalone lint path. For a successful
+// strict parse, verify that lint sees exactly the same document boundaries.
+// Lexer differences (e.g. digit-leading names) can otherwise change findings.
+priv fn fix_matches_lint(state: FixState, sql: str, dialect: str) -> bool {
+    if !val_lint_extensions(dialect) || state.native_errors > 0 { return true }
+    if state.raw_spans.is_empty() { return false }
+    let errors: Vec<Issue> = []
+    let (parsed, recovered) = parse_document(sql, dialect, .None, mut errors, true)
+    if recovered || !errors.is_empty() || parsed.len() != state.raw_spans.len() { return false }
+    for i in 0..parsed.len() {
+        if parsed[i].span != state.raw_spans[i] { return false }
+    }
+    true
+}
+
+/// Return the same findings as lint_source on the final SQL, retaining
+/// strict validation of every proposed edit.
+pub fn fix_and_lint(sql: str, dialect: str, config: std.json.Value, options: FixOptions,
+                    template: Option<std.json.Value> = .None) -> (FixResult, Vec<Issue>) {
+    let (report, final) = fix_passes(sql, dialect, config, options, template)
+    if final is .Some(state) && fix_matches_lint(state, report.sql, dialect) {
+        return (move report, move state.issues)
+    }
+    let issues = lint_source(report.sql, dialect, config, template)
+    (move report, move issues)
+}
+
+priv fn fix_passes(sql: str, dialect: str, config: std.json.Value, options: FixOptions,
+                   template: Option<std.json.Value>) -> (FixResult, Option<FixState>) {
     let report = FixResult { sql: sql.clone() }
-    let start = std.perf.now_ns()
-    let visited: Set<str> = Set.new()
-    visited.insert(sql.clone())
-    let retry = fix_retry(sql, dialect, config)
-    let state = fix_state(sql, dialect, config, retry)
-    let limit: u64 = 3
+    let deadline = std.perf.now_ns() + 30000000000
+    let history = FixHistory {}
+    history.seen.insert(sql.clone())
+    let state = fix_state(sql, dialect, config, template)
+    if fix_errors(state.issues, "TEMPLATE_ERROR") { return (move report, .None) }
+    let options_by_rule = config.get("ruleConfigs") ?? .Null
+    let core = options_by_rule.get("core") ?? .Null
+    // SQLFluff's limit includes the final pass verifying stability. Retain
+    // at most ten complete source revisions when adjusting the pass budget.
+    let limit = std.num.min((core.get("runaway_limit") ?? .Null).as_u64() ?? 10, 10)
     let pass: u64 = 0
-    let layout = false
-    while pass < limit && std.perf.now_ns() - start < 30000000000 {
+    while pass < limit && std.perf.now_ns() < deadline {
         let groups = fix_plan(report.sql, dialect, state.issues, options, mut report.skipped_counts)
         if groups.is_empty() { break }
         let rules: Set<str> = Set.new()
         for group in groups { rules.insert(group.code.clone()) }
-        let changed = fix_step(mut report, dialect, config, retry, mut state, groups, .None, rules, mut visited)
+        let changed = fix_step(mut report, dialect, config, template, mut state, groups, .None, rules, mut history, deadline)
         // On a regression, retry related edits together one rule at a time.
         // Bound the number of reanalyses on large or already invalid sources.
         if !changed && rules.len() > 1 {
             let budget: u64 = if report.sql.len() >= 4000 { 4 } else { 24 }
             for code in rules.items_view() {
-                if budget == 0 || std.perf.now_ns() - start >= 30000000000 { break }
+                if budget == 0 || std.perf.now_ns() >= deadline { break }
                 budget -= 1
                 let only: Set<str> = Set.new()
                 only.insert(code.clone())
-                if fix_step(mut report, dialect, config, retry, mut state, groups, .Some(code.clone()), only, mut visited) {
+                if fix_step(mut report, dialect, config, template, mut state, groups, .Some(code.clone()), only, mut history, deadline) {
                     changed = true
                     break
                 }
@@ -150,10 +334,15 @@ pub fn fix_sql(sql: str, dialect: str, config: std.json.Value, options: FixOptio
             break
         }
         pass += 1
-        layout = layout || rules.contains("LINT_LT_002") || rules.contains("LINT_LT_003")
-        if layout && pass == 3 { limit = 4 }
-        if pass == 4 && report.sql.len() >= 10000 && state.counts.contains("LINT_LT_002") { limit = 5 }
+        if pass == limit { return (FixResult { sql: sql.clone(), skipped_due_to_regression: true }, .None) }
+    }
+    // A restored checkpoint has a different source than the last pass.
+    if move history.checkpoint is .Some(saved) {
+        report = move saved
+        report.skipped_due_to_regression = !report.changed && !report.skipped_due_to_comments
+        if report.changed { report.skipped_due_to_comments = false }
+        return (move report, .None)
     }
     if report.changed { report.skipped_due_to_comments = false }
-    report
+    (move report, .Some(move state))
 }

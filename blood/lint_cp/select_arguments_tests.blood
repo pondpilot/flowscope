@@ -1,0 +1,267 @@
+namespace flowscope
+
+test "A function can own multiple bare SELECT arguments and independent projection aliases" {
+    let sql = "select f(x, select a as k from q, select y as v from t) as z from u"
+    for dialect in ["ansi", "postgres", "duckdb", "databricks", "mssql", "sqlite"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+            "SELECT f(x, SELECT a AS k FROM q, SELECT y AS v FROM t) AS z FROM u"
+        assert cp_test_alias_scope(sql, dialect, "column_aliases")? ==
+            "select f(x, select a as K from q, select y as V from t) as Z from u"
+        assert cp_test_alias_scope(sql, dialect, "table_aliases")? == sql
+    }
+    let suffix = "select f(x, select a as k, b as v from t) from u"
+    for dialect in ["ansi", "db2", "databricks"] {
+        let issues = cp_object_issues(suffix, dialect)?
+        assert cp_test_fixed(suffix, issues, "LINT_CP_001") == "SELECT f(x, SELECT a AS k, b as v FROM t) FROM u"
+        assert cp_test_fixed(suffix, issues, "LINT_CP_002") == "select f(X, select A as K, B AS V from T) from U"
+        assert cp_test_alias_scope(suffix, dialect, "aliases")? == suffix.replace("as k", "as K")
+    }
+    assert cp_test_alias_scope(suffix, "mssql", "column_aliases")? ==
+        "select f(x, select a as K, b as V from t) from u"
+}
+
+test "A projection EXISTS can defer to a full query while WHERE EXISTS requires its predicate" {
+    let sql = "select exists(select k from a, b where a.id=b.id) from z where exists(select k from q)"
+    for dialect in ["postgres", "mysql", "snowflake", "mssql"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+            "SELECT EXISTS(SELECT k FROM a, b WHERE a.id=b.id) FROM z WHERE EXISTS(SELECT k FROM q)"
+    }
+    let ordinary = cp_object_issues(sql, "ansi")?
+    assert cp_test_fixed(sql, ordinary, "LINT_CP_001") ==
+        "SELECT exists(SELECT k FROM a, b where a.id=b.id) FROM z WHERE EXISTS(SELECT k FROM q)"
+    assert cp_test_fixed(sql, ordinary, "LINT_CP_003") == sql.replace("exists(select k from a", "EXISTS(select k from a")
+    assert cp_test_fixed(sql, cp_object_issues(sql, "sqlite")?, "LINT_CP_001") ==
+        "SELECT exists(SELECT k FROM a, b WHERE a.id=b.id) FROM z WHERE EXISTS(SELECT k FROM q)"
+}
+
+test "Calls with query-like argument names do not rename CTEs or derived table clauses" {
+    let sql = "select f(with q as (select k from t) select k from q) from u"
+    for dialect in ["ansi", "sqlite", "db2"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") == "SELECT f(with q as (SELECT k FROM t) SELECT k FROM q) FROM u"
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") == "select F(with q AS (select k from t) select k from q) from u"
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") == "select f(WITH Q as (select K from T) select K from Q) from U"
+    }
+    let nested = "select f(select (x)), f(select 1, 2 from (select 1)) from z"
+    for dialect in ["ansi", "duckdb"] {
+        assert cp_test_fixed(nested, cp_object_issues(nested, dialect)?, "LINT_CP_003") ==
+            "select F(SELECT (x)), F(select 1, 2 FROM (select 1)) from z"
+    }
+    let scalar = "select f(select (x)) from z"
+    assert cp_test_fixed(scalar, cp_object_issues(scalar, "postgres")?, "LINT_CP_003") ==
+        "select F(SELECT (x)) from z"
+    assert cp_test_fixed(nested, cp_object_issues(nested, "mssql")?, "LINT_CP_003") ==
+        "select F(select (x)), F(select 1, 2 from (select 1)) from z"
+    let body = "with q as (select a, b from t) select k from (select a, b from q) r"
+    assert cp_test_fixed(body, cp_object_issues(body, "ansi")?, "LINT_CP_003") == body
+}
+
+test "Quantified comparisons defer to a complete function operand when the dialect allows it" {
+    let simple = "select * from t where x = any(select id from u)"
+    let expanded = "select * from t where x = any(select id from u, v where u.id=v.id)"
+    for dialect in ["postgres", "snowflake", "mysql", "oracle"] {
+        let one = cp_object_issues(simple, dialect)?
+        assert cp_test_fixed(simple, one, "LINT_CP_001") == "SELECT * FROM t WHERE x = any(SELECT id FROM u)"
+        assert cp_test_fixed(simple, one, "LINT_CP_003") == simple.replace("any", "ANY")
+        let two = cp_object_issues(expanded, dialect)?
+        assert cp_test_fixed(expanded, two, "LINT_CP_001") ==
+            "SELECT * FROM t WHERE x = ANY(SELECT id FROM u, v WHERE u.id=v.id)"
+        assert cp_test_fixed(expanded, two, "LINT_CP_003") == expanded
+    }
+    let list = "select * from t where x > some(select id from u union all select id from z)"
+    assert cp_test_fixed(list, cp_object_issues(list, "postgres")?, "LINT_CP_003") == list.replace("some", "SOME")
+    assert cp_test_fixed(list, cp_object_issues(list, "snowflake")?, "LINT_CP_003") == list
+    let set = "select 2 = any(select 1 union all select 2)"
+    assert cp_test_fixed(set, cp_object_issues(set, "clickhouse")?, "LINT_CP_001") ==
+        "SELECT 2 = ANY(SELECT 1 UNION ALL SELECT 2)"
+}
+
+test "A SELECT argument keeps table aliases only when the table grammar owns the comma" {
+    let sql = "select * from t where x = any(select id from tbl, other src(k))"
+    for dialect in ["duckdb", "trino", "mssql"] {
+        assert cp_test_alias_scope(sql, dialect, "table_aliases")? == sql.replace("src", "SRC")
+        assert cp_test_fixed(sql, cp_object_issues(sql, dialect)?, "LINT_CP_003") ==
+            if dialect == "mssql" { sql } else { sql.replace("any", "ANY") }
+    }
+    assert cp_test_alias_scope(sql, "postgres", "aliases")? == sql
+    assert cp_test_fixed(sql, cp_object_issues(sql, "postgres")?, "LINT_CP_003") ==
+        sql.replace("any", "ANY").replace("src", "SRC")
+    let view = "select * from view(select id, count() as total from t group by id)"
+    assert cp_test_fixed(view, cp_object_issues(view, "clickhouse")?, "LINT_CP_001") ==
+        "SELECT * FROM view(SELECT id, count() as total FROM t group by id)"
+}
+
+test "ClickHouse projection queries retain their clauses after the table name" {
+    for table in ["data", "view", "db.example"] {
+        let sql = "create hypothetical projection p on ${table} (with 'JP' as country select region, count(user_id) where region=country group by region)"
+        assert cp_test_fixed(sql, cp_object_issues(sql, "clickhouse")?, "LINT_CP_001") ==
+            "CREATE HYPOTHETICAL PROJECTION p ON ${table} (WITH 'JP' AS country SELECT region, count(user_id) WHERE region=country GROUP BY region)"
+    }
+    for op in ["add projection", "add projection if not exists", "modify projection if exists"] {
+        let sql = "alter table db.src ${op} p (select a, b where a=1 order by b)"
+        assert cp_test_fixed(sql, cp_object_issues(sql, "clickhouse")?, "LINT_CP_001") ==
+            "ALTER TABLE db.src ${upper(op)} p (SELECT a, b WHERE a=1 ORDER BY b)"
+    }
+    let table = "create table src (a int, b int, projection p (select a, b where a=1 order by b)) engine=MergeTree order by a"
+    assert cp_test_fixed(table, cp_object_issues(table, "clickhouse")?, "LINT_CP_001") ==
+        "CREATE TABLE src (a int, b int, PROJECTION p (SELECT a, b WHERE a=1 ORDER BY b)) ENGINE=MergeTree ORDER BY a"
+}
+
+test "A Materialize cursor SUBSCRIBE body is opaque to the query argument visitor" {
+    let sql = "declare c cursor for subscribe (select k from input)"
+    let issues = cp_object_issues(sql, "materialize")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") == "DECLARE c CURSOR FOR subscribe (select k from input)"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") == sql.replace(" c ", " C ")
+}
+
+test "DuckDB distinguishes a FROM call from the source of a FROM-first argument" {
+    let simple = "select f(from (select 1)) from tab"
+    assert cp_test_fixed(simple, cp_object_issues(simple, "duckdb")?, "LINT_CP_003") ==
+        "select F(FROM (select 1)) from tab"
+    let query = "select f(0, from (select id) x select id, id) from t"
+    assert cp_test_alias_scope(query, "duckdb", "table_aliases")? == query.replace(" x ", " X ")
+    assert cp_test_fixed(query, cp_object_issues(query, "duckdb")?, "LINT_CP_001") ==
+        "SELECT f(0, FROM (SELECT id) x SELECT id, id) FROM t"
+    let list = "select f(from q select k, id from (select 1)) from tab"
+    assert cp_test_fixed(list, cp_object_issues(list, "duckdb")?, "LINT_CP_003") ==
+        "select F(from q select k, id FROM (select 1)) from tab"
+    let predicate = "select x in(from q, (select 1) g select x) from z"
+    assert cp_test_alias_scope(predicate, "duckdb", "table_aliases")? == predicate.replace(" g ", " G ")
+}
+
+test "An IN predicate can fall back to a whole subquery with its own labels" {
+    let sql = "select x from t where x in(select a, select b as nm from q, t as label)"
+    for dialect in ["ansi", "databricks"] {
+        assert cp_test_fixed(sql, cp_object_issues(sql, dialect)?, "LINT_CP_001") ==
+            "SELECT x FROM t WHERE x IN(SELECT a, SELECT b AS nm FROM q, t AS label)"
+        assert cp_test_alias_scope(sql, dialect, "column_aliases")? == sql.replace(" nm ", " NM ")
+        assert cp_test_alias_scope(sql, dialect, "table_aliases")? == sql.replace(" label)", " LABEL)")
+    }
+    let columns = "select x from t where x in(select k from q, u source(a,b))"
+    for dialect in ["ansi", "postgres", "duckdb", "snowflake"] {
+        assert cp_test_alias_scope(columns, dialect, "table_aliases")? == columns.replace("source", "SOURCE")
+        assert cp_test_fixed(columns, cp_object_issues(columns, dialect)?, "LINT_CP_003") == columns
+    }
+}
+
+test "The FROM separator in a call cannot swallow a list of sources" {
+    let sql = "select exists(select x, y as k from q, z) from src"
+    for dialect in ["ansi", "databricks", "db2", "teradata"] {
+        let one = sql.replace("q, z", "q")
+        assert cp_test_fixed(one, cp_object_issues(one, dialect)?, "LINT_CP_003") == one.replace("exists", "EXISTS")
+        assert cp_test_fixed(sql, cp_object_issues(sql, dialect)?, "LINT_CP_001") ==
+            "SELECT EXISTS(SELECT x, y AS k FROM q, z) FROM src"
+        assert cp_test_alias_scope(sql, dialect, "column_aliases")? == sql.replace(" k ", " K ")
+    }
+}
+
+test "A wildcard EXCEPT does not join two arguments into a set expression" {
+    let sql = "select * from lateral (select * except (pos), pos as offset from src) q"
+    let issues = cp_object_issues(sql, "databricks")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT * FROM lateral (SELECT * EXCEPT (pos), pos as offset FROM src) q"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select * from lateral (select * except (POS), POS AS OFFSET from SRC) Q"
+    assert cp_test_alias_scope(sql, "databricks", "aliases")? == sql.replace(" q", " Q")
+}
+
+test "A Hive insert target list can be followed by a grouped query" {
+    let query = "insert into t (select x, y from q)"
+    assert cp_test_fixed(query, cp_object_issues(query, "hive")?, "LINT_CP_001") ==
+        "INSERT INTO t (SELECT x, y FROM q)"
+    let columns = "insert into t (x, y) select a, b from q"
+    assert cp_test_upper(columns, "hive")? == "insert into T (X, Y) select A, B from Q"
+}
+
+test "LATERAL can introduce a query, name a source, or call a table function" {
+    let source = "select k from t join lateral (select x, y from q) as a on true"
+    let ansi = cp_object_issues(source, "ansi")?
+    assert cp_test_fixed(source, ansi, "LINT_CP_001") ==
+        "SELECT k FROM t JOIN lateral (SELECT x, y from q) AS a ON true"
+    assert cp_test_fixed(source, ansi, "LINT_CP_003") == source.replace("lateral", "LATERAL")
+    let pg = cp_object_issues(source, "postgres")?
+    assert cp_test_fixed(source, pg, "LINT_CP_001") ==
+        "SELECT k FROM t JOIN LATERAL (SELECT x, y FROM q) AS a ON true"
+    assert cp_test_fixed(source, pg, "LINT_CP_003") == source
+    let alias = "select a from lateral x(k)"
+    for dialect in ["ansi", "trino", "teradata", "sparksql", "mssql"] {
+        assert cp_test_alias_scope(alias, dialect, "table_aliases")? == alias.replace(" x(", " X(")
+        assert cp_test_upper(alias, dialect)? == "select A from LATERAL X(K)"
+        assert cp_test_fixed(alias, cp_object_issues(alias, dialect)?, "LINT_CP_003") == alias
+    }
+}
+
+test "A parenthesized SELECT call can fill an expression but not a CTE or set operand" {
+    let nested = "select f((select (x))) from q"
+    let grouped = "with q as (select (x)) select (select (x)) from q where exists((select (x)))"
+    for dialect in ["postgres", "ansi", "sqlite", "databricks", "mysql"] {
+        let issues = cp_object_issues(nested, dialect)?
+        assert cp_test_fixed(nested, issues, "LINT_CP_003") == "select F((SELECT (x))) from q"
+        assert cp_test_fixed(grouped, cp_object_issues(grouped, dialect)?, "LINT_CP_003") ==
+            "with q as (select (x)) select (SELECT (x)) from q where exists((select (x)))"
+        let set_sql = "select 1 union all (select (x))"
+        assert cp_test_fixed(set_sql, cp_object_issues(set_sql, dialect)?, "LINT_CP_003") == set_sql
+    }
+    let scalar = "select (select (x)) from q"
+    assert cp_test_fixed(scalar, cp_object_issues(scalar, "mssql")?, "LINT_CP_003") == scalar
+}
+
+test "An EXISTS predicate can only absorb commas in its own query lists" {
+    let projection = "select a from z where exists(select k, select k from t)"
+    for dialect in ["sqlite", "trino"] {
+        assert cp_test_fixed(projection, cp_object_issues(projection, dialect)?, "LINT_CP_003") == projection
+        for sql in ["select a from z where exists(select k from q, select k from t)",
+            "select a from z where not exists(select k from q where k>1, (select k from t))"] {
+            assert cp_test_fixed(sql, cp_object_issues(sql, dialect)?, "LINT_CP_003") == sql.replace("exists", "EXISTS")
+        }
+    }
+}
+
+test "VALUES can begin a grouped function argument or a complete EXISTS subquery" {
+    let projection = "select exists(values (x) order by n) from t"
+    let predicate = "select k from t where exists(values (x) order by n)"
+    for dialect in ["ansi", "postgres", "databricks", "mysql"] {
+        let projected = cp_object_issues(projection, dialect)?
+        assert cp_test_fixed(projection, projected, "LINT_CP_003") == projection.replace("exists", "EXISTS")
+        assert cp_test_fixed(projection, projected, "LINT_CP_001") ==
+            if dialect == "mysql" { "SELECT exists(VALUES (x) ORDER BY n) FROM t" }
+            else { "SELECT exists(values (x) ORDER BY n) FROM t" }
+    }
+    for dialect in ["postgres", "databricks"] {
+        assert cp_test_fixed(predicate, cp_object_issues(predicate, dialect)?, "LINT_CP_001") ==
+            "SELECT k FROM t WHERE EXISTS(VALUES (x) ORDER BY n)"
+    }
+    assert cp_test_fixed(predicate, cp_object_issues(predicate, "ansi")?, "LINT_CP_001") ==
+        "SELECT k FROM t WHERE exists(values (x) ORDER BY n)"
+    let compound = "select exists(values (1) union all select 2)"
+    assert cp_test_fixed(compound, cp_object_issues(compound, "mysql")?, "LINT_CP_001") == upper(compound)
+}
+
+test "A column named VALUES can precede a type, a typed literal or another argument name" {
+    let typed = "select f(values (x) as v) from t"
+    let limit = "select f(values (x) limit 3) from t"
+    assert cp_test_fixed(typed, cp_object_issues(typed, "ansi")?, "LINT_CP_005") == typed.replace("as v", "as V")
+    assert cp_test_fixed(typed, cp_object_issues(typed, "teradata")?, "LINT_CP_005") == "select f(values (X) as V) from t"
+    assert cp_test_upper(typed, "databricks")? == "select f(VALUES (X) AS V) from T"
+    assert cp_test_fixed(limit, cp_object_issues(limit, "ansi")?, "LINT_CP_005") == limit.replace("limit", "LIMIT")
+    assert cp_test_upper(limit, "databricks")? == "select f(VALUES (X) LIMIT 3) from T"
+    let parameter = "create procedure p(values array(integer)) returns string language sql as 'begin return 1; end;'"
+    assert cp_test_upper(parameter, "snowflake")? == parameter
+}
+
+test "A lateral source makes the Snowflake quantifier a keyword without changing its function" {
+    let sql = "SELECT * FROM t WHERE x <> all(\r\n SELECT id FROM u, LATERAL flatten(input=>tags) AS f\r\n)"
+    let fixed = sql.replace("all(", "ALL(")
+    let issues = cp_object_issues(sql, "snowflake")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") == fixed
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("flatten", "FLATTEN")
+    let config = fix_config(["LINT_CP_001"])
+    for unsafe in [false, true] {
+        let options = FixOptions { include_unsafe: unsafe }
+        assert fix_sql(sql, "snowflake", config, options).sql == fixed
+        assert !fix_sql(fixed, "snowflake", config, options).changed
+    }
+}

@@ -1,0 +1,107 @@
+namespace flowscope
+
+// SOAP has its own methods and session options. The other payloads
+// share authentication settings, with a mandatory role for mirroring.
+priv fn val_mssql_endpoint_payload(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "FOR")?
+    let mirror = val_key(p) is "DATABASE_MIRRORING" | "DATA_MIRRORING"
+    let broker = val_matches(p, "SERVICE_BROKER")
+    let soap = val_matches(p, "SOAP")
+    if !mirror && !broker && !soap && !val_matches(p, "TSQL") { fail val_expected(p, "an endpoint payload type") }
+    p.i += 1
+    val_need(mut p, "(")?
+    let seen = Set.new<str>()
+    if !val_matches(p, ")") {
+        loop {
+            if val_pair(mut p, "DROP", "WEBMETHOD") { val_mssql_method_alias(mut p)? }
+            else if soap && (val_key(p) is "WEBMETHOD" | "ADD" | "ALTER") {
+                if !val_matches(p, "WEBMETHOD") { p.i += 1 }
+                val_need(mut p, "WEBMETHOD")?
+                val_mssql_method_alias(mut p)?
+                val_mssql_method_options(mut p)?
+            } else if soap { val_mssql_soap_option(mut p, mut seen)? }
+            else if broker || mirror {
+                let key = val_mssql_setting(mut p, mut seen)?
+                match p.t[key].upper {
+                    "AUTHENTICATION" => val_mssql_endpoint_auth(mut p)?,
+                    "ENCRYPTION" => val_mssql_endpoint_encryption(mut p)?,
+                    "MESSAGE_FORWARDING" if broker => val_mssql_enabled(mut p)?,
+                    "MESSAGE_FORWARD_SIZE" if broker => val_mssql_integer(mut p)?,
+                    "ROLE" if mirror => {
+                        if !val_take(mut p, "WITNESS") && !val_take(mut p, "PARTNER") { val_need(mut p, "ALL")? }
+                    },
+                    _ => fail val_expected(p, "an endpoint payload option"),
+                }
+            } else { fail val_expected(p, ")") }
+            if !val_take(mut p, ",") { break }
+        }
+    }
+    if mirror && !seen.contains("ROLE") { fail val_expected(p, "ROLE") }
+    val_need(mut p, ")")?
+}
+
+priv fn val_mssql_windows_auth(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "WINDOWS")?
+    if val_key(p) is "NEGOTIATE" | "NTLM" | "KERBEROS" { p.i += 1 }
+}
+
+priv fn val_mssql_endpoint_auth(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "CERTIFICATE") {
+        val_mssql_source_ident(mut p)?
+        if val_matches(p, "WINDOWS") { val_mssql_windows_auth(mut p)? }
+    } else {
+        val_mssql_windows_auth(mut p)?
+        if val_take(mut p, "CERTIFICATE") { val_mssql_source_ident(mut p)? }
+    }
+}
+
+priv fn val_mssql_endpoint_encryption(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "DISABLED") { return }
+    if !val_take(mut p, "SUPPORTED") { val_need(mut p, "REQUIRED")? }
+    if val_take(mut p, "ALGORITHM") {
+        if val_take(mut p, "AES") { let _ = val_take(mut p, "RC4") }
+        else { val_need(mut p, "RC4")?; let _ = val_take(mut p, "AES") }
+    }
+}
+
+priv fn val_mssql_soap_option(mut p: ValParser, mut seen: Set<str>) fails { ValError } {
+    let key = val_mssql_setting(mut p, mut seen)?
+    match p.t[key].upper {
+        "BATCHES" | "SESSIONS" => val_mssql_enabled(mut p)?,
+        "WSDL" | "DATABASE" | "NAMESPACE" => {
+            if p.t[key].word("WSDL") && val_take(mut p, "NONE") { return }
+            if !val_take(mut p, "DEFAULT") { val_mssql_text(mut p)? }
+        },
+        "LOGIN_TYPE" => { if !val_take(mut p, "WINDOWS") { val_need(mut p, "MIXED")? } },
+        "SESSION_TIMEOUT" => { if !val_take(mut p, "NEVER") { val_mssql_integer(mut p)? } },
+        "SCHEMA" => { if !val_take(mut p, "NONE") { val_need(mut p, "STANDARD")? } },
+        "CHARACTER_SET" => { if !val_take(mut p, "SQL") { val_need(mut p, "XML")? } },
+        "HEADER_LIMIT" => val_mssql_integer(mut p)?,
+        _ => fail val_expected(p, "a SOAP option"),
+    }
+}
+
+priv fn val_mssql_method_alias(mut p: ValParser) fails { ValError } {
+    val_mssql_text(mut p)?
+    if val_take(mut p, ".") { val_mssql_text(mut p)? }
+}
+
+priv fn val_mssql_method_options(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    let seen = Set.new<str>()
+    loop {
+        let key = val_mssql_setting(mut p, mut seen)?
+        match p.t[key].upper {
+            "NAME" => val_mssql_text(mut p)?,
+            "SCHEMA" => {
+                if !val_take(mut p, "NONE") && !val_take(mut p, "STANDARD") { val_need(mut p, "DEFAULT")? }
+            },
+            "FORMAT" => {
+                if !val_take(mut p, "ALL_RESULTS") && !val_take(mut p, "ROWSETS_ONLY") { val_need(mut p, "NONE")? }
+            },
+            _ => fail val_expected(p, "a WEBMETHOD option"),
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}

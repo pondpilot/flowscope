@@ -1,0 +1,108 @@
+namespace flowscope
+
+// Single-table DELETE in MariaDB 11.8 puts these before PARTITION.
+// An UPDATE with FOR PORTION puts them after the period bounds.
+priv fn val_mariadb_alias_hints(mut p: ValParser) fails { ValError } {
+    let explicit = val_take(mut p, "AS") || val_take(mut p, "=")
+    val_mysql_alias_label(mut p, explicit, true)?
+    val_index_hints(mut p)?
+}
+
+// A period belongs to a single table, before any alias or index hints.
+// The ordinary UPDATE source can instead be an entire joined table list.
+priv fn val_mysql_update_head(mut p: ValParser) -> Span fails { ValError } {
+    let _ = val_take(mut p, "LOW_PRIORITY")
+    let _ = val_take(mut p, "IGNORE")
+    let start = p.i
+    val_tables(mut p)?
+    if p.dialect == "mariadb" && val_has_pair(p, "FOR", "PORTION") {
+        let end = p.i
+        p.i = start
+        val_mysql_table_name(mut p)?
+        let _ = val_mysql_partition(mut p)?
+        if p.i != end { fail val_expected(p, "FOR PORTION after a single table") }
+        val_mariadb_portion(mut p)?
+        val_mariadb_alias_hints(mut p)?
+    }
+    Span { start, end: p.i }
+}
+
+// An explicit DELETE target is an alias or a table name with an optional
+// .* suffix. AS and index hints belong to the source factors instead.
+priv fn val_mysql_delete_name(mut p: ValParser) -> bool fails { ValError } {
+    // Older MySQL permits an alias named lateral (also accepted by AS).
+    if p.dialect != "mysql" || !val_take(mut p, "LATERAL") { val_mysql_label(mut p)? }
+    if !val_take(mut p, ".") { return false }
+    if val_take(mut p, "*") { return true }
+    if !val_take(mut p, "``") { val_mysql_identifier(mut p, true)? }
+    val_pair(mut p, ".", "*")
+}
+
+// Start after DELETE. Return the target and, for a multi-table deletion,
+// the independent FROM or USING list. Both are token spans for lineage.
+priv fn val_mysql_delete_head(mut p: ValParser) -> (Span, Option<Span>) fails { ValError } {
+    if p.dialect == "mariadb" && val_take(mut p, "HISTORY") {
+        val_need(mut p, "FROM")?
+        let start = p.i
+        val_mysql_table_name(mut p)?
+        val_mariadb_alias_hints(mut p)?
+        let _ = val_mysql_partition(mut p)?
+        let target = Span { start, end: p.i }
+        if val_take(mut p, "BEFORE") {
+            val_need(mut p, "SYSTEM_TIME")?
+            val_time_value(mut p)?
+        }
+        return (target, .None)
+    }
+    while val_key(p) is "LOW_PRIORITY" | "QUICK" | "IGNORE" { p.i += 1 }
+    let from = val_take(mut p, "FROM")
+    let start = p.i
+    let leading_dot = from && p.dialect == "mariadb" && val_matches(p, ".")
+    let wildcard = false
+    if leading_dot { val_mysql_table_name(mut p)? }
+    else { wildcard = val_mysql_delete_name(mut p)? }
+    if !leading_dot && (!from || wildcard || (val_key(p) is "," | "USING")) {
+        while val_take(mut p, ",") { let _ = val_mysql_delete_name(mut p)? }
+        let target = Span { start, end: p.i }
+        val_need(mut p, val_choice(from, "USING", "FROM"))?
+        let sources = p.i
+        val_tables(mut p)?
+        return (target, .Some(Span { start: sources, end: p.i }))
+    }
+    // The empty quoted alias is valid in both multi-table forms, but
+    // neither it nor the legacy LATERAL alias names a physical table.
+    if val_at(p.t, start) == "``" || val_at(p.t, p.i - 1) == "``" ||
+        p.dialect == "mysql" && val_at(p.t, start) == "LATERAL" {
+        p.i = start
+        fail val_expected(p, "table name")
+    }
+    if p.dialect == "mysql" {
+        let explicit = val_take(mut p, "AS")
+        if explicit || val_mysql_label_at(p) { val_mysql_label(mut p)? }
+    } else { val_mariadb_alias_hints(mut p)? }
+    let _ = val_mysql_partition(mut p)?
+    val_mariadb_portion(mut p)?
+    // SQLGlot accepts FORCE INDEX on a single MySQL DELETE.
+    if p.dialect == "mysql" && val_matches(p, "FORCE") { val_index_hints(mut p)? }
+    (Span { start, end: p.i }, .None)
+}
+
+priv fn val_mysql_mutation(mut p: ValParser, delete: bool) fails { ValError } {
+    if delete {
+        let history = p.dialect == "mariadb" && val_matches(p, "HISTORY")
+        let (_, source) = val_mysql_delete_head(mut p)?
+        if history { return }
+        if source.is_some() {
+            if val_take(mut p, "WHERE") { val_expr(mut p)? }
+            return
+        }
+    } else {
+        let _ = val_mysql_update_head(mut p)?
+        val_need(mut p, "SET")?
+        val_assignments(mut p)?
+    }
+    if val_take(mut p, "WHERE") { val_expr(mut p)? }
+    if val_pair(mut p, "ORDER", "BY") { val_order_list(mut p)? }
+    if val_take(mut p, "LIMIT") { val_mysql_limit_value(mut p)? }
+    if delete && p.dialect == "mariadb" { val_dml_returning(mut p)? }
+}

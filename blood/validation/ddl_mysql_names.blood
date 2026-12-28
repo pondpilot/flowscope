@@ -1,0 +1,87 @@
+namespace flowscope
+
+priv fn mysql_word_flags(key: str, dialect: str) -> u64 {
+    let flags = rf_keyword_mask(MYSQL_KEYWORDS, key)
+    if dialect == "mariadb" { flags >> 3 } else { flags & 7 }
+}
+
+priv fn mysql_reserved_word(key: str, dialect: str) -> bool {
+    (mysql_word_flags(key, dialect) & 1) != 0
+}
+
+priv fn mysql_word_component(token: Token) -> bool {
+    token.kind == "word" && !token.text.contains("@") && !token.text.contains(".")
+}
+
+// The scanner treats an unquoted word immediately before .name as an
+// identifier, even when reserved. Quoting the second part, or inserting
+// trivia on either side of the dot, disables this rule.
+priv fn mysql_qualifier_at(t: [Token], i: u64) -> bool {
+    i + 2 < t.len() && t[i + 1].text == "." &&
+        t[i].end == t[i + 1].start && t[i + 1].end == t[i + 2].start &&
+        mysql_word_component(t[i]) && mysql_word_component(t[i + 2])
+}
+
+priv fn val_mysql_qualifier(p: ValParser) -> bool {
+    mysql_qualifier_at(p.t, p.i) && !mysql_charset_introducer(p.t[p.i], p.dialect)
+}
+
+priv fn val_mysql_identifier_at(p: ValParser, after_dot: bool = false) -> bool {
+    if val_kind(p, "quoted") { return p.t[p.i].text.starts_with("`") && p.t[p.i].text.len() > 2 }
+    if p.i >= p.t.len() || !mysql_word_component(p.t[p.i]) { return false }
+    // A gap after the dot makes the server resume ordinary keyword and
+    // built-in recognition, even when the gap is a block comment.
+    if after_dot && p.i > 0 && p.t[p.i - 1].end == p.t[p.i].start { return true }
+    if mysql_charset_introducer(p.t[p.i], p.dialect) { return false }
+    mysql_qualifier_at(p.t, p.i) || (!mysql_reserved_word(val_key(p), p.dialect) && !(after_dot && val_mysql_builtin_call(p)))
+}
+
+priv fn val_mysql_identifier(mut p: ValParser, after_dot: bool = false) fails { ValError } {
+    if !val_mysql_identifier_at(p, after_dot) { fail val_expected(p, "identifier") }
+    p.i += 1
+}
+
+// A schema qualifier forces the next token to be an identifier.
+// Without it, the scanner recognizes built-ins next to an opening
+// parenthesis even where the grammar expects a stored routine name.
+priv fn val_mysql_builtin_call(p: ValParser) -> bool {
+    if !val_next_is(p, "(") || p.t[p.i].end != p.t[p.i + 1].start { return false }
+    (mysql_word_flags(val_key(p), p.dialect) & 4) != 0
+}
+
+priv fn val_mysql_object_name(mut p: ValParser) fails { ValError } {
+    val_mysql_identifier(mut p)?
+    if val_take(mut p, ".") { val_mysql_identifier(mut p, true)? }
+}
+
+// MariaDB permits a leading dot on a table name in the current schema.
+// Procedures, functions, triggers and events require an explicit schema
+// before any dot.
+priv fn val_mysql_table_name(mut p: ValParser) fails { ValError } {
+    if p.dialect == "mariadb" && val_take(mut p, ".") {
+        val_mysql_identifier(mut p, true)?
+        return
+    }
+    if val_mysql_builtin_call(p) { fail val_expected(p, "table name") }
+    val_mysql_object_name(mut p)?
+}
+
+priv fn val_mysql_table_list(mut p: ValParser) fails { ValError } {
+    val_mysql_table_name(mut p)?
+    while val_take(mut p, ",") { val_mysql_table_name(mut p)? }
+}
+
+// MariaDB's field_ident permits a leading dot or up to two qualifiers.
+// The final component is the declared name. Keys and AFTER use ident.
+priv fn val_mysql_field_name(mut p: ValParser) fails { ValError } {
+    if p.dialect == "mariadb" && val_take(mut p, ".") {
+        val_mysql_identifier(mut p, true)?
+        return
+    }
+    if val_mysql_lint_name(p) { p.i += 1 }
+    else { val_mysql_identifier(mut p)? }
+    if p.dialect == "mariadb" && val_take(mut p, ".") {
+        val_mysql_identifier(mut p, true)?
+        if val_take(mut p, ".") { val_mysql_identifier(mut p, true)? }
+    }
+}

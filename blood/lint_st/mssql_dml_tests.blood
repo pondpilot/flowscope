@@ -1,0 +1,131 @@
+namespace flowscope
+
+test "ST03 resolves T-SQL targets after TOP and OUTPUT destinations after MERGE actions" {
+    let prefix = "WITH t AS (SELECT 1 k) "
+    for dialect in ["mssql", "fabric"] {
+        for body in [
+            "DELETE TOP (1) t", "DELETE FROM t", "UPDATE TOP (1) [T] SET k=2",
+            "INSERT TOP (@n) t (k) SELECT 1", "INSERT TOP @n t (k) SELECT 1",
+            "MERGE TOP (1) t AS m USING b ON m.k=b.k WHEN MATCHED THEN DELETE;",
+            "MERGE a USING b ON a.k=b.k WHEN NOT MATCHED THEN INSERT (k) VALUES (b.k) OUTPUT inserted.k INTO t(k);",
+            "DELETE OPENROWSET('provider','connection',t)",
+        ] {
+            assert lint_source("$prefix$body", dialect, fix_config(["LINT_ST_003"]), .None).is_empty()
+        }
+        for body in ["DELETE dbo.t", "UPDATE TOP (1) db..t SET k=1", "INSERT t2 (t) SELECT 1",
+            "INSERT db..t (k) SELECT 1", "DELETE FROM z OUTPUT deleted.k, t",
+            "MERGE a USING b ON a.k=b.k WHEN MATCHED THEN DELETE OUTPUT deleted.k INTO dbo.t;",
+            "DELETE OPENROWSET('provider','connection','t')"] {
+            let issues = lint_test_findings("$prefix$body", dialect, "LINT_ST_003")?
+            assert issues.len() == 1 && issues[0].span == .Some(Span { start: 5, end: 6 })
+            assert issues[0].autofix.is_none()
+        }
+    }
+}
+
+test "ST05 places a grouped source before INSERT and preserves names of unqualified targets" {
+    let config = fix_config(["LINT_ST_005"])
+    let opts = FixOptions { include_unsafe: true }
+    let body = "SELECT a.k FROM a JOIN (SELECT x FROM z) q ON q.x=a.k"
+    for dialect in ["mssql", "fabric"] {
+        for source in [body.clone(), "($body)"] {
+            let sql = "INSERT dst $source"
+            let hits = lint_test_findings(sql, dialect, "LINT_ST_005")?
+            let start = sql.find("(SELECT x")?
+            assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + 1 })
+            assert !fix_sql(sql, dialect, config, FixOptions {}).changed
+            let lifted = sql.replace("(SELECT x FROM z) q", "q")
+            let expected = "WITH q AS (SELECT x FROM z)\n$lifted"
+            assert fix_sql(sql, dialect, config, opts).sql == expected
+            assert !fix_sql(expected, dialect, config, opts).changed
+        }
+        for insert in ["INSERT q", "INSERT TOP (@n) q", "INSERT INTO q"] {
+            let sql = "$insert $body"
+            let hits = lint_test_findings(sql, dialect, "LINT_ST_005")?
+            assert hits.len() == 1 && hits[0].autofix.is_none()
+            assert !fix_sql(sql, dialect, config, opts).changed
+        }
+    }
+}
+
+test "ST05 visits T-SQL scalar mutation inputs without lifting target-dependent expressions" {
+    let config = fix_config(["LINT_ST_005"])
+    let sub = "SELECT a.k FROM a JOIN (SELECT x FROM z WHERE z.id=inserted.id) q ON q.x=a.k"
+    for dialect in ["mssql", "fabric"] {
+        for sql in ["INSERT dst OUTPUT ($sub) VALUES (1)", "INSERT dst VALUES (($sub))",
+            "INSERT TOP (($sub)) dst VALUES (1)", "WITH c AS (SELECT 1) INSERT dst OUTPUT ($sub) SELECT * FROM c"] {
+            let hits = lint_test_findings(sql, dialect, "LINT_ST_005")?
+            let start = sql.find("(SELECT x")?
+            assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + 1 })
+            assert hits[0].autofix.is_none()
+            assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: true }).changed
+        }
+        assert lint_source("INSERT dst SELECT ($sub)", dialect, config, .None).is_empty()
+    }
+}
+
+test "ST09 follows T-SQL assignment and TOP retries through OUTPUT to FROM" {
+    let config = fix_config(["LINT_ST_009"])
+    for dialect in ["mssql", "fabric"] {
+        for head in ["UPDATE a SET k=k=k OUTPUT inserted.id INTO audit_log(id)", "UPDATE TOP @n a SET k=2",
+            "DELETE TOP 1 a", "DELETE TOP @n a"] {
+            let sql = "$head FROM a JOIN b ON b.k=a.k"
+            let hits = lint_test_findings(sql, dialect, "LINT_ST_009")?
+            let start = sql.find("b.k=")?
+            assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + 3 })
+            let fixed = fix_sql(sql, dialect, config, FixOptions {})
+            assert fixed.sql == "$head FROM a JOIN b ON a.k=b.k"
+            assert !fix_sql(fixed.sql, dialect, config, FixOptions {}).changed
+            assert lint_test_findings(sql.replace("b.k=", "q.k="), dialect, "LINT_ST_009")?.is_empty()
+        }
+    }
+}
+
+test "ST10 compares T-SQL MERGE pseudocolumns as row values in OUTPUT" {
+    let config = fix_config(["LINT_ST_010"])
+    let head = "MERGE a USING b ON a.k=b.k WHEN MATCHED THEN UPDATE SET a.v=b.v OUTPUT "
+    for dialect in ["mssql", "fabric"] {
+        for expression in [r"IIF($action = 'INSERT', 1, 0)", r"CASE WHEN 'DELETE' <> $action THEN 1 ELSE 0 END",
+            r"IIF($action=$ACTION, 1, 0)"] {
+            assert lint_source("$head$expression AS flag;", dialect, config, .None).is_empty()
+        }
+        for expression in [r"$action=$action", "'INSERT'='DELETE'"] {
+            let sql = "${head}IIF($expression, 1, 0) AS flag;"
+            let hits = lint_test_findings(sql, dialect, "LINT_ST_010")?
+            let at = sql.find("IIF(")? + 4 + expression.find("=")?
+            assert hits.len() == 1 && hits[0].span == .Some(Span { start: at, end: at + 1 })
+            assert hits[0].autofix.is_none()
+        }
+    }
+}
+
+test "ST10 visits T-SQL OUTPUT expressions, TOP and captured values once, excluding assignments" {
+    let cases: Vec<(str, Vec<str>)> = [
+        ("INSERT dst OUTPUT inserted.x, CASE WHEN i=i THEN 1 ELSE 2 END INTO audit(x,flag) OUTPUT j=j SELECT 1",
+            ["i=i", "j=j"]),
+        ("UPDATE a SET output=output OUTPUT CASE WHEN b=b THEN 1 ELSE 2 END AS output WHERE q=q", ["b=b", "q=q"]),
+        ("DELETE a OUTPUT deleted.k, (b=b) flag WHERE q=q", ["b=b", "q=q"]),
+        ("MERGE a USING b ON a.k=b.k WHEN MATCHED THEN UPDATE SET c=c OUTPUT d=d;", ["d=d"]),
+        ("UPDATE a SET @n = k += CASE WHEN k=k THEN 1 ELSE 2 END", ["k=k"]),
+        ("DELETE TOP (CASE WHEN k=k THEN 1 ELSE 0 END) FROM a", ["k=k"]),
+        ("DECLARE @n int = CASE WHEN k=k THEN 1 ELSE 2 END", ["k=k"]),
+        ("PRINT CASE WHEN k=k THEN 1 ELSE 2 END", ["k=k"]),
+        ("RETURN CASE WHEN k=k THEN 1 ELSE 2 END", ["k=k"]),
+    ]
+    let config = fix_config(["LINT_ST_010"])
+    for dialect in ["mssql", "fabric"] {
+        for (sql, parts) in cases {
+            let issues = lint_test_findings(sql, dialect, "LINT_ST_010")?
+            assert issues.len() == parts.len()
+            for i in 0..parts.len() {
+                let start = sql.find(parts[i])? + 1
+                assert issues[i].span == .Some(Span { start, end: start + 1 }) && issues[i].autofix.is_none()
+            }
+            assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: true }).changed
+        }
+        for sql in ["UPDATE a SET k=k OUTPUT deleted.k, inserted.k", "UPDATE a SET @n=k+=k=k",
+            "INSERT dst OUTPUT inserted.* INTO dest(k) OUTPUT @n=@n VALUES (1)"] {
+            assert lint_source(sql, dialect, config, .None).is_empty()
+        }
+    }
+}

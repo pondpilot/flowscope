@@ -1,0 +1,90 @@
+namespace flowscope
+
+priv fn rf_ddl_names(sql: str, dialect: str) -> Vec<str> fails { std.json.Bad } {
+    let options = r#"{"RF06":{"prefer_quoted_identifiers":true}}"#
+    let names: Vec<str> = []
+    for issue in rf_test(sql, dialect, options)? {
+        if issue.code != "LINT_RF_006" { continue }
+        if issue.span is .Some(span) { names.push(sql[span.start..span.end].clone()) }
+        assert issue.autofix.is_none()
+    }
+    move names
+}
+
+test "RF06 visits Db2 aliases, temporary table columns and physical storage names" {
+    let alias = "CREATE OR REPLACE PUBLIC ALIAS app.sales FOR TABLE archive.orders"
+    assert rf_ddl_names(alias, "db2")? == ["app", "sales", "archive", "orders"]
+    assert rf_ddl_names("DROP PUBLIC SYNONYM item FOR SEQUENCE", "db2")? == ["item"]
+    let dgtt = "DECLARE GLOBAL TEMPORARY TABLE session.tmp AS (SELECT k FROM raw) WITH NO DATA DISTRIBUTE BY HASH (k) IN tmp_space"
+    assert rf_ddl_names(dgtt, "db2")? == ["session", "tmp", "k", "raw", "k", "tmp_space"]
+    let part = "CREATE TABLE t (x INT, y INT) IN fast PARTITION BY RANGE (x NULLS LAST, y) (PARTITION p STARTING 0 ENDING 10 IN slow INDEX IN idx)"
+    assert rf_ddl_names(part, "db2")? == ["t", "x", "y", "fast", "x", "y", "p", "slow", "idx"]
+    let index = "CREATE INDEX i ON s.t (c RANDOM, BUSINESS_TIME WITHOUT OVERLAPS) IN fast"
+    assert rf_ddl_names(index, "db2")? == ["i", "s", "t", "c", "fast"]
+    let comment = r#"COMMENT ON PACKAGE s.p VERSION "V1" IS 'comment'"#
+    assert rf_test_fix(comment, rf_test(comment, "db2", "{}")?, "LINT_RF_006") ==
+        "COMMENT ON PACKAGE s.p VERSION V1 IS 'comment'"
+}
+
+test "RF04 and RF06 distinguish Db2 ALTER actions from column declarations" {
+    let sql = "ALTER TABLE t ADD PERIOD BUSINESS_TIME (effective, expiration) ADD VERSIONING USE HISTORY TABLE app.archive"
+    assert rf_ddl_names(sql, "db2")? == ["t", "effective", "expiration", "app", "archive"]
+    assert rf_test(sql, "db2", "{}")?.is_empty()
+    let columns = "ALTER TABLE t ADD COLUMN a int ADD COLUMN b int DROP CONSTRAINT dep"
+    assert rf_ddl_names(columns, "db2")? == ["t", "a", "b", "dep"]
+    let attach = "ALTER TABLE t ATTACH PARTITION p STARTING FROM 1 ENDING 3 FROM stage.src"
+    assert rf_ddl_names(attach, "db2")? == ["t", "p", "stage", "src"]
+    let query = "ALTER TABLE t ADD MATERIALIZED QUERY (SELECT a FROM app.u) REFRESH DEFERRED"
+    assert rf_ddl_names(query, "db2")? == ["t", "a", "app", "u"]
+    let metric = "SELECT CURRENT_DATE + metric YEARS FROM readings"
+    assert rf_ddl_names(metric, "db2")? == ["metric", "readings"]
+    assert rf_test_count(rf_test("SELECT k AS year FROM t", "db2", "{}")?, "LINT_RF_004") == 1
+}
+
+test "RF06 checks physical table names and keys outside Greenplum SELECT scopes" {
+    let external = "CREATE WRITABLE EXTERNAL WEB TABLE ext (name text, amount int) EXECUTE 'send' FORMAT 'CSV' DISTRIBUTED BY (name)"
+    assert rf_ddl_names(external, "greenplum")? == ["ext", "name", "amount", "name"]
+    assert rf_test_count(rf_test(external, "greenplum", "{}")?, "LINT_RF_004") == 0
+    let sql = "CREATE TABLE dst AS SELECT a FROM src DISTRIBUTED BY (a)"
+    assert rf_ddl_names(sql, "greenplum")? == ["dst", "a", "src", "a"]
+    let qualified = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    assert rf_test_fix(sql, rf_test(sql, "greenplum", qualified)?, "LINT_RF_003") ==
+        "CREATE TABLE dst AS SELECT src.a FROM src DISTRIBUTED BY (a)"
+    let copy = r#"COPY "sales"."orders" ("price", "quantity") FROM STDIN WITH CSV"#
+    assert rf_test_fix(copy, rf_test(copy, "greenplum", "{}")?, "LINT_RF_006") ==
+        "COPY sales.orders (price, quantity) FROM STDIN WITH CSV"
+    let layout = "CREATE TABLE t (k int, subkey int) DISTRIBUTED BY (k) PARTITION BY LIST (k) SUBPARTITION BY RANGE (subkey)"
+    assert rf_ddl_names(layout, "greenplum")? == ["t", "k", "subkey", "k", "k", "subkey"]
+}
+
+test "RF06 visits Vertica physical layout expressions without treating modifiers as names" {
+    let projection = "CREATE PROJECTION store.p (id, label) AS SELECT key_id, name FROM store.t ORDER BY key_id SEGMENTED BY hash(key_id) ALL NODES"
+    assert rf_ddl_names(projection, "vertica")? == ["store", "p", "id", "label", "key_id", "name", "store", "t", "key_id", "key_id"]
+    let partition = "CREATE TABLE orders (d DATE) PARTITION BY d::DATE GROUP BY f(d::DATE, 3) REORGANIZE"
+    assert rf_ddl_names(partition, "vertica")? == ["orders", "d", "d", "d"]
+    assert rf_ddl_names("ALTER TABLE a, b RENAME TO c, d", "vertica")? == ["a", "b", "c", "d"]
+    let cast = "SELECT event_time::!TIMESTAMP WITHOUT TIME ZONE FROM events"
+    assert rf_ddl_names(cast, "vertica")? == ["event_time", "events"]
+    assert rf_test(cast, "vertica", "{}")?.is_empty()
+}
+
+test "RF06 checks Materialize object references without changing connector settings" {
+    let source = "CREATE SOURCE logs (id, txt) IN CLUSTER workers FROM KAFKA CONNECTION app.conn (TOPIC 'logs') FORMAT TEXT"
+    assert rf_ddl_names(source, "materialize")? == ["logs", "id", "txt", "workers", "app", "conn"]
+    let sink = "CREATE SINK outgoing FROM app.events INTO KAFKA CONNECTION broker (TOPIC 'out') FORMAT JSON"
+    assert rf_ddl_names(sink, "materialize")? == ["outgoing", "app", "events"]
+    let index = "CREATE DEFAULT INDEX IN CLUSTER workers ON app.logs"
+    assert rf_ddl_names(index, "materialize")? == ["workers", "app", "logs"]
+    let storage = "CREATE INDEX idx IN CLUSTER workers ON app.logs (id)"
+    assert rf_ddl_names(storage, "materialize")? == ["idx", "workers", "app", "logs"]
+    let opaque = r#"CREATE MATERIALIZED VIEW "v" IN CLUSTER "reporting" AS SELECT "id" FROM "events""#
+    assert rf_test_fix(opaque, rf_test(opaque, "materialize", "{}")?, "LINT_RF_006") ==
+        r#"CREATE MATERIALIZED VIEW v IN CLUSTER reporting AS SELECT "id" FROM "events""#
+    assert rf_ddl_names("ALTER SOURCE s RENAME TO t", "materialize")? == ["s", "t"]
+    assert rf_ddl_names("CREATE CLUSTER REPLICA c.node SIZE 'small'", "materialize")? == ["REPLICA"]
+    assert rf_ddl_names("ALTER CLUSTER REPLICA c.node RENAME TO worker", "materialize")? == ["c", "node", "worker"]
+    assert rf_ddl_names("DROP CLUSTER REPLICA IF EXISTS c.node", "materialize")? == ["c", "node"]
+    assert rf_ddl_names("CREATE TYPE app.rec AS (x INT, y TEXT)", "materialize")? == ["app", "rec", "x", "y"]
+    let privileges = "ALTER DEFAULT PRIVILEGES FOR ROLE dev IN DATABASE prod GRANT USAGE ON SECRETS TO ops"
+    assert rf_ddl_names(privileges, "materialize")? == ["dev", "prod", "ops"]
+}

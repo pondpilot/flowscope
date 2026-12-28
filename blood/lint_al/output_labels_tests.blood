@@ -1,0 +1,129 @@
+namespace flowscope
+
+test "AL03 distinguishes a directly cast function from a cast inside another expression" {
+    let code = "LINT_AL_003"
+    for (dialect, expr) in [
+        ("postgres", "ARRAY[a, b]::INT[]"),
+        ("postgres", "x + f(a) + b::int"),
+        ("postgres", "x::varchar(20)::text"),
+        ("postgres", "CASE WHEN a THEN f(b) END::text"),
+        ("postgres", "'{}'::jsonb @> '{}'::jsonb"),
+        ("postgres", "(f(x))::int"),
+        ("databricks", "col?::INT"),
+        ("snowflake", "a:field::NUMBER"),
+        ("teradata", "'2000-01-01' (DATE FORMAT 'YYYY-MM-DD')"),
+    ] {
+        assert al_test("SELECT $expr, id FROM tab", dialect, code).is_empty()
+    }
+    for expr in ["x + (b::int)", "f(x)::int + b::int", "a::int + f(b)::int", "f(a::int)",
+        "ARRAY[x::int]", "CASE WHEN a THEN b::text END", "f(x) OVER (ORDER BY y)::int"] {
+        let issues = al_test("SELECT $expr, id FROM tab", "postgres", code)
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: 7, end: 7 + expr.len() })
+    }
+    assert al_test("SELECT a (INTEGER), x FROM t", "teradata", code).len() == 1
+}
+
+test "AL03 and AL08 use the dialect's projection label" {
+    let code = "LINT_AL_003"
+    let ora = "SELECT &1, &&2, &name, LEVEL FROM t"
+    let issues = al_test(ora, "oracle", code)
+    assert issues.len() == 2
+    assert issues[0].span == .Some(Span { start: ora.find("&name")?, end: ora.find("&name")? + 5 })
+    assert issues[1].span == .Some(Span { start: ora.find("LEVEL")?, end: ora.find("LEVEL")? + 5 })
+    assert al_test("SELECT x, y WITH INVALID UNIQUE (id) FROM t", "exasol", code).is_empty()
+    assert al_test_config("SELECT *, a EXCLUDE x FROM t", "redshift", .Null).is_empty()
+    let id = "IDENTIFIER('col_name')"
+    let repeated = al_test_config("SELECT $id, $id FROM t", "databricks", .Null)
+    assert repeated.len() == 1 && repeated[0].code == "LINT_AL_008"
+    assert repeated[0].message == "Reuse of column alias \"$id\" from line 1."
+}
+
+test "AL08 reports the final ClickHouse tuple ordinal with its dot" {
+    let sql = "SELECT tup.1.1.2, (tup.1).2,\n       other.2, third.1.2 FROM tab"
+    let complex = al_test(sql, "clickhouse", "LINT_AL_003")
+    assert complex.len() == 1
+    let .Some(span) = complex[0].span else { assert false }
+    assert sql[span.start..span.end] == "(tup.1).2"
+    let shared = al_test(sql, "clickhouse", "LINT_AL_008")
+    assert shared.len() == 2
+    for issue in shared {
+        let .Some(at) = issue.span else { assert false }
+        assert at.start > span.end && sql[at.start..at.end] == ".2"
+        assert issue.message == "Reuse of column alias '.2' from line 1."
+    }
+    let self_alias = al_test("SELECT tup.1 AS tup FROM t", "clickhouse", "LINT_AL_009")
+    assert self_alias.len() == 1 && self_alias[0].autofix.is_none()
+}
+
+test "AL01 preserves BigQuery NATURAL joins and still fixes neighboring aliases and comments" {
+    let code = "LINT_AL_001"
+    let note = "-- a nearby explanation of the join between the two input tables"
+    let config = fix_config(["LINT_AL_001", "LINT_LT_005"])
+    for join in ["JOIN", "INNER JOIN", "LEFT JOIN"] {
+        let sql = "SELECT *\nFROM table1 natural $note\n$join table2 b;"
+        let issues = al_test(sql, "bigquery", code)
+        assert issues.len() == 2
+        assert issues[0].span == .Some(Span { start: 21, end: 28 }) && issues[0].autofix.is_none()
+        assert al_test_fix(sql, issues[1]) == sql.replace("table2 b", "table2 AS b")
+        let fixed = fix_sql(sql, "bigquery", config, FixOptions {})
+        assert fixed.sql == "SELECT *\n$note\nFROM table1 natural\n$join table2 AS b;"
+        assert !fix_sql(fixed.sql, "bigquery", config, FixOptions {}).changed
+    }
+    let sql = "SELECT * FROM a natural INNER JOIN b q"
+    for rule in ["LINT_AL_005", "LINT_AL_007"] {
+        let findings = lint_test_findings(sql, "bigquery", rule, r#"{"AL07":{"force_enable":true}}"#)?
+        assert findings.len() == 2 && findings[0].autofix.is_none()
+        assert al_test_fix(sql, findings[1]) == "SELECT * FROM a natural INNER JOIN b"
+    }
+    let quoted = "SELECT * FROM a `natural` JOIN b"
+    assert al_test_fix(quoted, al_test(quoted, "bigquery", code)[0]) == "SELECT * FROM a AS `natural` JOIN b"
+    let implicit = "SELECT * FROM a natural JOIN b"
+    assert al_test_fix(implicit, al_test(implicit, "mssql", code)[0]) == "SELECT * FROM a AS natural JOIN b"
+    assert al_test(implicit, "ansi", code).is_empty()
+}
+
+test "AL05 preserves all source aliases when a path overlaps an inferred or explicit alias" {
+    let code = "LINT_AL_005"
+    for dialect in ["bigquery", "redshift"] {
+        assert al_test("SELECT * FROM a AS src JOIN b ON TRUE", dialect, code).is_empty()
+        assert al_test("SELECT * FROM a AS src, src.items AS item, orders AS o", dialect, code).is_empty()
+        let distinct = al_test("SELECT * FROM a AS src, archive.items AS item, orders AS o", dialect, code)
+        assert distinct.len() == 3 && distinct.all { i => i.autofix.is_some() }
+    }
+    let natural = "SELECT * FROM table1 natural JOIN table2"
+    assert al_test(natural, "bigquery", code).is_empty()
+    assert al_test(natural, "bigquery", "LINT_AL_001").len() == 1
+    assert al_test("SELECT * FROM a AS src JOIN b ON TRUE", "ansi", code).len() == 1
+}
+
+test "AL03 recognizes DuckDB COLUMNS inside expressions and preserves ordinary function calls" {
+    let rule = "LINT_AL_003"
+    for expr in ["COLUMNS(*) + 1", "x+min(COLUMNS(*))", "CAST(COLUMNS(*) AS INT)",
+        "COLUMNS(* REPLACE (x AS z)) + COLUMNS(* REPLACE (y AS z))"] {
+        assert al_test("SELECT $expr, k FROM tab", "duckdb", rule).is_empty()
+    }
+    for d in ["ansi", "postgres", "snowflake"] {
+        assert al_test("SELECT min(COLUMNS('abc')), k FROM tab", d, rule).len() == 1
+    }
+    assert al_test("SELECT mydb.columns(x), k FROM tab", "duckdb", rule).len() == 1
+}
+
+test "AL05 preserves uses after an array offset or an identifier that also starts a clause" {
+    let rule = "LINT_AL_005"
+    for d in ["bigquery", "postgres", "mssql", "duckdb", "snowflake"] {
+        let sql = "SELECT t.offset FROM tab t JOIN other u ON t.k=u.k"
+        assert lint_test_findings(sql, d, rule)?.is_empty()
+        let unused = sql.replace("u.k", "other.k")
+        let issues = lint_test_findings(unused, d, rule)?
+        assert issues.len() == 1 && al_test_fix(unused, issues[0]) == unused.replace("other u", "other")
+    }
+    for expr in ["t.arr[OFFSET(0)].* EXCEPT (x)", "t.offset AS offset", "t.arr[OFFSET(0)]"] {
+        let sql = "SELECT $expr FROM tab t JOIN other u ON t.k=u.k"
+        assert lint_test_findings(sql, "bigquery", rule)?.is_empty()
+    }
+    let offset = "SELECT t.id FROM tab AS t, UNNEST(t.a) AS x WITH OFFSET AS idx JOIN other u ON u.k=idx"
+    assert lint_test_findings(offset, "bigquery", rule)?.is_empty()
+    let name = "SELECT t.id FROM tab t JOIN other AS offset ON offset.k=t.k"
+    assert lint_test_findings(name, "mssql", "LINT_RF_001")?.is_empty()
+    rf_write_names(name, "mssql", "t id tab t other offset offset k t k")?
+}

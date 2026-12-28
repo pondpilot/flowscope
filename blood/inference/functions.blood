@@ -1,9 +1,10 @@
 namespace flowscope
 
-/// The analyzer's aggregate catalog is shared by all dialects. Match the
-/// complete name so a schema-qualified or quoted UDF stays distinct.
-pub fn aggregate_function(name: str, _dialect: str) -> bool {
-    upper(name) is "AGG_FUNC" | "AI_AGG" | "AI_SUMMARIZE_AGG" | "ANY_VALUE" |
+/// Match the complete name so a schema-qualified or quoted UDF stays distinct.
+pub fn aggregate_function(name: str, dialect: str) -> bool {
+    let function = upper(name)
+    if (dialect is "postgres" | "oracle") && function == "XMLAGG" { return true }
+    function is "AGG_FUNC" | "AI_AGG" | "AI_SUMMARIZE_AGG" | "ANY_VALUE" |
         "APPROX_DISTINCT" | "APPROX_QUANTILE" | "APPROX_QUANTILES" | "APPROX_TOP_K" |
         "APPROX_TOP_K_ACCUMULATE" | "APPROX_TOP_K_COMBINE" | "APPROX_TOP_SUM" |
         "APPROXIMATE_SIMILARITY" | "ARG_MAX" | "ARG_MIN" | "ARRAY_AGG" | "ARRAY_CONCAT_AGG" |
@@ -19,7 +20,7 @@ pub fn aggregate_function(name: str, _dialect: str) -> bool {
 
 // Rules from generated/functions.rs together with the fallback names in
 // analyzer/helpers/types.rs. Argument-dependent functions are handled below.
-priv fn infer_call_result(name: str) -> InferredType {
+priv fn infer_call_result(name: str, dialect: str) -> InferredType {
     match name {
         "COUNT" | "DENSE_RANK" | "NTILE" | "RANK" | "ROW_NUMBER" => .Integer,
         "AVG" | "SUM" => .Float,
@@ -27,6 +28,10 @@ priv fn infer_call_result(name: str) -> InferredType {
         "LEFT" | "RIGHT" | "LTRIM" | "RTRIM" | "CHR" | "INITCAP" => .Text,
         "CURRENT_TIMESTAMP" | "NOW" | "GETDATE" | "SYSDATE" | "TIMEOFDAY" => .Timestamp,
         "AND" | "OR" => .Boolean,
+        "XMLEXISTS" if dialect is "postgres" | "oracle" => .Boolean,
+        "XPATH_EXISTS" | "XML_IS_WELL_FORMED" | "XML_IS_WELL_FORMED_CONTENT" |
+            "XML_IS_WELL_FORMED_DOCUMENT" if dialect == "postgres" => .Boolean,
+        "XPATH" if dialect == "postgres" => .Array,
         "CURRENT_DATE" | "CURDATE" | "TODAY" => .Date,
         _ => .Unknown,
     }
@@ -39,61 +44,110 @@ priv fn infer_first_arg(name: str) -> bool {
 
 priv fn infer_subquery_args(tokens: Vec<Token>, start: u64, end: u64, name: str, dialect: str) -> bool {
     if dialect == "snowflake" && start < end && (tokens[start].upper is "SELECT" | "WITH") { return true }
+    if dialect == "generic" && start < end && tokens[start].text == "(" &&
+        val_scalar_relation(tokens.view_of()[..end], start, dialect) { return true }
     name == "ARRAY" && !(dialect is "clickhouse" | "databricks") && fmt_query_body(tokens, start, end, dialect)
+}
+
+// A parameter list or dynamic function name is separate from the
+// arguments. Spark and Databricks also allow IDENTIFIER qualifiers.
+priv fn infer_call_bounds(tokens: Vec<Token>, open: u64, end: u64, dialect: str) -> (u64, u64) {
+    let first = open
+    let close = matching_paren(tokens, first)
+    if dialect == "sparksql" && first > 0 && tokens[first - 1].word("IDENTIFIER") {
+        let dot = val_spark_qualified_dot(tokens.view_of()[..end], first - 1)
+        if dot > first && dot + 2 < end && tokens[dot + 2].text == "(" {
+            first = dot + 2
+            close = matching_paren(tokens, first)
+        }
+    }
+    while dialect == "databricks" && first > 0 && tokens[first - 1].word("IDENTIFIER") &&
+        close + 2 < end && tokens[close + 1].text == "." && tokens[close + 2].ident() {
+        let part = qualified_end(tokens, close + 2)
+        if part >= end || tokens[part].text != "(" { break }
+        first = part
+        close = matching_paren(tokens, first)
+    }
+    if close + 1 < end && tokens[close + 1].text == "(" && ((dialect is "generic" | "clickhouse") ||
+        (first > 0 && tokens[first - 1].word("IDENTIFIER") && (dialect_family(dialect) is "databricks" | "snowflake"))) {
+        first = close + 1
+        close = matching_paren(tokens, first)
+    }
+    (first, close)
 }
 
 priv fn infer_call(tokens: Vec<Token>, start: u64, end: u64, dialect: str, odbc: bool,
                    child: InferVisit, mut issues: Vec<Issue>) -> InferredType {
-    let open = if odbc { fmt_odbc_name_end(tokens, start, end) } else { qualified_end(tokens, start) }
-    if open >= end || tokens[open].text != "(" { return .Unknown }
-    let name = if open == start + 1 { tokens[start].upper.clone() } else { "" }
-    let close = matching_paren(tokens, open)
+    let head = if odbc { fmt_odbc_name_end(tokens, start, end) } else { qualified_end(tokens, start) }
+    if head >= end || tokens[head].text != "(" { return .Unknown }
+    let name = if head == start + 1 { tokens[start].upper.clone() } else { "" }
+    let (open, close) = infer_call_bounds(tokens, head, end, dialect)
     if close >= end { return .Unknown }
-    if close + 1 < end && tokens[close + 1].text == "(" && (dialect is "generic" | "clickhouse") {
-        // Parametric functions store the first list as parameters. Only the
-        // second list contains the arguments used by the analyzer.
-        open = close + 1
-        close = matching_paren(tokens, open)
-        if close >= end { return .Unknown }
+    if close + 1 < end && !expr_call_tail(tokens, close + 1, end, dialect) { return .Unknown }
+    if !odbc && name == "WEIGHT_STRING" && dialect_family(dialect) == "mysql" {
+        if child.statement_index.is_some() {
+            let stop = infer_separator(tokens, open + 1, close, "AS", dialect)
+            let _ = infer_arguments(tokens, open + 1, stop, name, dialect, child, mut issues)
+        }
+        return .Binary
     }
-    if close + 1 < end && !(tokens[close + 1].upper is "OVER" | "FILTER" | "WITHIN" |
-        "IGNORE" | "RESPECT") { return .Unknown }
     if !odbc && open + 1 < close {
         let args = open + 1
-        if infer_subquery_args(tokens, args, close, name, dialect) { return infer_call_result(name) }
+        if infer_subquery_args(tokens, args, close, name, dialect) { return infer_call_result(name, dialect) }
+        if name == "XMLSERIALIZE" && (dialect is "postgres" | "oracle") {
+            let split = infer_separator(tokens, args + 1, close, "AS", dialect)
+            if child.statement_index.is_some() {
+                let p = ValParser { t: tokens.view_of()[..split], i: args + 1, sql: "", dialect }
+                if (try val_expr(mut p)).is_ok() {
+                    let _ = infer_visit(tokens, args + 1, p.i, dialect, child, mut issues)
+                }
+            }
+            // Oracle defaults to CLOB. Only AS BLOB produces binary data.
+            if dialect == "oracle" && (split + 1 >= close || !tokens[split + 1].word("BLOB")) { return .Text }
+            return infer_data_type(tokens, split + 1, close, false, dialect)
+        }
         if name == "EXISTS" && (dialect != "databricks" || (tokens[args].upper is "SELECT" | "WITH")) {
             return .Unknown
         }
-        if name is "CAST" | "TRY_CAST" | "SAFE_CAST" {
-            let split = infer_separator(tokens, args, close, "AS")
+        if (name is "CAST" | "TRY_CAST" | "SAFE_CAST") || (name == "TRYCAST" && dialect == "teradata") ||
+            (name == "TREAT" && dialect == "postgres") {
+            let split = infer_separator(tokens, args, close, "AS", dialect)
             if split < close {
                 if child.statement_index.is_some() {
                     let _ = infer_visit(tokens, args, split, dialect, child, mut issues)
                 }
-                return infer_data_type(tokens, split + 1, close, false)
+                return infer_data_type(tokens, split + 1, close, false, dialect)
             }
         } else if infer_special_call(tokens, args, close, name, dialect) {
             return .Unknown
         }
     }
-    infer_arguments(tokens, open + 1, close, name, dialect, child, mut issues)
+    let result = infer_arguments(tokens, open + 1, close, name, dialect, child, mut issues)
+    // DuckDB returns a serialized aggregate state, not the finalized value.
+    if dialect == "duckdb" && tokens[end - 1].word("EXPORT_STATE") { return .Unknown }
+    result
 }
 
 // A comma in STRUCT<a INT, b TEXT> is part of the type, not a separator
 // in the surrounding tuple or function argument list.
 priv fn infer_list_step(tokens: Vec<Token>, at: u64, end: u64, dialect: str) -> u64 {
-    if (tokens[at].upper is "ARRAY" | "STRUCT") && at + 1 < end && tokens[at + 1].text == "<" {
+    if tokens[at].word("MATCH") {
+        let marker = mysql_match_against(tokens.view_of()[..end], at, dialect)
+        if marker > at { return infer_step(tokens, marker + 1, end) }
+    }
+    if val_angle_type(tokens[at].upper) && at + 1 < end && tokens[at + 1].text == "<" {
         let stop = infer_type_arguments(tokens, 0, at + 1, end, dialect)
         if stop > at + 1 { return stop }
     }
+    if dialect == "duckdb" { return infer_expr_step(tokens, at, end, dialect) }
     infer_step(tokens, at, end)
 }
 
-priv fn infer_separator(tokens: Vec<Token>, start: u64, end: u64, separator: str, dialect: str = "generic") -> u64 {
+priv fn infer_separator(tokens: Vec<Token>, start: u64, end: u64, separator: view str, dialect: view str = "generic") -> u64 {
     let i = start
     while i < end {
         if tokens[i].upper == separator && (tokens[i].kind != "word" ||
-            (fmt_after_operand(tokens, start, i, end) && !fmt_name_part(tokens, i, end))) { return i }
+            (fmt_after_operand(tokens, start, i, end, dialect) && !fmt_name_part(tokens, i, end))) { return i }
         i = infer_list_step(tokens, i, end, dialect)
     }
     end
@@ -101,8 +155,11 @@ priv fn infer_separator(tokens: Vec<Token>, start: u64, end: u64, separator: str
 
 // The same special grammar drives display, lineage and type checking.
 priv fn infer_special_call(tokens: Vec<Token>, start: u64, end: u64, name: str, dialect: str) -> bool {
-    if name == "INTERVAL" { return true }
-    if name == "STRUCT" { return dialect is "generic" | "bigquery" | "databricks" }
+    if name == "INTERVAL" {
+        return dialect != "sparksql" && !((dialect is "mysql" | "mariadb") && start > 0 &&
+            val_mysql_interval_call(tokens.view_of()[..end], start - 1))
+    }
+    if name == "STRUCT" { return dialect is "generic" | "bigquery" | "databricks" | "hive" }
     fmt_call_group(tokens, start, end, name, dialect) != .Arguments
 }
 
@@ -111,6 +168,13 @@ priv fn infer_special_call(tokens: Vec<Token>, start: u64, end: u64, name: str, 
 pub fn infer_arg_start(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
     if start >= end || end > tokens.len() { return end }
     let arg = infer_arg_value(tokens, start, end, dialect)
+    if dialect == "bigquery" && arg + 1 < end {
+        if (tokens[arg].upper is "MODEL" | "SEQUENCE" | "FUNCTION") {
+            let p = ValParser { t: tokens.view_of()[..end], i: arg, sql: "", dialect }
+            if val_bigquery_object_arg(mut p, true) { return end }
+        }
+        if arg > start && tokens[arg].word("INPUT") && tokens[arg + 1].word("TABLE") { return end }
+    }
     if end - arg == 3 && tokens[arg].text == "(" &&
         tokens[arg + 1].text == "*" && tokens[arg + 2].text == ")" { return end }
     if tokens[end - 1].text != "*" { return arg }
@@ -123,6 +187,7 @@ pub fn infer_arg_start(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -
 // Postgres and MSSQL use ExprNamed, which both analyzer visitors skip.
 priv fn infer_arg_value(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> u64 {
     if end - start < 3 { return start }
+    if dialect == "sparksql" { return val_spark_arg_start(tokens.view_of()[..end], start) }
     if dialect is "postgres" | "mssql" {
         let i = infer_step(tokens, start, end)
         while i + 1 < end {
@@ -149,9 +214,18 @@ pub fn infer_arg_end(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> 
     }
     while i < end {
         if tokens[i].text == "," { return i }
+        if dialect == "bigquery" && i + 1 < end && (i == start || tokens[i - 1].text != ".") &&
+            (tokens[i].word("WHERE") || tokens[i].word("GROUP") && tokens[i + 1].word("BY") ||
+                tokens[i].word("WITH") && tokens[i + 1].word("REPORT") ||
+                i > start && tokens[i].word("CLAMPED") && tokens[i + 1].word("BETWEEN")) { return i }
         if i > start && i + 1 < end && tokens[i - 1].text != "." {
             match tokens[i].upper {
                 "ORDER" if tokens[i + 1].word("BY") => return i,
+                "PER" if dialect == "generic" && tokens[i + 1].text == "(" &&
+                    fmt_after_operand(tokens, start, i, end) => return i,
+                "USING" if (dialect == "vertica" && tokens[i + 1].word("PARAMETERS")) ||
+                    (dialect == "oracle" && tokens[i + 1].word("NCHAR_CS")) ||
+                    (dialect_family(dialect) == "mysql" || dialect == "teradata") => return i,
                 "RESPECT" | "IGNORE" if tokens[i + 1].word("NULLS") => {
                     // A nested call can consume FILTER before its null
                     // treatment even when no WHERE predicate follows.
@@ -179,12 +253,12 @@ pub fn infer_arg_end(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> 
 // A qualified call has no built-in result rule but its arguments are checked.
 priv fn infer_arguments(tokens: Vec<Token>, start: u64, end: u64, name: str, dialect: str,
                         child: InferVisit, mut issues: Vec<Issue>) -> InferredType {
-    let result = infer_call_result(name)
+    let result = infer_call_result(name, dialect)
     let checking = child.statement_index.is_some()
     let use_arg = infer_first_arg(name)
     if !checking && !use_arg { return result }
     let i = start
-    if i < end && (tokens[i].upper is "DISTINCT" | "ALL") { i += 1 }
+    if i < end && val_call_quantifier(tokens.view_of()[..end], i, dialect) { i += 1 }
     while i < end {
         let stop = infer_arg_end(tokens, i, end, dialect)
         let arg = infer_arg_start(tokens, i, stop, dialect)

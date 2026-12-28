@@ -7,6 +7,7 @@ priv fn val_can_retry(sql: str, t: [Token], dialect: str, whole_document: bool =
     if start > end || end > sql.len() || !sql.is_char_boundary(start) || !sql.is_char_boundary(end) {
         return false
     }
+    if dialect == "duckdb" && val_duck_split_symbol(sql, t) { return true }
     let src = sql[start..end]
     if (dialect == "generic" && (if whole_document { val_postgres_syntax(sql) } else { val_postgres_syntax(src) })) ||
         (dialect == "bigquery" && (src.contains("\\") || src.contains("\""))) ||
@@ -37,12 +38,77 @@ priv fn val_parse_ranges(sql: str, t: [Token], dialect: str, mut ranges: Vec<Spa
     move tokens
 }
 
+priv fn val_lint_extensions(dialect: str) -> bool {
+    dialect is "sqlite" | "trino" | "postgres" | "sparksql" | "clickhouse" | "mysql" | "mariadb" |
+        "oracle" | "databricks" | "bigquery" | "mssql" | "fabric" | "snowflake" | "db2" |
+        "doris" | "starrocks" | "redshift" | "athena" | "duckdb" | "exasol" | "flink" | "greenplum" |
+        "hive" | "impala" | "materialize" | "soql" | "teradata" | "vertica" | "ansi"
+}
+
 // A generic query can fall back to PostgreSQL. Consumers that interpret
 // context-sensitive table functions need to know which grammar succeeded.
 priv fn val_parse_ranges_with_dialect(
-    sql: str, t: [Token], dialect: str, mut ranges: Vec<Span>,
+    sql: str, t: [Token], dialect: str, mut ranges: Vec<Span>, lint_only: bool = false,
 ) -> (Vec<Token>, str) fails { ValError } {
-    val_parse_ranges_inner(sql, t, dialect, mut ranges, true)?
+    // Keep native syntax and the primary diagnostic authoritative. Linting
+    // can still visit an otherwise complete SQLFluff statement, including
+    // a reserved column name that a lint rule is supposed to report.
+    // A final escaped delimiter closes the primary token but never
+    // closes a native name. The complete batch has no further input.
+    if !t.is_empty() && (dialect is "bigquery" | "clickhouse") {
+        let last = t[t.len() - 1]
+        if last.kind == "quoted" && last.end == sql.len() && last.text.contains("\\") &&
+            last.unterminated(dialect) && lex_quoted(last.text, 0, false).closed {
+            fail val_unclosed(last, dialect)
+        }
+    }
+    let result = try val_parse_ranges_inner(sql, t, dialect, mut ranges, true)
+    match result {
+        .Ok(parsed) => move parsed,
+        .Err(primary) => {
+            if lint_only && val_lint_extensions(dialect) {
+                if (try val_parse_attempt(sql, t, dialect, mut ranges, true)).is_ok() {
+                    return ([], dialect.clone())
+                }
+                if dialect == "duckdb" {
+                    let retry = val_duck_symbol_retry(sql, t, mut ranges)
+                    if !retry.is_empty() { return (move retry, dialect.clone()) }
+                }
+                if dialect == "bigquery" && sql.contains("\\`") {
+                    let retry = val_parse_escaped(sql, t, dialect, mut ranges, sql, 0, true)
+                    if !retry.is_empty() { return (move retry, dialect.clone()) }
+                }
+                if dialect_family(dialect) == "mssql" {
+                    let retry = val_mssql_inline_batches(sql, t)
+                    if !retry.is_empty() && (try val_parse_attempt(sql, retry, dialect, mut ranges, true)).is_ok() {
+                        return (move retry, dialect.clone())
+                    }
+                }
+            }
+            ranges.clear()
+            fail primary
+        },
+    }
+}
+
+// Preserve physical boundaries before trying the legacy spelling. A quoted
+// name can contain a comment opener or a semicolon. Keep the caller's grammar
+// on both attempts, including lint-only names that span physical lines.
+priv fn val_parse_escaped(
+    sql: str, t: [Token], dialect: str, mut ranges: Vec<Span>, src: str, base: u64, lint_extensions: bool,
+) -> Vec<Token> {
+    let physical = val_rewrite(sql, t, dialect, .Escaped)
+    if !physical.is_empty() && lex_invalid(t, dialect).is_none() &&
+        (try val_parse_attempt(sql, physical, dialect, mut ranges, lint_extensions)).is_ok() {
+        return move physical
+    }
+    let escaped = lex_escaped_document(src, dialect, base)
+    let retry = val_rewrite(sql, escaped, dialect, .Escaped)
+    if !retry.is_empty() && lex_invalid(escaped, dialect).is_none() &&
+        (try val_parse_attempt(sql, retry, dialect, mut ranges, lint_extensions)).is_ok() {
+        return move retry
+    }
+    []
 }
 
 priv fn val_parse_ranges_inner(
@@ -51,19 +117,23 @@ priv fn val_parse_ranges_inner(
     let .Err(primary) = try val_parse_attempt(sql, t, dialect, mut ranges) else { return ([], dialect.clone()) }
     ranges.clear()
     if !val_can_retry(sql, t, dialect, whole_document) { fail primary }
-    let src = sql[t[0].start..t[t.len() - 1].end]
+    let base = if whole_document { 0 } else { t[0].start }
+    let src = sql[base..if whole_document { sql.len() } else { t[t.len() - 1].end }]
     if (dialect == "bigquery" || dialect == "clickhouse") && src.contains("\\") {
-        let escaped = lex_escaped_document(src, dialect, t[0].start)
-        let retry = val_rewrite(sql, escaped, dialect, .Escaped)
-        if !retry.is_empty() && (try val_parse_attempt(sql, retry, dialect, mut ranges)).is_ok() {
-            return (move retry, dialect.clone())
-        }
+        let retry = val_parse_escaped(sql, t, dialect, mut ranges, src, base, false)
+        if !retry.is_empty() { return (move retry, dialect.clone()) }
     }
     if src.contains(",") {
         let retry = val_rewrite(sql, t, dialect, .Comma)
         if !retry.is_empty() && (try val_parse_attempt(sql, retry, dialect, mut ranges)).is_ok() {
             return (move retry, dialect.clone())
         }
+    }
+    // The linter requests the recovered tokens one statement at a
+    // time. Preserve its split operators if either original pass works.
+    if !whole_document && dialect == "duckdb" && (try val_parse_attempt(sql, t, dialect, mut ranges, true)).is_err() {
+        let retry = val_duck_native_part(sql, t, mut ranges)
+        if !retry.is_empty() { return (move retry, dialect.clone()) }
     }
     if dialect == "ansi" && src.contains("'") {
         let retry = val_rewrite(sql, t, dialect, .National)
@@ -72,7 +142,7 @@ priv fn val_parse_ranges_inner(
         }
     }
     if dialect == "bigquery" && src.contains("\"") {
-        let retry = val_raw_tokens(src, t[0].start)
+        let retry = val_raw_tokens(src, base)
         if !retry.is_empty() && (try val_parse_attempt(sql, retry, dialect, mut ranges)).is_ok() {
             return (move retry, dialect.clone())
         }
@@ -98,17 +168,81 @@ priv fn val_parse_ranges_inner(
     fail primary
 }
 
-priv fn val_parse_attempt(sql: str, t: [Token], dialect: str, mut ranges: Vec<Span>) fails { ValError } {
+priv fn val_parse_attempt(sql: str, t: [Token], dialect: str, mut ranges: Vec<Span>,
+                          lint_extensions: bool = false, editing: bool = false) fails { ValError } {
     ranges.clear()
-    let p = ValParser { t, sql, dialect }
+    let p = ValParser { t, sql, dialect, lint_extensions, editing }
     val_lexical(p)?
     while p.i < t.len() {
         if val_take(mut p, ";") { continue }
         let start = p.i
+        if val_client_start(t, start, dialect) || val_psql_buffer(p) {
+            val_client_line(mut p)?
+            ranges.push(Span { start, end: p.i })
+            continue
+        }
         val_statement(mut p)?
         ranges.push(Span { start, end: p.i })
-        if p.i == t.len() || val_key(p) == "END" { break }
-        if val_key(p) != ";" { fail val_expected(p, "end of statement") }
+        if p.i == t.len() { break }
+        if val_matches(p, "\\") && dialect_family(dialect) == "postgres" {
+            // Display and prompt commands can follow completed SQL, but do
+            // not submit it. A second query still needs a terminator.
+            while val_client_start(t, p.i, dialect) && !val_next_is(p, "SET") {
+                let command = p.i
+                val_client_line(mut p)?
+                ranges.push(Span { start: command, end: p.i })
+            }
+            if p.i == t.len() { break }
+            if val_psql_buffer(p) { val_client_line(mut p)?; continue }
+        }
+        // T-SQL's terminator is optional between complete statements. Let
+        // the next dispatch validate its verb and body, including stray END.
+        if dialect_family(dialect) == "mssql" && val_mssql_statement_start(p) { continue }
+        if p.lint_extensions && dialect == "bigquery" && val_bigquery_lint_boundary(p, start) { continue }
+        if dialect_family(dialect) == "postgres" && t[start].word("COPY") &&
+            val_copy_end_line(sql, t, p.i) { continue }
+        if t[start].text == "\\" && dialect_family(dialect) == "postgres" &&
+            val_client_newline(sql, t[p.i - 1].end, t[p.i].start) { continue }
+        // Compound statements consume their own END. Stopping on a stray
+        // END here would silently discard it and every later statement.
+        if !val_matches(p, ";") { fail val_expected(p, "end of statement") }
+    }
+}
+
+// SQLFluff's BigQuery file grammar can start another statement after a
+// complete command or a standalone FROM. The next iteration must parse
+// the entire following statement.
+priv fn val_bigquery_lint_boundary(p: ValParser, start: u64) -> bool {
+    // Skip any validated CTEs without mistaking their names for verbs.
+    if (val_key(p) is "FROM" | "SELECT" | "WITH") && (val_at(p.t, start) is "DELETE" | "FROM" | "WITH") {
+        let head = ValParser { t: p.t[..p.i], sql: p.sql, dialect: p.dialect, i: start, lint_extensions: true }
+        if val_take(mut head, "WITH") {
+            let recursive = val_with_recursive(mut head)
+            loop {
+                if (try val_cte_item(mut head, recursive, true)).is_err() { return false }
+                if !val_take(mut head, ",") { break }
+            }
+        }
+        // DELETE t FROM src is a DELETE followed by a FROM-first query.
+        if val_matches(p, "FROM") { return val_key(head) is "DELETE" | "FROM" }
+        if val_key(head) != "FROM" { return false }
+        // A SELECT pipe already supplies a projection for this source.
+        for i in head.i + 1..p.i {
+            if p.t[i].depth == p.t[start].depth && p.t[i].text == "|>" { return false }
+        }
+        return true
+    }
+    if !(val_key(p) is "LOAD" | "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "DECLARE" |
+        "SET" | "SELECT" | "WITH" | "INSERT" | "DELETE" | "UPDATE" | "MERGE" | "CALL") { return false }
+    match val_at(p.t, start) {
+        "LOAD" | "DROP" | "TRUNCATE" | "DECLARE" | "SET" => true,
+        "CREATE" => {
+            for i in start + 1..p.i {
+                if p.t[i].depth == p.t[start].depth && (val_at(p.t, i) is "AS" | "SELECT") { return false }
+            }
+            true
+        },
+        _ => false,
     }
 }
 

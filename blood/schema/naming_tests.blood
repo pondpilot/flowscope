@@ -1,5 +1,27 @@
 namespace flowscope
 
+test "Oracle database links are separate from literal at signs in quoted table names" {
+    let issues: Vec<Issue> = []
+    let reg = schema_new(.Some(SchemaMetadata { tables: [
+        SchemaTable { name: "sales@origin.site" }, SchemaTable { name: "\"Sales@Archive\"" },
+    ] }), "oracle", mut issues)
+    assert resolve_table(reg, "sales@origin.site") == TableResolution { canonical: "SALES@ORIGIN.SITE", matched: true }
+    assert resolve_table(reg, "\"Sales@Archive\"") == TableResolution { canonical: "\"Sales@Archive\"", matched: true }
+    assert normalize_table(reg, "hr.\"Sales\"@origin.site") == "HR.Sales@ORIGIN.SITE"
+    assert normalize_table(reg, "\"Sales@Home\"@origin") == "\"Sales@Home\"@ORIGIN"
+    assert normalize_table(reg, "\"S.A\"@origin") == "\"S.A\"@ORIGIN"
+    assert normalize_table(reg, "\"S.A\"") == "\"S.A\""
+    assert normalize_table(reg, "\"SALES@ORIGIN\"") != normalize_table(reg, "sales@origin")
+    let linked = schema_new(.Some(SchemaMetadata {
+        default_schema: .Some("hr")
+        tables: [SchemaTable { schema: .Some("hr"), name: "sales@origin.site" }]
+    }), "oracle", mut issues)
+    assert resolve_table(linked, "sales@origin.site") ==
+        TableResolution { canonical: "HR.SALES@ORIGIN.SITE", matched: true }
+    assert resolve_table(linked, "other.sales@origin.site") ==
+        TableResolution { canonical: "OTHER.SALES@ORIGIN.SITE", matched: false }
+}
+
 test "schema dialect defaults and explicit case modes apply to unquoted names only" {
     let issues: Vec<Issue> = []
     let folding = ["postgres", "generic", "bigquery", "databricks", "duckdb", "hive",
@@ -50,6 +72,64 @@ test "schema names retain escaped delimiters and count quoted dots before stripp
     assert resolve_table(reg, "\"A.B\"") == TableResolution { canonical: "cat.MyNS.A.B", matched: true }
     assert resolve_table(reg, "A.B") == TableResolution { canonical: "a.b", matched: false }
     assert resolve_table(reg, "") == TableResolution { canonical: "", matched: false }
+}
+
+test "Spark table keys preserve delimiters needed to round trip dots and escaped backticks" {
+    for dialect in ["databricks", "sparksql"] {
+        let issues: Vec<Issue> = []
+        let key = "sales.`north.america`.`a``b`"
+        let reg = schema_new(.Some(SchemaMetadata {
+            tables: [
+                SchemaTable { catalog: .Some("Sales"), schema: .Some("`north.america`"), name: "`a``b`" },
+                SchemaTable { name: "sales.`a.b`" },
+            ]
+        }), dialect, mut issues)
+        assert resolve_table(reg, "Sales . `north.america` . `a``b`") == TableResolution {
+            canonical: key.clone(), matched: true
+        }
+        assert normalize_table(reg, key) == key
+        assert split_qualified_identifiers(key) == ["sales", "`north.america`", "`a``b`"]
+        assert items_table_path(key, dialect) == key
+        assert resolve_table(reg, "Sales.`a.b`").matched && !resolve_table(reg, "Sales.a.b").matched
+        assert normalize_table(reg, "Sales.`Ordinary`") == "sales.Ordinary"
+        let metadata = SchemaMetadata {
+            search_path: .Some([SchemaNamespaceHint { catalog: .Some("Sales"), schema: "north.america" }])
+            tables: [SchemaTable { catalog: .Some("Sales"), schema: .Some("north.america"), name: "a`b" }]
+        }
+        let decoded = schema_new(.Some(metadata), dialect, mut issues)
+        assert resolve_table(decoded, "`a``b`") == TableResolution { canonical: key.clone(), matched: true }
+        assert issues.is_empty()
+    }
+}
+
+test "T-SQL omitted components use their declared slots and preserve direct schema matches" {
+    for dialect in ["mssql", "fabric"] {
+        let issues: Vec<Issue> = []
+        let bare = schema_new(.Some(SchemaMetadata { tables: [
+            SchemaTable { schema: .Some("db"), name: "t" },
+        ] }), dialect, mut issues)
+        assert resolve_table(bare, "db..t") == TableResolution { canonical: "db..t", matched: false }
+        assert resolve_table(bare, "db.t") == TableResolution { canonical: "db.t", matched: true }
+        assert resolve_table(bare, "..t").canonical == "..t"
+        let reg = schema_new(.Some(SchemaMetadata {
+            default_catalog: .Some("main"), default_schema: .Some("dbo"),
+            tables: [
+                SchemaTable { catalog: .Some("db"), schema: .Some("dbo"), name: "t" },
+                SchemaTable { catalog: .Some("main"), schema: .Some("dbo"), name: "t" },
+                SchemaTable { catalog: .Some("db"), name: "v" },
+                SchemaTable { catalog: .Some("d.b"), schema: .Some("dbo"), name: "t" },
+                SchemaTable { name: "server.main.dbo.t" },
+            ],
+        }), dialect, mut issues)
+        for (input, canonical) in [
+            ("db..t", "db.dbo.t"), ("db..v", "db..v"), (".dbo.t", "main.dbo.t"), ("..t", "main.dbo.t"),
+            ("[d.b]..t", "[d.b].dbo.t"), ("server...t", "server.main.dbo.t"),
+        ] {
+            assert resolve_table(reg, input) == TableResolution { canonical: canonical.clone(), matched: true }
+        }
+        assert resolve_table(reg, "other..t") == TableResolution { canonical: "other.dbo.t", matched: false }
+        assert issues.is_empty()
+    }
 }
 
 test "schema table resolution prefers bare keys then the ordered search path then qualified defaults" {

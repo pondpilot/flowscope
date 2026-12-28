@@ -1,0 +1,125 @@
+namespace flowscope
+
+priv fn val_clickhouse_setting_constraint(mut p: ValParser) fails { ValError } {
+    if val_kind(p, "string") { fail val_expected(p, "a setting name") }
+    val_name(mut p)?
+    let start = p.i
+    loop {
+        if val_take(mut p, "MIN") || val_take(mut p, "MAX") {
+            let _ = val_take(mut p, "=")
+            val_click_setting_literal(mut p)?
+        } else if val_take(mut p, "=") { val_click_setting_literal(mut p)? }
+        else if val_key(p) is "READONLY" | "CONST" | "WRITABLE" | "CHANGEABLE_IN_READONLY" { p.i += 1 }
+        else { break }
+    }
+    if p.i == start { fail val_expected(p, "a setting value or constraint") }
+}
+
+priv fn val_clickhouse_setting_target(key: str) -> bool {
+    key is "SETTING" | "SETTINGS" | "PROFILE" | "PROFILES"
+}
+
+// A leading SETTINGS clause replaces the whole list. Inheritance can
+// name several profiles before switching back to setting constraints.
+priv fn val_clickhouse_settings_elements(mut p: ValParser, inherit: bool) fails { ValError } {
+    let profiles = false
+    let settings = false
+    loop {
+        if val_take(mut p, "SETTING") || val_take(mut p, "SETTINGS") { settings = true }
+        let explicit = inherit && val_take(mut p, "INHERIT")
+        if val_take(mut p, "PROFILE") || val_take(mut p, "PROFILES") || explicit {
+            profiles = true
+            val_clickhouse_access_name(mut p)?
+        } else if val_take(mut p, "NONE") { profiles = false }
+        else if profiles && (!settings || !(val_next(p) is "=" | "." | "MIN" | "MAX" | "CONST" |
+                "READONLY" | "WRITABLE" | "CHANGEABLE_IN_READONLY")) {
+            val_clickhouse_access_name(mut p)?
+        } else {
+            profiles = false
+            val_clickhouse_setting_constraint(mut p)?
+        }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+// ALTER ... SET modifies individual settings. Each subsequent comma
+// either continues the active list or introduces another action.
+priv fn val_clickhouse_settings_actions(mut p: ValParser) fails { ValError } {
+    let action = ""
+    let profiles = false
+    let changed = false
+    let all = false
+    loop {
+        if val_key(p) is "ADD" | "DROP" | "MODIFY" | "SET" {
+            action = val_key(p).to_owned()
+            if action == "DROP" && changed { fail val_expected(p, "DROP before additions and changes") }
+            changed = action != "DROP"
+            p.i += 1
+            all = action == "DROP" && val_take(mut p, "ALL")
+            profiles = val_take(mut p, "PROFILES") || (!all && val_take(mut p, "PROFILE"))
+            if !profiles && !val_take(mut p, "SETTINGS") && (all || !val_take(mut p, "SETTING")) && action != "SET" {
+                fail val_expected(p, "SETTINGS or PROFILES")
+            }
+        } else if all { fail val_expected(p, "an action after DROP ALL") }
+        if !all {
+            if profiles {
+                if !(action is "ADD" | "DROP") { fail val_expected(p, "ADD or DROP for profiles") }
+                val_clickhouse_access_name(mut p)?
+            } else if action == "DROP" { val_clickhouse_ident(mut p)? }
+            else { val_clickhouse_setting_constraint(mut p)? }
+        }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_clickhouse_access_settings(mut p: ValParser, alter: bool, inherit: bool) -> bool fails { ValError } {
+    if val_clickhouse_setting_target(val_key(p)) || (inherit && val_matches(p, "INHERIT")) {
+        val_clickhouse_settings_elements(mut p, inherit)?
+    } else if alter && (val_matches(p, "SET") || ((val_key(p) is "ADD" | "DROP" | "MODIFY") &&
+        (val_next_is(p, "ALL") || val_clickhouse_setting_target(val_next(p))))) {
+        val_clickhouse_settings_actions(mut p)?
+    } else { return false }
+    true
+}
+
+priv fn val_clickhouse_named_access(mut p: ValParser, action: str, quota: bool) fails { ValError } {
+    val_clickhouse_access_name(mut p)?
+    let rename = action == "ALTER" && !val_matches(p, ",")
+    while val_take(mut p, ",") { val_clickhouse_access_name(mut p)? }
+    if action == "DROP" { val_clickhouse_drop_access(mut p)?; return }
+    let cluster = false
+    let storage = false
+    let keyed = false
+    let ip_key = false
+    let ipv4 = false
+    let ipv6 = false
+    loop {
+        if rename && val_pair(mut p, "RENAME", "TO") {
+            rename = false
+            val_clickhouse_access_name(mut p)?
+        } else if !cluster && val_pair(mut p, "ON", "CLUSTER") {
+            cluster = true
+            val_clickhouse_access_name(mut p)?
+        } else if !storage && val_take(mut p, "IN") {
+            storage = true
+            val_clickhouse_access_name(mut p)?
+        } else if quota {
+            if !keyed && (val_key(p) is "KEY" | "KEYED" | "NOT") {
+                keyed = true
+                ip_key = val_clickhouse_quota_key(mut p)?
+            } else if (!ipv4 || !ipv6) && (val_key(p) is "IPV4_PREFIX_BITS" | "IPV6_PREFIX_BITS") {
+                let v4 = val_matches(p, "IPV4_PREFIX_BITS")
+                if v4 { ipv4 = true } else { ipv6 = true }
+                p.i += 1
+                let raw = val_number_digits(p, "an IP prefix length")?
+                let max: u64 = if v4 { 32 } else { 128 }
+                if (std.num.parse_u64(raw) ?? 129) > max { fail val_expected(p, "an IP prefix length from 0 to $max") }
+                p.i += 1
+            } else if val_matches(p, "FOR") { val_clickhouse_quota_intervals(mut p)? }
+            else { break }
+            if keyed && !ip_key && (ipv4 || ipv6) { fail val_expected(p, "an IP key for a quota with prefix bits") }
+        } else if !val_clickhouse_access_settings(mut p, action == "ALTER", true)? { break }
+    }
+    if val_take(mut p, "TO") { val_click_principals(mut p, true, false)? }
+    if !cluster { val_click_cluster(mut p)? }
+}

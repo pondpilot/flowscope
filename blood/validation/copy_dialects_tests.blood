@@ -1,0 +1,112 @@
+namespace flowscope
+
+test "Generic COPY separates optional INTO from a table named into" {
+    let sql = "COPY INTO (SELECT * FROM c.db.x AS x) TO 'data' WITH (FORMAT 'CSV'); SELECT 1"
+    let statements = parse_sql_with_dialect(sql, "generic")?
+    assert statements.len() == 2 && statements[0].kind == "COPY" && statements[1].kind == "SELECT"
+    assert sql[..statements[0].span.end] == "COPY INTO (SELECT * FROM c.db.x AS x) TO 'data' WITH (FORMAT 'CSV')"
+    check_utility("COPY INTO (WITH q AS (SELECT id FROM s) SELECT id FROM q) TO 'out' WITH (FORMAT 'CSV',HEADER TRUE)", "generic")?
+    check_utility("COPY INTO ((SELECT id FROM s) UNION (SELECT id FROM t)) TO STDOUT", "generic")?
+    check_utility("COPY INTO db.t (id) FROM 'in' WITH CSV HEADER; COPY INTO db.t TO STDOUT", "generic")?
+    check_utility("COPY into (id) TO STDOUT; COPY into (with,id) TO STDOUT; COPY into FROM 'file'", "generic")?
+    check_val_error("COPY INTO (SELECT * FROM) TO 'out'", "generic", "identifier, found: )")
+    check_val_error("COPY INTO (SELECT id FROM t) FROM 'file'", "generic", "COPY ... FROM does not support query")
+    check_val_error("COPY INTO (SELECT 1)", "generic", "FROM or TO, found: EOF")
+    check_val_error("COPY INTO (SELECT 1) TO", "generic", "literal string, found: EOF")
+    check_val_error("COPY INTO (SELECT 1) TO 'out' WITH", "generic", "option, found: EOF")
+    check_val_error("COPY INTO (SELECT 1) TO 'out' WITH (FORMAT)", "generic", "identifier, found: )")
+    check_val_error("COPY INTO (SELECT * FROM x) TO 'data' WITH (FORMAT 'CSV')", "postgres", "), found: *")
+}
+
+test "PostgreSQL COPY validates direction and import controls before any payload" {
+    check_utility("COPY t(a,b) FROM STDIN WITH (FORMAT csv, HEADER MATCH) WHERE a > 0", "postgres")?
+    check_utility("COPY t FROM STDIN WITH CSV ESCAPE 'OFF'", "greenplum")?
+    check_utility(r"\copy (SELECT a FROM t) TO STDOUT; \copy t FROM STDIN CSV; SELECT 1", "postgres")?
+    check_val_error("COPY t FROM STDIN; SELECT * FROM", "postgres", "identifier, found: EOF")
+    check_val_error("COPY t FROM STDIN; 1,2", "postgres", "an SQL statement, found: 1")
+    check_val_error(r"\copy t FROM STDOUT", "postgres", "STDIN or source file, found: STDOUT")
+    check_val_error(r"\ copy t FROM STDIN", "postgres", "an SQL statement")
+    check_val_error(r"\copy t FROM STDIN", "generic", "an SQL statement")
+    check_utility("COPY t FROM '/in' WITH (FORMAT CSV, HEADER MATCH, DEFAULT 'na', FORCE_NULL *, ON_ERROR IGNORE, REJECT_LIMIT 10, LOG_VERBOSITY VERBOSE) WHERE x>0", "postgres")?
+    check_utility("COPY t TO :'file' WITH (FORMAT CSV, FORCE_QUOTE *); SELECT 1", "postgres")?
+    check_utility("COPY t FROM '/in' ON SEGMENT CSV ESCAPE 'OFF' LOG ERRORS SEGMENT REJECT LIMIT 10 ROWS", "greenplum")?
+    check_utility("COPY t (id, code FILLER INT, new_id AS id+code) FROM 'one.csv', 'two.csv' ENCLOSED BY '|'", "vertica")?
+    check_val_error(r"\copy t TO STDIN", "postgres", "STDOUT or destination file, found: STDIN")
+    check_val_error("COPY t FROM PROGRAM STDOUT", "postgres", "string literal, found: STDOUT")
+    check_val_error("COPY t TO PROGRAM STDIN", "postgres", "string literal, found: STDIN")
+    check_val_error("COPY t FROM STDOUT", "greenplum", "STDIN or source file, found: STDOUT")
+    check_val_error("COPY t TO STDIN", "risingwave", "STDOUT or destination file, found: STDIN")
+    check_val_error("COPY t FROM '/in' (ON_ERROR bad)", "postgres", "IGNORE, found: bad")
+    check_val_error("COPY t FROM '/in' (REJECT_LIMIT -1)", "postgres", "literal int, found: -")
+    check_val_error("COPY t FROM '/in' (HEADER MATCH)", "generic", "), found: MATCH")
+    check_val_error("COPY t TO : x", "postgres", "psql variable, found: x")
+}
+
+test "PostgreSQL server COPY supports stream aliases and independent legacy options" {
+    check_utility("COPY t FROM STDOUT; COPY t TO STDIN; COPY BINARY data.t TO STDOUT", "postgres")?
+    check_utility("COPY t FROM STDIN CSV FREEZE FORCE NULL a, b; COPY t TO STDOUT QUOTE AS '|' CSV FORCE QUOTE *", "postgres")?
+    check_utility("COPY t FROM '/data' USING DELIMITERS ',' WITH CSV HEADER", "postgres")?
+    check_utility(r"COPY t FROM STDIN (DEFAULT E'\x4e', DELIMITER E'\t')", "postgres")?
+    check_val_error("COPY t FROM STDIN CSV ESCAPE", "postgres", "string literal, found: EOF")
+    check_val_error("COPY t TO STDOUT FORCE NOT NULL", "postgres", "identifier, found: EOF")
+    check_val_error("COPY t TO STDOUT (FORMAT csv) HEADER", "postgres", "end of statement, found: HEADER")
+    check_val_error("COPY t TO STDOUT IAM_ROLE DEFAULT", "postgres", "end of statement, found: IAM_ROLE")
+    check_val_error("COPY t FROM STDIN (DELIMITER xx)", "postgres", "string literal, found: xx")
+}
+
+test "DuckDB COPY options are typed and shared by EXPORT DATABASE" {
+    check_utility("COPY FROM DATABASE src TO dst (SCHEMA); COPY t TO 'dir' (FORMAT parquet, PARTITION_BY (y,m), ROW_GROUP_SIZE 2048, OVERWRITE)", "duckdb")?
+    check_utility("COPY t TO 'output.csv' (HEADER 'false', SEP '|', NEW_LINE E'\\r\\n', FORCE_QUOTE *)", "duckdb")?
+    check_utility("EXPORT DATABASE db TO 'folder' (FORMAT parquet, COMPRESSION zstd, FIELD_IDS 'auto', ROW_GROUP_SIZE 100_000); IMPORT DATABASE 'folder'", "duckdb")?
+    check_val_error("EXPORT DATABASE 'folder' (ROW_GROUP_SIZE 1_000.5)", "duckdb", "literal int, found: 1_000.5")
+    check_val_error("COPY t TO 'file' (HEADER maybe)", "duckdb", "boolean value, found: maybe")
+    check_val_error("COPY t TO 'dir' (PARTITION_BY ())", "duckdb", "identifier, found: )")
+    check_val_error("COPY t TO 'file' (APPEND OVERWRITE)", "duckdb", "boolean value, found: OVERWRITE")
+    check_val_error("COPY t TO 'out' (PARTITION_BY x)", "postgres", "option, found: PARTITION_BY")
+    check_val_error("EXPORT DATABASE src TO 'folder' (ROW_GROUP_SIZE none)", "duckdb", "literal int, found: none")
+    check_val_error("IMPORT DATABASE db TO 'file'", "duckdb", "string literal, found: db")
+}
+
+test "Snowflake COPY distinguishes staged loads, unloads and file transfers" {
+    check_utility("COPY INTO t FILE_FORMAT=(TYPE=CSV); COPY INTO t FROM @stage FILE_FORMAT=(FORMAT_NAME=db.s.f NULL_IF=(''))", "snowflake")?
+    check_utility("COPY FILES INTO @dest/data/ FROM @src/data/ FILES=('f.csv') DETAILED_OUTPUT=TRUE", "snowflake")?
+    check_utility("COPY INTO 's3://bucket/out' FROM (SELECT * FROM t) FILE_FORMAT=db.s.parquet_file", "snowflake")?
+    check_val_error("COPY INTO @dest FILE_FORMAT=(TYPE=CSV)", "snowflake", "FROM, found: FILE_FORMAT")
+    check_val_error("COPY INTO t FROM @src FILE_FORMAT=(FORMAT_NAME=db.)", "snowflake", "identifier, found: )")
+    check_val_error("COPY INTO t FROM @src FILE_FORMAT=(FORMAT_NAME=db.f NULL_IF=)", "snowflake", "(, found: )")
+    check_val_error("COPY FILES INTO @dest FROM tbl", "snowflake", "stage or URI, found: tbl")
+    check_val_error("COPY FILES INTO @dest FROM @src FILES=()", "snowflake", "string literal, found: )")
+}
+
+test "warehouse COPY INTO and UNLOAD validate file options in their own dialects" {
+    check_utility("COPY INTO t (a,b) FROM 's3://bucket/in' WITH (CREDENTIAL cred) FILEFORMAT=CSV VALIDATE 5 ROWS FILES=('a.csv') FORMAT_OPTIONS(header='true')", "databricks")?
+    check_utility("COPY INTO t BY POSITION FROM (SELECT a,b FROM 'dir') FILEFORMAT=PARQUET COPY_OPTIONS(force='true')", "databricks")?
+    check_utility("COPY INTO dbo.t(a 1, b DEFAULT 0 2) FROM 'https://host/f.csv' WITH (FILE_TYPE='CSV', FIRSTROW=2, CREDENTIAL=(IDENTITY='Managed Identity'))", "mssql")?
+    check_utility("COPY t FROM 's3://bucket/input' CREDENTIALS AS 'iam_role=default' FORMAT AS AVRO 'auto' MAXERROR 20", "redshift")?
+    check_utility("UNLOAD ('select id from t') TO 's3://bucket/out' IAM_ROLE DEFAULT FORMAT AS PARQUET ENCRYPTED KMS_KEY_ID 'key'", "redshift")?
+    check_val_error("COPY INTO t FROM 'dir' FILEFORMAT=CSV VALIDATE 5", "databricks", "ROWS, found: EOF")
+    check_val_error("COPY INTO t FROM 'dir' FILEFORMAT=invalid", "databricks", "file format, found: invalid")
+    check_val_error("COPY INTO t FROM 'dir' WITH (FIRSTROW='two')", "fabric", "literal int, found: 'two'")
+    check_val_error("COPY INTO t FROM 'dir' WITH (CREDENTIAL=(SECRET='x'))", "mssql", "IDENTITY, found: SECRET")
+    check_val_error("COPY t FROM 's3://bucket/input' CREDENTIALS AS", "redshift", "end of statement, found: CREDENTIALS")
+}
+
+test "Materialize subscriptions are valid cursor and COPY sources" {
+    check_utility("DECLARE c CURSOR FOR SUBSCRIBE (SELECT * FROM t); FETCH 100 c WITH (TIMEOUT='1s'); CLOSE c", "materialize")?
+    check_utility("SUBSCRIBE v WITH (SNAPSHOT = FALSE, PROGRESS) AS OF 1 UP TO 9; COPY (SUBSCRIBE v) TO STDOUT WITH (FORMAT BINARY)", "materialize")?
+    check_val_error("SUBSCRIBE v WITH (SNAPSHOT=maybe)", "materialize", "boolean value, found: maybe")
+    check_val_error("SUBSCRIBE v", "postgres", "an SQL statement, found: SUBSCRIBE")
+    check_val_error("COPY (SUBSCRIBE v) FROM STDIN;", "materialize", "FROM does not support query")
+}
+
+test "utility imports and exports consume the whole source and destination" {
+    check_utility("IMPORT FOREIGN SCHEMA remote LIMIT TO (a,b) FROM SERVER svr INTO local OPTIONS (import_default 'true')", "postgres")?
+    check_utility("IMPORT TABLE FROM 'one.sdi', 'two.sdi'", "mysql")?
+    check_utility("EXPORT TABLE METADATA FROM ds.t", "bigquery")?
+    check_utility("IMPORT INTO t FROM EXA AT db TABLE src; EXPORT (SELECT id FROM t) INTO CSV AT 'https://host' FILE 'out.csv'", "exasol")?
+    check_utility("ATTACH DATABASE 'more.db' AS extra; VACUUM extra INTO 'out.db'; DETACH DATABASE extra", "sqlite")?
+    check_val_error("IMPORT FOREIGN SCHEMA s EXCEPT () FROM SERVER srv INTO t", "postgres", "identifier, found: )")
+    check_val_error("IMPORT TABLE FROM 'one.sdi',", "mysql", "string literal, found: EOF")
+    check_val_error("EXPORT TABLE METADATA FROM", "bigquery", "identifier, found: EOF")
+    check_val_error("VACUUM main INTO", "sqlite", "an expression, found: EOF")
+}

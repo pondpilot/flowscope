@@ -1,0 +1,74 @@
+namespace flowscope
+
+// A routine's BEGIN ATOMIC body and a rule's DO action contain real
+// SQL statements. Collect their aliases and references independently of
+// the declaration, without entering a quoted or dollar-quoted body.
+priv fn cp_pg_embedded(t: [Token], start: u64, mut words: Map<u64, CpWord>) {
+    let i = start
+    while i < t.len() {
+        if t[i].text is "(" | ";" { i += 1; continue }
+        let first = i
+        i += 1
+        while i < t.len() && t[i].text != ";" && t[i].depth >= t[first].depth { i += 1 }
+        if cp_dml(t[first].upper) || (t[first].upper is "SELECT" | "WITH" | "VALUES") {
+            cp_query_names(t[first..i], "postgres", mut words)
+        } else if t[first].word("NOTIFY") {
+            let _ = cp_object_name(t[..i], first + 1, .Identifier, mut words)
+        }
+    }
+}
+
+priv fn cp_pg_statistics(t: [Token], start: u64, mut words: Map<u64, CpWord>) {
+    let p = ValParser { t, sql: "", dialect: "postgres", i: start }
+    val_if_not_exists(mut p)
+    cp_mark_words(t[..p.i], .Keyword, mut words)
+    if !(val_key(p) is "ON" | "(") { p.i = cp_object_name(t, p.i, .Identifier, mut words) }
+    if val_key(p) == "(" {
+        let end = cp_group_end(t, p.i)
+        cp_mark_words(t[p.i..end], .Keyword, mut words)
+        p.i = end
+    }
+    if !val_take(mut p, "ON") { return }
+    words.insert(t[p.i - 1].start, .Keyword)
+    loop {
+        let first = p.i
+        if (try val_pg_key_expression(mut p, false)).is_err() { return }
+        cp_ddl_expression(t, first, p.i, "postgres", mut words)
+        if !val_take(mut p, ",") { break }
+    }
+    if val_take(mut p, "FROM") {
+        words.insert(t[p.i - 1].start, .Keyword)
+        let _ = cp_object_name(t, p.i, .Identifier, mut words)
+    }
+}
+
+priv fn cp_pg_definition(t: [Token], at: u64, mut words: Map<u64, CpWord>) {
+    let p = ValParser { t, sql: "", dialect: "postgres", i: at }
+    let _ = val_take(mut p, "TRUSTED")
+    let _ = val_take(mut p, "PROCEDURAL")
+    let _ = val_take(mut p, "DEFAULT")
+    let kind = val_at(t, p.i)
+    if kind == "STATISTICS" { cp_pg_statistics(t, p.i + 1, mut words); return }
+    if !(kind is "LANGUAGE" | "ACCESS" | "CONVERSION" | "RULE") { return }
+    p.i += 1
+    if kind == "ACCESS" && !val_take(mut p, "METHOD") { return }
+    cp_mark_words(t[..p.i], .Keyword, mut words)
+    p.i = cp_object_name(t, p.i, .Identifier, mut words)
+    for i in p.i..t.len() {
+        if t[i].kind != "word" || t[i].depth != t[at].depth || t[i - 1].text == "." { continue }
+        let key = t[i].upper
+        if kind == "RULE" {
+            if key == "TO" { let _ = cp_object_name(t, i + 1, .Identifier, mut words) }
+            if key == "DO" {
+                let body = if val_at(t, i + 1) is "INSTEAD" | "ALSO" { i + 2 } else { i + 1 }
+                cp_mark_words(t[i..body], .Keyword, mut words)
+                cp_pg_embedded(t, body, mut words)
+                return
+            }
+        } else if (kind == "CONVERSION" && key == "FROM") || (kind == "ACCESS" && key == "HANDLER") ||
+            (kind == "LANGUAGE" && (key is "HANDLER" | "INLINE" | "VALIDATOR") && !t[i - 1].word("NO")) {
+            words.insert(t[i].start, .Keyword)
+            let _ = cp_object_name(t, i + 1, .Function, mut words)
+        }
+    }
+}

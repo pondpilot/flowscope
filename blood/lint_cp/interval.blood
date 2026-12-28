@@ -1,0 +1,141 @@
+namespace flowscope
+
+// Some dialects accept expressions for the magnitude. Ask the parser
+// for the unit's boundary, leaving names inside the magnitude editable.
+// Spark can also repeat a signed magnitude and unit after the first.
+priv fn cp_dynamic_interval(t: [Token], at: u64, dialect: str, mut words: Map<u64, CpWord>) -> bool {
+    let family = dialect_family(dialect)
+    let multi = family is "databricks" | "hive"
+    if !multi && family != "mysql" && !(dialect is "clickhouse" | "bigquery" | "duckdb" | "athena") { return false }
+    let value = at + 1
+    if val_at(t, value) is "+" | "-" { value += 1 }
+    if value >= t.len() { return false }
+    if family == "databricks" && !(t[value].kind is "number" | "string") { return false }
+    // DuckDB's lint grammar permits a bare or quoted column as
+    // the magnitude when an explicit unit follows.
+    let p = ValParser { t, i: at, sql: "", dialect, lint_extensions: dialect == "duckdb" }
+    if (try val_interval(mut p)).is_err() || p.i <= value + 1 { return false }
+    let unit = p.i - 1
+    if dialect == "duckdb" && t[unit].text == ")" {
+        // A precision can follow a dynamic unit in a function argument.
+        // Do not mistake the magnitude's own argument list for a unit.
+        let open = unit
+        while open > value && t[open - 1].depth > t[unit].depth { open -= 1 }
+        if open <= value + 2 || t[open - 1].text != "(" { return false }
+        unit = open - 2
+    }
+    if !val_interval_field(t[unit].upper, dialect) ||
+        ((dialect is "bigquery" | "athena" || family is "hive" | "mysql") &&
+            !cp_date_unit(t[unit].upper, dialect)) { return false }
+    if dialect == "clickhouse" && t[value].text == "(" {
+        // INTERVAL(x) can also be a function. In INTERVAL(x) + d
+        // the last word belongs to the arithmetic expression.
+        let expr = ValParser { t, i: value, sql: "", dialect }
+        if (try val_expr(mut expr)).is_ok() && expr.i >= p.i { return false }
+    }
+    words.insert(t[at].start, .Keyword)
+    words.insert(t[unit].start, .Keyword)
+    if multi {
+        for i in value + 1..unit {
+            if t[i].depth == t[at].depth && (t[i].word("TO") ||
+                (val_interval_field(t[i].upper, dialect) && ((t[i - 1].kind is "number" | "string") ||
+                    t[i - 1].text == ")" || t[i - 1].word("TO")))) {
+                words.insert(t[i].start, .Keyword)
+            }
+        }
+    } else if unit >= value + 3 && t[unit - 1].word("TO") && cp_time_unit(t[unit - 2].upper) {
+        cp_mark_words(t[unit - 2..unit], .Keyword, mut words)
+    }
+    true
+}
+
+// The reference visitor also uses this to skip just the syntax of an
+// interval. In particular a column named INTERVAL must stay visible.
+priv fn cp_interval(t: [Token], at: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    if cp_dynamic_interval(t, at, dialect, mut words) { return }
+    let i = at + 1
+    if i >= t.len() || !(t[i].kind is "string" | "number") { return }
+    let after = i + 1
+    let field = val_at(t, after)
+    let family = dialect_family(dialect)
+    let frame = val_at(t, after + 1) is "PRECEDING" | "FOLLOWING"
+    if (family != "mssql" || frame) && dialect != "sqlite" && cp_date_unit(field, dialect) &&
+        (dialect != "trino" || (t[i].kind == "string" && cp_time_unit(field) && field != "WEEK")) {
+        words.insert(t[at].start, .Keyword)
+        words.insert(t[after].start, .Keyword)
+        let p = ValParser { sql: "", t, i: after + 1, dialect }
+        if (try val_precision(mut p)).is_ok() && val_key(p) == "TO" && cp_time_unit(val_next(p)) {
+            words.insert(t[p.i].start, .Keyword)
+            words.insert(t[p.i + 1].start, .Keyword)
+        }
+    } else if t[i].kind == "string" && dialect != "trino" {
+        let typed = family == "postgres" || (dialect is "bigquery" | "duckdb" | "sqlite")
+        words.insert(t[at].start, if typed { .Type } else { .Keyword })
+    }
+}
+
+// The ANSI interval grammar takes an unsigned literal. If a sign or an
+// expression prevents that match, INTERVAL can instead be an identifier,
+// a datatype prefix, or a function call. A trailing unit can be an alias.
+priv fn cp_interval_expression(t: [Token], at: u64, dialect: str, projection: bool, mut words: Map<u64, CpWord>) {
+    cp_interval(t, at, dialect, mut words)
+    let family = dialect_family(dialect)
+    let i = at + 1
+    let signed = val_at(t, i) is "-" | "+"
+    if signed { i += 1 }
+    let quoted = i < t.len() && t[i].kind == "string"
+    let number = i < t.len() && t[i].kind == "number"
+    let call = val_at(t, i) == "(" && !signed
+    let after = if call { cp_group_end(t, i) } else { i + 1 }
+    let field = val_at(t, after)
+    if dialect == "vertica" && !signed && infer_interval_field(val_at(t, i)) {
+        // Vertica can omit the magnitude from a date constructor.
+        words.insert(t[at].start, .Keyword)
+        words.insert(t[i].start, .Keyword)
+        if val_at(t, after) == "TO" && infer_interval_field(val_at(t, after + 1)) {
+            cp_mark_words(t[after..after + 2], .Keyword, mut words)
+        }
+        return
+    }
+    if projection && after < t.len() && val_interval_field(field, dialect) && !words.contains(t[after].start) &&
+        cp_implicit_column(t, after, dialect) && !(dialect == "db2" && !signed) {
+        words.insert(t[after].start, .ColumnAlias)
+    } else if dialect == "postgres" && signed && !projection && t[at].depth > 0 &&
+        val_interval_field(field, dialect) && (val_at(t, after + 1) is "," | ")" | "AS") {
+        // A signed expression can be followed by another argument,
+        // which does not introduce a column alias.
+        words.insert(t[after].start, .ArgumentName)
+    }
+    if words.contains(t[at].start) { return }
+    if dialect == "duckdb" && projection && !signed && i < t.len() && t[i].kind == "word" &&
+        val_at(t, i + 1) == "(" {
+        // Without a unit the column named INTERVAL can instead own
+        // an implicit alias and a list of column names.
+        let alias = ValParser { t, i: i + 1, sql: "", dialect, lint_extensions: true }
+        if (try val_alias_columns(mut alias, true)).is_ok() && cp_alias_end(t, alias.i - 1, dialect) {
+            words.insert(t[i].start, .ColumnAlias)
+            cp_mark_words(t[i + 2..alias.i], .Identifier, mut words)
+        }
+    }
+    if call {
+        let typed = family == "postgres" && after < t.len() && t[after].kind == "string"
+        words.insert(t[at].start, if typed { .Type } else { .Function })
+    } else if !signed && (val_at(t, i) is "NULL" | "TRUE" | "FALSE") &&
+        (cp_literal_datatype("INTERVAL", dialect, false) || (dialect is "redshift" | "bigquery" | "clickhouse") ||
+            family == "databricks") && (family != "mssql" || projection && at > 0 &&
+            (t[at - 1].upper is "SELECT" | "DISTINCT" | "ALL" | ",")) {
+        // Booleans and NULL are typed constants, outside the numeric
+        // and quoted syntax of a regular interval expression.
+        words.insert(t[at].start, if dialect == "clickhouse" { .Protected } else { .Type })
+        words.insert(t[i].start, .Literal)
+    } else if signed && (dialect is "vertica" | "clickhouse") {
+        words.insert(t[at].start, if dialect == "vertica" { .Keyword } else { .Protected })
+    } else if (signed || (!quoted && !number)) && (family is "postgres" | "mssql" | "databricks" ||
+        (dialect is "duckdb" | "redshift" | "snowflake" | "sqlite" | "trino")) {
+        if at == 0 || !(t[at - 1].upper is "AS" | "JOIN" | "TABLE") {
+            words.insert(t[at].start, .Identifier)
+        }
+    } else if quoted && dialect == "trino" {
+        words.insert(t[at].start, .Identifier)
+    } else if number { words.insert(t[at].start, .Type) }
+}

@@ -1,7 +1,7 @@
 namespace flowscope
 
-// CV08 follows CTEs and derived tables, but not scalar subqueries in
-// expressions. A parenthesized join is still part of its parent FROM.
+// The optional legacy CV08 rewrite visits only CTEs and derived tables.
+// Detection below can also report joins in scalar subqueries.
 priv fn cv_table_query(ts: Vec<Token>, stmt: CvStatement, query: CvSelect) -> bool {
     if !(ts[stmt.start].upper is "SELECT" | "WITH" | "(" | "INSERT" | "CREATE") { return false }
     let depth = ts[query.start].depth
@@ -17,20 +17,37 @@ priv fn cv_table_query(ts: Vec<Token>, stmt: CvStatement, query: CvSelect) -> bo
     true
 }
 
-priv fn cv_right_joins(ts: Vec<Token>, stmt: CvStatement, query: CvSelect, mut issues: Vec<Issue>) {
-    if !cv_table_query(ts, stmt, query) { return }
-    let i = query.from_at + 1
-    while i + 1 < query.where_at {
-        if ts[i].text == "(" && (ts[i + 1].upper is "SELECT" | "WITH" | "VALUES") {
-            i = matching_paren(ts, i) + 1
-            continue
-        }
-        if ts[i].word("RIGHT") && (ts[i + 1].word("JOIN") ||
-            (i + 2 < query.where_at && (ts[i + 1].upper is "OUTER" | "SEMI" | "ANTI") && ts[i + 2].word("JOIN"))) {
+// Join strictness can precede or follow RIGHT. A name at the end of a
+// qualified reference or an explicit alias is never part of the operator.
+priv fn cv_join_start(doc: LintInput, floor: u64, at: u64) -> u64 {
+    let ts = doc.tokens
+    let i = at
+    while i > floor {
+        let prev = ts[i - 1]
+        if prev.depth != ts[at].depth || am_operand_position(ts, i - 1) { break }
+        if prev.word("NATURAL") && lint_natural_alias(doc.dialect) { break }
+        // With OUTER, ClickHouse puts strictness after the direction.
+        // In FROM t any RIGHT OUTER JOIN the first word is a table alias.
+        if doc.dialect == "clickhouse" && i + 2 == at && (ts[i].upper is "RIGHT" | "LEFT") &&
+            ts[i + 1].word("OUTER") && val_click_strictness(prev.upper) { break }
+        let p = ValParser { t: ts.view_of()[..at + 1], sql: doc.sql, dialect: doc.dialect, i: i - 1 }
+        if !st_join_modifier(prev, doc.dialect, i == at) && !prev.word("POSITIONAL") && !val_join_hint(p) { break }
+        i -= 1
+    }
+    i
+}
+
+priv fn cv_right_joins(doc: LintInput, stmt: CvStatement, mut issues: Vec<Issue>) {
+    let ts = doc.tokens
+    for i in stmt.start + 1..stmt.end {
+        if !ts[i].word("JOIN") { continue }
+        let first = cv_join_start(doc, stmt.start, i)
+        for k in first..i {
+            if !ts[k].word("RIGHT") { continue }
             issues.push(cv_issue(stmt.index, "LINT_CV_008",
-                "Prefer LEFT JOIN over RIGHT JOIN for readability.", .None, []))
+                "Use 'LEFT JOIN' instead of 'RIGHT JOIN'.", .Some(ts[first].span()), []))
+            break
         }
-        i += 1
     }
 }
 
@@ -40,64 +57,54 @@ priv struct CvRelation {
     priv insert_at: u64
 }
 
-priv fn cv_relation_alias(ts: Vec<Token>, at: u64, end: u64) -> Option<u64> {
-    if at >= end { return .None }
-    if ts[at].word("AS") && at + 1 < end && ts[at + 1].ident() { return .Some(at + 1) }
-    if ts[at].ident() && !(ts[at].upper is "ON" | "USING" | "JOIN" | "INNER" | "LEFT" | "RIGHT" |
-        "FULL" | "CROSS" | "NATURAL" | "OUTER" | "ASOF" | "APPLY" | "SEMI" | "ANTI" |
-        "STRAIGHT_JOIN" | "WHERE" | "GROUP" | "ORDER" | "LIMIT" | "HAVING" | "QUALIFY" | "WINDOW") {
-        return .Some(at)
-    }
-    .None
+// Keep every qualifier and quoted component. Two schemas can expose the
+// same terminal table name, and unquoted names can differ from quoted ones.
+priv fn cv_reference_name(ts: Vec<Token>, start: u64, end: u64) -> str {
+    let name = ""
+    for i in start..end { name.push(if ts[i].kind == "quoted" { ts[i].text } else { ts[i].upper }) }
+    move name
 }
 
-priv fn cv_reference_name(t: Token) -> str { upper(unquote(t.text)) }
+priv fn cv_exposed_name(ts: Vec<Token>, factor: AlFactor, mut names: Vec<str>) {
+    if factor.alias is .Some(alias) {
+        names.push(cv_reference_name(ts, alias, alias + 1))
+    } else if factor.start < factor.name_end && (factor.kind is .Table | .Call) {
+        names.push(cv_reference_name(ts, factor.start, factor.name_end))
+    }
+}
 
-priv fn cv_relation(ts: Vec<Token>, at: u64, end: u64, joined: bool) -> Option<CvRelation> {
+priv fn cv_relation(ts: Vec<Token>, at: u64, end: u64, joined: bool, dialect: str) -> Option<CvRelation> {
     let start = at
-    if start < end && (ts[start].upper is "LATERAL" | "ONLY") { start += 1 }
-    if start >= end { return .None }
+    if start < end && ts[start].word("ONLY") { start += 1 }
+    let .Some(factor) = al_factor(ts, start, end, dialect) else { return .None }
     let names: Vec<str> = []
-    let next = start
-    if ts[start].text == "(" {
-        let close = matching_paren(ts, start)
-        if close >= end || close == start + 1 { return .None }
-        next = close + 1
-        // A nested join without an alias exposes the names of its members.
-        if joined && !(ts[start + 1].upper is "SELECT" | "WITH" | "VALUES") {
-            for i in start + 1..close {
-                if ts[i].depth != ts[start].depth + 1 || (i > start + 1 && !ts[i - 1].word("JOIN")) { continue }
-                let stop = qualified_end(ts, i)
-                if stop <= i || stop > close { continue }
-                let name = cv_relation_alias(ts, stop, close) ?? (stop - 1)
-                names.push(cv_reference_name(ts[name]))
+    let next = factor.next
+    // A nested join without an alias exposes the names of its members.
+    if joined && factor.kind == .Nested && factor.alias.is_none() {
+        let open = factor.start
+        let close = matching_paren(ts, open)
+        if close >= end || close == open + 1 { return .None }
+        for i in open + 1..close {
+            if ts[i].depth != ts[open].depth + 1 || (i > open + 1 && !ts[i - 1].word("JOIN")) { continue }
+            if al_factor(ts, i, close, dialect) is .Some(inner) {
+                cv_exposed_name(ts, inner, mut names)
             }
         }
     } else {
-        next = qualified_end(ts, start)
-        if next <= start || next > end { return .None }
-        names.push(cv_reference_name(ts[next - 1]))
-        if next < end && ts[next].text == "(" {
-            let close = matching_paren(ts, next)
-            if close >= end { return .None }
-            next = close + 1
-        }
+        cv_exposed_name(ts, factor, mut names)
     }
-    if cv_relation_alias(ts, next, end) is .Some(alias) {
-        names.clear()
-        names.push(cv_reference_name(ts[alias]))
-        next = alias + 1
-        if next < end && ts[next].text == "(" {
-            let close = matching_paren(ts, next)
-            if close >= end { return .None }
-            next = close + 1
-        }
+    // Hints, FINAL and other source modifiers can follow the alias. Use
+    // the table grammar to keep ON after the entire relation.
+    if next < end && !(ts[next].upper is "JOIN" | "ON" | "USING") {
+        let p = ValParser { t: ts.view_of()[..end], sql: "", dialect, i: at }
+        if (try val_factor(mut p)).is_ok() { next = std.num.max(next, p.i) }
     }
+    if next <= start || next > end { return .None }
     .Some(CvRelation { names, next, insert_at: ts[next - 1].end })
 }
 
-// CV12 can diagnose more comparisons than it can move. Only a direct,
-// qualified equality in the outer AND chain has an extractable term.
+// A WHERE clause is movable only in complete, top-level AND terms.
+// Keep the original spelling and byte boundaries of every expression.
 @derive(Copy)
 priv struct CvTerm {
     priv start: u64
@@ -105,9 +112,8 @@ priv struct CvTerm {
 }
 
 priv struct CvPredicate {
-    priv left: str
-    priv right: str
-    priv term: Option<u64>
+    priv tables: Vec<str>
+    priv term: u64
 }
 
 priv fn cv_terms(ts: Vec<Token>, query: CvSelect) -> Vec<CvTerm> {
@@ -120,9 +126,6 @@ priv fn cv_terms(ts: Vec<Token>, query: CvSelect) -> Vec<CvTerm> {
         if ts[i].word("CASE") { cases += 1 }
         if ts[i].word("END") && cases > 0 { cases -= 1 }
         if cases > 0 { continue }
-        if ts[i].word("OR") {
-            return [CvTerm { start: query.where_at + 1, end: query.where_end }]
-        }
         if ts[i].word("BETWEEN") { between = true }
         if !ts[i].word("AND") { continue }
         if between {
@@ -136,163 +139,197 @@ priv fn cv_terms(ts: Vec<Token>, query: CvSelect) -> Vec<CvTerm> {
     move terms
 }
 
-priv fn cv_qualifier(ts: Vec<Token>, start: u64, end: u64) -> Option<str> {
-    if start >= end || qualified_end(ts, start) != end { return .None }
-    if end == start + 1 {
-        if ts[start].upper is "TRUE" | "FALSE" | "NULL" | "UNKNOWN" { return .None }
-        return .Some("")
-    }
-    .Some(cv_reference_name(ts[end - 3]))
-}
-
 priv fn cv_predicates(ts: Vec<Token>, terms: Vec<CvTerm>) -> Vec<CvPredicate> {
     let predicates: Vec<CvPredicate> = []
     for index in 0..terms.len() {
         let term = terms[index]
+        let tables: Vec<str> = []
+        let simple = true
         let i = term.start
         while i < term.end {
-            let op = i
-            i += 1
-            if ts[op].text == "(" && i < term.end && ((ts[i].upper is "SELECT" | "WITH" | "VALUES") ||
-                (op > term.start && ts[op - 1].ident() && !cv_syntax_word(ts[op - 1].upper))) {
-                i = matching_paren(ts, op) + 1
+            let token = ts[i]
+            if token.text == "(" && i + 1 < term.end && (ts[i + 1].upper is "SELECT" | "WITH" | "VALUES") {
+                // References inside a subquery belong to a different scope.
+                simple = false
+                i = matching_paren(ts, i) + 1
                 continue
             }
-            if !(ts[op].text is "=" | "==" | "!=" | "<>" | "<" | ">" | "<=" | ">=") { continue }
-            let start = cv_left_operand(ts, term.start, op)
-            let end = cv_right_operand(ts, op, term.end)
-            let .Some(left) = cv_qualifier(ts, start, op) else { continue }
-            let .Some(right) = cv_qualifier(ts, op + 1, end) else { continue }
-            if left.is_empty() != right.is_empty() { continue }
-            let direct = start == term.start && end == term.end
-            let wrapped = start == term.start + 1 && end + 1 == term.end &&
-                ts[term.start].text == "(" && ts[end].text == ")"
-            let extract = (direct || wrapped) && !left.is_empty() && (ts[op].text is "=" | "==")
-            predicates.push(CvPredicate { left, right, term: if extract { .Some(index) } else { .None } })
+            // Do not simplify an OR, including an OR nested in a bracket.
+            // Arithmetic also prevents treating the WHERE as a pure AND list.
+            if (token.upper is "OR" | "XOR" | "||" | "&&") || (i > term.start &&
+                (token.text is "+" | "-" | "*" | "/" | "%") && cv_ends_value(ts[i - 1])) { return [] }
+            if token.word("AND") { simple = false }
+            if token.ident() && i + 2 < term.end && ts[i + 1].text == "." && ts[i + 2].ident() {
+                let end = qualified_end(ts, i)
+                if end > term.end { break }
+                if (end == term.end || ts[end].text != "(") && (i == term.start || ts[i - 1].text != "::") {
+                    tables.push(cv_reference_name(ts, i, end - 2))
+                }
+                i = end
+                continue
+            }
+            i += 1
         }
+        if simple && tables.len() >= 2 { predicates.push(CvPredicate { tables, term: index }) }
     }
     move predicates
 }
 
-priv fn cv_connects(predicate: CvPredicate, current: str, seen: Vec<str>) -> bool {
-    (predicate.left == current && seen.contains(predicate.right)) ||
-        (predicate.right == current && seen.contains(predicate.left))
+priv fn cv_connects(predicate: CvPredicate, current: str, seen: Set<str>) -> bool {
+    let uses_current = false
+    for table in predicate.tables {
+        if table == current { uses_current = true }
+        else if !seen.contains(table) { return false }
+    }
+    uses_current
 }
 
-priv fn cv_natural_join(ts: Vec<Token>, start: u64, at: u64) -> bool {
-    let i = at
-    while i > start && (ts[i - 1].upper is "LEFT" | "RIGHT" | "FULL" | "INNER" | "OUTER" | "CROSS") { i -= 1 }
-    i > start && ts[i - 1].word("NATURAL")
+priv fn cv_term_text(doc: LintInput, term: CvTerm) -> str {
+    doc.sql[doc.tokens[term.start].start..doc.tokens[term.end - 1].end].clone()
+}
+
+// A statement can have several affected joins. Their WHERE and ON edits
+// must stay in a single patch even though each clause has its own location.
+priv struct CvJoinPlan {
+    priv joins: Vec<Span> = []
+    priv filters: Vec<Span> = []
+    priv edits: Vec<IssuePatchEdit> = []
 }
 
 priv fn cv_plan_chain(doc: LintInput, start: u64, end: u64, terms: Vec<CvTerm>,
-    predicates: Vec<CvPredicate>, mut removed: Set<u64>, mut edits: Vec<IssuePatchEdit>) -> bool {
+    predicates: Vec<CvPredicate>, mut removed: Set<u64>, mut edits: Vec<IssuePatchEdit>, mut plan: CvJoinPlan) {
     let ts = doc.tokens
-    let .Some(base) = cv_relation(ts, start, end, false) else { return false }
-    let seen = base.names.clone()
-    let movable = base.names.clone()
+    let .Some(base) = cv_relation(ts, start, end, false, doc.dialect) else { return }
+    let seen: Set<str> = []
+    for name in base.names { let _ = seen.insert(name.clone()) }
     let pending: Vec<IssuePatchEdit> = []
     let extracted: Vec<u64> = []
-    let bare = false
+    let joins: Vec<Span> = []
     for i in base.next..end {
         if ts[i].depth != ts[start].depth || !(ts[i].upper is "JOIN" | "STRAIGHT_JOIN" | "APPLY") { continue }
-        let .Some(rel) = cv_relation(ts, i + 1, end, true) else { return false }
-        let explicit = ts[i].word("APPLY") || cv_natural_join(ts, start, i) ||
-            (rel.next < end && (ts[rel.next].upper is "ON" | "USING"))
-        if !explicit {
-            bare = true
-            let matched = false
+        if lint_array_join(ts, i, doc.dialect) { continue }
+        let .Some(rel) = cv_relation(ts, i + 1, end, true, doc.dialect) else { return }
+        let first = cv_join_start(doc, base.next, i)
+        let explicit = ts[i].word("APPLY") || (ts[i + 1].word("UNNEST") && i + 2 < end && ts[i + 2].text == "(") ||
+            (rel.next < end && (ts[rel.next].upper is "ON" | "USING" | "MATCH_CONDITION"))
+        let outer = false
+        let filtering = false
+        for k in first..i {
+            match ts[k].upper {
+                "CROSS" | "NATURAL" | "POSITIONAL" => explicit = true,
+                "SEMI" | "ANTI" => filtering = true,
+                "LEFT" | "RIGHT" | "FULL" | "OUTER" => outer = true,
+                _ => (),
+            }
+            // A later RIGHT/FULL JOIN can null-extend all preceding tables.
+            // A predicate moved earlier would no longer filter those rows.
+            if ts[k].upper is "RIGHT" | "FULL" {
+                pending.clear()
+                extracted.clear()
+            }
+        }
+        let join = Span { start: ts[first].start, end: rel.insert_at }
+        if !explicit && lint_is_literal(doc, join) {
+            joins.push(join)
+            // Outer joins must keep their WHERE filters. A bracketed group
+            // without a single exposed name has no unambiguous target.
             let parts: Vec<str> = []
-            for predicate in predicates {
-                if predicate.left.is_empty() { matched = true }
-            }
-            for name in rel.names {
+            if (!outer || filtering) && rel.names.len() == 1 && !seen.contains(rel.names[0]) {
                 for predicate in predicates {
-                    if !cv_connects(predicate, name, seen) { continue }
-                    matched = true
-                    let .Some(index) = predicate.term else { continue }
-                    if !cv_connects(predicate, name, movable) { continue }
-                    let term = terms[index]
-                    let text = format_sql(ts, term.start, term.end, doc.dialect)
-                    if !parts.contains(text) { parts.push(text) }
-                    extracted.push(index)
+                    if removed.contains(predicate.term) || !cv_connects(predicate, rel.names[0], seen) { continue }
+                    parts.push(cv_term_text(doc, terms[predicate.term]))
+                    extracted.push(predicate.term)
                 }
-                movable.push(name.clone())
             }
-            // Do not partially fix a chain if another bare join is unrelated.
-            if !matched { return false }
             if !parts.is_empty() {
-                // CROSS JOIN has no ON clause. Restricting its product by
-                // an equality is an equivalent INNER JOIN with that equality.
-                if i > start && ts[i - 1].word("CROSS") {
-                    let keyword = if ts[i - 1].text == "cross" { "inner" } else { "INNER" }
-                    pending.push(cv_edit(ts[i - 1].span(), keyword))
-                }
                 let condition = std.text.join(parts, " AND ")
                 pending.push(cv_edit(cv_point(rel.insert_at), " ON $condition"))
             }
         }
-        for name in rel.names { seen.push(name.clone()) }
+        for name in rel.names { let _ = seen.insert(name.clone()) }
     }
-    if !bare { return false }
     for index in extracted { let _ = removed.insert(index) }
     for edit in move pending { edits.push(edit) }
-    true
+    plan.joins.append_move(move joins)
 }
 
-priv fn cv_join_condition(doc: LintInput, query: CvSelect, mut edits: Vec<IssuePatchEdit>) -> bool {
-    if query.from_at + 1 >= query.where_at || query.where_at + 1 >= query.where_end { return false }
+priv fn cv_join_condition(doc: LintInput, query: CvSelect, mut plan: CvJoinPlan) {
+    if query.from_at + 1 >= query.where_at || query.where_at + 1 >= query.where_end { return }
     let ts = doc.tokens
     let depth = ts[query.start].depth
     let start = query.from_at + 1
     if cv_top_level(ts, start, query.where_at, depth, "JOIN") == query.where_at &&
-        cv_top_level(ts, start, query.where_at, depth, "STRAIGHT_JOIN") == query.where_at { return false }
+        cv_top_level(ts, start, query.where_at, depth, "STRAIGHT_JOIN") == query.where_at { return }
     let terms = cv_terms(ts, query)
     let predicates = cv_predicates(ts, terms)
-    if predicates.is_empty() { return false }
     let pending: Vec<IssuePatchEdit> = []
-    let found = false
     let removed: Set<u64> = []
     for i in start..=query.where_at {
         if i < query.where_at && (ts[i].depth != depth || ts[i].text != ",") { continue }
-        if start < i && cv_plan_chain(doc, start, i, terms, predicates, mut removed, mut pending) {
-            found = true
+        if start < i {
+            cv_plan_chain(doc, start, i, terms, predicates, mut removed, mut pending, mut plan)
         }
         start = i + 1
     }
-    if removed.len() == 0 || cv_has_comments(doc, query.where_at, query.where_end) { return found }
-    for edit in move pending { edits.push(edit) }
+    if removed.len() == 0 { return }
+    let end = ts[query.where_end - 1].end
+    if !lint_is_literal(doc, Span { start: ts[query.where_at].start, end }) { return }
     let remaining: Vec<str> = []
     for i in 0..terms.len() {
-        if !removed.contains(i) { remaining.push(format_sql(ts, terms[i].start, terms[i].end, doc.dialect)) }
+        let term = terms[i]
+        // Comments inside a term move with it. A comment next to a
+        // connective or WHERE has no unique owner, so keep the SQL intact.
+        if cv_has_comments(doc, term.start - 1, term.start + 1) ||
+            (term.end < query.where_end && cv_has_comments(doc, term.end - 1, term.end + 1)) { return }
+        if !removed.contains(i) { remaining.push(cv_term_text(doc, term)) }
     }
-    let span = Span {
-        start: ts[query.where_at].start
-        end: ts[query.where_end - 1].end
+    if remaining.is_empty() {
+        // Remove the separator *before* WHERE, preserving the one before
+        // the next clause or EOF. An ON insertion at the same byte must be
+        // part of this replacement, since edits at the same start conflict.
+        let before = ts[query.where_at - 1].end
+        if !doc.sql[before..ts[query.where_at].start].trim().is_empty() { return }
+        plan.filters.push(Span { start: ts[query.where_at].start, end })
+        if !pending.is_empty() && pending[pending.len() - 1].span.start == before {
+            let last = pending.len() - 1
+            pending[last].span.end = end
+        } else {
+            pending.push(cv_edit(Span { start: before, end }, ""))
+        }
+    } else {
+        let span = Span { start: ts[query.where_at + 1].start, end }
+        plan.filters.push(span)
+        pending.push(cv_edit(span, std.text.join(remaining, " AND ")))
     }
-    let replacement = if remaining.is_empty() { "" } else { "WHERE ${std.text.join(remaining, " AND ")}" }
-    edits.push(cv_edit(span, replacement))
-    true
+    plan.edits.append_move(move pending)
 }
 
 priv fn cv_joins(doc: LintInput, stmt: CvStatement, selects: Vec<CvSelect>, mut issues: Vec<Issue>) {
-    let found = false
-    let edits: Vec<IssuePatchEdit> = []
+    cv_right_joins(doc, stmt, mut issues)
+    let plan = CvJoinPlan {}
     for query in selects {
         if query.from_at >= query.end { continue }
-        cv_right_joins(doc.tokens, stmt, query, mut issues)
-        if cv_join_condition(doc, query, mut edits) { found = true }
+        cv_join_condition(doc, query, mut plan)
     }
-    if !found { return }
+    if plan.joins.is_empty() { return }
+    let edits = std.mem.take(mut plan.edits)
     edits.sort_by { a, b => a.span.start.cmp(b.span.start).then(a.span.end.cmp(b.span.end))
         .then(a.replacement.cmp(b.replacement)) }
     edits.dedup_by { a, b => a == b }
     for i in 1..edits.len() {
         if edits[i - 1].span.end > edits[i].span.start {
             edits.clear()
+            plan.filters.clear()
             break
         }
     }
-    issues.push(cv_issue(stmt.index, "LINT_CV_012",
-        "JOIN clause appears to lack a meaningful join condition.", .None, move edits))
+    for join in plan.joins {
+        let patch = if !edits.is_empty() && edits[0].span.start == join.end { std.mem.take(mut edits) } else { [] }
+        issues.push(cv_issue(stmt.index, "LINT_CV_012",
+            "Use `JOIN ... ON ...` instead of `WHERE ...` for join conditions.", .Some(join), move patch))
+    }
+    for filter in plan.filters {
+        issues.push(cv_issue(stmt.index, "LINT_CV_012",
+            "Use `JOIN ... ON ...` instead of `WHERE ...` for join conditions.", .Some(filter), []))
+    }
 }

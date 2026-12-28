@@ -1,7 +1,7 @@
 namespace flowscope
 
 test "lint template masking preserves lines and handles incomplete tags" {
-    assert lint_mask_template("A{{ é }}B\nC{% x\ny %}D") == "A       B\nC    \n    D"
+    assert lint_mask_template("A{{ é }}B\nC{% x\ny %}D") == "A        B\nC    \n    D"
     assert lint_mask_template("x{# y #}z{{") == "x       z  "
     assert lint_mask_template("x{ y") == "x{ y"
 }
@@ -15,7 +15,7 @@ test "lint template masking changes keyword checks while original Jinja is check
     let spans = statement_spans(sql, "ansi")
     let original: Vec<Option<Span>> = [.Some(Span { start: 0, end: raw.len() })]
     for ignore in [true, false] {
-        let config = std.json.Value.parse("{\"ruleConfigs\":{\"core\":{\"ignore_templated_areas\":$ignore}}}")?
+        let config = std.json.Value.parse("{\"ruleConfigs\":{\"core\":{\"ignore_templated_areas\":$ignore},\"CV09\":{\"blocked_words\":\"foo\"}}}")?
         let findings = lint_template_document(sql, "ansi", config, spans, 0, .None, raw, original)
         let keyword = false
         let jinja = false
@@ -56,4 +56,218 @@ test "lint templated whole-source findings retain statement indices and original
         count += 1
     }
     assert count == 2
+}
+
+test "rendered literal ranges distinguish a generated qualifier and a generated wildcard" {
+    let raw = "SELECT {{ alias }}.*, a.{{ star }}, Ab{{ alias }}CD FROM t AS a"
+    let config = std.json.Value.parse(r#"{"mode":"jinja","context":{"alias":"a","star":"*"}}"#)?
+    let issues: Vec<Issue> = []
+    let map = TemplateSourceMap { track: true }
+    let sql = tmpl_render(raw, config, mut issues, mut map)
+    assert issues.is_empty()
+    assert sql == "SELECT a.*, a.*, AbaCD FROM t AS a"
+    let doc = LintInput { sql, dialect: "ansi", tokens: [], spans: [], source_map: map, is_templated: true }
+    assert !lint_is_literal(doc, Span { start: 7, end: 8 })
+    assert lint_is_literal(doc, Span { start: 9, end: 10 })
+    assert !lint_is_literal(doc, Span { start: 14, end: 15 })
+    let parts = lint_literal_parts(doc, Span { start: 17, end: 22 })
+    assert parts == [Span { start: 17, end: 19 }, Span { start: 20, end: 22 }]
+    assert lint_literal_parts(doc, Span { start: 7, end: 8 }).is_empty()
+    assert lint_literal_parts(doc, Span { start: 7, end: 10 }) == [Span { start: 8, end: 10 }]
+}
+
+test "mixed parameter diagnostics use whole source names but never edit a marker" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"templater":{"placeholder":{
+        "param_style":"dollar","A":"catalog","B":"books","prefix":"π"
+    }}}}"#)?
+    for (raw, expected, start, end) in [
+        (r"${A}.tbl", r"${A}.tbl", 0u64, 11u64),
+        (r"tbl.${B}", r"tbl.${B}", 0u64, 9u64),
+        (r"${prefix}${A}.tbl.${B}${A}", r"${A}.tbl.${B}", 2u64, 19u64),
+        (r"${A}.tbl", ".tbl", 2u64, 11u64),
+    ] {
+        let map = TemplateSourceMap { track: true }
+        let sql = tmpl_substitute(raw, "placeholder", config, mut map)?
+        let doc = LintInput { sql, dialect: "ansi", tokens: [], spans: [], source_map: map, is_templated: true }
+        let span = Span { start, end }
+        let patch = IssueAutofix { applicability: "unsafe", edits: [st_edit(span, "replacement")] }
+        let issue = Issue { code: "LINT_ST_011", severity: "warning", message: "unused source",
+            span: .Some(span), autofix: .Some(patch) }
+        assert lint_project_rendered(doc, raw, [], true, mut issue)
+        let source = issue.span ?? Span { start: 0, end: 0 }
+        assert raw[source.start..source.end] == expected
+        assert issue.autofix.is_none()
+    }
+}
+
+test "absolute AS deletions survive template projection and the fix planner" {
+    let raw = "SELECT '{{ name }}'; SELECT sum(id)AS n FROM people AS p"
+    let config = std.json.Value.parse(r#"{"mode":"jinja","context":{"name":"λ"}}"#)?
+    let errors: Vec<Issue> = []
+    let mapping = TemplateSourceMap { track: true }
+    let sql = tmpl_render(raw, config, mut errors, mut mapping)
+    assert errors.is_empty()
+    let doc = LintInput { sql: sql.clone(), dialect: "ansi", tokens: [], spans: [], source_map: mapping }
+    let issues: Vec<Issue> = []
+    for (code, text, remove_space) in [("LINT_AL_002", "AS n", false), ("LINT_AL_001", "AS p", true)] {
+        let start = sql.find(text)?
+        let operator = Span { start, end: start + 2 }
+        let edits: Vec<IssuePatchEdit> = [st_edit(operator, "")]
+        if remove_space { edits.push(st_edit(Span { start: start + 2, end: start + 3 }, "")) }
+        let issue = Issue {
+            code: code.clone(), severity: "warning", message: "omit AS", span: .Some(operator),
+            autofix: .Some(IssueAutofix { applicability: "safe", edits })
+        }
+        assert lint_project_rendered(doc, raw, [], true, mut issue)
+        let at = raw.find(text)?
+        assert issue.span == .Some(Span { start: at, end: at + 2 })
+        assert issue.autofix is .Some(patch) && patch.edits[0].span.start == at
+        issues.push(move issue)
+    }
+    let skipped = SkippedFixes {}
+    let groups = fix_plan(raw, "ansi", issues, FixOptions {}, mut skipped)
+    assert skipped.blocked_total == 0 && groups.len() == 2
+    assert fix_apply(raw, groups, .None) == "SELECT '{{ name }}'; SELECT sum(id) n FROM people p"
+}
+
+test "statementless templates check and fix only active literal batch delimiters" {
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    for (dialect, separator, code) in [("mssql", "GO", "LINT_TQ_003"), ("oracle", "/", "LINT_OR_001")] {
+        let config = lint_test_selection(code, r#"{"core":{"render_variant_limit":1}}"#)?
+        let head = "{% if true %}\r\n"
+        let tail = "{% else %}\r\n$separator\r\n$separator\r\n{% endif %}\r\n"
+        let raw = "$head$separator\r\n-- keep\r\n$separator\r\n$tail"
+        let issues = lint_source(raw, dialect, config, template)
+        assert issues.len() == 2
+        for i in 0..issues.len() {
+            let start = head.len() + i * (separator.len() + "\r\n-- keep\r\n".len())
+            assert issues[i].span == .Some(Span { start, end: start + separator.len() })
+            assert issues[i].autofix is .Some(fix) && fix.edits.len() == 2
+        }
+        let fixed = fix_sql(raw, dialect, config, FixOptions {}, template)
+        assert fixed.sql == "$head-- keep\r\n$tail" && fixed.fix_counts.total == 2
+        assert lint_source(fixed.sql, dialect, config, template).is_empty()
+        let nested = "\n$head{% if true -%}\n"
+        let close = "{% endif %}\n{% endif %}\n"
+        assert fix_sql("$nested$separator\n$close", dialect, config, FixOptions {}, template).sql == "$nested$close"
+        let hidden = "{% if false %}\n$separator\n$separator\n{% endif %}"
+        assert lint_source(hidden, dialect, config, template).is_empty()
+        let suppressed = "$head-- noqa: disable=all\r\n$separator\r\n{% endif %}"
+        assert lint_source(suppressed, dialect, config, template).is_empty()
+    }
+}
+
+test "statementless templates protect skipped batch bodies and generated and repeated separators" {
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    for (dialect, separator, code) in [("mssql", "GO", "LINT_TQ_003"), ("oracle", "/", "LINT_OR_001")] {
+        let config = lint_test_selection(code)?
+        let hidden = "{% if false %}SELECT 1;\n{% endif %}\n$separator\n"
+        let issues = lint_source("$hidden$separator\n", dialect, config, template)
+        assert issues.len() == 2 && issues[0].autofix.is_none() && issues[1].autofix.is_some()
+        assert fix_sql("$hidden$separator\n", dialect, config, FixOptions {}, template).sql == hidden
+        let missing = "{{ '' }}\n$separator\n"
+        assert !fix_sql(missing, dialect, config, FixOptions {}, template).changed
+        let generated = "{{ '$separator' }}\n"
+        assert lint_source(generated, dialect, config, template).is_empty()
+        let repeated = "{% for i in [1,2] %}\n$separator\n{% endfor %}"
+        assert !fix_sql(repeated, dialect, config, FixOptions { include_unsafe: true }, template).changed
+    }
+}
+
+test "mixed Jinja spans include both literal edges without permitting a replacement" {
+    let config = tmpl_mode_config("jinja")
+    for (raw, expected) in [
+        (r#"SELECT '{{ "a string" }}'"#, r#"'{{ "a string" }}'"#),
+        (r#"SELECT 'α{{ "雪" }}_{{ "λ" }}z'"#, r#"'α{{ "雪" }}_{{ "λ" }}z'"#),
+        ("SELECT 'a{{ '' }}b'", "'a{{ '' }}b'"),
+        ("SELECT ab{{ 'X' }}CD", "ab{{ 'X' }}CD"),
+        ("SELECT ab{{ 'X' }}", "ab"),
+        ("SELECT {{ 'X' }}CD", "CD"),
+        ("SELECT a{% if true %}b{% endif %}c", "a"),
+        ("SELECT {% for x in [1,2] %}a{{ x }}b{% endfor %}", "a"),
+    ] {
+        let errors: Vec<Issue> = []
+        let mapping = TemplateSourceMap { track: true }
+        let sql = tmpl_render(raw, config, mut errors, mut mapping)
+        assert errors.is_empty()
+        let span = Span { start: 7, end: sql.len() }
+        let doc = LintInput { sql, dialect: "ansi", tokens: [], spans: [], source_map: mapping }
+        let patch = IssueAutofix { applicability: "unsafe", edits: [st_edit(span, "replacement")] }
+        let issue = Issue { code: "LINT_CV_010", severity: "info", message: "mixed token",
+            span: .Some(span), autofix: .Some(patch) }
+        assert lint_project_rendered(doc, raw, [], true, mut issue)
+        let .Some(source) = issue.span else { fail NotFound {} }
+        assert raw[source.start..source.end] == expected && issue.autofix.is_none()
+    }
+}
+
+test "a complete mixed identifier span preserves separate edits to literal fragments" {
+    let config = lint_test_selection("LINT_CP_002", r#"{"CP02":{"extended_capitalisation_policy":"capitalise"}}"#)?
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let sql = "SELECT A FROM ab{{ 'X' }}CD"
+    let issues = lint_source(sql, "ansi", config, template)
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: 14, end: sql.len() })
+    assert issues[0].autofix is .Some(patch) && patch.edits.len() == 2
+    assert fix_sql(sql, "ansi", config, FixOptions {}, template).sql == "SELECT A FROM Ab{{ 'X' }}cd"
+}
+
+test "missing spaces within generated SQL are anchored to the output tag without edits" {
+    let config = lint_test_selection("LINT_LT_001", r#"{"core":{"ignore_templated_areas":false}}"#)?
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    for tag in ["{{ 'SELECT * FROM(SELECT 1 AS C1)AS T1;' }}", "{{ 'SELECT 1 ,4' }}"] {
+        let sql = "$tag\n"
+        let issues = lint_source(sql, "ansi", config, template)
+        assert issues.len() == 2
+        for issue in issues {
+            assert issue.span == .Some(Span { start: 0, end: tag.len() }) && issue.autofix.is_none()
+        }
+        assert !fix_sql(sql, "ansi", config, FixOptions { include_unsafe: true }, template).changed
+    }
+}
+
+test "identifier projection includes complete edge expressions even without edits" {
+    let config = tmpl_mode_config("jinja")
+    for (raw, expected, start, end) in [
+        ("{{ 'DEV' }}_MyDb", "{{ 'DEV' }}_MyDb", 0u64, 8u64),
+        ("MY_{{ 'DEV' }}", "MY_{{ 'DEV' }}", 0u64, 6u64),
+        ("{{ 'X' }}_my_{{ 'Y' }}", "{{ 'X' }}_my_{{ 'Y' }}", 0u64, 6u64),
+        ("{{ 'SELECT X' }}_my", "_my", 7u64, 11u64),
+        ("my_{{ 'X AS x' }}", "my_", 0u64, 4u64),
+        ("{% for i in [1,2] %}{{ i }}_my{% endfor %}", "_my", 0u64, 4u64),
+    ] {
+        let errors: Vec<Issue> = []
+        let mapping = TemplateSourceMap { track: true }
+        let sql = tmpl_render(raw, config, mut errors, mut mapping)
+        assert errors.is_empty()
+        let doc = LintInput { sql, dialect: "ansi", tokens: [], spans: [], source_map: mapping }
+        let issue = Issue { code: "LINT_CP_002", severity: "info", message: "identifier",
+            span: .Some(Span { start, end }) }
+        assert lint_project_rendered(doc, raw, [], true, mut issue)
+        let .Some(source) = issue.span else { fail NotFound {} }
+        assert raw[source.start..source.end] == expected && issue.autofix.is_none()
+    }
+}
+
+test "a spacing edit before a Flyway field belongs to the literal boundary" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"templater":{"placeholder":{
+        "param_style":"flyway_var","field":"value"
+    }}}}"#)?
+    let raw = r"SELECT a=${field}"
+    let mapping = TemplateSourceMap { track: true }
+    let sql = tmpl_substitute(raw, "placeholder", config, mut mapping)?
+    let start = sql.find("value")?
+    let span = Span { start, end: sql.len() }
+    let point = Span { start, end: start }
+    let doc = LintInput { sql, dialect: "snowflake", tokens: [], spans: [], source_map: mapping }
+    let gap = Issue { code: "LINT_LT_001", severity: "info", message: "missing space", span: .Some(span) }
+    assert !lint_project_rendered(doc, raw, [], true, mut gap)
+    for (edit, valid) in [(st_edit(point, " "), true), (st_edit(span, " "), false), (st_edit(point, "x"), false)] {
+        let issue = Issue { code: "LINT_LT_001", severity: "info", message: "missing space", span: .Some(span),
+            autofix: .Some(IssueAutofix { applicability: "safe", edits: [edit.clone()] }) }
+        assert lint_project_rendered(doc, raw, [], true, mut issue) == valid
+        if valid {
+            assert issue.span == .Some(Span { start, end: raw.len() })
+            assert issue.autofix is .Some(fix) && fix.edits[0].span == point && fix.edits[0].replacement == " "
+        } else { assert issue.autofix.is_none() }
+    }
 }

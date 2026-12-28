@@ -1,0 +1,178 @@
+namespace flowscope
+
+test "RF04 to RF06 distinguish MySQL table aliases, account parts and string values" {
+    for dialect in ["mysql", "mariadb"] {
+        for sql in [
+            "FLUSH TABLES t, `s`.`items` WITH READ LOCK",
+            "OPEN `curcursor`",
+            "CLOSE `curcursor`",
+        ] {
+            let refs = lint_test_findings(sql, dialect, "LINT_RF_006")?
+            assert rf_test_fix(sql, refs, "LINT_RF_006") == sql.replace("`", "")
+        }
+        let routine = "CREATE DEFINER='u'@'%' PROCEDURE p() SELECT 1"
+        let refs = rf_test(routine, dialect, "{}")?
+        assert rf_test_count(refs, "LINT_RF_005") == 1
+        assert rf_test_count(refs, "LINT_RF_006") == 0
+        let ddl = "CREATE TABLE t (v CHAR(5) CHARACTER SET 'latin1' COLLATE 'latin1_bin')"
+        let issues = lint_test_findings(ddl, dialect, "LINT_RF_006")?
+        assert rf_test_fix(ddl, issues, "LINT_RF_006") == ddl.replace("'latin1'", "latin1")
+    }
+    let lock = "LOCK TABLES `db`.`t1` WRITE, t2 AS alias READ"
+    let result = rf_test(lock, "mysql", "{}")?
+    assert rf_test_count(result, "LINT_RF_004") == 1
+    assert rf_test_fix(lock, result, "LINT_RF_006") == lock.replace("`", "")
+    let user = "RENAME USER 'u1'@'%' TO 'u2'@'localhost', 'u3'@'%' TO 'u4'@'%'"
+    assert lint_test_findings(user, "mysql", "LINT_RF_005")?.len() == 3
+    let plugin = "INSTALL PLUGIN `clone` SONAME 'plugin.so'"
+    assert rf_test_fix(plugin, rf_test(plugin, "mysql", "{}")?, "LINT_RF_006") == plugin.replace("`", "")
+}
+
+test "RF05 and RF06 check virtual table columns without unquoting SQLite module strings" {
+    let sql = r#"CREATE VIRTUAL TABLE "T" USING fts5('TITLE', 'COL' UNINDEXED, "ID" UNINDEXED, content='foo.bar')"#
+    let refs = rf_test(sql, "sqlite", "{}")?
+    assert rf_test_count(refs, "LINT_RF_005") == 0
+    assert rf_test_fix(sql, refs, "LINT_RF_006") ==
+        "CREATE VIRTUAL TABLE T USING fts5('TITLE', COL UNINDEXED, ID UNINDEXED, content='foo.bar')"
+    let names = r#"CREATE VIRTUAL TABLE docs USING fts5('some text', "bad-name", 'doc id' UNINDEXED)"#
+    assert lint_test_findings(names, "sqlite", "LINT_RF_005")?.len() == 2
+}
+
+test "RF06 visits key lists in StarRocks and the Teradata AS source" {
+    let keys = "CREATE TABLE t (`id` INT, `v` VARCHAR(20)) PRIMARY KEY (`id`) DISTRIBUTED BY HASH(`id`) ORDER BY (`v`)"
+    assert rf_test_fix(keys, rf_test(keys, "starrocks", "{}")?, "LINT_RF_006") == keys.replace("`", "")
+    let source = r#"CREATE TABLE "T" AS "DB"."SRC" WITH DATA"#
+    assert rf_test_fix(source, rf_test(source, "teradata", "{}")?, "LINT_RF_006") == source.replace("\"", "")
+}
+
+test "RF05 and RF06 visit metadata targets and keep patterns separate" {
+    for sql in [
+        r#"SHOW SCHEMAS FROM "HIVE""#,
+        r#"SHOW TABLES FROM "HIVE"."SALES" LIKE '%abc'"#,
+        r#"SHOW STATS FOR (SELECT "ID", 1 FROM "T" t)"#,
+    ] {
+        let refs = rf_test(sql, "trino", "{}")?
+        assert rf_test_count(refs, "LINT_RF_005") == 0
+        assert rf_test_fix(sql, refs, "LINT_RF_006") == sql.replace("\"", "")
+    }
+    let stats = "SHOW STATS FOR (SELECT t.id FROM items t)"
+    assert al_test(stats, "trino", "LINT_AL_001").len() == 1
+    let group = r#"ALTER CONSUMER GROUP "ADMIN" SET PRECEDENCE = '800'"#
+    assert rf_test_fix(group, rf_test(group, "exasol", "{}")?, "LINT_RF_006") == group.replace("\"", "")
+    for sql in [
+        "CREATE CATALOG IF NOT EXISTS `my-cat` COMMENT 'catalog description'",
+        "ALTER TEMPORARY FUNCTION IF EXISTS my_db.`my-func` AS 'com.example.NewUdf' LANGUAGE JAVA",
+        "DESCRIBE FUNCTION EXTENDED my_db.`my-fn`",
+    ] {
+        assert lint_test_findings(sql, "flink", "LINT_RF_005")?.len() == 1
+    }
+    let model = "CREATE MODEL m INPUT (text STRING) OUTPUT (label STRING) WITH ('provider' = 'local')"
+    assert lint_test_findings(model, "flink", "LINT_RF_004")?.len() == 1
+}
+
+test "RF04 to RF06 distinguish BigQuery connection paths, table paths and STRUCT aliases" {
+    let export_sql = "EXPORT DATA WITH CONNECTION `p.us.conn` OPTIONS(uri='gs://xyz/*',format='CSV') AS SELECT `ID`, x FROM `p.ds.t` t"
+    let refs = rf_test(export_sql, "bigquery", "{}")?
+    assert rf_test_count(refs, "LINT_RF_005") == 1
+    assert rf_test_fix(export_sql, refs, "LINT_RF_006") == export_sql.replace("`ID`", "ID")
+    assert al_test(export_sql, "bigquery", "LINT_AL_001").len() == 1
+    let schema = "ALTER SCHEMA sc ADD REPLICA `EU` OPTIONS(location=`eu`)"
+    assert rf_test_fix(schema, rf_test(schema, "bigquery", "{}")?, "LINT_RF_006") == schema.replace("`EU`", "EU")
+    let names = "SELECT STRUCT(a AS name, b AS `ABC`) AS x FROM u, v"
+    let found = rf_test(names, "bigquery", "{}")?
+    assert rf_test_count(found, "LINT_RF_002") == 2
+    assert rf_test_count(found, "LINT_RF_004") == 1
+    assert rf_test_fix(names, found, "LINT_RF_006") == names.replace("`ABC`", "ABC")
+}
+
+test "RF05 and RF06 follow Redshift user lists, masking policy expressions and column paths" {
+    for sql in [
+        r#"CREATE GROUP "g_name" WITH USER "user1", "user2""#,
+        r#"ALTER GROUP "g_name" RENAME TO "new_group""#,
+        r#"DROP GROUP "g_name""#,
+        r#"CREATE MASKING POLICY "p" WITH ("n" VARCHAR(20)) USING (UPPER("n"))"#,
+        r#"ALTER MASKING POLICY "p" USING (LOWER("n"), 'x'::TEXT)"#,
+        r#"ATTACH MASKING POLICY "p" ON "s"."t" ("n"."address") USING ("a") TO ROLE "u" PRIORITY 1"#,
+        r#"DETACH MASKING POLICY "p" ON "t" ("id") FROM PUBLIC"#,
+        r#"DROP MASKING POLICY "analytics"."p""#,
+    ] {
+        let refs = rf_test(sql, "redshift", "{}")?
+        assert rf_test_count(refs, "LINT_RF_005") == 0
+        assert rf_test_fix(sql, refs, "LINT_RF_006") == sql.replace("\"", "")
+    }
+    let users = r#"ALTER GROUP "g_name" ADD USER "test.user""#
+    assert lint_test_findings(users, "redshift", "LINT_RF_005")?.len() == 1
+}
+
+test "RF04 and RF06 visit Redshift lateral aliases and both PIVOT alias lists" {
+    let lateral = "SELECT (a AS name) + b FROM t, z"
+    let issues = rf_test(lateral, "redshift", "{}")?
+    assert rf_test_count(issues, "LINT_RF_002") == 2
+    assert rf_test_count(issues, "LINT_RF_004") == 1
+    for sql in [
+        r#"SELECT * FROM t PIVOT (SUM("x") AS "total" FOR "qual" IN (1 AS "high", 2 AS "low"))"#,
+        r#"SELECT * FROM t UNPIVOT ("my_val" FOR "list" IN ("q1" AS "jan", "q2" AS "feb"))"#,
+        r#"SELECT (1 AS "my_alias") + (2 AS "other_alias")"#,
+    ] {
+        assert rf_test_fix(sql, rf_test(sql, "redshift", "{}")?, "LINT_RF_006") == sql.replace("\"", "")
+    }
+}
+
+test "RF05 and RF06 distinguish Oracle external identities, session names, and private values" {
+    let name = r"ALTER SESSION SET EDITION = ora$base"
+    assert lint_test_findings(name, "oracle", "LINT_RF_005")?.len() == 1
+    let schema = r#"ALTER SESSION SET CURRENT_SCHEMA = "MY_SCHEMA""#
+    assert rf_test_fix(schema, rf_test(schema, "oracle", "{}")?, "LINT_RF_006") == schema.replace("\"", "")
+    for sql in [
+        r#"CREATE USER u IDENTIFIED EXTERNALLY AS "CN=abc,OU=x""#,
+        "CREATE USER u IDENTIFIED GLOBALLY AS 'CN=abc,OU=x'",
+    ] {
+        assert lint_test_findings(sql, "oracle", "LINT_RF_005")?.len() == 1
+    }
+    let password = r#"CREATE USER u IDENTIFIED BY "a-b""#
+    assert rf_test(password, "oracle", "{}")?.is_empty()
+    let identity = "CREATE USER u IDENTIFIED EXTERNALLY AS 'ABC'"
+    let refs = lint_test_findings(identity, "oracle", "LINT_RF_006")?
+    assert refs.len() == 1 && refs[0].autofix.is_none()
+}
+
+test "Oracle cursor SQL and binds retain string delimiters during identifier fixes" {
+    let sql = "BEGIN OPEN c FOR 'SELECT * FROM TABLE(:1)' USING IN 'ABC', 'DEF'; END;"
+    let refs = rf_test(sql, "oracle", "{}")?
+    assert rf_test_count(refs, "LINT_RF_005") == 1
+    assert rf_test_count(refs, "LINT_RF_006") == 2
+    assert rf_test_fix(sql, refs, "LINT_RF_006") == sql
+    let query = "BEGIN OPEN c FOR SELECT name FROM t WHERE c = 'ABC'; END;"
+    assert rf_test(query, "oracle", "{}")?.is_empty()
+}
+
+test "Databricks row filters keep literal arguments separate from column names" {
+    for sql in [
+        "CREATE MATERIALIZED VIEW vw WITH ROW FILTER `SC`.`F` ON (`DEPT`, 'ACTIVE') AS SELECT * FROM t",
+        "ALTER TABLE t SET ROW FILTER `SC`.`F` ON (`DEPT`, 'ACTIVE')",
+    ] {
+        let refs = lint_test_findings(sql, "databricks", "LINT_RF_006")?
+        assert refs.len() == 4 && rf_test_fix(sql, refs, "LINT_RF_006") == sql.replace("`", "")
+    }
+}
+
+test "BigQuery LOAD DATA separates the target schema from file and partition options" {
+    let sql = "LOAD DATA INTO TEMP TABLE `T` (`ID` INT64, name STRING, time DATE) PARTITION BY `TIME` CLUSTER BY `ID` FROM FILES (format = 'CSV', uris = ['gs://a-b/*']) WITH PARTITION COLUMNS (`REGION` STRING, name STRING) WITH CONNECTION `europe.abc`"
+    let found = rf_test(sql, "bigquery", "{}")?
+    assert rf_test_count(found, "LINT_RF_004") == 2
+    assert rf_test_count(found, "LINT_RF_005") == 1
+    assert rf_test_fix(sql, found, "LINT_RF_006") == sql.replace("`", "").replace("europe.abc", "`europe.abc`")
+    let files = "LOAD DATA OVERWRITE `p.d.s` PARTITIONS (`P`=1) FROM FILES (format='CSV', uris=['gs://p/*'])"
+    assert rf_test(files, "bigquery", "{}")?.is_empty()
+}
+
+test "ClickHouse CREATE DATABASE checks cluster and override names without rewriting values" {
+    let sql = "CREATE DATABASE `db` ON CLUSTER 'cluster' ENGINE = MaterializedMySQL('host:3306','db','user','pass') SETTINGS engine_option='value' COMMENT 'note' TABLE OVERRIDE `a` (id UInt32, name String) TABLE OVERRIDE b (id UInt32, `v` String)"
+    let refs = rf_test(sql, "clickhouse", "{}")?
+    assert rf_test_count(refs, "LINT_RF_004") == 3
+    assert rf_test_count(refs, "LINT_RF_005") == 0
+    assert rf_test_count(refs, "LINT_RF_006") == 5
+    assert rf_test_fix(sql, refs, "LINT_RF_006") == sql.replace("`", "").replace("'cluster'", "cluster")
+    let quoted = "CREATE DATABASE d ON CLUSTER 'cluster us' ENGINE = Atomic COMMENT 'two words'"
+    assert lint_test_findings(quoted, "clickhouse", "LINT_RF_005")?.len() == 2
+}

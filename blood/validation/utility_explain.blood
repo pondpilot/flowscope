@@ -1,0 +1,149 @@
+namespace flowscope
+
+priv fn val_trino_explain(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    let format = false
+    let kind = false
+    loop {
+        if !kind && val_take(mut p, "TYPE") {
+            kind = true
+            if !(val_key(p) is "DISTRIBUTED" | "LOGICAL" | "VALIDATE" | "IO") { fail val_expected(p, "plan type") }
+        } else if !format && val_take(mut p, "FORMAT") {
+            format = true
+            if !(val_key(p) is "TEXT" | "GRAPHVIZ" | "JSON") { fail val_expected(p, "plan format") }
+        } else { fail val_expected(p, "distinct TYPE or FORMAT option") }
+        p.i += 1
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+    val_statement(mut p)?
+}
+
+priv fn val_materialize_explain(mut p: ValParser) fails { ValError } {
+    if val_key(p) is "RAW" | "DECORRELATED" | "PHYSICAL" | "OPTIMIZED" {
+        p.i += 1
+        val_need(mut p, "PLAN")?
+    }
+    if val_has_pair(p, "WITH", "(") { p.i += 1; val_names(mut p)? }
+    if val_take(mut p, "AS") {
+        if !(val_key(p) is "TEXT" | "JSON" | "DOT") { fail val_expected(p, "plan format") }
+        p.i += 1
+    }
+    let _ = val_take(mut p, "FOR")
+    if val_query_statement(val_key(p), p.dialect) { val_query(mut p)?; return }
+    if !val_pair(mut p, "MATERIALIZED", "VIEW") {
+        if !(val_key(p) is "VIEW" | "INDEX" | "SOURCE" | "SINK") { fail val_expected(p, "plan object or query") }
+        p.i += 1
+    }
+    val_name(mut p)?
+}
+
+priv fn val_explain(mut p: ValParser) fails { ValError } {
+    if p.dialect is "mysql" | "mariadb" { val_mysql_explain(mut p)?; return }
+    let explain = val_matches(p, "EXPLAIN")
+    if p.dialect == "clickhouse" {
+        if explain { val_click_explain(mut p)? } else { val_click_describe(mut p)? }
+        return
+    }
+    if !explain && val_in_family(p, "trino") && (val_next(p) is "INPUT" | "OUTPUT") {
+        p.i += 2
+        val_ident(mut p)?
+        return
+    }
+    if !explain && p.dialect == "redshift" && val_next_is(p, "DATASHARE") {
+        p.i += 2
+        val_ident(mut p)?
+        if val_take(mut p, "OF") {
+            if val_take(mut p, "ACCOUNT") { val_comment_value(mut p)? }
+            val_need(mut p, "NAMESPACE")?
+            val_comment_value(mut p)?
+        }
+        return
+    }
+    if !explain && p.dialect == "snowflake" && val_snow_describe(mut p)? { return }
+    if !explain && p.dialect == "duckdb" {
+        if val_next(p) is "" | ";" { p.i += 1; return }
+        val_duck_describe(mut p)?
+        return
+    }
+    p.i += 1
+    if explain && p.dialect == "duckdb" { val_duck_explain(mut p)?; return }
+    if explain && p.dialect == "postgres" { val_pg_explain(mut p)?; return }
+    if explain && val_in_family(p, "databricks") {
+        if val_key(p) is "EXTENDED" | "FORMATTED" | "COST" | "CODEGEN" { p.i += 1 }
+        val_statement(mut p)?
+        return
+    }
+    if !explain && p.dialect == "ansi" && val_take(mut p, "TABLE") { val_name(mut p)?; return }
+    if explain && p.dialect == "snowflake" && val_take(mut p, "USING") {
+        if !(val_key(p) is "TEXT" | "TABULAR" | "JSON") { fail val_expected(p, "explain format") }
+        p.i += 1
+        val_statement(mut p)?
+        return
+    }
+    if explain && p.dialect == "materialize" && ((val_key(p) is "PHYSICAL" | "OPTIMIZED" | "RAW" |
+        "DECORRELATED" | "VIEW" | "MATERIALIZED" | "INDEX" | "SOURCE" | "SINK" | "FOR" |
+        "AS") || (val_has_pair(p, "WITH", "("))) {
+        val_materialize_explain(mut p)?
+        return
+    }
+    if explain && val_in_family(p, "trino") && val_matches(p, "(") && (val_next(p) is "TYPE" | "FORMAT") {
+        val_trino_explain(mut p)?
+        return
+    }
+    if explain && p.dialect == "exasol" && val_take(mut p, "VIRTUAL") {
+        val_query(mut p)?
+        return
+    }
+    // DESC and DESCRIBE may take a parenthesized query here. Only EXPLAIN
+    // treats these parentheses as a list of utility options.
+    if explain && (dialect_family(p.dialect) is "postgres" | "generic") && val_take(mut p, "(") {
+        loop {
+            val_ident(mut p)?
+            if val_in_family(p, "postgres") && (val_key(p) is "ON" | "OFF") { p.i += 1 }
+            else if !val_matches(p, ",") && !val_matches(p, ")") { val_expr(mut p)? }
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+    } else if !val_pair(mut p, "QUERY", "PLAN") && !val_take(mut p, "ESTIMATE") {
+        if !val_take(mut p, "ANALYZE") && val_in_family(p, "postgres") { let _ = val_take(mut p, "ANALYSE") }
+        let _ = val_take(mut p, "VERBOSE")
+        if val_take(mut p, "FORMAT") {
+            let _ = val_take(mut p, "=")
+            if !(val_key(p) is "TEXT" | "GRAPHVIZ" | "JSON" | "TREE") &&
+                !(val_in_family(p, "mysql") && val_matches(p, "TRADITIONAL")) { fail val_expected(p, "fileformat") }
+            let json = val_matches(p, "JSON")
+            p.i += 1
+            if json && val_in_family(p, "mysql") && val_take(mut p, "INTO") {
+                if !val_key(p).starts_with("@") { fail val_expected(p, "user variable") }
+                val_ident(mut p)?
+            }
+        }
+    }
+    if val_in_family(p, "mysql") && val_take(mut p, "FOR") {
+        if val_take(mut p, "CONNECTION") { val_uint(mut p)?; return }
+        if !val_take(mut p, "DATABASE") { val_need(mut p, "SCHEMA")? }
+        val_ident(mut p)?
+        val_statement(mut p)?
+        return
+    }
+    let start = p.i
+    let level = p.level
+    if (try val_statement(mut p)) is .Err(e) {
+        // Once EXPLAIN has introduced a query or modification, its errors
+        // belong to that statement. SELECT alone is not a table reference.
+        let head = val_at(p.t, start)
+        if e.text == "recursion limit exceeded" || (explain && (val_query_statement(head, p.dialect) ||
+            (head is "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "REPLACE"))) { fail e }
+        p.i = start
+        p.level = level
+        if !val_take(mut p, "EXTENDED") { let _ = val_take(mut p, "FORMATTED") }
+        if p.dialect == "snowflake" || p.dialect == "clickhouse" { let _ = val_take(mut p, "TABLE") }
+        val_name(mut p)?
+        if val_in_family(p, "mysql") && val_ident_at(p) && !completion_keyword(val_key(p)) {
+            val_ident(mut p)?
+        }
+    } else if p.t[start].word("EXPLAIN") || p.t[start].word("DESC") || p.t[start].word("DESCRIBE") {
+        fail ValError { text: "Explain must be root of the plan" }
+    }
+}

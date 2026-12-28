@@ -1,0 +1,60 @@
+namespace flowscope
+
+priv fn val_oracle_user(mut p: ValParser) fails { ValError } {
+    val_if_not_exists(mut p)
+    val_ident(mut p)?
+    if !val_pair(mut p, "NO", "AUTHENTICATION") {
+        val_need(mut p, "IDENTIFIED")?
+        if val_take(mut p, "BY") {
+            val_ident(mut p)?
+            if val_take(mut p, "DIGEST") || val_pair(mut p, "HTTP", "DIGEST") {
+                if !val_take(mut p, "ENABLE") { val_need(mut p, "DISABLE")? }
+            }
+        } else {
+            if !val_take(mut p, "GLOBALLY") { val_need(mut p, "EXTERNALLY")? }
+            if val_take(mut p, "AS") { val_ddl_quoted(mut p)? }
+        }
+    }
+    loop {
+        if val_pair(mut p, "DEFAULT", "TABLESPACE") || val_pair(mut p, "TEMPORARY", "TABLESPACE") ||
+            val_triple(mut p, "LOCAL", "TEMPORARY", "TABLESPACE") || val_pair(mut p, "DEFAULT", "COLLATION") ||
+            val_take(mut p, "PROFILE") { val_name(mut p)? }
+        else if val_take(mut p, "QUOTA") {
+            if !val_take(mut p, "UNLIMITED") {
+                val_uint(mut p)?
+                if val_key(p) is "K" | "M" | "G" | "T" | "P" | "E" { p.i += 1 }
+            }
+            val_need(mut p, "ON")?
+            val_name(mut p)?
+        } else if val_take(mut p, "ACCOUNT") {
+            if !val_take(mut p, "LOCK") { val_need(mut p, "UNLOCK")? }
+        } else if val_take(mut p, "CONTAINER") {
+            val_need(mut p, "=")?
+            if !val_take(mut p, "CURRENT") { val_need(mut p, "ALL")? }
+        } else if val_take(mut p, "READ") {
+            if !val_take(mut p, "ONLY") { val_need(mut p, "WRITE")? }
+        } else if !val_pair(mut p, "PASSWORD", "EXPIRE") && !val_pair(mut p, "ENABLE", "EDITIONS") { break }
+    }
+}
+
+// For temporary tables ON COMMIT precedes physical attributes. A private
+// table controls the lifetime of its definition, a global table its rows.
+priv fn val_oracle_temporary_table(mut p: ValParser, local: bool) -> bool fails { ValError } {
+    let aliases = val_ctas_columns(p)
+    let columns = val_matches(p, "(") && !aliases
+    if aliases { val_names(mut p)? }
+    else if columns { val_columns(mut p)? }
+    if val_pair(mut p, "ON", "COMMIT") {
+        if local {
+            if !val_take(mut p, "PRESERVE") { val_need(mut p, "DROP")? }
+            val_need(mut p, "DEFINITION")?
+        } else {
+            if !val_take(mut p, "PRESERVE") { val_need(mut p, "DELETE")? }
+            val_need(mut p, "ROWS")?
+        }
+    }
+    let _ = val_oracle_physical(mut p, false)?
+    if val_take(mut p, "AS") { return true }
+    if !columns { fail val_expected(p, "columns or AS query") }
+    false
+}

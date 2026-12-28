@@ -1,0 +1,51 @@
+namespace flowscope
+
+test "T-SQL rowset providers have separate connection and literal grammars" {
+    for dialect in ["mssql", "fabric"] {
+        for args in ["'p','s';;,dbo.t", "'p','s';'u';, N'select 1'", "N'p',N's';;N'pw',..[t]",
+            "internal_source, -1, 0x01, NULL, @v, {d '2025-06-10'}",
+            "PROVIDER='CosmosDB', CONNECTION='conn', OBJECT=N'orders'",
+            "OBJECT='t', SERVER_CREDENTIAL='c', CONNECTION='conn', PROVIDER='CosmosDB'"] {
+            let sql = "SELECT * FROM OPENROWSET($args) AS r; SELECT 2"
+            assert parse_sql_with_dialect(sql, dialect)?.len() == 2
+        }
+        let cosmos = "PROVIDER='CosmosDB', OBJECT='t', CONNECTION='conn'"
+        check_val_accept("SELECT * FROM OPENROWSET($cosmos) WITH (id int, v nvarchar(32) 2) a", dialect)
+        for args in ["'p','s';, t", "'p','s';u;p,t", "internal_source, 1+2", "internal_source, -0x1",
+            "dbo.f, @v", "PROVIDER='CosmosDB', OBJECT='t'", "$cosmos, CREDENTIAL='c', SERVER_CREDENTIAL='s'",
+            "$cosmos, OBJECT='u'", "$cosmos, CREDENTIAL=N''", "$cosmos, CREDENTIAL=@v",
+            "$cosmos, INVALID='x'"] {
+            assert (try parse_sql_with_dialect("SELECT * FROM OPENROWSET($args) r", dialect)).is_err()
+        }
+    }
+}
+
+test "SQL Server BULK source options keep format conflicts and ordinals local" {
+    for dialect in ["mssql", "fabric"] {
+        for args in ["'data.CSV'", "('a.parquet',N'b.parquet',)", "'file', FORMAT='JSONL'",
+            "'file', FORMAT='CSV', ESCAPECHAR='|', CODEPAGE=65001, HEADER_ROW=TRUE",
+            "'file', FORMAT='PARQUET', ORDER (id DESC, [key] ASC) UNIQUE"] {
+            check_val_accept("SELECT * FROM OPENROWSET(BULK $args) AS src(id, v)", dialect)
+        }
+        for args in ["'f', FORMAT='CSV', SINGLE_CLOB", "'f', SINGLE_BLOB, FORMAT='CSV'",
+            "'f', FORMAT='PARQUET', PARSER_VERSION='2.0'", "'f', PARSER_VERSION='3.0'",
+            "'f', CODEPAGE='bad'", "'f', FORMAT='bad'", "'f', FIRSTROW=0x01", "'f', ORDER k",
+            "'f', ORDER (key)", "'f', ORDER (id,)", "'f', ORDER (t.i)", "'f', ESCAPECHAR=@v"] {
+            assert (try parse_sql_with_dialect("SELECT * FROM OPENROWSET(BULK $args) AS src", dialect)).is_err()
+        }
+    }
+}
+
+test "T-SQL OPENJSON and OPENXML bind schema paths after a collation" {
+    for dialect in ["mssql", "fabric"] {
+        check_val_accept(r"SELECT * FROM OPENJSON(d.payload, @path) WITH ([key] INT, v VARCHAR(20) COLLATE Latin1_General_BIN2 N'$.v' AS JSON) q", dialect)
+        check_val_accept("SELECT * FROM OPENXML(@doc, @path, @flags) WITH (id INT @id) AS q", dialect)
+        check_val_accept("SELECT * FROM OPENXML(@doc, '/root', 1) WITH main..[key] AS q", dialect)
+        for rowset in ["OPENJSON(@x, DEFAULT)", "OPENJSON(1=2)", "OPENJSON(@x) WITH (key INT)",
+            "OPENJSON(@x) WITH (x INT COLLATE t.name)", "OPENJSON(@x) WITH (k INT @p)",
+            "OPENJSON(@x) q(k)", "OPENXML(1, '/root')", "OPENXML(@x, 1)", "OPENXML(@doc, @p, 1.5)",
+            "OPENXML(@x, @p) WITH dbo.s.u.t", "OPENXML(@x, @p) WITH (k INT @k AS JSON)"] {
+            assert (try parse_sql_with_dialect("SELECT * FROM $rowset", dialect)).is_err()
+        }
+    }
+}

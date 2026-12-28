@@ -1,0 +1,68 @@
+namespace flowscope
+
+test "hierarchy predicates retain both nested reads in either order, independently of the projection" {
+    let start = "START WITH e.id=(SELECT root FROM roots)"
+    let connect = "CONNECT BY PRIOR e.id=e.parent_id AND e.id NOT IN (SELECT banned FROM blacklist)"
+    for (clauses, second, third) in [
+        ("$start $connect", "roots", "blacklist"), ("$connect $start", "blacklist", "roots")
+    ] {
+        let sql = "SELECT e.id FROM emp e $clauses"
+        for dialect in ["oracle", "snowflake", "generic"] {
+            assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["emp"]
+            for enabled in [true, false] {
+                let ctx = query_test_context(dialect)
+                ctx.column_lineage = enabled
+                let fields = query_test_sql(mut ctx, sql)
+                let reads = ctx.tracker.consumed.map { r => lower(r.canonical) }
+                if dialect == "generic" { assert reads == ["emp"] }
+                else { assert reads == ["emp", second.clone(), third.clone()] }
+                assert ctx.issues.is_empty() && ctx.scopes.is_empty()
+                if !enabled { assert fields.is_empty(); continue }
+                assert fields.map { c => lower(c.name) } == ["id"]
+                if dialect == "generic" { assert query_source_flow(ctx, "emp", "id", "id") }
+                else { assert query_source_flow(ctx, "EMP", "ID", "ID") }
+            }
+        }
+    }
+}
+
+test "CONNECT_BY_ROOT retains value inputs and its enclosing expression" {
+    for dialect in ["oracle", "snowflake"] {
+        let sql = "SELECT CONNECT_BY_ROOT e.name AS root, CONNECT_BY_ROOT(e.id + e.pid) AS r, SYS_CONNECT_BY_PATH(e.name,'/') AS full_path FROM emp e START WITH e.id=1 CONNECT BY PRIOR e.id=e.pid"
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["emp"]
+        let ctx = query_test_context(dialect)
+        let fields = query_test_sql(mut ctx, sql)
+        assert fields.map { c => c.name.clone() } == ["ROOT", "R", "FULL_PATH"]
+        assert query_source_flow(ctx, "EMP", "NAME", "ROOT") && query_source_flow(ctx, "EMP", "NAME", "FULL_PATH")
+        for column in ["ID", "PID"] { assert query_source_flow(ctx, "EMP", column, "R") }
+        assert ctx.edges.any { e => e.target == fields[0].node_id && e.expression == .Some("CONNECT_BY_ROOT e.name") }
+        assert ctx.issues.is_empty()
+        let nested = "SELECT CONNECT_BY_ROOT (SELECT origin FROM region) AS origin FROM emp e CONNECT BY PRIOR e.id=e.pid"
+        let inner = query_test_context(dialect)
+        let outputs = query_test_sql(mut inner, nested)
+        assert inner.tracker.consumed.map { r => r.canonical.clone() } == ["EMP", "REGION"]
+        let source = column_id(.Some(node_id("table", "REGION")), "ORIGIN")
+        assert inner.edges.any { input => input.source == source && inner.edges.any { e =>
+            e.source == input.target && e.target == outputs[0].node_id
+        } }
+    }
+}
+
+test "Oracle hierarchy pseudocolumns do not shadow quoted or qualified physical fields" {
+    let sql = "SELECT LEVEL, CONNECT_BY_ISCYCLE, CONNECT_BY_ISLEAF FROM emp e CONNECT BY NOCYCLE PRIOR e.id=e.pid"
+    let names = ["LEVEL", "CONNECT_BY_ISCYCLE", "CONNECT_BY_ISLEAF"]
+    let ctx = query_test_context("oracle")
+    let fields = query_test_sql(mut ctx, sql)
+    assert fields.map { f => f.name.clone() } == names
+    for name in names {
+        assert !ctx.node_index.contains(column_id(.Some(node_id("table", "EMP")), name))
+        for reference in ["\"$name\"", "e.$name"] {
+            let named = query_test_context("oracle")
+            let _ = query_test_sql(mut named, "SELECT $reference AS physical FROM emp e")
+            assert query_source_flow(named, "EMP", name, "PHYSICAL")
+        }
+    }
+    let other = query_test_context("snowflake")
+    let _ = query_test_sql(mut other, "SELECT CONNECT_BY_ISLEAF AS flag FROM emp")
+    assert query_source_flow(other, "EMP", "CONNECT_BY_ISLEAF", "FLAG")
+}

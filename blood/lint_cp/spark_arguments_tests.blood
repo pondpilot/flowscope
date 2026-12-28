@@ -1,0 +1,64 @@
+namespace flowscope
+
+test "Databricks grouped aliases do not consume a literal inside a function or a sized type" {
+    let sql = "select (time true), (time 1e2), f(time true), varchar(8) 1e2 from t"
+    let issues = cp_object_issues(sql, "databricks")?
+    let aliases = cp_test_upper_aliases(sql, "databricks")?
+    assert aliases.len() == 2
+    let at = sql.find("1e2")?
+    assert aliases.any { issue => issue.span == .Some(Span { start: at, end: at + 3 }) && issue.autofix.is_none() }
+    assert cp_test_fixed(sql, aliases, "LINT_CP_002") == "select (time TRUE), (time 1e2), f(time true), varchar(8) 1e2 from t"
+    assert cp_test_fixed(sql, issues, "LINT_CP_004") == sql.replace("f(time true)", "f(time TRUE)")
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("varchar", "VARCHAR")
+}
+
+test "Spark binary and raw strings in function arguments are independent expressions" {
+    let sql = "select f(int X'AB'), f(int r'abc'), f(varchar(3) r'abc') from t"
+    for dialect in ["sparksql", "databricks"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+            "select f(INT X'AB'), f(INT r'abc'), f(varchar(3) r'abc') from T"
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") ==
+            "select F(int X'AB'), F(int r'abc'), F(VARCHAR(3) r'abc') from t"
+        assert !issues.any { issue => issue.code == "LINT_CP_005" }
+    }
+}
+
+test "A single Spark STRUCT field can form a cast before the named constructor grammar" {
+    let sql = "select struct(x as int), struct(x as int,y as string) from t"
+    for dialect in ["sparksql", "databricks"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+            "SELECT struct(x AS int), STRUCT(x AS int,y AS string) FROM t"
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") == "select STRUCT(x as int), struct(x as int,y as string) from t"
+        assert cp_test_fixed(sql, issues, "LINT_CP_005") == "select struct(x as INT), struct(x as int,y as string) from t"
+        assert cp_test_alias_scope(sql, dialect, "column_aliases")? ==
+            "select struct(x as int), struct(x as INT,y as STRING) from t"
+    }
+}
+
+test "Databricks index arguments are references when AS does not introduce a datatype" {
+    let sql = "select cast(null as row(id int, name varchar)), cast(x as object(a true)), cast(x as varchar(max)) from t"
+    let issues = cp_object_issues(sql, "databricks")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select cast(null AS row(ID INT, NAME VARCHAR)), cast(X AS object(A true)), cast(X AS varchar(MAX)) from T"
+    assert cp_test_fixed(sql, issues, "LINT_CP_004") == sql.replace("true", "TRUE").replace("null", "NULL")
+    let names = "select f(x as y), struct(x as y) from t"
+    assert cp_test_upper(names, "databricks")? == "select f(X AS Y), struct(X AS Y) from T"
+    assert cp_test_alias_scope(names, "databricks", "aliases")? == names
+}
+
+test "Databricks collation following a shorthand cast belongs to the surrounding expression" {
+    let sql = "select cast(x as string collate utf8_binary), x::string collate utf8_binary, x::struct from t"
+    let issues = cp_object_issues(sql, "databricks")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT cast(x AS string collate utf8_binary), x::string COLLATE utf8_binary, x::STRUCT FROM t"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select cast(X as string COLLATE UTF8_BINARY), X::string collate UTF8_BINARY, X::struct from T"
+}
+
+test "Databricks LATERAL calls apply the argument grammar after a projection comma" {
+    let sql = "select * from t cross join lateral (select a as b, c as d from src) as q"
+    assert cp_test_upper(sql, "databricks")? == "select * from T cross join lateral (select A as B, C AS D from SRC) as Q"
+    assert cp_test_alias_scope(sql, "databricks", "column_aliases")? == sql.replace("as b", "as B")
+}

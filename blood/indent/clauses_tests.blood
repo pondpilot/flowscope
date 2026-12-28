@@ -1,0 +1,349 @@
+namespace flowscope
+
+test "LT02 distinguishes plain MySQL update targets from joined or aliased relations" {
+    for dialect in ["mysql", "mariadb"] {
+        indent_check_reflow("UPDATE a,\nb\nSET a.n = b.n;", "UPDATE\n    a,\n    b\nSET a.n = b.n;", dialect)
+        indent_check_reflow("UPDATE a,\n(SELECT n FROM t)\nAS b\nSET a.n = b.n;",
+            "UPDATE\n    a,\n        (SELECT n FROM t)\n            AS b\nSET a.n = b.n;", dialect)
+        assert indent_run("UPDATE a AS t,\n    b AS u\nSET t.x = u.x;", dialect, .Null).is_empty()
+        assert indent_run("UPDATE\n        a\n    JOIN b ON a.i = b.i\nSET a.x = b.x;", dialect, .Null).is_empty()
+    }
+    assert indent_run("CASE\n    WHEN n = 1 THEN SELECT 1;\n    ELSE SELECT 2;\nEND CASE;", "mariadb", .Null).is_empty()
+}
+
+test "LT02 ends multiline UPDATE targets before an inline assignment list" {
+    for dialect in ["ansi", "postgres", "mysql", "sparksql"] {
+        indent_check_reflow("UPDATE\nt SET k = 1\nWHERE id > 3;", "UPDATE\n    t\nSET k = 1\nWHERE id > 3;", dialect)
+        assert indent_run("UPDATE\n    t SET\n    k = 1,\n    v = 2\nWHERE id > 3;", dialect, .Null).is_empty()
+    }
+    let sql = "UPDATE t\nAS s SET k = 1\nWHERE s.id > 3;"
+    let issues = indent_run(sql, "postgres", .Null)
+    assert issues.len() == 2 && issues[0].message == "Expected indent of 4 spaces."
+    assert lt_fixed(sql, issues) == "UPDATE\n    t\n        AS s\nSET k = 1\nWHERE s.id > 3;"
+}
+
+test "LT02 closes a wrapped UPDATE alias before its multiline assignment list" {
+    for alias in ["s", "AS s"] {
+        let sql = "UPDATE t\n$alias SET k = 1,\nv = 2;"
+        let issues = indent_run(sql, "postgres", .Null)
+        assert issues.len() == 2 && issues[0].message == "Expected indent of 4 spaces."
+        assert issues[1].message == "Expected line break and no indent before 'SET'."
+        let fixed = "UPDATE\n    t\n        $alias\nSET\n    k = 1,\n    v = 2;"
+        assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "postgres", .Null).is_empty()
+        let source = "UPDATE t\n$alias SET k = 1,\nv = 2 WHERE\nid = 3;"
+        let result = "UPDATE t\n    $alias\nSET\n    k = 1,\n    v = 2 WHERE\n    id = 3;"
+        let mysql = indent_run(source, "mysql", .Null)
+        assert mysql.len() == 3 && lt_fixed(source, mysql) == result && indent_run(result, "mysql", .Null).is_empty()
+    }
+    indent_check_reflow("UPDATE t AS\ns SET\nk = 1;", "UPDATE t\n    AS\n    s\nSET\n    k = 1;", "mariadb")
+    let plain = "UPDATE t SET k = 1,\nv = 2;"
+    let hanging = "UPDATE\n    t SET k = 1,\nv = 2;"
+    let reported = indent_run(plain, "mysql", .Null)
+    assert reported.len() == 2 && lt_fixed(plain, reported) == hanging && indent_run(hanging, "mysql", .Null).is_empty()
+}
+
+test "LT02 a following clause exposes the assignment opening before SET itself" {
+    let sql = "UPDATE t\nAS s SET k = 1,\nv = 2\nWHERE id = 3;"
+    let issues = indent_run(sql, "ansi", .Null)
+    assert issues.len() == 3 && issues[1].message == "Expected line break and indent of 4 spaces before 'k'."
+    let fixed = "UPDATE\n    t\n        AS s\nSET\n    k = 1,\n    v = 2\nWHERE id = 3;"
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "ansi", .Null).is_empty()
+}
+
+test "LT02 a session SET has no assignment list margin" {
+    for dialect in ["mysql", "mariadb", "postgres", "redshift", "greenplum", "sparksql", "databricks"] {
+        assert indent_run("SET\nx = 1;", dialect, .Null).is_empty()
+        indent_check_reflow("UPDATE t SET\nx = 1;", "UPDATE t SET\n    x = 1;", dialect)
+    }
+    assert indent_run("SET\nVAR (x, y)\n= (SELECT\n    a, b\nFROM src);", "sparksql", .Null).is_empty()
+}
+
+test "LT02 starts the PostgreSQL returning list after the row aliases" {
+    let before = "UPDATE t SET x=1\nRETURNING"
+    let names = "WITH (OLD AS o, NEW AS n)"
+    indent_check_reflow("$before\n    $names\nx, n.x, o.x;", "$before\n$names\n    x, n.x, o.x;", "postgres")
+    assert indent_run("$before $names x, o.x;", "postgres", .Null).is_empty()
+    let sql = "$before $names x,\no.x;"
+    let fixed = "$before WITH (\n    OLD AS o, NEW AS n) x,\no.x;"
+    let issues = indent_run(sql, "postgres", .Null)
+    assert issues.len() == 2 && issues[0].message == "Expected line break and indent of 4 spaces before 'OLD'."
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "postgres", .Null).is_empty()
+    let header = "$before WITH (OLD AS o,\nNEW AS n)"
+    let changed = "$before WITH (\n    OLD AS o,\n    NEW AS n)"
+    let list = indent_run("$header x,\no.x;", "postgres", .Null)
+    assert list.len() == 3 && list[2].message == "Expected indent of 4 spaces." && list[2].autofix.is_none()
+    assert lt_fixed("$header x,\no.x;", list) == "$changed x,\no.x;"
+    assert indent_run("$changed x,\no.x;", "postgres", .Null).is_empty()
+    let alias = indent_run("$header x\nAS a, o.x;", "postgres", .Null)
+    assert alias.len() == 3 && alias[2].message == "Expected indent of 8 spaces."
+    assert lt_fixed("$header x\nAS a, o.x;", alias) == "$changed x\n    AS a, o.x;"
+    assert indent_run("$changed x\n    AS a, o.x;", "postgres", .Null).is_empty()
+}
+
+test "LT02 a wrapped query tail closes a hanging projection in the same patch" {
+    let sql = "SELECT *\nFROM (SELECT k,\nv FROM src\nWHERE\nx=1) f;"
+    let fixed = "SELECT *\nFROM (\n    SELECT\n        k,\n        v\n    FROM src\n    WHERE\n        x=1\n) f;"
+    let issues = indent_run(sql, "ansi", .Null)
+    assert issues.len() == 5 && issues[4].message == "Expected line break and no indent before ')'."
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "ansi", .Null).is_empty()
+}
+
+test "LT02 a final open join condition releases the query before a MERGE source alias" {
+    let head = "MERGE INTO dst AS t\nUSING"
+    let tail = "    ON t.k = s.k\nWHEN MATCHED THEN DELETE;"
+    let sql = "$head\n    (SELECT\n        a.k\n    FROM a\n    JOIN\n        b\n        ON a.k = b.k) AS s\n$tail"
+    let fixed = "$head\n    (\n        SELECT\n            a.k\n        FROM a\n        JOIN\n            b\n            ON a.k = b.k\n    ) AS s\n$tail"
+    let issues = indent_run(sql, "bigquery", .Null)
+    assert issues.len() == 1 && issues[0].message == "Expected line break and no indent before ')'."
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "bigquery", .Null).is_empty()
+}
+
+test "LT02 MERGE table aliases and OUTPUT names have independent margins" {
+    let body = "USING src AS s\n    ON t.id=s.id\nWHEN MATCHED THEN DELETE"
+    let sql = "MERGE INTO dst\nAS t\n$body\nOUTPUT\ninserted.id\nAS k;"
+    let fixed = "MERGE INTO\n    dst\n        AS t\n$body\nOUTPUT\n    inserted.id\n        AS k;"
+    indent_check_reflow(sql, fixed, "mssql")
+    assert indent_run("MERGE INTO dst AS t\n$body;", "mssql", .Null).is_empty()
+}
+
+test "LT02 a BigQuery WITH pipe indents its wrapped CTE declaration" {
+    let head = "SELECT 1 AS k\n|> WITH"
+    let tail = "|> JOIN t USING (k);"
+    let fixed = "$head\n    t AS (\n        SELECT 1 AS k\n    )\n$tail"
+    indent_check_reflow("$head t AS (\nSELECT 1 AS k\n)\n$tail", fixed, "bigquery")
+    assert indent_run("$head t AS (SELECT 1 AS k)\n$tail", "bigquery", .Null).is_empty()
+}
+
+test "LT02 recognizes row limits outside predicates and TOP before the projection" {
+    assert indent_run("SELECT x FROM t\nWHERE x > 1\nFETCH FIRST 3 ROWS ONLY;", "ansi", .Null).is_empty()
+    assert indent_run("SELECT *\nFROM t\nORDER BY x\nOFFSET 10 ROWS\nFETCH NEXT 2 ROWS ONLY;",
+        "oracle", .Null).is_empty()
+    assert indent_run("SELECT *\nFROM t\nORDER BY\n    x\n    OFFSET 10 ROWS\n    FETCH NEXT 2 ROWS ONLY;",
+        "mssql", .Null).is_empty()
+    assert indent_run("SELECT * FROM t\nWHERE\n    x IS NOT NULL\nOFFSET 10\nLIMIT 5;", "trino", .Null).is_empty()
+    for dialect in ["redshift", "snowflake"] {
+        indent_check_reflow("SELECT TOP 5 x,\ny\nFROM t;", "SELECT TOP 5\n    x,\n    y\nFROM t;", dialect)
+    }
+    assert indent_run("SELECT DISTINCT TOP 3\n    x,\n    y\nFROM t;", "snowflake", .Null).is_empty()
+    assert indent_run("SELECT\n    limit AS n,\n    value:data:from::STRING AS sender,\n    TRUNCATE(d, 'day')\nFROM t;",
+        "snowflake", .Null).is_empty()
+    assert indent_run("SELECT\n    arr[0].* EXCEPT (x)\nFROM t;", "bigquery", .Null).is_empty()
+}
+
+test "LT02 distinguishes MERGE action levels in Snowflake and Exasol" {
+    let head = "MERGE INTO dst d\nUSING src s\n    ON d.id = s.id\nWHEN MATCHED THEN"
+    let tail = "\nWHEN NOT MATCHED THEN INSERT (v) VALUES (s.v);"
+    indent_check_reflow("$head UPDATE SET\nd.v = s.v$tail", "$head\n    UPDATE SET\n        d.v = s.v$tail", "snowflake")
+    assert indent_run("$head UPDATE SET\n    d.v = s.v$tail", "exasol", .Null).is_empty()
+}
+
+test "LT02 leaves Athena declarations outside the following query" {
+    let functions = "USING EXTERNAL FUNCTION f(x INT)\nRETURNS INT\nLAMBDA 'a',\nEXTERNAL FUNCTION g(x INT)\nRETURNS INT\nLAMBDA 'b'"
+    indent_check_reflow("$functions\nSELECT\nf(1),\ng(2);", "$functions\nSELECT\n    f(1),\n    g(2);", "athena")
+    assert indent_run("PREPARE stmt FROM\nUNLOAD (SELECT 1)\nTO 'target'\nWITH (format='PARQUET');",
+        "athena", .Null).is_empty()
+    indent_check_reflow("PREPARE stmt FROM\nSELECT\nx\nFROM t;", "PREPARE stmt FROM\nSELECT\n    x\nFROM t;", "athena")
+}
+
+test "LT02 recognizes projection modifiers and chained BigQuery calls" {
+    for modifier in ["AS STRUCT", "DISTINCT AS STRUCT", "AS VALUE"] {
+        indent_check_reflow("SELECT $modifier\nx\nFROM facts;", "SELECT $modifier\n    x\nFROM facts;", "bigquery")
+    }
+    assert indent_run("SELECT\n    (label)\n    .REPLACE('a', 'b')\n    .REPLACE('c', 'd')\nFROM t;",
+        "bigquery", .Null).is_empty()
+    assert indent_run("SELECT\n    * EXCLUDE y REPLACE 3 AS x,\n    6 AS z\nFROM t;", "duckdb", .Null).is_empty()
+    indent_check_reflow("SELECT t.* REPLACE 3 AS x,\n6 AS z\nFROM t;",
+        "SELECT\n    t.* REPLACE 3 AS x,\n    6 AS z\nFROM t;", "duckdb")
+}
+
+test "LT02 distinguishes USING table lists from JOIN and MERGE conditions" {
+    for dialect in ["snowflake", "postgres", "redshift"] {
+        indent_check_reflow("DELETE FROM t\nUSING u,\nv\nWHERE t.id = v.id;",
+            "DELETE FROM t\nUSING\n    u,\n    v\nWHERE t.id = v.id;", dialect)
+    }
+    assert indent_run("DELETE FROM t\nUSING u,\n    v\nWHERE t.id = v.id;", "mysql", .Null).is_empty()
+    assert indent_run("MERGE INTO dst\nUSING src\n    USING (id)\nWHEN MATCHED THEN DELETE;", "duckdb", .Null).is_empty()
+    assert indent_run("SELECT *\nFROM t\nDIRECTED JOIN u ON t.id = u.id;", "snowflake", .Null).is_empty()
+}
+
+test "LT02 a hanging alias releases the derived table without splitting its opening bracket" {
+    let head = "DELETE FROM dst\nUSING"
+    let tail = "WHERE dst.k = s.k;"
+    let sql = "$head (SELECT k FROM src\nWHERE k > 0)\n    AS s\n$tail"
+    let fixed = "$head (\n    SELECT k FROM src\n    WHERE k > 0)\n    AS s\n$tail"
+    for dialect in ["snowflake", "postgres", "greenplum", "redshift", "mysql", "mariadb"] {
+        let issues = indent_run(sql, dialect, .Null)
+        assert issues.len() == 3 && issues[2].message == "Expected indent of 8 spaces."
+        assert issues[2].autofix.is_none() && lt_fixed(sql, issues) == fixed
+        assert indent_run(fixed, dialect, .Null).is_empty()
+    }
+    indent_check_reflow("$head a,\nb\nAS s\n$tail", "$head\n    a,\n    b\n        AS s\n$tail", "postgres")
+    indent_check_reflow("SELECT * FROM (SELECT x FROM t)\nAS s WHERE s.x > 0;",
+        "SELECT * FROM (SELECT x FROM t)\n    AS s\nWHERE s.x > 0;", "ansi")
+}
+
+test "LT02 closes the SQLite upsert list before the optional WHERE" {
+    let head = "INSERT INTO t(id, x) VALUES (1, 2)\nON CONFLICT (id) DO UPDATE SET"
+    indent_check_reflow("$head\nx = excluded.x WHERE x < 10;", "$head\n    x = excluded.x\nWHERE x < 10;", "sqlite")
+    assert indent_run("$head\n    x = excluded.x;", "sqlite", .Null).is_empty()
+}
+
+test "LT02 conflict actions can hang from a target or close before RETURNING" {
+    let head = "INSERT INTO t(x,y) VALUES (1,2)\nON CONFLICT"
+    let sql = "$head (x) DO UPDATE SET y=excluded.y\nWHERE y>0;"
+    let fixed = "$head (\n    x) DO UPDATE SET y=excluded.y\nWHERE y>0;"
+    let issues = indent_run(sql, "postgres", .Null)
+    assert issues.len() == 2 && issues[0].message == "Expected line break and indent of 4 spaces before 'x'."
+    assert issues[1].message == "Expected indent of 4 spaces."
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "postgres", .Null).is_empty()
+    assert indent_run(sql, "sqlite", .Null).is_empty()
+    indent_check_reflow("$head (x) DO UPDATE SET y=2,\nx=1\nWHERE x>0\nRETURNING *;",
+        "$head (x) DO UPDATE\n    SET\n        y=2,\n        x=1\n    WHERE x>0\nRETURNING *;", "postgres")
+    indent_check_reflow("$head ON CONSTRAINT pk DO UPDATE SET\nx=1,\ny=2;",
+        "$head ON CONSTRAINT pk DO UPDATE SET\n    x=1,\n    y=2;", "postgres")
+    let query = "$head (x) DO UPDATE SET y=2\nWHERE x>0 RETURNING x;"
+    let result = "$head (\n    x) DO UPDATE\n    SET y=2\n    WHERE x>0\nRETURNING x;"
+    let reported = indent_run(query, "postgres", .Null)
+    assert reported.len() == 3 && reported[2].message == "Expected line break and no indent before 'RETURNING'."
+    assert lt_fixed(query, reported) == result && indent_run(result, "postgres", .Null).is_empty()
+}
+
+test "LT02 treats column privileges and data-loading options as non-query syntax" {
+    indent_check_reflow("GRANT SELECT, INSERT (\nx,\ny\n)\nON TABLE src\nTO analyst;",
+        "GRANT SELECT, INSERT (\n    x,\n    y\n)\nON TABLE src\nTO analyst;", "ansi")
+    assert indent_run("REVOKE SELECT\nON dbo.t\nFROM example;", "mssql", .Null).is_empty()
+    assert indent_run("ATTACH MASKING POLICY protect\nON src (val)\nUSING (other)\nTO analyst;",
+        "redshift", .Null).is_empty()
+    for dialect in ["mysql", "mariadb"] {
+        assert indent_run("LOAD DATA INFILE 'x'\nINTO TABLE dst\nFIELDS TERMINATED BY ','\n(a,b)\nSET c = 1;",
+            dialect, .Null).is_empty()
+    }
+}
+
+test "LT02 scopes MySQL routine bodies after account and role definers" {
+    indent_check_reflow("CREATE OR REPLACE DEFINER = CURRENT_ROLE PROCEDURE p()\nSELECT\nx\nFROM t;",
+        "CREATE OR REPLACE DEFINER = CURRENT_ROLE PROCEDURE p()\n    SELECT\n        x\n    FROM t;", "mariadb")
+    assert indent_run("CREATE DEFINER = 's'@'localhost' PROCEDURE p()\nBEGIN\n    SELECT 1;\nEND;",
+        "mysql", .Null).is_empty()
+}
+
+test "LT02 releases psql queries at client command boundaries" {
+    let start = "SELECT x\nFROM t\nORDER BY x\n\\gset foo_\nSELECT"
+    indent_check_reflow("$start\na,\nb\nFROM t\n\\gexec", "$start\n    a,\n    b\nFROM t\n\\gexec", "postgres")
+    assert indent_run("\\set value 4\nSELECT\n    a\nFROM t WHERE id = :value;", "postgres", .Null).is_empty()
+}
+
+test "LT02 PostgreSQL UESCAPE belongs to the highlighted token, including a continued line" {
+    for token in ["U&'hello!0061' UESCAPE '!'", "U&\"id!0061\"\nUESCAPE '!'"] {
+        let sql = "SELECT\n$token\nFROM src"
+        let issues = indent_run(sql, "postgres", .Null)
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: 7, end: 7 + token.len() })
+        assert issues[0].autofix is .Some(fix) && fix.edits == [lt_edit(7, 7, "    ")]
+        assert indent_fixed(sql, issues) == "SELECT\n    $token\nFROM src"
+    }
+}
+
+test "LT02 keeps SORT BY outside the projection and after DISTRIBUTE BY" {
+    let sql = "SELECT CURRENT_DATE() AS run_date\n    SORT BY run_date"
+    let fixed = "SELECT CURRENT_DATE() AS run_date\nSORT BY run_date"
+    indent_check_reflow(sql, fixed, "sparksql")
+    assert lt_test_rule(fixed, "sparksql", .Null, "LINT_LT_009").is_empty()
+    indent_check_reflow("SELECT * FROM src\nDISTRIBUTE BY team\nSORT BY ts,\nid",
+        "SELECT * FROM src\nDISTRIBUTE BY team\nSORT BY\n    ts,\n    id", "sparksql")
+}
+
+test "LT02 opens a hanging VALUES query when its last row must release the bracket" {
+    let sql = "SELECT * FROM (VALUES\n    (1),\n    (2)) AS t(n)"
+    let fixed = "SELECT * FROM (\n    VALUES\n        (1),\n        (2)\n) AS t(n)"
+    let issues = indent_run(sql, "postgres", .Null)
+    assert issues.len() == 1 && issues[0].message == "Expected line break and no indent before ')'."
+    let close = sql.find(") AS")?
+    assert issues[0].span == .Some(Span { start: close, end: close + 1 })
+    let .Some(fix) = issues[0].autofix else { assert false }
+    assert fix.edits.len() == 4
+    assert indent_fixed(sql, issues) == fixed && indent_run(fixed, "postgres", .Null).is_empty()
+    // If only the bracket is on the next line, it releases the outer
+    // projection. The VALUES row itself stays inline.
+    let single = "SELECT * FROM (VALUES (1)\n) AS t(n)"
+    let changed = "SELECT\n    * FROM (VALUES (1)\n) AS t(n)"
+    let row = indent_run(single, "postgres", .Null)
+    assert row.len() == 2 && row[0].message == "Expected line break and indent of 4 spaces before '*'."
+    assert row[1].message == "Expected indent of 4 spaces." && row[1].autofix.is_none()
+    assert lt_fixed(single, row) == changed && indent_run(changed, "postgres", .Null).is_empty()
+    assert indent_run("SELECT * FROM (VALUES (1)) AS t(n)", "postgres", .Null).is_empty()
+}
+
+test "LT02 separates source diagnostics from a deferred subquery break" {
+    let sql = "SELECT\n    (SELECT id,\n        k) AS item\nFROM t"
+    let fixed = "SELECT\n    (\n        SELECT\n            id,\n            k\n    ) AS item\nFROM t"
+    let issues = indent_run(sql, "ansi", .Null)
+    assert issues.len() == 2
+    assert issues[0].message == "Expected line break and indent of 8 spaces before 'id'."
+    assert issues[1].message == "Expected line break and no indent before ')'."
+    assert lt_fixed(sql, issues) == fixed && indent_run(fixed, "ansi", .Null).is_empty()
+    assert indent_run("SELECT * FROM (SELECT\n    id,\n    k\nFROM t) src", "ansi", .Null).is_empty()
+}
+
+test "LT02 T-SQL MERGE includes THEN in its action and releases it before OUTPUT" {
+    let sql = "MERGE INTO\ndst a USING src b\nON a.id = b.id\nWHEN MATCHED THEN\nUPDATE\nSET a.v = b.v\nOUTPUT INSERTED.id,\nDELETED.id\nINTO @log;"
+    let fixed = "MERGE INTO\n    dst a USING src b\n    ON a.id = b.id\nWHEN MATCHED\n    THEN\n    UPDATE\n        SET a.v = b.v\nOUTPUT\n    INSERTED.id,\n    DELETED.id\nINTO @log;"
+    indent_check_reflow(sql, fixed, "mssql")
+    assert indent_run("MERGE INTO dst a USING src b\n    ON a.id = b.id\nWHEN MATCHED THEN UPDATE\n    SET a.v = b.v;", "mssql", .Null).is_empty()
+    assert indent_run("MERGE INTO dst a USING src b\n    ON a.id = b.id\nWHEN MATCHED THEN\n    UPDATE SET a.v = b.v;", "ansi", .Null).is_empty()
+}
+
+test "LT02 respects dialect-specific INSERT column scopes and bracketed sources" {
+    let sql = "INSERT INTO t (a,\nb)\nSELECT a,b FROM u;"
+    let grouped = "INSERT INTO\n    t (\n        a,\n        b\n    )\nSELECT a,b FROM u;"
+    for dialect in ["oracle", "postgres", "mysql"] {
+        let issues = indent_run(sql, dialect, .Null)
+        assert issues.len() == 2 && issues[1].message == "Expected indent of 4 spaces."
+        assert lt_fixed(sql, issues) == grouped
+        assert indent_run(grouped, dialect, .Null).is_empty()
+    }
+    indent_check_reflow(sql, "INSERT INTO t (\n    a,\n    b\n)\nSELECT a,b FROM u;", "ansi")
+    assert indent_run("INSERT INTO t (a,b)\n(\n    SELECT a,b FROM u\n);", "ansi", .Null).is_empty()
+    assert indent_run("INSERT INTO t\nDEFAULT VALUES;", "mssql", .Null).is_empty()
+}
+
+test "LT02 promotes a hanging predicate only when the following clause closes it" {
+    let query = "SELECT * FROM t\nWHERE a IN (\n    SELECT id FROM u\n)"
+    assert indent_run(query, "ansi", .Null).is_empty()
+    indent_check_reflow("$query\nORDER BY a", "SELECT * FROM t\nWHERE\n    a IN (\n        SELECT id FROM u\n    )\nORDER BY a", "ansi")
+    assert indent_run("SELECT * FROM t\nWHERE (\n    a = 1\n)\nORDER BY a", "ansi", .Null).is_empty()
+}
+
+test "LT02 an open subquery closes directly after a nested predicate" {
+    let head = "SELECT x FROM t"
+    let body = "WHERE x IN ("
+    indent_check_reflow("WITH q AS (\n$head\n$body\n1,\n2\n)\n)\nSELECT * FROM q;",
+        "WITH q AS (\n    $head\n    $body\n        1,\n        2\n    )\n)\nSELECT * FROM q;", "ansi")
+    let query = "SELECT x FROM\n($head\n$body\nSELECT n FROM s\nWHERE id=3))\nAS q;"
+    let fixed = "SELECT x FROM\n    (\n        $head\n        $body\n            SELECT n FROM s\n            WHERE id=3\n        )\n    )\n        AS q;"
+    let issues = indent_run(query, "ansi", .Null)
+    assert issues[issues.len() - 1].message == "Expected indent of 12 spaces."
+    assert lt_fixed(query, issues) == fixed && indent_run(fixed, "ansi", .Null).is_empty()
+}
+
+test "LT02 keeps INSERT directory storage options outside the target" {
+    let sql = "INSERT OVERWRITE DIRECTORY 'dest'\nUSING PARQUET\nOPTIONS (\n    compression 'gzip'\n)\nSELECT * FROM src"
+    assert indent_run(sql, "sparksql", .Null).is_empty()
+    assert indent_run("INSERT OVERWRITE LOCAL DIRECTORY 'dest'\nSTORED AS ORC\nSELECT * FROM src", "sparksql", .Null).is_empty()
+}
+
+test "LT02 treats PostgreSQL lock strengths as clauses and indents only the OF list" {
+    for strength in ["SHARE", "KEY SHARE", "UPDATE", "NO KEY UPDATE"] {
+        let query = "SELECT id FROM t\nFOR $strength OF"
+        indent_check_reflow("$query\nt,\nu\nSKIP LOCKED;", "$query\n    t,\n    u\nSKIP LOCKED;", "postgres")
+        assert indent_run("SELECT id FROM t\nFOR $strength\nNOWAIT;", "postgres", .Null).is_empty()
+    }
+}
+
+test "LT02 distinguishes Teradata modifiers and update sources from the target list" {
+    for modifier in ["TOP 50 PERCENT WITH TIES", "NORMALIZE ON OVERLAPS"] {
+        let query = "SELECT $modifier"
+        indent_check_reflow("$query\nx,\ny\nFROM t;", "$query\n    x,\n    y\nFROM t;", "teradata")
+    }
+    indent_check_reflow("UPDATE t\nFROM\ns\nSET x = s.y;", "UPDATE\n    t\n    FROM\n    s\nSET x = s.y;", "teradata")
+    assert indent_run("SELECT NORMALIZE\n    x,\n    y\nFROM t;", "teradata", .Null).is_empty()
+}

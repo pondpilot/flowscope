@@ -1,0 +1,102 @@
+namespace flowscope
+
+test "Bare MySQL reserved words are variables only in a projection value slot" {
+    let cfg = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    let rule = "LINT_RF_003"
+    for d in ["mysql", "mariadb", "doris", "starrocks"] {
+        let sql = "SELECT limit, limit FROM tab"
+        rf_write_names(sql, d, "tab")?
+        assert lint_test_findings(sql, d, rule, cfg)?.is_empty()
+        assert lint_test_findings(sql, d, "LINT_AL_003")?.len() == 2
+        assert lint_test_findings(sql, d, "LINT_AL_008")?.is_empty()
+        let named = "SELECT limit AS x, c AS x FROM tab"
+        rf_write_names(named, d, "x c x tab")?
+        assert lint_test_findings(named, d, "LINT_AL_008")?.len() == 1
+        assert lint_test_findings("SELECT limit AS `limit` FROM tab", d, "LINT_AL_009")?.is_empty()
+        let delimited = "SELECT `limit` FROM tab"
+        let issues = lint_test_findings(delimited, d, rule, cfg)?
+        assert rf_test_fix(delimited, issues, rule) == "SELECT tab.`limit` FROM tab"
+        let joined = "SELECT limit FROM tab t JOIN other u ON t.k=u.k"
+        assert lint_test_findings(joined, d, "LINT_RF_002")?.is_empty()
+        rf_write_names(joined, d, "tab t other u t k u k")?
+    }
+}
+
+test "MySQL local words retain their labels without inserting another AS" {
+    let rule = "LINT_AL_002"
+    for d in ["mysql", "mariadb"] {
+        for first in ["AS", "DISTINCT AS", "HIGH_PRIORITY AS"] {
+            let sql = "SELECT $first item FROM tab"
+            let labels = lint_test_findings(sql, d, rule)?
+            let at = sql.find("item")?
+            assert labels.len() == 1 && labels[0].span == .Some(Span { start: at, end: at + 4 })
+            assert labels[0].autofix.is_none()
+            rf_write_names(sql, d, "item tab")?
+        }
+        rf_write_names("SELECT c, AS FROM tab", d, "c tab")?
+        rf_write_names("SELECT NOT x, BINARY x FROM tab", d, "x x tab")?
+        rf_write_names("SELECT interval AS x, exists AS y FROM tab", d, "x y tab")?
+        let qualified = "SELECT tab.limit FROM tab"
+        rf_write_names(qualified, d, "tab limit tab")?
+        let cfg = r#"{"RF03":{"single_table_references":"unqualified"}}"#
+        let issues = lint_test_findings(qualified, d, "LINT_RF_003", cfg)?
+        assert issues.len() == 1 && issues[0].autofix.is_none()
+    }
+}
+
+test "RETURNING and OFFSET can be MySQL columns but are MariaDB projection variables" {
+    let sql = "SELECT returning, offset FROM tab"
+    let rule = "LINT_RF_003"
+    let cfg = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    rf_write_names(sql, "mysql", "returning offset tab")?
+    rf_write_names(sql, "mariadb", "tab")?
+    let cols = lint_test_findings(sql, "mysql", rule, cfg)?
+    assert rf_test_fix(sql, cols, rule) == "SELECT tab.returning, tab.offset FROM tab"
+    assert lint_test_findings(sql, "mariadb", rule, cfg)?.is_empty()
+    let arg = "SELECT SUM(returning), IF(x,returning,y), SUM(t.returning) FROM tab AS t"
+    rf_write_names(arg, "mysql", "returning x returning y t returning tab t")?
+    let refs = lint_test_findings(arg, "mysql", rule, cfg)?
+    assert rf_test_fix(arg, refs, rule) == "SELECT SUM(t.returning), IF(t.x,t.returning,t.y), SUM(t.returning) FROM tab AS t"
+}
+
+test "MySQL-family session variables have no implicit column or qualifier" {
+    let sql = "SELECT @arg, @@session.x, c FROM tab"
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    for d in ["mysql", "mariadb", "doris", "starrocks"] {
+        rf_write_names(sql, d, "c tab")?
+        assert lint_test_findings(sql, d, "LINT_AL_003")?.len() == 2
+        let issues = lint_test_findings(sql, d, "LINT_RF_003", cfg)?
+        assert rf_test_fix(sql, issues, "LINT_RF_003") == "SELECT @arg, @@session.x, tab.c FROM tab"
+    }
+}
+
+test "MySQL distinguishes local projection values, nested SELECTs and function arguments" {
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    for d in ["mysql", "mariadb", "doris", "starrocks"] {
+        for pair in ["_1, 1_0", "JOIN, STRAIGHT_JOIN"] {
+            let sql = "SELECT $pair, t.n FROM tab AS t"
+            // Doris permits STRAIGHT_JOIN as an ordinary identifier.
+            let column = d == "doris" && pair == "JOIN, STRAIGHT_JOIN"
+            rf_write_names(sql, d, if column { "STRAIGHT_JOIN t n tab t" } else { "t n tab t" })?
+            let computed: u64 = if column { 1 } else { 2 }
+            assert lint_test_findings(sql, d, "LINT_AL_003")?.len() == computed
+            assert lint_test_findings(sql, d, "LINT_AL_005")?.is_empty()
+        }
+        let inner = "SELECT SELECT label, t.x AS label FROM tab AS t"
+        rf_write_names(inner, d, "label t x label tab t")?
+        assert lint_test_findings(inner, d, "LINT_AL_002")?.is_empty()
+        assert lint_test_findings(inner, d, "LINT_AL_003")?.len() == 1
+        assert lint_test_findings(inner, d, "LINT_AL_008")?.is_empty()
+        let expression = "SELECT SELECT + x, t.x FROM tab AS t"
+        rf_write_names(expression, d, "x t x tab t")?
+        assert lint_test_findings(expression, d, "LINT_RF_003", cfg)?.is_empty()
+        let alias = "SELECT INTERVAL label, BINARY x, c FROM tab"
+        rf_write_names(alias, d, "label x c tab")?
+        let labels = lint_test_findings(alias, d, "LINT_AL_002")?
+        assert labels.len() == 1 && al_test_fix(alias, labels[0]) == "SELECT INTERVAL AS label, BINARY x, c FROM tab"
+    }
+    let column = "SELECT v + END, v + OFFSET, v + RETURNING, v + QUALIFY FROM tab"
+    rf_write_names(column, "mysql", "v END v OFFSET v RETURNING v QUALIFY tab")?
+    assert lint_test_findings(column, "mysql", "LINT_AL_003")?.len() == 4
+    rf_write_names("SELECT f(k RETURNING y), ANY, SOME FROM tab", "mysql", "k RETURNING y ANY SOME tab")?
+}

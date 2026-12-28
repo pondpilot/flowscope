@@ -17,13 +17,18 @@ priv fn val_space(sql: str, start: u64, end: u64, comma: bool) -> bool {
 // Both forms of escaped delimiter become a single underscore. sqlparser
 // subsequently sees a portable identifier, even for an all-symbol name.
 priv fn val_escaped_name(t: Token, dialect: str) -> Option<str> {
-    if t.kind != "quoted" || t.text.len() < 2 || t.unterminated(dialect) { return .None }
+    if t.kind != "quoted" || t.text.len() < 2 || t.text.starts_with("“") || t.unterminated(dialect) { return .None }
     let quote = t.text[0..1]
     if quote != "`" && (quote != "\"" || dialect != "clickhouse") { return .None }
+    // A primary token can extend past the real close to EOF. Rewriting
+    // that entire token would swallow subsequent statements.
+    if !t.text.ends_with(quote) || (lex_quoted(t.text, 0, true).end != t.text.len() &&
+        lex_compat_name(t.text, 0).end != t.text.len()) { return .None }
     let inner = t.text[1..t.text.len() - 1]
-    if inner.ends_with("\\") || (!inner.contains("\\$quote") && !inner.contains("$quote$quote")) {
+    if !inner.contains("\\$quote") && !inner.contains("$quote$quote") {
         return .None
     }
+    if inner.ends_with("\\") && !lex_quoted(t.text, 0, true).closed { return .None }
     .Some(val_normalized_name(inner, quote))
 }
 
@@ -43,10 +48,34 @@ priv fn val_normalized_name(inner: str, quote: str) -> str {
     "$quote$normalized$quote"
 }
 
+// Scope comma recovery by depth so a nested SELECT cannot hide a missing
+// assignment or a malformed DDL list. In generic SQL, FROM can also
+// introduce the query body after a trailing WITH comma.
+priv fn val_query_list(t: [Token], i: u64, mut lists: Vec<bool>, dialect: str) -> bool {
+    let depth = t[i].depth
+    let need = depth + 1
+    if lists.len() > need { lists.truncate(need) }
+    if lists.len() < need {
+        lists.reserve(need - lists.len())
+        while lists.len() < need { lists.push(false) }
+    }
+    match t[i].upper {
+        "SELECT" => lists[depth] = true,
+        "WITH" if dialect == "generic" && (i == 0 || (t[i - 1].text is "(" | ";")) => lists[depth] = true,
+        "FROM" if i > 0 && t[i - 1].word("DISTINCT") => (),
+        ";" | "FROM" | "WHERE" | "HAVING" | "LIMIT" | "INTO" | "UNION" | "INTERSECT" |
+        "UPDATE" | "DELETE" | "INSERT" | "MERGE" => lists[depth] = false,
+        "BY" if i > 0 && (t[i - 1].upper is "GROUP" | "ORDER") => lists[depth] = false,
+        _ => (),
+    }
+    lists[depth]
+}
+
 // Reuse untouched tokens. The original offsets survive removal of a comma,
 // shortening an escaped name or merging an ANSI literal with its prefix.
 priv fn val_rewrite(sql: str, t: [Token], dialect: str, mode: ValRewrite) -> Vec<Token> {
     let commas = mode == .Comma || (mode == .Escaped && dialect == "clickhouse")
+    let lists: Vec<bool> = []
     let result: Vec<Token> = []
     let copied: u64 = 0
     let i: u64 = 0
@@ -54,7 +83,8 @@ priv fn val_rewrite(sql: str, t: [Token], dialect: str, mode: ValRewrite) -> Vec
         let current = t[i]
         let length: u64 = 1
         let text: Option<str> = .None
-        if commas && current.text == "," && val_at(t, i + 1) == "FROM" &&
+        if commas && val_query_list(t, i, mut lists, dialect) && current.text == "," &&
+            i > 0 && t[i - 1].text != "," && val_at(t, i + 1) == "FROM" &&
             val_space(sql, current.end, t[i + 1].start, true) {
             text = .Some("")
         } else if mode == .Escaped {
@@ -96,51 +126,24 @@ priv fn val_rewrite(sql: str, t: [Token], dialect: str, mode: ValRewrite) -> Vec
     move result
 }
 
-// An escaped double quote in a BigQuery raw string can split the token
-// stream. Re-lex the rewritten statement and undo only the positional shift
-// introduced by doubling single quotes inside the rewritten literals.
+// Recover double-quoted raw strings against the original source. Normalize
+// only complete tokens after scanning so an apostrophe in a raw literal
+// never becomes a boundary between two GoogleSQL chunks.
 priv fn val_raw_tokens(src: str, base: u64) -> Vec<Token> {
-    let out = ""
-    let copied: u64 = 0
-    let i: u64 = 0
-    let extra_quotes: Vec<u64> = []
-    while i < src.len() {
-        if !std.text.is_ascii_alpha(src.byte(i)) { i += 1; continue }
-        let start = i
-        while i < src.len() && std.text.is_ascii_alpha(src.byte(i)) { i += 1 }
-        if i == src.len() || src.byte(i) != '"' || i - start > 2 { continue }
-        match upper(src[start..i].clone()) {
-            "R" | "BR" | "RB" => (),
-            _ => continue,
-        }
-        let quote = i
-        i += 1
-        while i < src.len() && src.byte(i) != '"' {
-            if src.byte(i) == '\\' && i + 1 < src.len() && src.byte(i + 1) == '"' { i += 1 }
-            i += 1
-        }
-        if i == src.len() { break }
-        out.push(src[copied..quote])
-        out.push("'")
-        let body = quote + 1
-        for k in body..i {
-            if src.byte(k) == '\'' { extra_quotes.push(k + extra_quotes.len()) }
-        }
-        out.push(src[body..i].clone().replace("'", "''"))
-        out.push("'")
-        i += 1
-        copied = i
-    }
-    if copied == 0 { return [] }
-    out.push(src[copied..src.len()])
-    let ignored: Vec<Span> = []
-    let tokens = lex_document(out, "bigquery", mut ignored)
-    let shift: u64 = 0
+    let tokens = lex_tokens(src, "bigquery", .RawStrings, { _ => () })
+    let repaired = false
     for token in mut tokens {
-        while shift < extra_quotes.len() && extra_quotes[shift] < token.start { shift += 1 }
-        token.start = base + (token.start - shift)
-        while shift < extra_quotes.len() && extra_quotes[shift] < token.end { shift += 1 }
-        token.end = base + (token.end - shift)
+        token.start += base
+        token.end += base
+        if token.kind != "string" || !token.upper.starts_with("R\"") || token.text.len() < 3 ||
+            token.text.starts_with("r\"\"\"") || token.text.starts_with("R\"\"\"") || !token.text.ends_with("\"") { continue }
+        let content = token.text[2..token.text.len() - 1].clone()
+        if !content.contains("\\\"") { continue }
+        let prefix = token.text[..1].clone()
+        let body = content.replace("'", "''")
+        token.text = "$prefix'$body'"
+        token.upper = upper(token.text)
+        repaired = true
     }
-    move tokens
+    if repaired { move tokens } else { [] }
 }

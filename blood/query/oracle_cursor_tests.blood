@@ -1,0 +1,180 @@
+namespace flowscope
+
+test "Oracle static OPEN queries read their sources without returning a client result" {
+    let cases: Vec<(str, Vec<str>, Vec<str>)> = [
+        ("OPEN cur FOR SELECT k FROM src", ["src"], ["SRC"]),
+        ("OPEN app.cur FOR WITH q AS (SELECT id FROM sales) SELECT id FROM q", ["q"], ["SALES"]),
+        ("OPEN cur FOR (SELECT v FROM a UNION ALL SELECT v FROM b)", ["a","b"], ["A","B"]),
+        ("BEGIN OPEN c FOR SELECT k FROM src WHERE id IN (SELECT id FROM allowed); END;", ["src"], ["SRC","ALLOWED"]),
+    ]
+    for (sql, names, physical) in cases {
+        assert extract_tables(parse_sql_with_dialect(sql, "oracle")?) == names
+        for enabled in [false, true] {
+            let options = AnalysisOptions { enable_column_lineage: .Some(enabled) }
+            let result = analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: "oracle", options: .Some(options) }, 0)
+            assert result.statements.len() == 1 && result.issues.is_empty()
+            let tables = result.nodes.filter { n => n.node_type == "table" }
+            assert tables.map { n => n.qualified_name.clone() ?? "" } == physical
+            assert !result.nodes.any { n => n.node_type == "output" }
+            assert result.nodes.any { n => n.node_type == "column" } == enabled
+            for edge in result.edges {
+                assert result.nodes.any { n => n.id == edge.source } && result.nodes.any { n => n.id == edge.target }
+            }
+        }
+    }
+}
+
+test "Oracle OPEN skips dynamic text, stored bodies and declarations" {
+    let hidden = "OPEN c FOR SELECT k FROM hidden"
+    for sql in [
+        "OPEN c FOR 'SELECT v FROM hidden' USING k",
+        "BEGIN OPEN c FOR stmt; END;",
+        "CREATE PROCEDURE p IS BEGIN $hidden; END;",
+        "DECLARE CURSOR c IS SELECT k FROM hidden; BEGIN NULL; END;",
+        "DECLARE PROCEDURE p IS BEGIN $hidden; END; BEGIN NULL; END;",
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, "oracle")?).is_empty()
+        let result = analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: "oracle" }, 0)
+        assert !result.summary.has_errors && !result.nodes.any { n => n.node_type == "table" }
+    }
+    let read = "OPEN c FOR SELECT k FROM src"
+    for sql in [
+        "DECLARE PROCEDURE p IS BEGIN $hidden; END; BEGIN $read; END;",
+        "BEGIN CREATE PROCEDURE p IS BEGIN $hidden; END; $read; END;",
+        "BEGIN $read; OPEN c FOR 'SELECT k FROM hidden' USING k; END;",
+        "BEGIN OPEN c(1); $read; END;",
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, "oracle")?) == ["src"]
+        let result = analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: "oracle" }, 0)
+        let tables = result.nodes.filter { n => n.node_type == "table" }
+        assert !result.summary.has_errors && tables.len() == 1 && tables[0].qualified_name == .Some("SRC")
+    }
+    assert val_oracle_opens(lex("BEGIN $read; OPEN c FOR SELECT v FROM", "oracle")).is_empty()
+}
+
+test "Oracle OPEN isolates conditional branches and retains exact unconditional reads" {
+    let read = "OPEN c FOR SELECT v FROM optional_src;"
+    for branch in [
+        "IF run_it=1 THEN BEGIN $read END; END IF;",
+        "CASE v WHEN 1 THEN $read ELSE NULL; END CASE;",
+        "FOR i IN 1..5 LOOP $read END LOOP;",
+        "EXCEPTION WHEN OTHERS THEN $read",
+    ] {
+        let sql = "BEGIN OPEN c FOR SELECT CASE WHEN a=1 THEN k ELSE y END v FROM required_src; $branch END;"
+        assert extract_tables(parse_sql_with_dialect(sql, "oracle")?) == ["required_src","optional_src"]
+        let result = analyze_at(AnalyzeRequest { sql, dialect: "oracle" }, 0)
+        assert result.issues.len() == 1 && result.issues[0].code == "APPROXIMATE_LINEAGE"
+        assert result.edges.any { e => e.source == node_id("table", "OPTIONAL_SRC") &&
+            e.edge_type == "data_flow" && e.approximate == .Some(true) }
+        assert result.edges.any { e => e.source == node_id("table", "REQUIRED_SRC") &&
+            e.edge_type == "data_flow" && e.approximate != .Some(true) }
+    }
+}
+
+test "Oracle OPEN uses independent CTE scopes and original statement offsets" {
+    let prefix = "SELECT 'π' FROM dual; BEGIN /* 東京 */ OPEN c FOR "
+    let left = "WITH q AS (SELECT x FROM src) SELECT x FROM q"
+    let middle = "; /* 🙂 */ OPEN c FOR "
+    let right = "WITH q AS (SELECT y FROM src) SELECT y FROM q"
+    let sql = "$prefix$left$middle$right; END;"
+    let result = analyze_at(AnalyzeRequest { sql, dialect: "oracle" }, 0)
+    assert result.statements.len() == 2 && !result.summary.has_errors
+    let ctes = result.nodes.filter { n => n.node_type == "cte" && n.qualified_name == .Some("q") }
+    let second = prefix.len() + left.len() + middle.len()
+    assert ctes.len() == 2 && ctes[0].id != ctes[1].id
+    assert ctes[0].span == .Some(Span { start: prefix.len() + 5, end: prefix.len() + 6 })
+    assert ctes[1].span == .Some(Span { start: second + 5, end: second + 6 })
+    let sources = result.nodes.filter { n => n.qualified_name == .Some("SRC") }
+    let first_src = prefix.len() + left.find("src")?
+    let second_src = second + right.find("src")?
+    assert sources.len() == 1 && sources[0].statement_ids == [1]
+    assert sources[0].name_spans == [Span { start: first_src, end: first_src + 3 },
+        Span { start: second_src, end: second_src + 3 }]
+}
+
+test "Oracle local cursor names are scoped at declaration and read only on OPEN" {
+    let outer = "DECLARE CURSOR c IS SELECT id FROM src;"
+    let inner = "DECLARE CURSOR c(n IN NUMBER) IS SELECT id FROM detail WHERE k=n;"
+    let quoted = "DECLARE CURSOR \"c\" IS SELECT id FROM detail;"
+    let cases: Vec<(str, Vec<str>)> = [
+        ("$outer BEGIN OPEN C; END;", ["src"]),
+        ("$outer BEGIN OPEN \"C\"; END;", ["src"]),
+        ("$outer BEGIN OPEN \"c\"; END;", []),
+        ("$outer BEGIN OPEN package_name.c; END;", []),
+        ("$outer BEGIN OPEN c FOR 'SELECT x FROM hidden'; END;", []),
+        ("$outer BEGIN OPEN c FOR SELECT id FROM actual; END;", ["actual"]),
+        ("$outer BEGIN OPEN c; CLOSE c; OPEN c; END;", ["src","src"]),
+        ("$outer BEGIN $inner BEGIN OPEN c(3); END; OPEN c; END;", ["detail", "src"]),
+        ("$outer BEGIN $quoted BEGIN OPEN c; OPEN \"c\"; END; END;", ["src","detail"]),
+        ("$outer BEGIN DECLARE c SYS_REFCURSOR; BEGIN OPEN c; END; END;", []),
+    ]
+    for (sql, tables) in cases {
+        assert extract_tables(parse_sql_with_dialect(sql, "oracle")?) == tables
+        let result = analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: "oracle" }, 0)
+        assert !result.summary.has_errors && !result.nodes.any { n => n.node_type == "output" }
+        let actual = result.nodes.filter { n => n.node_type == "table" }.map { n => n.qualified_name.clone() ?? "" }
+        assert actual.all { name => tables.any { table => upper(table) == name } }
+        assert tables.all { table => actual.contains(upper(table)) }
+    }
+}
+
+test "Oracle cursor completions isolate the active WITH query, including nested and shadowed names" {
+    let query = "WITH q AS (SELECT id AS active FROM users) SELECT q.| FROM q"
+    let inner = "WITH q AS (SELECT total AS nested_amount FROM orders) SELECT q.| FROM q"
+    for sql in [
+        "OPEN cur FOR $query",
+        "BEGIN OPEN :out_cursor FOR $query; END;",
+        "BEGIN OPEN pkg.cur FOR ($query); END;",
+        "DECLARE CURSOR cur IS $query; BEGIN OPEN cur; END;",
+        "DECLARE CURSOR cur(n IN NUMBER DEFAULT 1) RETURN users%ROWTYPE IS $query; BEGIN NULL; END;",
+        "BEGIN OPEN cur FOR WITH q AS (SELECT total FROM orders) SELECT * FROM q; OPEN d FOR $query; END;",
+        "BEGIN IF enabled THEN OPEN cur FOR $query; END IF; END;",
+        "BEGIN LOOP OPEN cur FOR SELECT * FROM ($query) nested_q; END LOOP; END;",
+        "DECLARE CURSOR c IS SELECT total FROM orders; CURSOR d IS $query; BEGIN NULL; END;",
+    ] { assert items_scoped_names("oracle", sql) == ["active"] }
+    let head = "BEGIN OPEN cur FOR WITH q AS (SELECT id AS first_id FROM users)"
+    assert items_scoped_names("oracle", "$head SELECT * FROM ($inner) sub; END;") == ["nested_amount"]
+    assert items_scoped_names("oracle", "$head SELECT * FROM (SELECT q.| FROM q) sub; END;") == ["first_id"]
+    assert items_scoped_names("oracle", "OPEN cur FOR '$query'").is_empty()
+    for sql in ["SELECT open.| FROM users AS open", "SELECT \"open\".| FROM users \"open\"", "SELECT cursor.| FROM users cursor"] {
+        assert items_scoped_names("oracle", sql) == ["email","id"]
+    }
+    let prefix = "BEGIN /* π */ OPEN c FOR WITH q AS (SELECT id AS active FROM users) SELECT q./* 東京 */"
+    let result = items_scoped("oracle", "${prefix}ac|tive FROM q; END;")
+    assert result.token is .Some(token) && token.span == Span { start: prefix.len(), end: prefix.len() + 6 }
+    assert result.items.len() == 1 && result.items[0].insert_text == "active"
+}
+
+test "Oracle OPEN FOR permits an adjacent host bind and preserves static and dynamic boundaries" {
+    for sql in [
+        "OPEN :rc FOR SELECT k FROM src",
+        "BEGIN OPEN :out_cursor FOR SELECT k FROM src; END;",
+        "BEGIN OPEN :rc FOR (SELECT k FROM src); END;",
+    ] {
+        assert extract_tables(parse_sql_with_dialect(sql, "oracle")?) == ["src"]
+        let result = analyze_at(AnalyzeRequest { sql: sql.clone(), dialect: "oracle" }, 0)
+        assert result.issues.is_empty()
+        let tables = result.nodes.filter { n => n.node_type == "table" }
+        assert tables.len() == 1 && tables[0].qualified_name == .Some("SRC")
+    }
+    let dynamic = "BEGIN OPEN :rc FOR 'SELECT k FROM hidden WHERE id=:1' USING n; END;"
+    assert extract_tables(parse_sql_with_dialect(dynamic, "oracle")?).is_empty()
+    for cursor in [":", ": rc", ":/* gap */rc", ":rc()", ":pkg.rc", ":'rc'", ":rc@link"] {
+        assert (try parse_sql_with_dialect("OPEN $cursor FOR SELECT k FROM t", "oracle")).is_err()
+    }
+    for sql in ["OPEN :rc", "OPEN :rc FOR SELECT k INTO v FROM src", "OPEN :rc FOR DELETE FROM src"] {
+        assert (try parse_sql_with_dialect(sql, "oracle")).is_err()
+    }
+}
+
+test "Repeated Oracle OPEN retains extraction order and one definite read regardless of branch order" {
+    let branch = "IF enabled THEN OPEN c; CLOSE c; END IF;"
+    for body in ["$branch OPEN c;", "OPEN c; CLOSE c; $branch"] {
+        let sql = "DECLARE CURSOR c IS SELECT id FROM src; BEGIN $body END;"
+        assert extract_tables(parse_sql_with_dialect(sql, "oracle")?) == ["src","src"]
+        let result = analyze_at(AnalyzeRequest { sql, dialect: "oracle" }, 0)
+        assert result.issues.is_empty()
+        let reads = result.edges.filter { e => e.source == node_id("table", "SRC") && e.edge_type == "data_flow" }
+        assert reads.len() == 1 && reads[0].approximate != .Some(true)
+    }
+}

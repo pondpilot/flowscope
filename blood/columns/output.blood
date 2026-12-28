@@ -56,6 +56,13 @@ priv fn column_existing_source(ctx: Context, owner: ColumnBinding, qualifier: Op
 // so that backward wildcard propagation can discover it later.
 priv fn column_source_ids(ctx: Context, owner: ColumnBinding, qualifier: Option<str>,
                           normalized: str) -> (str, str) {
+    // An OPENDATASOURCE reference can have exactly the same short name as
+    // a local CTE. A bound physical instance still owns its own columns.
+    if column_bound_relation(ctx, owner) is .Some(relation) && (relation.exposed.is_some() ||
+        relation.kind != "cte" && dialect_family(ctx.reg.dialect) == "mssql" && ctx.ctes.contains(relation.canonical)) {
+        let source = column_projected_id(relation, normalized) ?? column_id(.Some(relation.id.clone()), normalized)
+        return (relation.id.clone(), source)
+    }
     let existing = column_existing_source(ctx, owner, qualifier, normalized)
     let parent = if existing.is_none() && ctx.ctes.get_view(owner.canonical) is .Some(cte) {
         cte.id.clone()
@@ -72,18 +79,36 @@ priv fn column_source_ids(ctx: Context, owner: ColumnBinding, qualifier: Option<
 
 priv fn column_add_source(mut ctx: Context, owner: ColumnBinding, reference: ColumnRef) -> str {
     let normalized = normalize_identifier(ctx.reg, reference.column)
+    let declared: Option<str> = .None
+    if ctx.reg.field_indexes.get_view(owner.canonical) is .Some(fields) && fields.duck_collisions.contains(normalized) {
+        normalized = rel_field_key(ctx.reg, reference.column)
+        // The flattened graph keys physical columns by qualified name.
+        // Its spelling must also be independent of reference order.
+        if fields.positions.lookup(normalized) is .Some(i) && ctx.reg.tables.get_view(owner.canonical) is .Some(table) {
+            declared = .Some(table.columns[i].name.clone())
+        }
+    }
     let (parent, id) = column_source_ids(ctx, owner, reference.table, normalized)
     let canonical = owner.canonical
-    if schema_validate_column(ctx.reg, canonical, reference.column, ctx.index) is .Some(issue) {
+    let projected = column_bound_relation(ctx, owner) is .Some(relation) && relation.kind == "cte"
+    if !projected && schema_validate_column(ctx.reg, canonical, reference.column, ctx.index) is .Some(issue) {
         ctx.issues.push(move issue)
     }
     if !ctx.node_index.contains(id) {
-        let identity = if ctx.tracker.kinds.contains(canonical) { normalized } else { reference.column.clone() }
+        let identity = if declared is .Some(name) { name.clone() }
+            else if ctx.tracker.kinds.contains(canonical) { normalized } else { reference.column.clone() }
+        let anonymous = ctx.node_index.lookup(parent) is .Some(i) &&
+            ctx.nodes[i].node_type == "cte" && ctx.nodes[i].qualified_name.is_none()
+        let canonical_name: Option<CanonicalName> = if ctx.reg.dialect == "oracle" && !projected &&
+            !anonymous && canonical.contains("@") {
+            .Some(rel_oracle_canonical(canonical, .Some(identity.clone())))
+        } else { .None }
         let _ = add_node(mut ctx, Node {
             id: id.clone()
             node_type: "column"
             label: reference.column.clone()
-            qualified_name: .Some("$canonical.$identity")
+            canonical_name
+            qualified_name: if anonymous { .None } else { .Some("$canonical.$identity") }
         })
     }
     column_ownership(mut ctx, parent, id)
@@ -120,15 +145,48 @@ priv fn column_discard(mut ctx: Context, target: Option<str>, id: str) {
     }
 }
 
-/// Publish an output and its source edges in statement order. Preserve a
-/// partial output when metadata is incomplete. Only a proven ambiguous,
-/// unqualified projection with no transformation or rename is discarded.
-pub fn add_output(mut ctx: Context, target: Option<str>, name: str, sources: Vec<ColumnRef>,
-                  expression: Option<str>, data_type: Option<str>, aggregation: Option<AggregationInfo>,
-                  approximate: bool) -> Option<OutputColumn> {
-    let normalized = normalize_identifier(ctx.reg, name)
+// An outer star or a second CTE instance can select duplicate result
+// fields by position. A standalone projection whose labels already
+// share an ID must keep its existing identity.
+priv fn column_distinct_positions(ctx: Context, relation: Relation) -> bool {
+    if !(ctx.reg.dialect is "bigquery" | "oracle") { return false }
+    if query_bigquery_pipe(ctx) { return true }
+    let seen: Map<str, str> = []
+    for column in relation.columns {
+        if seen.get_view(column.name) is .Some(previous) {
+            if previous != column.node_id { return true }
+        } else { seen.insert(column.name.clone(), column.node_id.clone()) }
+    }
+    false
+}
+
+// Spark and DuckDB intermediate projections, BigQuery pipes and labelled
+// PostgreSQL results can expose equal names at distinct positions. Keep
+// the display name and the first position's ID unchanged.
+priv fn column_projection_id(mut ctx: Context, target: Option<str>, name: str, instance: bool = false) -> str {
+    let id = column_id(target, name)
+    if ctx.scopes.is_empty() { return id }
+    let .Some(parent) = target else { return id }
+    if ctx.reg.dialect == "sparksql" {
+        let .Some(i) = ctx.node_index.lookup(parent) else { return id }
+        if ctx.nodes[i].node_type != "cte" { return id }
+    } else if !instance && !query_bigquery_pipe(ctx) &&
+        !(ctx.reg.dialect == "oracle" && !ctx.scopes[ctx.scopes.len() - 1].generated_fields.is_empty()) &&
+        !(ctx.projection is .Some(layout) && layout.labelled && layout.owner == parent) {
+        return id
+    }
+    let last = ctx.scopes.len() - 1
+    let prior = ctx.scopes[last].projection_slots.lookup(id) ?? 0
+    ctx.scopes[last].projection_slots.insert(id.clone(), prior + 1)
+    if prior == 0 { return id }
+    column_id(.Some("$parent::$prior"), name)
+}
+
+priv fn column_output_node(mut ctx: Context, target: Option<str>, normalized: str,
+                           expression: Option<str>, data_type: Option<str>,
+                           aggregation: Option<AggregationInfo>, positional: bool = false) -> str {
     let node = Node {
-        id: column_id(target, normalized)
+        id: column_projection_id(mut ctx, target, normalized, positional)
         node_type: "column"
         label: normalized.clone()
         qualified_name: column_output_name(ctx, target, normalized)
@@ -138,21 +196,52 @@ pub fn add_output(mut ctx: Context, target: Option<str>, name: str, sources: Vec
     }
     let id = add_node(mut ctx, move node)
     if target is .Some(parent) { column_ownership(mut ctx, parent, id) }
+    id
+}
 
+// Resolve an exposed name to its declared origin once. Without a known
+// physical order only the owning relation is a defensible dependency.
+priv fn column_bound_source(mut ctx: Context, owner: ColumnBinding, reference: ColumnRef) -> (str, bool) {
+    if reference.pseudocolumn { return (column_instance_id(ctx, owner), false) }
+    if column_bound_relation(ctx, owner) is .Some(relation) && relation.exposed.is_some() &&
+        rel_field(relation, rel_field_key(ctx.reg, reference.column)) is .Some(field) {
+        if rel_field_node(relation, field) is .Some(id) { return (id, false) }
+        let .Some(original) = field.source else { return (relation.id.clone(), true) }
+        let input = ColumnRef { table: reference.table.clone(), column: original.clone() }
+        return (column_add_source(mut ctx, owner, input), false)
+    }
+    (column_add_source(mut ctx, owner, reference), false)
+}
+
+/// Publish an output and its source edges in statement order. Preserve a
+/// partial output when metadata is incomplete. Only a proven ambiguous,
+/// unqualified projection with no transformation or rename is discarded.
+pub fn add_output(mut ctx: Context, target: Option<str>, name: str, sources: Vec<ColumnRef>,
+                  expression: Option<str>, data_type: Option<str>, aggregation: Option<AggregationInfo>,
+                  approximate: bool) -> Option<OutputColumn> {
+    let normalized = normalize_identifier(ctx.reg, name)
+    let id = column_output_node(mut ctx, target, normalized, expression, data_type, aggregation)
     for reference in sources {
         let resolved = column_match(ctx, reference, false)
         column_report(mut ctx, reference, resolved)
         if resolved is .Bound(owner) {
-            let source = column_add_source(mut ctx, owner, reference)
-            column_flow(mut ctx, source, id, expression, approximate)
+            let (source, unknown) = column_bound_source(mut ctx, owner, reference)
+            column_flow(mut ctx, source, id, expression, approximate || unknown)
         } else if resolved is .Unresolved { definite: true, .. }
             && sources.len() == 1 && expression.is_none() && reference.table.is_none()
             && normalize_identifier(ctx.reg, reference.column) == normalized
             && !ctx.scopes[ctx.scopes.len() - 1].has_table_function {
-            column_discard(mut ctx, target, id)
+            // A previous set operand can already own this position and
+            // its incoming edges. Discard only the current contribution.
+            if !(ctx.query_columns.any { prior => prior.node_id == id }) { column_discard(mut ctx, target, id) }
             return .None
         }
     }
     if sources.is_empty() { column_row_sources(mut ctx, id, expression, approximate) }
+    if ctx.reg.dialect == "duckdb" && !std.text.is_ascii(name) && ctx.projection is .Some(layout) &&
+        target == .Some(layout.owner.clone()) && ctx.node_index.lookup(layout.owner) is .Some(i) &&
+        ctx.nodes[i].node_type == "cte" {
+        normalized = rel_field_key(ctx.reg, name)
+    }
     .Some(OutputColumn { name: normalized, node_id: id, data_type: data_type.clone() })
 }

@@ -1,0 +1,205 @@
+namespace flowscope
+
+// These commands contain raw SQL or use SELECT as a command keyword
+// without exposing a SELECT statement to semantic lint rules.
+priv fn am_opaque_command(doc: LintInput, start: u64, end: u64) -> bool {
+    if lint_opaque_view(doc, start, end) { return true }
+    if doc.dialect == "databricks" && am_pair(doc.tokens, start, end, "CACHE", "SELECT") { return true }
+    if doc.dialect == "materialize" && doc.tokens[start].word("DECLARE") {
+        for i in start + 1..end {
+            if doc.tokens[i].depth == doc.tokens[start].depth && doc.tokens[i].word("FOR") {
+                return i + 1 < end && doc.tokens[i + 1].word("SUBSCRIBE")
+            }
+        }
+    }
+    false
+}
+
+// AM04 starts once per outermost SELECT, WITH or set expression. A
+// procedure, export or mutation can own several such queries, whereas a
+// subquery within a SELECT contributes only to that SELECT's result width.
+priv fn am_named_statement(doc: LintInput, start: u64, end: u64, ctes: Map<str, AmWidth>, mut checks: AmChecks) {
+    let t = doc.tokens
+    let body = lint_embedded_query(doc, start, end) ?? Span { start, end }
+    if body.start >= body.end { return }
+    let first = body.start
+    // Spark and Hive can share one leading FROM among several INSERTs.
+    if dml_from_ranges(t, first, body.end, doc.dialect) is .Some(shared) {
+        am_command_joins(doc, shared.source, mut checks)
+        let _ = am_command_queries(doc, shared.source.start, shared.laterals.end, ctes, AmScope {}, true, mut checks)
+        for branch in shared.inserts {
+            let _ = am_command_queries(doc, branch.start - 1, branch.end, ctes, AmScope {}, true, mut checks)
+        }
+        return
+    }
+    if am_query_start(t, first, body.end, doc.dialect) || t[first].word("TABLE") {
+        let shape = am_query(doc, first, body.end, ctes, AmScope { outermost: true }, mut checks)
+        if am_unknown_star(shape.stars, checks) is .Some(star) { checks.wildcards.push(star) }
+        return
+    }
+    if t[first].upper is "GRANT" | "REVOKE" | "DENY" { return }
+    let _ = am_command_queries(doc, first, body.end, ctes, AmScope {}, true, mut checks)
+}
+
+// AM04 and ST05 both start at independent query roots. Let the grammar
+// decide where the command resumes, keeping RETURNING, directory options
+// and subsequent commands outside the query. WITH options are not CTEs.
+priv fn lint_command_query(doc: LintInput, start: u64, at: u64, end: u64) -> Option<Span> {
+    let t = doc.tokens
+    // A FROM-first INSERT must carry its sources into the following
+    // SELECT. The target syntax can include column lists or BY NAME.
+    if t[at].word("FROM") && val_from_first(doc.dialect) && t[start].word("INSERT") &&
+        t[at].depth == t[start].depth {
+        let source = lint_insert_source(doc, start, end)
+        if source.start == at && source.end > at { return .Some(source) }
+    }
+    // The opening bracket of a grouped first operand belongs to the
+    // set expression. Starting at SELECT would lose the other operands.
+    if t[at].text == "(" {
+        let after = matching_paren(t, at) + 1
+        if after >= end || lint_set_rhs(t, after, end, doc.dialect).is_none() { return .None }
+    } else if t[at].word("TABLE") || lint_values_keyword(t, at, end, doc.dialect) {
+        // TABLE and VALUES on their own are not SELECT roots. Either
+        // one can begin a set expression that owns several SELECTs.
+        let left = ValParser { t: t.view_of()[..end], sql: doc.sql, dialect: doc.dialect, i: at,
+            lint_extensions: val_lint_extensions(doc.dialect) }
+        if (try val_set_operand(mut left)).is_err() || left.i >= end ||
+            lint_set_rhs(t, left.i, end, doc.dialect).is_none() { return .None }
+    } else if !lint_select_keyword(t[at], doc.dialect) && !t[at].word("WITH") &&
+        !(t[at].word("FROM") && val_from_first(doc.dialect) && at > start && (t[at - 1].upper is "(" | "AS")) {
+        return .None
+    }
+    if at > start && (t[at - 1].text == "." || t[at - 1].word("ON")) { return .None }
+    let p = ValParser { t: t.view_of()[..end], sql: doc.sql, dialect: doc.dialect, i: at }
+    if (try val_query(mut p)).is_err() {
+        if !val_lint_extensions(doc.dialect) { return .None }
+        p = ValParser { t: t.view_of()[..end], sql: doc.sql, dialect: doc.dialect, i: at, lint_extensions: true }
+        if (try val_query(mut p)).is_err() { return .None }
+    }
+    if p.i <= at { return .None }
+    .Some(Span { start: at, end: p.i })
+}
+
+priv fn am_command_queries(doc: LintInput, start: u64, end: u64, ctes: Map<str, AmWidth>,
+    scope: AmScope, roots: bool, mut checks: AmChecks, member: bool = false, first_only: bool = false) -> AmShape {
+    let t = doc.tokens
+    let result = AmShape { width: am_known_width(0), result_set: false }
+    let i = start
+    while i < end {
+        let at = i
+        i += 1
+        if (t[at].upper is "UPDATE" | "DELETE") &&
+            (at == start || (t[at - 1].upper is "AS" | "BEGIN" | "THEN" | "ELSE" | "LOOP" | ";" | "DO")) {
+            am_mutation_joins(doc, at, end, mut checks)
+            continue
+        }
+        let .Some(body) = lint_command_query(doc, start, at, end) else { continue }
+        // WITH followed by a mutation sees the mutation's SELECTs,
+        // excluding definitions private to an inner WITH clause.
+        let flattened = member || !roots && scope.with_body == .Some(start) && am_dml(t[start])
+        let shape = am_query(doc, at, body.end, ctes, AmScope { outermost: roots, ..scope }, mut checks, flattened)
+        if first_only && result.result_set { i = body.end; continue }
+        if flattened { result.members = am_merge_stats(result.members, am_members(shape, checks), false, body, mut checks) }
+        if !result.result_set {
+            result.result_set = true
+            result.width = shape.width
+            if !roots { result.stars.first = shape.stars.first.clone() }
+        } else if !result.stars.terminal && shape.width.strict.is_none() {
+            result.width.strict = .None
+        }
+        if roots {
+            if am_unknown_star(shape.stars, checks) is .Some(star) { checks.wildcards.push(star) }
+        } else { am_append_stars(mut result.stars, shape.stars) }
+        i = body.end
+    }
+    move result
+}
+
+// A BigQuery pipe operates on an existing stream. Its SELECT and LIMIT
+// stages are not SELECT statements. A subquery inside a stage can be an
+// independent query root. A WITH collects the SELECTs from the input
+// and the stages in source order, sharing the same CTE bindings.
+priv fn am_pipe_queries(doc: LintInput, start: u64, end: u64, ctes: Map<str, AmWidth>,
+    scope: AmScope, member: bool, cte: bool, mut shape: AmShape, mut checks: AmChecks) {
+    for stage in query_pipe_stages(doc.tokens, start, end, doc.dialect) {
+        if stage.start >= stage.end { continue }
+        let derived = !scope.outermost && !member && !cte
+        if query_pipe_join(doc.tokens, stage, doc.dialect) is .Some(item) && item.start > stage.start {
+            let prefix = doc.tokens[stage.start]
+            let op = AmJoin { start: stage.start, end: item.start, kind: prefix.upper.clone(), natural: prefix.word("NATURAL") }
+            am_named_join(doc, item.start, item.end, op, scope.unfiltered_select, stage.end, mut checks)
+            if derived && !shape.result_set {
+                let table = st_source(doc.tokens, item.start, item.end, item.start, false, false, doc.dialect)
+                if !table.table.is_empty() {
+                    if st_qualified_end(doc.tokens, item.start, item.end, doc.dialect) == item.start + 1 &&
+                        ctes.lookup(upper(doc.tokens[item.start].text)) is .Some(width) {
+                        shape = AmShape { width }
+                    } else if !scope.value_stream { shape = AmShape {} }
+                }
+            }
+        } else if scope.clauses && scope.refs && am_pair(doc.tokens, stage.start, stage.end, "ORDER", "BY") {
+            // The command walk below owns subqueries in the order list.
+            let order = am_order_items(doc, stage.start + 2, stage.end, false)
+            am_apply_refs(order.refs, am_order_span(doc, stage.start, stage.end), mut checks)
+        }
+        let part = am_command_queries(doc, stage.start + 1, stage.end, ctes, scope, scope.outermost && !member,
+            mut checks, member, cte || derived)
+        if !part.result_set || !(member || cte || derived) { continue }
+        if !shape.result_set {
+            shape = move part
+        } else if member {
+            shape.members = am_merge_stats(am_members(shape, checks), am_members(part, checks), false, stage, mut checks)
+            am_append_stars(mut shape.stars, part.stars)
+        }
+    }
+}
+
+// The native T-SQL parser can stop at the first scalar in k = k=k
+// without failing. Read the full lint assignment before looking for
+// OUTPUT or FROM. Other dialects prefer their native source boundaries
+// and retry with the same extensions available to the lint parser.
+priv fn lint_mutation_ranges(t: Vec<Token>, start: u64, end: u64, dialect: str) -> Option<DmlMutation> {
+    if start >= end || !(t[start].upper is "UPDATE" | "DELETE") { return .None }
+    let first = dialect_family(dialect) == "mssql"
+    for extensions in [first, !first] {
+        if extensions && !val_lint_extensions(dialect) { continue }
+        let ranges = if t[start].word("UPDATE") {
+            try dml_update_ranges(t, start + 1, end, dialect, extensions)
+        } else { try dml_delete_ranges(t, start + 1, end, dialect, extensions) }
+        if ranges is .Ok(mutation) { return .Some(mutation) }
+    }
+    .None
+}
+
+// UPDATE and DELETE can have joins on both sides of SET. AM05 checks
+// those operators, AM08 needs a containing SELECT. Query bodies within
+// either table list are visited independently by am_command_queries.
+priv fn am_mutation_joins(doc: LintInput, start: u64, end: u64, mut checks: AmChecks) {
+    let .Some(mutation) = lint_mutation_ranges(doc.tokens, start, end, doc.dialect) else { return }
+    for range in [mutation.target, mutation.source] { am_command_joins(doc, range, mut checks) }
+}
+
+priv fn am_command_joins(doc: LintInput, range: Span, mut checks: AmChecks) {
+    let t = doc.tokens
+    let groups: Vec<Span> = [range]
+    while groups.try_pop() is .Some(group) {
+        let factor = true
+        let i = group.start
+        while i < group.end {
+            let op = am_from_boundary(doc, i, group.end, t[group.start].depth)
+            // A parenthesis at a table position can enclose a join list.
+            // Skip expressions, USING keys and separately visited SELECTs.
+            if factor && lint_odbc_source(t, i, op.start, doc.dialect) is .Some(body) {
+                groups.push(body)
+            } else if factor && t[i].text == "(" {
+                let close = matching_paren(t, i)
+                if i + 1 < close && close < op.start && !am_is_subquery(t, i + 1, close, doc.dialect) {
+                    groups.push(Span { start: i + 1, end: close })
+                }
+            }
+            factor = !op.kind.is_empty() || (op.start < group.end && t[op.start].text == ",")
+            if !op.kind.is_empty() { am_named_join(doc, op.end, group.end, op, false, group.end, mut checks) }
+            i = op.end
+        }
+    }
+}

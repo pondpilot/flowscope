@@ -1,0 +1,51 @@
+namespace flowscope
+
+// MariaDB shares the directed group list between GROUP BY and window
+// PARTITION BY. NULLS FIRST and LAST are absent from both productions.
+priv fn val_mariadb_group_list(mut p: ValParser) fails { ValError } {
+    loop {
+        val_expr(mut p)?
+        if !val_take(mut p, "ASC") { let _ = val_take(mut p, "DESC") }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_mysql_group_by(mut p: ValParser) fails { ValError } {
+    if val_matches(p, "ALL") && !val_mysql_qualifier(p) {
+        if !p.lint_extensions || p.dialect == "mariadb" { fail val_expected(p, "a grouping expression") }
+        p.i += 1
+        return
+    }
+    if p.dialect == "mariadb" { val_mariadb_group_list(mut p)? }
+    else if p.lint_extensions {
+        loop {
+            if val_pair(mut p, "GROUPING", "SETS") { let _ = val_group_tuples(mut p, true)? }
+            else { val_expr(mut p)? }
+            if !val_take(mut p, ",") { break }
+        }
+    } else { val_expr_list(mut p)? }
+    let _ = val_pair(mut p, "WITH", "ROLLUP")
+}
+
+// MySQL takes a numeric literal, parameter marker or INTERVAL expression.
+// MariaDB uses the literal production, including text and temporal literals.
+priv fn val_mysql_window_offset(mut p: ValParser, range: bool) fails { ValError } {
+    if p.dialect == "mariadb" {
+        if val_mysql_literal(mut p)? { return }
+    } else if val_kind(p, "number") && !val_mysql_hex_literal(p) && !val_mysql_bit_literal(p) ||
+        val_matches(p, "?") {
+        p.i += 1
+        return
+    } else if val_plain_literal(p) && p.t[p.i].text.starts_with("'") {
+        // Keep quoted RANGE intervals with an implicit INTERVAL keyword.
+        if !range { fail val_error(p, "INTERVAL requires a unit after the literal value") }
+        val_interval_value(mut p)?
+        return
+    }
+    if (p.dialect == "mysql" || p.lint_extensions) && val_take(mut p, "INTERVAL") {
+        val_expr(mut p)?
+        if !val_mysql_interval_unit(val_key(p)) { fail val_expected(p, "an interval unit") }
+        p.i += 1
+    } else if p.lint_extensions && val_mysql_label_at(p) { p.i += 1 }
+    else { fail val_expected(p, "a window frame offset") }
+}

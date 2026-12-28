@@ -8,17 +8,40 @@ priv struct AmReferences {
     explicit: bool = false
 }
 
-priv fn am_numeric_reference(token: Token) -> bool {
-    // sqlparser parses 0x... as a hex string literal.
-    token.kind == "number" && !token.upper.starts_with("0X")
+priv fn am_numeric_reference(token: Token, dialect: str = "generic") -> bool {
+    if token.kind != "number" { return false }
+    // Hexadecimal and exponent spellings can be bare identifiers where
+    // the dialect's numeric literal grammar does not consume the suffix.
+    if token.upper.starts_with("0X") {
+        return dialect_family(dialect) is "postgres" | "bigquery" | "clickhouse" | "duckdb" | "mssql"
+    }
+    if dialect != "generic" && token.upper.contains("E") && !token.upper.contains(".") &&
+        !token.upper.contains("+") && !token.upper.contains("-") {
+        return dialect_family(dialect) is "postgres" | "bigquery" | "clickhouse" | "duckdb" | "mssql" |
+            "snowflake" | "vertica"
+    }
+    true
 }
 
-priv fn am_apply_refs(refs: AmReferences, mut checks: AmChecks) {
+// SQLFluff gives a bare parameter its own segment in these dialects.
+// It sets no AM06 precedent. A larger expression containing it still does.
+priv fn am_parameter_reference(t: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
+    if start >= end || !(dialect is "bigquery" | "sqlite") { return false }
+    if end == start + 2 && (t[start].text is "@" | ":" | r"$") && t[start + 1].ident() { return true }
+    if end != start + 1 { return false }
+    let name = t[start].text
+    if name.starts_with("?") || (name.starts_with("@") && !name.starts_with("@@")) { return true }
+    // SQLite binds :name as one token. A postfix :: cast is an
+    // operator on the preceding expression, never a bound value.
+    dialect == "sqlite" && (name.starts_with(":") && name != "::" || name.starts_with(r"$"))
+}
+
+priv fn am_apply_refs(refs: AmReferences, clause: Span, mut checks: AmChecks) {
     if !refs.implicit && !refs.explicit { return }
     let style = if refs.implicit { "implicit" } else { "explicit" }
     if (refs.implicit && refs.explicit) ||
         (!checks.reference_style.is_empty() && checks.reference_style != style) {
-        checks.mixed_refs += 1
+        checks.mixed_refs.push(clause)
     } else if checks.reference_style.is_empty() {
         // Consistent mode records only the first unmixed clause. An offending
         // clause doesn't change the precedent for subsequent subqueries.
@@ -26,12 +49,17 @@ priv fn am_apply_refs(refs: AmReferences, mut checks: AmChecks) {
     }
 }
 
-priv fn am_item_end(tokens: Vec<Token>, start: u64, end: u64) -> u64 {
+priv fn am_item_end(tokens: Vec<Token>, start: u64, end: u64, dialect: str = "") -> u64 {
     if start >= end { return end }
     let depth = tokens[start].depth
     let brackets: u64 = 0
+    let type_end = start
     for i in start..end {
-        if tokens[i].depth != depth { continue }
+        if tokens[i].depth != depth || i < type_end { continue }
+        if !dialect.is_empty() {
+            type_end = lint_angle_type_end(tokens, i, end, dialect)
+            if i < type_end { continue }
+        }
         match tokens[i].text {
             "[" | "{" => brackets += 1,
             "]" | "}" if brackets > 0 => brackets -= 1,
@@ -42,19 +70,50 @@ priv fn am_item_end(tokens: Vec<Token>, start: u64, end: u64) -> u64 {
     end
 }
 
-priv fn am_grouping_dialect(dialect: str) -> bool {
-    match dialect {
-        "generic" | "bigquery" | "clickhouse" | "databricks" | "duckdb" | "oracle" |
-        "postgres" | "snowflake" => true,
-        _ => false,
+// Grouping by additional expressions can still leave multiple rows per
+// DISTINCT ON key. Compare complete expressions, ignoring whitespace and
+// comments, without flattening commas inside a call into separate terms.
+priv fn am_distinct_redundant(tokens: Vec<Token>, distinct: u64, group: u64, end: u64, dialect: str) -> bool {
+    // Only dialects with an ON list in the SELECT modifier group by
+    // the distinct keys. Elsewhere ON (...) belongs to the projection.
+    if !lint_distinct_on(dialect) { return true }
+    if distinct + 2 >= group || !tokens[distinct + 1].word("ON") || tokens[distinct + 2].text != "(" {
+        return true
     }
+    if group >= end || tokens[group].word("ALL") { return false }
+    let close = matching_paren(tokens, distinct + 2)
+    if close >= group { return false }
+    let keys: Set<str> = []
+    let i = distinct + 3
+    while i < close {
+        let stop = am_item_end(tokens, i, close)
+        let key = ""
+        for k in i..stop { key.push(tokens[k].upper) }
+        let _ = keys.insert(move key)
+        i = stop + 1
+    }
+    i = group
+    while i < end {
+        let stop = am_item_end(tokens, i, end)
+        let term = ""
+        for k in i..stop { term.push(tokens[k].upper) }
+        if !keys.contains(term) { return false }
+        i = stop + 1
+    }
+    true
 }
 
 priv fn am_group_items(tokens: Vec<Token>, start: u64, end: u64, grouping: bool,
-    inside_set: bool, mut refs: AmReferences) {
+    inside_set: bool, mut refs: AmReferences, dialect: str = "generic") {
     let i = start
     while i < end {
         let stop = am_item_end(tokens, i, end)
+        // () requests a grand total and contains no column reference.
+        if (dialect != "generic" && stop == i + 2 && tokens[i].text == "(" && tokens[i + 1].text == ")") ||
+            am_parameter_reference(tokens, i, stop, dialect) {
+            i = stop + 1
+            continue
+        }
         let open = i
         if grouping && (tokens[i].word("ROLLUP") || tokens[i].word("CUBE")) {
             open += 1
@@ -64,7 +123,7 @@ priv fn am_group_items(tokens: Vec<Token>, start: u64, end: u64, grouping: bool,
         if (open > i || inside_set) && open < stop && tokens[open].text == "(" &&
             matching_paren(tokens, open) == stop - 1 && tokens[open].depth < AM_MAX_DEPTH {
             am_group_items(tokens, open + 1, stop - 1, false, open > i, mut refs)
-        } else if stop == i + 1 && am_numeric_reference(tokens[i]) {
+        } else if stop == i + 1 && am_numeric_reference(tokens[i], dialect) {
             refs.implicit = true
         } else if stop > i {
             refs.explicit = true
@@ -73,8 +132,64 @@ priv fn am_group_items(tokens: Vec<Token>, start: u64, end: u64, grouping: bool,
     }
 }
 
+// GROUP BY and the expression lists inside ROLLUP, CUBE and GROUPING
+// SETS are separate AM06 scopes. SQLFluff checks the outer clause first.
+priv fn am_group_lists(doc: LintInput, start: u64, end: u64, mut checks: AmChecks) {
+    let tokens = doc.tokens
+    let family = dialect_family(doc.dialect)
+    // Some grammars only recognize ROLLUP or CUBE as grouping clauses
+    // when they make up the whole GROUP BY. Otherwise they are functions.
+    let mixed = (family is "postgres" | "databricks" | "mssql" | "duckdb" | "exasol" | "redshift" | "snowflake") ||
+        doc.dialect == "athena"
+    let refs = AmReferences {}
+    let lists: Vec<(u64, u64)> = []
+    let i = start
+    if family == "mssql" && tokens[i].word("ALL") { i += 1 }
+    while i < end {
+        let stop = am_item_end(tokens, i, end)
+        let next = stop + 1
+        let sets = am_pair(tokens, i, stop, "GROUPING", "SETS")
+        let rollup = (tokens[i].word("ROLLUP") || tokens[i].word("CUBE")) &&
+            (mixed || (i == start && stop == end && !(doc.dialect is "mariadb" | "vertica")))
+        let open = if sets { i + 2 } else if rollup { i + 1 } else { i }
+        if open > i && open + 1 < stop && tokens[open].text == "(" &&
+            matching_paren(tokens, open) == stop - 1 {
+            if !sets || doc.dialect != "snowflake" { lists.push((open + 1, stop - 1)) }
+        } else {
+            let term = stop
+            for p in i..stop {
+                if tokens[p].depth != tokens[i].depth { continue }
+                if p > i && (family is "hive" | "databricks") && am_pair(tokens, p, stop, "GROUPING", "SETS") {
+                    // Hive and Spark also accept GROUPING SETS as a
+                    // suffix of an ordinary list, without a comma.
+                    next = p
+                    term = p
+                    break
+                }
+                if tokens[p].word("WITH") {
+                    term = p
+                    break
+                }
+            }
+            am_group_items(tokens, i, term, false, false, mut refs, doc.dialect)
+        }
+        i = next
+    }
+    am_apply_refs(refs, Span { start: tokens[start - 2].start, end: tokens[end - 1].end }, mut checks)
+    for (lo, hi) in lists {
+        if lo >= hi { continue }
+        let inner = AmReferences {}
+        am_group_items(tokens, lo, hi, false, false, mut inner, doc.dialect)
+        am_apply_refs(inner, Span { start: tokens[lo].start, end: tokens[hi - 1].end }, mut checks)
+    }
+}
+
 priv fn am_group_refs(doc: LintInput, start: u64, end: u64, mut checks: AmChecks) {
-    if start >= end || doc.tokens[start].word("ALL") { return }
+    if start >= end || (doc.tokens[start].word("ALL") && dialect_family(doc.dialect) != "mssql") { return }
+    if doc.dialect != "generic" {
+        am_group_lists(doc, start, end, mut checks)
+        return
+    }
     let refs = AmReferences {}
     let stop = end
     for i in start + 1..end {
@@ -86,20 +201,22 @@ priv fn am_group_refs(doc: LintInput, start: u64, end: u64, mut checks: AmChecks
             break
         }
     }
-    am_group_items(doc.tokens, start, stop, am_grouping_dialect(doc.dialect), false, mut refs)
-    am_apply_refs(refs, mut checks)
+    am_group_items(doc.tokens, start, stop, true, false, mut refs)
+    am_apply_refs(refs, Span { start: doc.tokens[start - 2].start, end: doc.tokens[end - 1].end }, mut checks)
 }
 
 priv fn am_group_clause(doc: LintInput, start: u64, end: u64, ctes: Map<str, AmWidth>,
     scope: AmScope, mut checks: AmChecks) {
     if scope.refs { am_group_refs(doc, start, end, mut checks) }
-    // AM06 classifies grouping sets, but the expression visitors don't
-    // descend into those AST nodes or group modifiers.
-    let grouping = am_grouping_dialect(doc.dialect)
+    // Only the generic expression visitor skips grouping set nodes.
+    if doc.dialect != "generic" {
+        am_expr_queries(doc, start, end, ctes, scope, mut checks)
+        return
+    }
     let i = start
     while i < end {
         let stop = am_item_end(doc.tokens, i, end)
-        if !grouping || !(doc.tokens[i].word("ROLLUP") || doc.tokens[i].word("CUBE") ||
+        if !(doc.tokens[i].word("ROLLUP") || doc.tokens[i].word("CUBE") ||
             am_pair(doc.tokens, i, stop, "GROUPING", "SETS")) {
             am_expr_queries(doc, i, stop, ctes, AmScope { refs: false, ..scope }, mut checks)
         }
@@ -123,11 +240,53 @@ priv fn am_fix_item_end(tokens: Vec<Token>, start: u64, end: u64) -> u64 {
     end
 }
 
-priv fn am_order_items(tokens: Vec<Token>, start: u64, end: u64, fixes: bool) -> AmOrder {
+// AM03 only sees direct column references. The first name of a path
+// must be an identifier. Snowflake applies that rule to each component.
+priv fn am_order_column(t: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
+    if start >= end { return false }
+    let first = t[start]
+    let family = dialect_family(dialect)
+    if start + 1 == end {
+        if first.kind == "number" { return !am_numeric_reference(first, dialect) }
+        if first.kind == "string" {
+            if dialect == "snowflake" { return first.text.starts_with(r"$") && !first.text.ends_with(r"$") }
+            return (family is "clickhouse" | "sqlite" | "databricks") &&
+                (first.text.starts_with("'") || first.text.starts_with("\""))
+        }
+    }
+    if start + 1 < end && first.end == t[start + 1].start &&
+        ((dialect == "snowflake" && first.text == "@") || (dialect == "databricks" && first.text == ":")) {
+        return qualified_end(t, start + 1) == end
+    }
+    let path = st_qualified_end(t, start, end, dialect)
+    if path != end {
+        if family != "mssql" { return false }
+        if path > start && path + 1 == end && t[path].text == "." { return true }
+        let .Some((_, stop)) = al_rf_accessor(t, start, path, end, dialect) else { return false }
+        if stop != end { return false }
+    }
+    if first.text.starts_with("@") {
+        if family == "mssql" { return !first.text.starts_with("@@") }
+        if family is "mysql" | "duckdb" | "sqlite" | "bigquery" { return false }
+    }
+    let mask = rf_dialect_bit(dialect) << 32
+    for i in start..end {
+        if t[i].kind == "word" && (rf_keyword_mask(RF_KEYWORDS, t[i].upper) & mask) != 0 { return false }
+        if !(dialect is "snowflake" | "sparksql") { break }
+    }
+    true
+}
+
+priv fn am_order_items(doc: LintInput, start: u64, end: u64, fixes: bool) -> AmOrder {
+    let tokens = doc.tokens
+    let columns_only = fixes && doc.dialect != "generic"
+    let family = dialect_family(doc.dialect)
     let order = AmOrder {}
+    let pending = false
+    let blocked = false
     let i = start
     while i < end {
-        let stop = if fixes { am_fix_item_end(tokens, i, end) } else { am_item_end(tokens, i, end) }
+        let stop = if fixes && !columns_only { am_fix_item_end(tokens, i, end) } else { am_item_end(tokens, i, end) }
         if stop == i {
             i += 1
             continue
@@ -135,76 +294,217 @@ priv fn am_order_items(tokens: Vec<Token>, start: u64, end: u64, fixes: bool) ->
         let expr_end = stop
         let insert = tokens[stop - 1].end
         let directed = false
+        let custom = false
         for p in i..stop {
             if tokens[p].depth != tokens[i].depth { continue }
             if tokens[p].word("ASC") || tokens[p].word("DESC") {
-                if fixes || (p > i && tokens[p - 1].text != "." &&
+                if (fixes && !columns_only) || (p > i && tokens[p - 1].text != "." &&
                     (p + 1 == stop || tokens[p + 1].word("NULLS") || tokens[p + 1].word("WITH"))) {
                     directed = true
                     expr_end = std.num.min(expr_end, p)
+                } else if family == "mssql" && p > i && tokens[p - 1].text == "." && p + 1 == stop {
+                    // T-SQL also allows an omitted final name before the direction.
+                    directed = true
                 }
-            } else if p > i && tokens[p].word("NULLS") {
+            } else if family == "postgres" && p > i && tokens[p].word("USING") && tokens[p - 1].text != "." {
+                custom = true
+                expr_end = std.num.min(expr_end, p)
+            } else if p > i && tokens[p].word("NULLS") && (!columns_only || (tokens[p - 1].text != "." &&
+                p + 1 < stop && (tokens[p + 1].upper is "LAST" | "FIRST"))) {
                 insert = tokens[p - 1].end
                 expr_end = std.num.min(expr_end, p)
             } else if am_pair(tokens, p, stop, "WITH", "FILL") {
                 expr_end = std.num.min(expr_end, p)
             }
         }
+        let ignored = am_parameter_reference(tokens, i, expr_end, doc.dialect) ||
+            (doc.dialect == "snowflake" && expr_end == i + 1 && (tokens[i].upper is "TRUE" | "FALSE"))
+        if columns_only {
+            // A direction remains pending until a comma follows a direct
+            // column. Commas after expressions do not reset it.
+            directed = directed || pending
+            if ignored || !am_order_column(tokens, i, expr_end, doc.dialect) {
+                pending = directed
+                i = stop + 1
+                continue
+            }
+            pending = false
+            insert = tokens[expr_end - 1].end
+        }
         if directed {
             order.directed = true
         } else {
             order.undirected = true
             if fixes {
+                // ASC and PostgreSQL USING are mutually exclusive. Keep
+                // this clause diagnostic-only instead of partially fixing it.
+                // T-SQL lint may accept an omitted final path component.
+                // Do not turn the direction into a field name after a dot.
+                blocked = blocked || custom || (family == "mssql" && expr_end > i && tokens[expr_end - 1].text == ".")
                 order.edits.push(IssuePatchEdit { span: Span { start: insert, end: insert }, replacement: " ASC" })
             }
         }
-        if expr_end == i + 1 && am_numeric_reference(tokens[i]) {
+        if expr_end == i + 1 && am_numeric_reference(tokens[i], doc.dialect) {
             order.refs.implicit = true
-        } else {
+        } else if !ignored {
             order.refs.explicit = true
         }
         i = stop + 1
     }
+    if blocked { order.edits.clear() }
     move order
 }
 
-priv fn am_order_clause(doc: LintInput, start: u64, end: u64, refs: bool, mut checks: AmChecks) {
-    if start >= end { return }
-    if (doc.dialect == "duckdb" || doc.dialect == "clickhouse") && doc.tokens[start].word("ALL") { return }
-    let order = am_order_items(doc.tokens, start, end, false)
-    if order.directed && order.undirected { checks.mixed_order += 1 }
-    if refs { am_apply_refs(order.refs, mut checks) }
+priv fn am_order_start(doc: LintInput, order: u64, end: u64) -> u64 {
+    if order >= end || !doc.tokens[order].word("ORDER") { return end }
+    if doc.dialect == "oracle" && am_pair(doc.tokens, order + 1, end, "SIBLINGS", "BY") { return order + 3 }
+    if order + 1 >= end || !doc.tokens[order + 1].word("BY") { return end }
+    if order >= 2 && dialect_family(doc.dialect) == "mysql" && doc.tokens[order - 1].word("FOR") &&
+        (doc.tokens[order - 2].upper is "INDEX" | "KEY") { return end }
+    order + 2
 }
 
-priv fn am_order_end(tokens: Vec<Token>, start: u64, end: u64) -> u64 {
+priv fn am_order_clause(doc: LintInput, keyword: u64, end: u64, ctes: Map<str, AmWidth>,
+    scope: AmScope, mut checks: AmChecks) {
+    let start = am_order_start(doc, keyword, end)
+    if start >= end { return }
+    if (doc.dialect is "duckdb" | "clickhouse" | "fabric") && doc.tokens[start].word("ALL") { return }
+    let stop = if doc.dialect == "generic" { end } else { am_order_end(doc, start, end) }
+    if stop <= start { return }
+    if scope.refs || doc.dialect == "generic" {
+        let order = am_order_items(doc, start, stop, false)
+        if order.directed && order.undirected { checks.mixed_order += 1 }
+        if scope.refs { am_apply_refs(order.refs, am_order_span(doc, keyword, stop), mut checks) }
+    }
+    // The containing clause establishes the AM06 convention before its
+    // child queries. Subqueries still have their own joins and limits.
+    if doc.dialect != "generic" { am_expr_queries(doc, start, stop, ctes, scope, mut checks) }
+}
+
+// T-SQL paging belongs to the ORDER BY segment but contributes no items
+// to the order list. OPTION (...) is a sibling of that segment.
+priv fn am_order_span(doc: LintInput, order: u64, end: u64) -> Span {
+    let stop = end
+    if dialect_family(doc.dialect) == "mssql" && end < doc.tokens.len() && doc.tokens[end].word("OFFSET") {
+        let p = ValParser { t: doc.tokens.view_of(), sql: doc.sql, dialect: doc.dialect, i: end + 1 }
+        if (try val_mssql_paging(mut p)).is_ok() { stop = p.i }
+    }
+    Span { start: doc.tokens[order].start, end: doc.tokens[stop - 1].end }
+}
+
+// These query options also terminate the final JOIN predicate and
+// projection. Callers first exclude qualified names and operand slots.
+priv fn lint_query_option(t: Vec<Token>, i: u64, end: u64, dialect: str) -> bool {
+    if i + 1 >= end { return false }
+    match t[i].upper {
+        "SETTINGS" | "FORMAT" => dialect == "clickhouse" && t[i + 1].text != "," && !t[i + 1].word("FROM"),
+        "OPTION" => dialect_family(dialect) == "mssql" && t[i + 1].text == "(",
+        "LOCK" => dialect_family(dialect) == "mysql" && t[i + 1].word("IN") &&
+            am_pair(t, i + 2, end, "SHARE", "MODE"),
+        "WITH" => dialect == "db2" && (t[i + 1].upper is "UR" | "CS" | "RR" | "RS"),
+        _ => false,
+    }
+}
+
+priv fn am_function_order(doc: LintInput) -> bool {
+    (doc.dialect is "sqlite" | "trino") || dialect_family(doc.dialect) == "mssql"
+}
+
+// DB2's ADD MATERIALIZED QUERY (...) supplies the rows of an existing
+// table. QUERY here introduces a complete query with ordinary lists.
+priv fn lint_db2_materialized_query(doc: LintInput, open: u64) -> bool {
+    doc.dialect == "db2" && open >= 3 && doc.tokens[open - 1].word("QUERY") &&
+        am_pair(doc.tokens, open - 3, open, "ADD", "MATERIALIZED")
+}
+
+// Expressions, argument lists and IN lists have different comma
+// boundaries from a parenthesized query. In a projection EXISTS can be
+// parsed as a function, whereas WHERE EXISTS uses a query predicate.
+priv fn am_argument_list(doc: LintInput, open: u64) -> bool {
+    let t = doc.tokens
+    if open == 0 || !t[open - 1].ident() || lint_db2_materialized_query(doc, open) { return false }
+    match t[open - 1].upper {
+        "BY" | "QUALIFY" => false,
+        "ARRAY" if doc.dialect == "bigquery" => false,
+        "ALL" => open > 1 && t[open - 2].kind == "operator",
+        "IN" => doc.dialect != "duckdb",
+        "EXISTS" => open > 1 && (lint_select_keyword(t[open - 2], doc.dialect) ||
+            (t[open - 2].upper is "," | "DISTINCT")),
+        _ => cp_function(t.view_of(), open - 1, doc.dialect),
+    }
+}
+
+// In f(SELECT ... ORDER BY a, b), a comma can begin a new argument.
+// If SELECT ended at an earlier comma, ORDER BY belongs to the call
+// and owns the complete key list. A later SELECT starts its own list.
+priv fn am_order_argument(doc: LintInput, by: u64) -> bool {
+    let t = doc.tokens
+    if t[by].depth == 0 || am_function_order(doc) { return false }
+    let open = by
+    while open > 0 && t[open].depth >= t[by].depth { open -= 1 }
+    if open == 0 || t[open].text != "(" || open + 1 >= by ||
+        !st_argument_call(t.view_of(), open, doc.dialect) { return false }
+    let first = by
+    for i in open + 1..by {
+        if t[i].depth != t[by].depth || t[i - 1].text == "." { continue }
+        if lint_set_operator(t[i]) { return false }
+        if lint_select_keyword(t[i], doc.dialect) || t[i].word("WITH") ||
+            doc.dialect == "duckdb" && t[i].word("FROM") { first = i }
+    }
+    first < by && val_lint_call_query_end(t.view_of(), first, by + 1, doc.dialect) > by
+}
+
+priv fn am_order_end(doc: LintInput, start: u64, end: u64) -> u64 {
     if start >= end { return end }
-    for i in start..end {
+    let tokens = doc.tokens
+    let named = doc.dialect != "generic"
+    let stop = if named && am_order_argument(doc, start - 1) { am_item_end(tokens, start, end) } else { end }
+    for i in start..stop {
         if tokens[i].depth < tokens[start].depth { return i }
         if tokens[i].depth != tokens[start].depth { continue }
+        if doc.dialect == "bigquery" && tokens[i].text == "|>" { return i }
+        if i > start && tokens[i - 1].text == "." && tokens[i].word("OPTION") &&
+            lint_query_option(tokens, i, end, doc.dialect) { return i }
+        if named && am_operand_position(tokens, i) { continue }
+        if named && ((tokens[i].upper is "ROWS" | "RANGE" | "GROUPS") ||
+            (doc.dialect == "duckdb" && am_pair(tokens, i, end, "USING", "SAMPLE")) ||
+            lint_query_option(tokens, i, end, doc.dialect) || (dialect_family(doc.dialect) == "mssql" && tokens[i].word("NULLS"))) {
+            return i
+        }
         match tokens[i].upper {
             ";" | "LIMIT" | "OFFSET" | "FETCH" | "UNION" | "EXCEPT" | "INTERSECT" |
             "WINDOW" | "INTO" | "FOR" => return i,
             _ => (),
         }
     }
-    end
+    stop
 }
 
-priv fn am_order_fixes(tokens: Vec<Token>, start: u64, end: u64) -> Vec<AmFix> {
+priv fn am_order_fixes(doc: LintInput, start: u64, end: u64) -> Vec<AmFix> {
+    let tokens = doc.tokens
+    let named = doc.dialect != "generic"
     let fixes: Vec<AmFix> = []
     let i = start
     while i + 2 < end {
-        if !am_pair(tokens, i, end, "ORDER", "BY") {
+        let first = am_order_start(doc, i, end)
+        if first >= end ||
+            (doc.dialect == "bigquery" && i >= start + 2 && am_pair(tokens, i - 2, end, "GROUP", "AND")) {
             i += 1
             continue
         }
-        let stop = am_order_end(tokens, i + 2, end)
-        let order = am_order_items(tokens, i + 2, stop, true)
+        let stop = am_order_end(doc, first, end)
+        if dialect_family(doc.dialect) == "mysql" && tokens[i].depth > 0 {
+            let sep = rf_next_keyword(tokens, first, stop, tokens[i].depth, "SEPARATOR")
+            if sep + 1 < stop && tokens[sep + 1].kind == "string" { stop = sep }
+        }
+        let order = am_order_items(doc, first, stop, true)
         if order.directed && order.undirected {
-            let span = Span { start: tokens[i].start, end: tokens[stop - 1].end }
+            let span = am_order_span(doc, i, stop)
+            if named && (!lint_matches_literal_token(doc, tokens[i]) || !lint_is_literal(doc, span)) { order.edits.clear() }
             fixes.push(AmFix { span, edits: order.edits })
         }
-        i = stop
+        // Nested ORDER BY clauses (e.g. in a window) are independent.
+        i = if named { first } else { stop }
     }
     move fixes
 }

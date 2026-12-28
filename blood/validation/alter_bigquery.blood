@@ -1,0 +1,89 @@
+namespace flowscope
+
+// Ordinary datasets can add and drop replicas. External schemas,
+// databases and sequences share only the settings and rename actions.
+priv fn val_bigquery_alter_settings(mut p: ValParser) fails { ValError } {
+    let dataset = val_matches(p, "SCHEMA")
+    let _ = val_take(mut p, "EXTERNAL")
+    p.i += 1
+    let _ = val_pair(mut p, "IF", "EXISTS")
+    if dataset { val_bigquery_object_path(mut p)? }
+    else { val_bigquery_path(mut p)? }
+    if dataset && val_pair(mut p, "ADD", "REPLICA") {
+        val_bigquery_identifier(mut p)?
+        if val_take(mut p, "OPTIONS") { val_sql_options(mut p)? }
+    } else if dataset && val_pair(mut p, "DROP", "REPLICA") {
+        val_bigquery_identifier(mut p)?
+    } else if val_pair(mut p, "RENAME", "TO") { val_bigquery_path(mut p)? }
+    else {
+        loop {
+            val_need(mut p, "SET")?
+            if val_take(mut p, "OPTIONS") { val_sql_options(mut p)? }
+            else {
+                val_need(mut p, "DEFAULT")?
+                val_need(mut p, "COLLATE")?
+                val_bigquery_text_or_parameter(mut p)?
+            }
+            if !val_take(mut p, ",") { break }
+        }
+    }
+}
+
+priv fn val_bigquery_alter_table(mut p: ValParser) fails { ValError } {
+    let _ = val_pair(mut p, "IF", "EXISTS")
+    val_table_name(mut p)?
+    loop {
+        if val_take(mut p, "ADD") {
+            if !val_bigquery_constraint(mut p, true)? {
+                val_need(mut p, "COLUMN")?
+                val_if_not_exists(mut p)
+                val_bigquery_column(mut p)?
+            }
+        } else if val_take(mut p, "DROP") {
+            if val_pair(mut p, "PRIMARY", "KEY") {
+                let _ = val_pair(mut p, "IF", "EXISTS")
+            } else {
+                if !val_take(mut p, "CONSTRAINT") { val_need(mut p, "COLUMN")? }
+                let _ = val_pair(mut p, "IF", "EXISTS")
+                val_bigquery_identifier(mut p)?
+            }
+        } else if val_take(mut p, "RENAME") {
+            if val_take(mut p, "TO") { val_table_name(mut p)? }
+            else {
+                val_need(mut p, "COLUMN")?
+                let _ = val_pair(mut p, "IF", "EXISTS")
+                val_bigquery_identifier(mut p)?
+                val_need(mut p, "TO")?
+                val_bigquery_identifier(mut p)?
+            }
+        } else if val_take(mut p, "ALTER") {
+            val_need(mut p, "COLUMN")?
+            let _ = val_pair(mut p, "IF", "EXISTS")
+            val_bigquery_alter_column(mut p)?
+        } else if val_pair(mut p, "SET", "OPTIONS") {
+            val_sql_options(mut p, false)?
+        } else if val_triple(mut p, "SET", "DEFAULT", "COLLATE") {
+            val_bigquery_text_or_parameter(mut p)?
+        } else { fail val_expected(p, "a BigQuery ALTER TABLE action") }
+        if !val_take(mut p, ",") { return }
+    }
+}
+
+priv fn val_bigquery_alter_column(mut p: ValParser) fails { ValError } {
+    val_bigquery_identifier(mut p)?
+    if val_take(mut p, "DROP") {
+        if !val_pair(mut p, "NOT", "NULL") && !val_take(mut p, "DEFAULT") && !val_take(mut p, "GENERATED") {
+            fail val_expected(p, "NOT NULL, DEFAULT or GENERATED")
+        }
+        return
+    }
+    val_need(mut p, "SET")?
+    if val_take(mut p, "OPTIONS") { val_sql_options(mut p, false)? }
+    else if val_take(mut p, "DEFAULT") { val_expr(mut p)? }
+    else if val_matches(p, "GENERATED") { val_bigquery_generated(mut p, true)? }
+    else if val_pair(mut p, "DATA", "TYPE") {
+        val_bigquery_data_type(mut p, true)?
+        let _ = val_pair(mut p, "NOT", "NULL")
+        if val_take(mut p, "OPTIONS") { val_sql_options(mut p)? }
+    } else { fail val_expected(p, "DATA TYPE, DEFAULT, GENERATED or OPTIONS") }
+}

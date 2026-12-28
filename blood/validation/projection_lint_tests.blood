@@ -1,0 +1,71 @@
+namespace flowscope
+
+test "SQLFluff treats a qualified wildcard as a whole-row expression" {
+    for dialect in ["ansi", "mysql", "sqlite", "trino", "redshift", "snowflake"] {
+        for sql in [
+            "SELECT t.* + 1 AS score FROM t", "SELECT f(t.* + 1, x) FROM t",
+            "SELECT 1 FROM t WHERE t./* row */* IS NULL",
+        ] {
+            check_query_lint_only(sql, dialect)
+        }
+    }
+    check_query_lint_only("SELECT 1 + t.* FROM t", "ansi")
+    check_val_accept("SELECT 1 + t.* FROM t", "snowflake")
+    check_query_lint_only("SELECT count(t.* + 1) FROM t", "mssql")
+    check_query_lint_only("SELECT f(t.*, x) FROM t", "trino")
+    check_query_lint_only("SELECT (t).* + 1, ds.t.* + 2 FROM ds.t", "bigquery")
+    check_query_lint_only("SELECT f(* + 1, x) FROM t", "ansi")
+    check_query_lint_only("SELECT NEW.* ~ 'row' FROM t", "trino")
+}
+
+test "SQLFluff projection labels apply to a whole row and can list its fields" {
+    for dialect in ["ansi", "mysql", "sqlite", "trino", "snowflake", "redshift"] {
+        for sql in ["SELECT t.* AS z FROM t", "SELECT t.* label(a,b) FROM t"] {
+            check_query_lint_only(sql, dialect)
+        }
+    }
+    check_query_lint_only("SELECT t.* into FROM t", "ansi")
+    check_query_lint_only("SELECT t.* APPLY (sum) FROM t", "ansi")
+    check_query_lint_only("SELECT t.* x FROM t", "mssql")
+    check_query_lint_only("SELECT t.* EXCLUDE (x) FROM t", "mssql")
+    check_query_lint_only("SELECT s.t.* FROM s.t", "sqlite")
+    let config = fix_config(["LINT_LT_001"])
+    for sql in ["SELECT * AS z FROM t", "SELECT * into FROM t", "SELECT s.t.* z FROM t",
+        "SELECT t.* AS z(a,) FROM t", "SELECT t.* AS z(x+1) FROM t", "SELECT t.* EXCEPT (x) FROM t"] {
+        assert fix_errors(lint_source(sql, "ansi", config, .None), "PARSE_ERROR")
+    }
+    for sql in ["SELECT t.* AS z FROM t", "SELECT t.* NOT LIKE 'Z' FROM t"] {
+        assert fix_errors(lint_source(sql, "mssql", config, .None), "PARSE_ERROR")
+    }
+}
+
+test "a lint wildcard still requires a qualifier and complete operands" {
+    let config = fix_config(["LINT_LT_001"])
+    for dialect in ["ansi", "mysql", "trino", "sqlite", "redshift", "snowflake"] {
+        for sql in [
+            "SELECT * + 1 FROM t", "SELECT s.t.* + 1", "SELECT t.* + FROM t",
+            "SELECT t.* - - FROM", "SELECT FROM.* + 1", "SELECT t.* = AND",
+            "SELECT t.* >=", "SELECT f(t.* + , x)", "SELECT t.* OR FROM",
+        ] {
+            assert fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+    for sql in ["SELECT t.* == x", "SELECT t.* AS", "SELECT f(* +) FROM t"] {
+        assert fix_errors(lint_source(sql, "ansi", config, .None), "PARSE_ERROR")
+    }
+}
+
+test "SQLFluff separates PostgreSQL star comparisons without splitting named custom operators" {
+    for sql in ["SELECT t.*~'row' FROM t", "SELECT t.*>=-1 FROM t", "SELECT t./*keep*/*<>x FROM t"] {
+        check_query_lint_only(sql, "postgres")
+    }
+    let config = fix_config(["LINT_LT_001"])
+    let named = "SELECT x OPERATOR(public.*~) y"
+    check_val_accept(named, "postgres")
+    assert !fix_errors(lint_source(named, "postgres", config, .None), "PARSE_ERROR")
+    for sql in [named, "SELECT x OPERATOR(/* real */ public.*~) y", "CREATE OPERATOR public.*~ (FUNCTION = f)"] {
+        let t = lint_source_tokens(sql, "postgres")
+        assert t.any { tok => tok.text == "*~" }
+    }
+    assert !fix_same_tokens("SELECT x *~ y", "SELECT x * ~ y", "postgres", true)
+}

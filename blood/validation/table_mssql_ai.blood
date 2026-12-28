@@ -1,0 +1,165 @@
+namespace flowscope
+
+// The opening parenthesis has been consumed. Keep comparisons out of
+// table arguments even on a lint retry so an invalid index hint cannot
+// become an ordinary function call.
+priv fn val_mssql_table_arguments(mut p: ValParser, visit: Span -> ()) fails { ValError } {
+    if val_take(mut p, ")") { return }
+    loop {
+        if val_key(p) is "INDEX" | "HOLDLOCK" | "KEY" | "SELECT" | "WITH" | "*" {
+            fail val_expected(p, "a table function argument")
+        }
+        if !val_take(mut p, "DEFAULT") {
+            let start = p.i
+            val_subexpr(mut p, 20)?
+            visit(Span { start, end: p.i })
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+// DATA and TABLE take a DML target followed by a local alias. A table
+// function or a pass-through query has no physical name to report.
+priv fn val_mssql_rowset_data(mut p: ValParser, visit: Span -> ()) -> (Option<Span>, Option<u64>) fails { ValError } {
+    let start = p.i
+    let (provider, source) = val_mssql_provider(mut p)?
+    let table = source
+    if !provider {
+        if val_key(p).starts_with("@") {
+            p.i += 1
+            table = .Some(Span { start, end: p.i })
+        } else {
+            val_mssql_object_name(mut p, 4)?
+            if val_mssql_function_target(p) {
+                p.i += 1
+                val_mssql_table_arguments(mut p, visit)?
+            } else {
+                table = .Some(Span { start, end: p.i })
+                val_mssql_dml_hints(mut p)?
+            }
+        }
+    }
+    if val_take(mut p, "AS") || val_ident_at(p) {
+        val_mssql_source_ident(mut p)?
+        return (table, .Some(p.i - 1))
+    }
+    (table, .None)
+}
+
+priv fn val_mssql_rowset_scalar(mut p: ValParser, visit: Span -> ()) fails { ValError } {
+    let start = p.i
+    val_mssql_scalar(mut p)?
+    visit(Span { start, end: p.i })
+}
+
+// Start after PREDICT(. Leave the output schema for val_rowset_columns.
+priv fn val_mssql_predict(mut p: ValParser, visit: Span -> ()) -> (Option<Span>, Option<u64>) fails { ValError } {
+    val_need(mut p, "MODEL")?
+    val_need(mut p, "=")?
+    val_mssql_rowset_scalar(mut p, visit)?
+    val_need(mut p, ",")?
+    val_need(mut p, "DATA")?
+    val_need(mut p, "=")?
+    let data = val_mssql_rowset_data(mut p, visit)?
+    if val_take(mut p, ",") {
+        val_need(mut p, "RUNTIME")?
+        val_need(mut p, "=")?
+        val_mssql_source_ident(mut p)?
+    }
+    val_need(mut p, ")")?
+    data
+}
+
+// Return the physical input, its local alias token, and the vector
+// column. Only the search expression and count are scalar arguments.
+priv fn val_mssql_vector_search(mut p: ValParser, visit: Span -> ()) -> (Option<Span>, Option<u64>, Span) fails { ValError } {
+    val_need(mut p, "TABLE")?
+    val_need(mut p, "=")?
+    let (table, alias) = val_mssql_rowset_data(mut p, visit)?
+    val_need(mut p, ",")?
+    val_need(mut p, "COLUMN")?
+    val_need(mut p, "=")?
+    let start = p.i
+    val_mssql_fixed_column(mut p)?
+    let column = Span { start, end: p.i }
+    val_need(mut p, ",")?
+    val_need(mut p, "SIMILAR_TO")?
+    val_need(mut p, "=")?
+    // SQL Server disallows a direct subquery here. An expression
+    // containing a subquery, such as CAST((SELECT ...) AS vector),
+    // is still a valid argument.
+    if val_matches(p, "(") && (val_next_is(p, "SELECT") || val_scalar_relation(p.t, p.i + 1, p.dialect)) &&
+        (val_after_group(p) is "," | "COLLATE") {
+        fail val_expected(p, "a scalar search value")
+    }
+    val_mssql_rowset_scalar(mut p, visit)?
+    val_need(mut p, ",")?
+    val_need(mut p, "METRIC")?
+    val_need(mut p, "=")?
+    if !val_kind(p, "string") || val_key(p).len() > 12 ||
+        !(upper(p.t[p.i].text) is "'COSINE'" | "'EUCLIDEAN'" | "'DOT'" | "N'COSINE'" | "N'EUCLIDEAN'" | "N'DOT'") {
+        fail val_expected(p, "a cosine, euclidean or dot vector metric")
+    }
+    p.i += 1
+    if val_take(mut p, ",") {
+        val_need(mut p, "TOP_N")?
+        val_need(mut p, "=")?
+        let first = p.i
+        if val_kind(p, "number") { val_mssql_integer(mut p)? }
+        else if val_key(p).starts_with("@") { p.i += 1 }
+        else { val_mssql_object_name(mut p, 4)? }
+        visit(Span { start: first, end: p.i })
+    }
+    val_need(mut p, ")")?
+    if val_take(mut p, "WITH") {
+        val_need(mut p, "(")?
+        val_need(mut p, "FORCE_ANN_ONLY")?
+        val_need(mut p, ")")?
+    }
+    (table, alias, column)
+}
+
+// The FIXED chunk mode and its parameter names are identifiers.
+// SOURCE and CHUNK_TYPE are plain keywords.
+priv fn val_mssql_chunk_word(mut p: ValParser, name: str) -> bool {
+    if val_take(mut p, name) { return true }
+    if val_kind(p, "quoted") && upper(unquote(p.t[p.i].text)) == name {
+        p.i += 1
+        return true
+    }
+    false
+}
+
+// Start after AI_GENERATE_CHUNKS(. The optional set ID flag changes
+// the result schema and can be specified with or without an overlap.
+priv fn val_mssql_ai_chunks(mut p: ValParser, visit: Span -> ()) -> bool fails { ValError } {
+    val_need(mut p, "SOURCE")?
+    val_need(mut p, "=")?
+    val_mssql_rowset_scalar(mut p, visit)?
+    val_need(mut p, ",")?
+    val_need(mut p, "CHUNK_TYPE")?
+    val_need(mut p, "=")?
+    if !val_mssql_chunk_word(mut p, "FIXED") { fail val_expected(p, "FIXED") }
+    val_need(mut p, ",")?
+    if !val_mssql_chunk_word(mut p, "CHUNK_SIZE") { fail val_expected(p, "CHUNK_SIZE") }
+    val_need(mut p, "=")?
+    val_mssql_rowset_scalar(mut p, visit)?
+    if val_take(mut p, ")") { return false }
+    val_need(mut p, ",")?
+    if val_mssql_chunk_word(mut p, "OVERLAP") {
+        val_need(mut p, "=")?
+        val_mssql_rowset_scalar(mut p, visit)?
+        if val_take(mut p, ")") { return false }
+        val_need(mut p, ",")?
+    }
+    if !val_mssql_chunk_word(mut p, "ENABLE_CHUNK_SET_ID") { fail val_expected(p, "ENABLE_CHUNK_SET_ID") }
+    val_need(mut p, "=")?
+    let enabled = false
+    if !val_take(mut p, "NULL") {
+        val_mssql_integer(mut p)?
+        enabled = (std.num.parse_u64(p.t[p.i - 1].text) ?? 0) != 0
+    }
+    val_need(mut p, ")")?
+    enabled
+}

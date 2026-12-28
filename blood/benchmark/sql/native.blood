@@ -1,0 +1,90 @@
+namespace flowscope.benchmark.sql
+
+// The runner supplies the project's raw SQL, one document per file. Decode
+// once and time the typed library directly, without startup or JSON overhead.
+@derive(std.Json)
+priv struct Request {
+    operation: str
+    files: Vec<str> = []
+    rounds: u64 = 1
+    queries: Vec<flowscope.AnalyzeRequest> = []
+}
+
+@derive(std.Json)
+priv struct Audit {
+    statements: u64
+    issues: Vec<flowscope.Issue>
+    fixed: str
+    remaining: Vec<flowscope.Issue>
+}
+
+@derive(std.Json)
+priv struct Timing {
+    count: u64
+    ns: Vec<u64>
+}
+
+priv fn inspect(sql: str, config: std.json.Value, template: Option<std.json.Value>) -> Audit fails { flowscope.ParseError } {
+    let statements = flowscope.parse_sql_with_dialect(sql, "postgres")?.len()
+    let issues = flowscope.lint_source(sql, "postgres", config, template)
+    let fix = flowscope.fix_sql(sql, "postgres", config, flowscope.FixOptions {}, template)
+    let remaining = flowscope.lint_source(fix.sql, "postgres", config, template)
+    Audit { statements, issues: move issues, fixed: move fix.sql, remaining: move remaining }
+}
+
+priv fn run(request: Request, config: std.json.Value, template: Option<std.json.Value>) -> u64 fails { flowscope.ParseError } {
+    let count: u64 = 0
+    if request.operation == "lineage" {
+        for query in request.queries {
+            let result = flowscope.analyze_at(query, 0)
+            if result.summary.has_errors || result.summary.statement_count != 1 {
+                fail flowscope.ParseError { message: "Expected a single valid lineage query" }
+            }
+            count += result.summary.column_count
+        }
+        return count
+    }
+    let opts = flowscope.FixOptions {}
+    for sql in request.files {
+        count += match request.operation {
+            "parse" => flowscope.parse_sql_with_dialect(sql, "postgres")?.len()
+            "lint" => flowscope.lint_source(sql, "postgres", config, template).len()
+            "fix" => flowscope.fix_sql(sql, "postgres", config, opts, template).sql.len()
+            "fix-and-lint" => {
+                let (report, issues) = flowscope.fix_and_lint(sql, "postgres", config, opts, template)
+                report.sql.len() + issues.len()
+            }
+            _ => fail flowscope.ParseError { message: "Unknown benchmark operation" }
+        }
+    }
+    count
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, flowscope.ParseError } {
+    let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+    let request = std.json.decode<Request>(input)?
+    let config = std.json.Value.parse(r#"{"enabled":true,"disabledRules":[],"ruleConfigs":{}}"#)?
+    let template: Option<std.json.Value> = .Some(std.json.Value.parse(r#"{"mode":"raw","context":{}}"#)?)
+    if request.operation == "audit" {
+        let rows: Vec<Audit> = []
+        for sql in request.files { rows.push(inspect(sql, config, template)?) }
+        std.sys.Stdio.write_out(std.json.encode(rows))?
+        return 0
+    }
+    if request.operation == "graphs" {
+        let graphs: Vec<flowscope.AnalyzeResult> = []
+        for query in request.queries { graphs.push(flowscope.analyze_at(query, 0)) }
+        std.sys.Stdio.write_out(std.json.encode(graphs))?
+        return 0
+    }
+    let expected = run(request, config, template)?
+    let times: Vec<u64> = []
+    for _ in 0..request.rounds {
+        let start = std.perf.now_ns()
+        let actual = run(request, config, template)?
+        times.push(std.perf.now_ns() - start)
+        if actual != expected { fail flowscope.ParseError { message: "Benchmark output changed between rounds" } }
+    }
+    std.sys.Stdio.write_out(std.json.encode(Timing { count: expected, ns: move times }))?
+    0
+}

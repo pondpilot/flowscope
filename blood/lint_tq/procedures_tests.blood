@@ -1,24 +1,26 @@
 namespace flowscope
 
-priv fn tq_test_issues(sql: str, dialect: str, spans: Vec<Span>) -> Vec<Issue> {
-    let issues: Vec<Issue> = []
-    lint_tq(LintInput {
-        sql: sql.clone(), dialect: dialect.clone(), tokens: lex(sql, dialect), spans: spans.clone()
-    }, mut issues)
-    issues
-}
-
-test "TQ01 checks the last part of the leading procedure name in recovered SQL" {
-    for sql in [
-        "CREATE PROCEDURE dbo.sp_legacy AS SELECT 1;",
-        "-- header\ncReAtE /* x */ OR ALTER PROC [db].dbo /* y */ . [SP_a]]b] AS SELECT 1",
-        "ALTER PROCEDURE \"a\"\"b\".\"sP_p\" AS SELECT 1"
+test "TQ01 locates the last procedure name component in recovered statements and later batches" {
+    let code = "LINT_TQ_001"
+    let config = lint_test_selection(code)?
+    for (sql, ident) in [
+        ("CREATE PROCEDURE dbo.sp_legacy AS SELECT 1;", "sp_legacy"),
+        ("-- header\ncReAtE /* x */ OR ALTER PROC [db].dbo /* y */ . [SP_a]]b] AS SELECT 1", "[SP_a]]b]"),
+        ("ALTER PROCEDURE \"a\"\"b\".\"sP_p\" AS SELECT 1", "\"sP_p\""),
+        ("SELECT 1; CREATE PROC sp_p AS SELECT 1; SELECT 2", "sp_p"),
+        ("CREATE PROC db..[sp_λ] AS SELECT 1", "[sp_λ]"),
     ] {
-        assert tq_test_issues(sql, "mssql", []) == [Issue {
-            severity: "warning", code: "LINT_TQ_001", statement_index: .Some(0),
-            message: "Avoid stored procedure names with sp_ prefix."
-        }]
+        let issues = lint_document(sql, "mssql", config, [], 0, .None)
+        let start = sql.find(ident)?
+        assert issues.len() == 1 && issues[0].code == code
+        assert issues[0].message == "'SP_' prefix should not be used for user-defined stored procedures."
+        assert issues[0].span == .Some(Span { start, end: start + ident.len() })
+        assert issues[0].autofix.is_none()
     }
+    let script = "CREATE PROC sp_a AS SELECT 1;\nGO\nALTER PROC [dbo].[sp_b] AS SELECT 2;"
+    let batch = lint_test_findings(script, "mssql", code)?
+    assert batch.len() == 2
+    assert batch[0].statement_index == .Some(0) && batch[1].statement_index == .Some(1)
     for sql in [
         "CREATE PROCEDURE sp_schema.usp_p AS SELECT 1",
         "CREATE PROCEDURE [sp_unclosed AS SELECT 1",
@@ -26,109 +28,220 @@ test "TQ01 checks the last part of the leading procedure name in recovered SQL" 
         "CREATE OR REPLACE PROC sp_p AS SELECT 1",
         "ALTER PROCESS sp_cmd AS SELECT 1",
         "SELECT 'CREATE PROCEDURE sp_p AS SELECT 1'",
-        "SELECT 1; CREATE PROC sp_p AS SELECT 1; SELECT 2"
+        "-- CREATE PROC sp_legacy AS SELECT 1\nSELECT 2",
     ] {
-        assert tq_test_issues(sql, "mssql", []).is_empty()
+        assert lint_test_findings(sql, "mssql", code)?.is_empty()
     }
-    assert tq_test_issues("CREATE PROC sp_p AS SELECT 1; SELECT 2", "postgres", []).is_empty()
+    assert lint_test_findings("CREATE PROC sp_p AS SELECT 1; SELECT 2", "postgres", code)?.is_empty()
 }
 
-test "TQ02 inserts one pair of delimiters around a multi-statement body" {
+test "TQ02 anchors the first token and replaces only the procedure body" {
     let sql = "CREATE PROCEDURE p AS SELECT 1; SELECT 2;"
-    let issues = tq_test_issues(sql, "mssql", [])
-    assert issues == [Issue {
-        severity: "warning", code: "LINT_TQ_002", statement_index: .Some(0),
-        message: "Stored procedures with multiple statements should include BEGIN/END block.",
-        autofix: .Some(IssueAutofix {
-            applicability: "safe",
-            edits: [
-                IssuePatchEdit { span: Span { start: 22, end: 22 }, replacement: "BEGIN " },
-                IssuePatchEdit { span: Span { start: sql.len(), end: sql.len() }, replacement: " END" }
-            ]
-        })
-    }]
-}
-
-test "TQ02 ignores quoted AS and keeps indentation and trailing whitespace outside" {
-    let sql = "ALTER PROC [AS] @p varchar(9) = 'é AS' /* AS */ as\r\n  -- body\nSELECT 1; SELECT 2; \r\n"
-    let start = sql.find("-- body")?
-    let end = sql.len() - 3
-    let issues = tq_test_issues(sql, "mssql", [Span { start: sql.find("SELECT 2")?, end }])
+    let issues = lint_test_findings(sql, "mssql", "LINT_TQ_002")?
     assert issues.len() == 1
+    assert issues[0].message == "Procedure body with multiple statements should be wrapped in BEGIN/END block."
+    assert issues[0].span == .Some(Span { start: 22, end: 28 })
     assert issues[0].autofix == .Some(IssueAutofix {
         applicability: "safe",
-        edits: [
-            IssuePatchEdit { span: Span { start, end: start }, replacement: "BEGIN\n" },
-            IssuePatchEdit { span: Span { start: end, end }, replacement: "\nEND" }
-        ]
+        edits: [IssuePatchEdit {
+            span: Span { start: 22, end: sql.len() }, replacement: "BEGIN\nSELECT 1; SELECT 2;\nEND",
+        }],
     })
 }
 
-test "TQ02 counts nonempty top-level statements and recognizes BEGIN" {
-    for sql in [
-        "CREATE PROC p AS ;;; SELECT ';'';', [a;]],b], \"c;\"; ; -- ignored;\n /* ; */",
-        "CREATE PROC p AS SELECT fn(1; 2);",
-        "CREATE PROC p AS BEGIN SELECT 1; SELECT 2; END;",
-        "CREATE PROC p AS EXTERNAL NAME Assembly.Class.Method;",
-        "CREATE PROC p AS SELECT 'unterminated; SELECT 2",
-        "CREATE PROC p AS /* only comments; */ ; ;"
-    ] {
-        assert tq_test_issues(sql, "mssql", []).is_empty()
-    }
-    let issues = tq_test_issues("CREATE OR ALTER PROC sp_x AS BEGINNER; SELECT 2", "mssql", [])
-    assert issues.len() == 2
-    assert issues[0].code == "LINT_TQ_001"
-    assert issues[1].code == "LINT_TQ_002"
+test "TQ02 follows parameter and EXECUTE AS syntax and leaves bordering comments outside" {
+    let code = "LINT_TQ_002"
+    let head = "ALTER PROC [AS] @p AS varchar(9) = 'é AS' /* AS */ WITH EXECUTE AS OWNER as\r\n  -- body\r\n"
+    let tail = " -- end\r\nGO\r\n"
+    let sql = "${head}SELECT 1; SELECT 2;$tail"
+    let issues = lint_test_findings(sql, "mssql", code)?
+    assert issues.len() == 1
+    assert issues[0].span == .Some(Span { start: head.len(), end: head.len() + 6 })
+    let config = lint_test_selection(code)?
+    assert fix_sql(sql, "mssql", config, FixOptions {}).sql == "${head}BEGIN\r\nSELECT 1; SELECT 2;\r\nEND$tail"
 }
 
-test "TQ03 groups runs of bare GO lines into one safe fix" {
-    let sql = "SELECT 1\nGO\nGO\nSELECT 2\n go \n\tGo\nGO\n"
-    let issues = tq_test_issues(sql, "mssql", [Span { start: 0, end: 8 }, Span { start: 15, end: 23 }])
-    assert issues == [Issue {
-        severity: "warning", code: "LINT_TQ_003", statement_index: .Some(0),
-        message: "Empty TSQL batch detected between GO separators.",
-        autofix: .Some(IssueAutofix {
+test "TQ02 counts direct statements with and without semicolons and respects blocks" {
+    let code = "LINT_TQ_002"
+    for body in [
+        ";;; SELECT ';'';', [a;]],b], \"c;\"; ; -- ignored;\n /* ; */",
+        "SELECT fn(1; 2);",
+        "BEGIN SELECT 1; SELECT 2; END;",
+        "BEGIN SELECT 1; END; SELECT 2;",
+        "EXTERNAL NAME Assembly.Class.Method;",
+        "SELECT 'unterminated; SELECT 2",
+        "/* only comments; */ ; ;",
+        "IF @x=1 SELECT 1; ELSE SELECT 2;",
+        "WHILE @x=1 BEGIN SELECT 1; SELECT 2; END;",
+        "BEGIN TRY SELECT 1; END TRY BEGIN CATCH SELECT 2; END CATCH;",
+        "SELECT 1;\nGO\nSELECT 2;",
+        "BEGINNER; SELECT 2",
+    ] {
+        assert lint_test_findings("CREATE PROC p AS $body", "mssql", code)?.is_empty()
+    }
+    for body in [
+        "SELECT 1\nSELECT 2", "PRINT 1 PRINT 2", "IF @x=1 SELECT 1; ELSE SELECT 2; PRINT 3;",
+        "BEGIN TRANSACTION; SELECT 1; COMMIT TRANSACTION;", ";;; SELECT 1; SELECT 2;;",
+    ] {
+        let sql = "CREATE OR ALTER PROC sp_x AS $body"
+        let issues = lint_test_findings(sql, "mssql", code)?
+        assert issues.len() == 1
+        assert al_test_fix(sql, issues[0]) == "CREATE OR ALTER PROC sp_x AS BEGIN\n$body\nEND"
+    }
+}
+
+test "TQ02 wraps each procedure once and withholds whole-body fixes for templates" {
+    let code = "LINT_TQ_002"
+    let config = lint_test_selection(code)?
+    let a = "CREATE PROC dbo.a AS "
+    let b = "\nGO\n\nALTER PROC dbo.b AS\n"
+    let sql = "${a}SELECT 1; SELECT 2;${b}SELECT 3; SELECT 4;\nGO\n"
+    let fixed = fix_sql(sql, "mssql", config, FixOptions {})
+    assert fixed.sql == "${a}BEGIN\nSELECT 1; SELECT 2;\nEND${b}BEGIN\nSELECT 3; SELECT 4;\nEND\nGO\n"
+    assert fixed.fix_counts.total == 2 && !fix_sql(fixed.sql, "mssql", config, FixOptions {}).changed
+    let raw = "CREATE PROC dbo.a AS SELECT id FROM {{ \"dbo\" }}.t; SELECT 2;"
+    let issues = lint_test_findings(raw, "mssql", code)?
+    assert issues.len() == 1 && issues[0].autofix.is_none()
+    assert issues[0].span == .Some(Span { start: a.len(), end: a.len() + 6 })
+    assert !fix_sql(raw, "mssql", config, FixOptions {}).changed
+}
+
+test "TQ03 reports each empty batch and deletes its token and immediate newline separately" {
+    let sql = "SELECT 1;\nGO\nGO\nGO\nSELECT 2;\nGO\n"
+    let code = "LINT_TQ_003"
+    let issues = lint_test_findings(sql, "mssql", code)?
+    assert issues.len() == 2
+    for i in 0..issues.len() {
+        let start = 13 + 3 * i
+        let span = Span { start, end: start + 2 }
+        assert issues[i].span == .Some(span)
+        assert issues[i].message == "Empty batch with only GO statement should be removed."
+        assert issues[i].autofix == .Some(IssueAutofix {
             applicability: "safe",
             edits: [
-                IssuePatchEdit { span: Span { start: 8, end: 14 }, replacement: "\nGO" },
-                IssuePatchEdit { span: Span { start: 23, end: sql.len() - 1 }, replacement: "\nGO" }
-            ]
+                IssuePatchEdit { span, replacement: "" },
+                IssuePatchEdit { span: Span { start: start + 2, end: start + 3 }, replacement: "" },
+            ],
         })
-    }]
+    }
+    let fixed = fix_sql(sql, "mssql", lint_test_selection(code)?, FixOptions {})
+    assert fixed.sql == "SELECT 1;\nGO\nSELECT 2;\nGO\n" && fixed.fix_counts.total == 2
 }
 
-test "TQ03 distinguishes comments, string contents and report-only batches" {
-    let spans: Vec<Span> = [Span { start: 0, end: 8 }]
-    for sql in [
-        "SELECT 1\nGO\n-- keep batch\nGO",
-        "SELECT 1\nGO /* comment */\nGO",
-        "SELECT 1\nGO\n/*\nGO\nGO\n*/\nGO",
-        "SELECT 1\nGO GO\nGO",
-        "SELECT 1\nGO\nGO 2",
-        "SELECT 1, '\nGO\nGO\n'",
-        "SELECT 1\nGO\nGO\n'unterminated",
-        "SELECT 1;\nGO\nGO\nSELECT ._invalid"
+test "TQ03 only edits real separators and preserves string, identifier and comment contents" {
+    let code = "LINT_TQ_003"
+    let config = lint_test_selection(code)?
+    for tail in [
+        "SELECT '\nGO\nGO\n' AS q", "SELECT [\nGO\nGO\n] AS q", "SELECT \"\nGO\nGO\n\" AS q",
+        "/*\nGO\nGO\n*/\nSELECT 2", "SELECT 2 -- GO\n/*\nGO\nGO\n*/",
     ] {
-        assert tq_test_issues(sql, "mssql", spans).is_empty()
+        let sql = "SELECT 1;\nGO\nGO\n$tail"
+        let issues = lint_test_findings(sql, "mssql", code)?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: 13, end: 15 })
+        let result = fix_sql(sql, "mssql", config, FixOptions {})
+        assert result.sql == "SELECT 1;\nGO\n$tail" && result.fix_counts.total == 1
+        assert !fix_sql(result.sql, "mssql", config, FixOptions {}).changed
     }
-    for sql in ["SELECT 1\nGO\n \nGO", "SELECT 1\n[go]\n\"GO\"", "SELECT 1\n\x0bGO\x0b\nGO"] {
-        let issues = tq_test_issues(sql, "mssql", spans)
-        assert issues.len() == 1
-        assert issues[0].code == "LINT_TQ_003"
-        assert issues[0].autofix.is_none()
+    for sql in [
+        "SELECT 1, '\nGO\nGO\n'", "SELECT 1\n[go]\n\"GO\"", "SELECT 1\nGO\nGO\n'unterminated",
+        "SELECT 1;\nGO\nGO\nSELECT ._invalid", "SELECT 1\nGO\n;\nGO", "SELECT 1\nGO GO\nGO",
+    ] {
+        assert lint_test_findings(sql, "mssql", code)?.is_empty()
     }
-    assert tq_test_issues("GO\nGO", "mssql", []).is_empty()
-    assert tq_test_issues("SELECT 1\nGO\nGO", "generic", spans).is_empty()
+    assert lint_test_findings("SELECT 1\nGO\nGO", "generic", code)?.is_empty()
 }
 
-test "TQ03 collects raw edit ranges only after a real empty batch" {
-    let sql = "SELECT 1;\nGO\nGO\nSELECT '\nGO\nGO\n' AS q"
-    let issues = tq_test_issues(sql, "mssql", [Span { start: 0, end: 8 }, Span { start: 16, end: 37 }])
-    assert issues[0].autofix == .Some(IssueAutofix {
-        applicability: "safe",
-        edits: [
-            IssuePatchEdit { span: Span { start: 9, end: 15 }, replacement: "\nGO" },
-            IssuePatchEdit { span: Span { start: 24, end: 30 }, replacement: "\nGO" }
-        ]
-    })
+test "TQ03 reports inline GO runs only on lint recovery and keeps physical batch boundaries" {
+    let code = "LINT_TQ_003"
+    let config = lint_test_selection(code)?
+    let sql = "GO\nSELECT foo FROM bar GO GO\nSELECT foo FROM bar GO\nGO\nGO\nSELECT foo FROM bar GO"
+    assert (try parse_sql_with_dialect(sql, "mssql")).is_err()
+    assert !fix_errors(lint_source(sql, "mssql", config, .None), "PARSE_ERROR")
+    let issues = lint_test_findings(sql, "mssql", code)?
+    assert issues.len() == 4
+    assert issues[0].span == .Some(Span { start: 0, end: 2 })
+    assert issues[1].span == .Some(Span { start: 26, end: 28 }) && issues[1].autofix.is_none()
+    assert issues[2].span == .Some(Span { start: 52, end: 54 }) && issues[2].autofix.is_none()
+    assert issues[3].span == .Some(Span { start: 55, end: 57 })
+    let fixed = fix_sql(sql, "mssql", config, FixOptions {})
+    assert fixed.sql == "SELECT foo FROM bar GO GO\nSELECT foo FROM bar GO\nGO\nSELECT foo FROM bar GO"
+    assert !fix_sql(fixed.sql, "mssql", config, FixOptions {}).changed
+    for input in [
+        "SELECT a AS go FROM t AS go\nGO", "SELECT 1 GO\nGO", "SELECT [go] FROM [GO]\nGO",
+        "SELECT 'GO GO'\nGO", "SELECT 1 /* GO GO */\nGO", "SELECT 1\nGO GO\nGO",
+    ] { assert lint_test_findings(input, "mssql", code)?.is_empty() }
+    for input in ["GO GO", "SELECT 1\nGO GO\nGO", "SELECT * FROM t GO GO\nSELECT * FROM"] {
+        assert fix_errors(lint_source(input, "mssql", config, .None), "PARSE_ERROR")
+    }
+}
+
+test "TQ03 retains comments and blank lines between empty batches and the original GO spelling" {
+    let config = lint_test_selection("LINT_TQ_003")?
+    let prefix = "SELECT 1;\r\n go \r\n-- keep batch\r\n/*\r\nGO\r\nGO\r\n*/\r\n \r\n"
+    let sql = "$prefix\tGo\r\nGO"
+    let fixed = fix_sql(sql, "mssql", config, FixOptions {})
+    assert fixed.sql == "$prefix\t" && fixed.fix_counts.total == 2
+    let trailing_space = "SELECT 1;\nGO\n GO \n"
+    assert fix_sql(trailing_space, "mssql", config, FixOptions {}).sql == "SELECT 1;\nGO\n  \n"
+}
+
+test "TQ03 removes leading and statementless batches without consuming surrounding trivia" {
+    let code = "LINT_TQ_003"
+    let config = lint_test_selection(code)?
+    let blank = fix_sql("GO\r\ngo\r\n", "mssql", config, FixOptions {})
+    assert blank.sql.is_empty() && blank.fix_counts.total == 2
+    let script = "-- start\nGO\n/* keep */\ngo\nSELECT 1;\nGo\n"
+    let result = fix_sql(script, "mssql", config, FixOptions {})
+    assert result.sql == "-- start\n/* keep */\nSELECT 1;\nGo\n"
+    assert result.fix_counts.total == 2
+}
+
+test "TQ03 keeps a batch delimiter when its body was suppressed by a template" {
+    let config = lint_test_selection("LINT_TQ_003")?
+    let template = std.json.Value.parse(r#"{"mode":"jinja"}"#)?
+    let sql = "SELECT 1;\nGO\n{% if false %}SELECT 2;{% endif %}\nGO\nSELECT 3;"
+    let issues = lint_source(sql, "mssql", config, .Some(template))
+    assert issues.len() == 1 && issues[0].code == "LINT_TQ_003"
+    assert issues[0].autofix.is_none()
+}
+
+test "TQ03 ignores separators assembled from a template and literal source" {
+    let config = lint_test_selection("LINT_TQ_003")?
+    let template = std.json.Value.parse(r#"{"mode":"jinja"}"#)?
+    for delimiter in ["G{{ \"O\" }}", "{{ \"G\" }}O", "GO {{ 2 }}"] {
+        let sql = "SELECT 1;\nGO\n$delimiter\nSELECT 2;"
+        let issues = lint_source(sql, "mssql", config, .Some(template.clone()))
+        assert issues.is_empty()
+    }
+}
+
+test "TQ03 preserves nonempty GO counts and comments and removes complete empty delimiters" {
+    let code = "LINT_TQ_003"
+    let config = lint_test_selection(code)?
+    let head = "SELECT 1;\nGo 3 -- repeat\n"
+    let sql = "${head}go 2\nGO -- keep\nSELECT 2;\nGO 4\n"
+    let issues = lint_test_findings(sql, "mssql", code)?
+    assert issues.len() == 2
+    assert issues[0].span == .Some(Span { start: head.len(), end: head.len() + 4 })
+    assert issues[1].span == .Some(Span { start: head.len() + 5, end: head.len() + 7 })
+    let fixed = fix_sql(sql, "mssql", config, FixOptions {})
+    assert fixed.sql == "$head -- keep\nSELECT 2;\nGO 4\n"
+    assert fixed.fix_counts.total == 2 && !fix_sql(fixed.sql, "mssql", config, FixOptions {}).changed
+}
+
+test "TQ03 preserves SQLCMD directives and the GO that executes their batch" {
+    let code = "LINT_TQ_003"
+    let config = lint_test_selection(code)?
+    let commands = ":r script#01_a-b.sql\r\n:setvar title \"GO;GO\"\r\n"
+    let keep = "${commands}Go 2 -- run\r\n"
+    for sql in [commands, ":r script.sql\nGO\n", "SELECT 1;\n:r script.sql\nGO\n"] {
+        assert lint_test_findings(sql, "mssql", code)?.is_empty()
+        assert !fix_sql(sql, "mssql", config, FixOptions {}).changed
+    }
+    let sql = "${keep}GO\r\nSELECT 2;"
+    let issues = lint_test_findings(sql, "mssql", code)?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: keep.len(), end: keep.len() + 2 })
+    let fixed = fix_sql(sql, "mssql", config, FixOptions {})
+    assert fixed.sql == "${keep}SELECT 2;" && fixed.fix_counts.total == 1
+    assert !fix_sql(fixed.sql, "mssql", config, FixOptions {}).changed
 }

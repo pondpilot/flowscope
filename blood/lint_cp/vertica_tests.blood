@@ -1,0 +1,50 @@
+namespace flowscope
+
+test "Vertica settings and owner parameters preserve their spelling" {
+    let sql = "set search_path to sales, public; set session workload analytics; set session autocommit to on"
+    let issues = cp_object_issues(sql, "vertica")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SET SEARCH_PATH TO sales, public; SET SESSION WORKLOAD analytics; SET SESSION AUTOCOMMIT TO ON"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") == sql
+    let owner = "alter table t owner to admin; alter schema test owner to admin cascade; comment on node initiator is null"
+    assert cp_test_upper(owner, "vertica")? ==
+        "alter table T owner to admin; alter schema TEST owner to ADMIN cascade; comment on node initiator is null"
+    let rename = "alter table t1, temp rename to temp, t1; alter view v1, v2 rename to v3, v4"
+    assert cp_test_upper(rename, "vertica")? ==
+        "alter table T1, TEMP rename to TEMP, T1; alter view V1, V2 rename to v3, v4"
+}
+
+test "Vertica copy column types, names and null markers keep their own policies" {
+    let sql = "copy names(first, middle filler varchar(10), last) from stdin null as 'MixedCase'"
+    let issues = cp_object_issues(sql, "vertica")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "COPY names(first, middle FILLER varchar(10), last) FROM STDIN NULL AS 'MixedCase'"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "copy NAMES(FIRST, MIDDLE filler varchar(10), LAST) from stdin null as 'MixedCase'"
+    assert cp_test_fixed(sql, issues, "LINT_CP_004") == sql
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("varchar", "VARCHAR")
+}
+
+test "Vertica projections distinguish output columns, query names and segmentation" {
+    let sql = "create projection p(id, name) as select id, name from sales segmented by hash(id) all nodes"
+    let issues = cp_object_issues(sql, "vertica")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "CREATE PROJECTION p(id, name) AS SELECT id, name FROM sales SEGMENTED BY hash(id) ALL NODES"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "create projection P(ID, NAME) as select ID, NAME from SALES segmented by hash(ID) all nodes"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("hash(", "HASH(")
+}
+
+test "Vertica lambda declarations, filter clauses and typed literals are distinct" {
+    let sql = "select filter(items, x -> x is not null), count(*) filter(where active) from orders"
+    let issues = cp_object_issues(sql, "vertica")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("filter(items", "FILTER(items").replace("count(*)", "COUNT(*)")
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select filter(ITEMS, x -> X is not null), count(*) filter(where ACTIVE) from ORDERS"
+    let dates = "select timestamp '2001-01-01', timestamp with time zone '2001-01-01 12:00:00+01', varbinary '123'"
+    assert cp_test_fixed(dates, cp_object_issues(dates, "vertica")?, "LINT_CP_005") ==
+        "select timestamp '2001-01-01', TIMESTAMP WITH TIME ZONE '2001-01-01 12:00:00+01', VARBINARY '123'"
+    let nulls = "select isnull(x, 0), y isnull from t"
+    assert cp_test_fixed(nulls, cp_object_issues(nulls, "vertica")?, "LINT_CP_001") ==
+        "SELECT isnull(x, 0), y ISNULL FROM t"
+}

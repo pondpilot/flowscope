@@ -15,6 +15,7 @@ import init, {
   analyze_and_export_sql,
   cleanup,
   get_version,
+  analysis_buffer_size,
   analyze_sql,
   analyze_sql_json,
   completion_context_json,
@@ -102,6 +103,84 @@ test('request errors are structured and do not poison subsequent calls', () => {
   assert.equal(recovered.issues[0].code, 'PARSE_ERROR');
 });
 
+test('analysis buffers scale with projects and columns, with bounded speculation', () => {
+  const project = { files: Array(98).fill({ content: 'SELECT 1' }) };
+  assert.equal(analysis_buffer_size(140000, project), 2800000);
+  assert.equal(analysis_buffer_size(140000, JSON.stringify(project)), 2800000);
+  const wide = { schema: { tables: [{ columns: Array(1024).fill({}) }] } };
+  assert.equal(analysis_buffer_size(80000, wide), 1024 * 1024);
+  assert.equal(analysis_buffer_size(300000, { files: Array(200) }), 4 * 1024 * 1024);
+  assert.equal(analysis_buffer_size(6000000, project), 6000000);
+  assert.equal(analysis_buffer_size(300000, { sql: '/* long comment */' }), 512 * 1024);
+  assert.equal(analysis_buffer_size(300000, '{'), 512 * 1024);
+  assert.equal(analysis_buffer_size(120, {}), 65536);
+});
+
+test('failed speculative allocations fall back, retry exactly and free both buffers', async (t) => {
+  const memory = new WebAssembly.Memory({ initial: 32 });
+  const allocations = [];
+  const frees = [];
+  const calls = [];
+  const exports = {
+    memory,
+    blood_alloc(size) {
+      allocations.push(size);
+      if (size > 1000000) return 0;
+      return allocations.length === 1 ? 16 : 200000;
+    },
+    blood_free(ptr, size) {
+      frees.push([ptr, size]);
+    },
+    flowscope_request(op, now, input, length, output, capacity) {
+      calls.push([now, capacity]);
+      return 700000n;
+    },
+    flowscope_export() {
+      throw new Error('unexpected export');
+    },
+  };
+  t.mock.method(WebAssembly, 'instantiate', async () => ({ instance: { exports } }));
+  t.after(cleanup);
+  await init(bytes);
+  const json = JSON.stringify({ files: Array(80).fill({ content: 'x'.repeat(1000) }) });
+  assert.equal(analyze_sql_json(json).length, 700000);
+  assert.deepEqual(allocations, [json.length, json.length * 20, json.length, 700000]);
+  assert.deepEqual(calls, [
+    [calls[0][0], json.length],
+    [calls[0][0], 700000],
+  ]);
+  assert.deepEqual(frees, [
+    [200000, json.length],
+    [200000, 700000],
+    [16, json.length],
+  ]);
+});
+
+test('only expanding exports reserve more than the input length', async (t) => {
+  const sizes = [];
+  const exports = {
+    memory: new WebAssembly.Memory({ initial: 8 }),
+    blood_alloc: () => 16,
+    blood_free() {},
+    flowscope_request() {
+      throw new Error('unexpected analysis');
+    },
+    flowscope_export(op, now, input, length, output, capacity) {
+      sizes.push(capacity);
+      return 1n;
+    },
+  };
+  t.mock.method(WebAssembly, 'instantiate', async () => ({ instance: { exports } }));
+  t.after(cleanup);
+  await init(bytes);
+  const json = ' '.repeat(100000);
+  export_json(json, { compact: true });
+  export_json(json);
+  export_to_duckdb_sql(json);
+  export_mermaid(json);
+  assert.deepEqual(sizes, [100000, 200000, 225000, 100000]);
+});
+
 test('responses larger than the first buffer survive retries and memory growth', () => {
   const api = initSync({ module });
   const request = JSON.stringify({
@@ -159,6 +238,30 @@ test('source byte and recursion limits return diagnostics and leave the instance
   const deep = analyze({ sql: 'SELECT ' + '('.repeat(2000) + 'x' + ')'.repeat(2000) + ' FROM t' });
   assert.equal(deep.issues[0].code, 'PARSE_ERROR');
   assert.match(deep.issues[0].message, /recursion limit exceeded/);
+  const nestedCalls = (depth) =>
+    analyze({ sql: 'SELECT ' + 'abs('.repeat(depth) + '1' + ')'.repeat(depth), dialect: 'duckdb' });
+  assert.equal(nestedCalls(40).summary.hasErrors, false);
+  const calls = nestedCalls(1100);
+  assert.equal(calls.issues[0].code, 'PARSE_ERROR');
+  assert.match(calls.issues[0].message, /recursion limit exceeded/);
+  // Statement dispatch and expression parsing have different stack costs.
+  // Exercise both paths in the same instance used by the editor.
+  for (const [dialect, outer, open, inner, close] of [
+    ['trino', 'SELECT ', 'CASE 1 WHEN > ', '1', ' THEN 1 END'],
+    ['postgres', 'SELECT ', 'CASE WHEN true THEN ', '1', ' ELSE 0 END'],
+    ['sqlite', 'SELECT ', 'max(x) OVER (ORDER BY ', '1', ')'],
+    ['mssql', '', 'BEGIN ', 'SELECT 1', '; END'],
+  ]) {
+    const nested = (depth) => outer + open.repeat(depth) + inner + close.repeat(depth);
+    assert.equal(analyze({ dialect, sql: nested(45) }).summary.hasErrors, false, dialect);
+    const limit = analyze({ dialect, sql: nested(150) });
+    assert.equal(limit.issues[0].code, 'PARSE_ERROR', dialect);
+    assert.match(limit.issues[0].message, /recursion limit exceeded/, dialect);
+    const request = JSON.stringify({ dialect, sql: 'SELECT * FR', cursorOffset: 11 });
+    assert.ok(
+      JSON.parse(completion_items_json(request)).items.some((item) => item.label === 'FROM')
+    );
+  }
   const valid = analyze({ sql: 'SELECT id FROM users' });
   assert.equal(valid.summary.hasErrors, false);
   assert.equal(valid.summary.tableCount, 1);
@@ -244,4 +347,24 @@ test('late network responses cannot replace a newer WASM instance', async () => 
   finish(bytes);
   await assert.rejects(previous, /superseded/);
   assert.deepEqual(JSON.parse(analyze_sql('SELECT * FROM fresh')), { tables: ['fresh'] });
+});
+
+test('async initialization accepts a compiled module and streams a WASM response', async () => {
+  const initial = await init(module);
+  const response = new Response(bytes, { headers: { 'Content-Type': 'application/wasm' } });
+  const streamed = await init(response);
+  assert.ok(streamed.memory instanceof WebAssembly.Memory);
+  assert.notEqual(streamed.memory, initial.memory);
+  assert.deepEqual(JSON.parse(analyze_sql('SELECT * FROM streamed')), { tables: ['streamed'] });
+});
+
+test('cleanup during asynchronous instantiation prevents stale activation', async () => {
+  const pending = init(bytes);
+  // Let init resolve its input and enter WebAssembly.instantiate().
+  await Promise.resolve();
+  cleanup();
+  await assert.rejects(pending, /superseded/);
+  assert.throws(() => analyze_sql('SELECT 1'), /Initialize/);
+  await init(module);
+  assert.deepEqual(JSON.parse(analyze_sql('SELECT * FROM retry')), { tables: ['retry'] });
 });

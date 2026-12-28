@@ -1,0 +1,162 @@
+namespace flowscope
+
+test "SQL Server TOP counts distinguish numeric literals, expressions and percentages" {
+    for dialect in ["mssql", "fabric"] {
+        for count in ["20.12 PERCENT WITH TIES", ".5", "1e2 PERCENT", "(200 / 4) PERCENT",
+            "(@n + 1)", "(SELECT 1)", "((SELECT 1) EXCEPT (SELECT 2))"] {
+            check_val_accept("SELECT DISTINCT TOP $count k FROM t ORDER BY k", dialect)
+        }
+        for count in ["@k", "0x10", "-1", "()", "(x, y)", "101 PERCENT", "((100.1)) PERCENT",
+            "(-1) PERCENT", "1 DISTINCT", "1 TOP 2", "(k = 2)"] {
+            assert (try parse_sql_with_dialect("SELECT TOP $count k FROM t ORDER BY k", dialect)).is_err()
+        }
+    }
+}
+
+test "approximate TOP and FETCH require an ordered SQL Server query" {
+    for modifier in ["APPROX", "APPROXIMATE"] {
+        for sql in ["SELECT TOP (5) WITH $modifier k FROM t ORDER BY k",
+            "SELECT k FROM t ORDER BY k FETCH $modifier FIRST @n ROWS ONLY",
+            "SELECT k FROM t ORDER BY k FETCH $modifier NEXT (2+1) ROW ONLY"] {
+            check_val_accept(sql, "mssql")
+            assert (try parse_sql_with_dialect(sql, "fabric")).is_err()
+        }
+        for sql in ["SELECT TOP (5) WITH $modifier k FROM t",
+            "SELECT TOP 5 WITH $modifier PERCENT k FROM t ORDER BY k",
+            "SELECT TOP 5 WITH $modifier WITH TIES k FROM t ORDER BY k",
+            "SELECT TOP 5 k FROM t ORDER BY k FETCH $modifier FIRST 2 ROWS ONLY",
+            "SELECT k FROM t ORDER BY k OFFSET 1 ROW FETCH $modifier NEXT 1 ROW ONLY",
+            "SELECT k FROM t FETCH $modifier NEXT 1 ROW ONLY",
+            "DELETE TOP (5) WITH $modifier FROM t"] {
+            assert (try parse_sql_with_dialect(sql, "mssql")).is_err()
+        }
+    }
+}
+
+test "SQL Server SELECT destinations belong to the first outer query operand" {
+    for dialect in ["mssql", "fabric"] {
+        for target in ["myDb..#t ON [default]", ".t", "..t", "temp", "#t ON fg", "[dbo].[t]"] {
+            check_val_accept("SELECT k INTO $target FROM src", dialect)
+        }
+        check_val_accept("(SELECT k INTO dst ON fg FROM src) UNION ALL SELECT n FROM t", dialect)
+        check_val_accept("WITH c AS (SELECT k FROM t) SELECT k INTO dst FROM c", dialect)
+        for sql in ["SELECT k INTO a.b.c.d FROM src", "SELECT k INTO @dest FROM src",
+            "SELECT k INTO dst ON @g FROM src", "SELECT k INTO db.. FROM src",
+            "SELECT k FROM t UNION SELECT k INTO dst FROM u",
+            "WITH c AS (SELECT k INTO dst FROM t) SELECT * FROM c",
+            "SELECT * FROM (SELECT k INTO dst FROM src) AS q",
+            "SELECT (SELECT k INTO dst FROM t)", "INSERT INTO t SELECT k INTO dst FROM src"] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        }
+    }
+}
+
+test "T-SQL scalar groups keep a set operator separate from scalar arithmetic" {
+    for dialect in ["mssql", "fabric"] {
+        for sql in ["SELECT (((SELECT 1) UNION SELECT 2) UNION SELECT 3)",
+            "SELECT ((SELECT 1) + x) AS n FROM t", "SELECT @a ||= @b || N'x', @v = y FROM t",
+            "SELECT a AS N'first', b N'second' FROM t", "SELECT id FROM t WHERE id IN ((SELECT 1) EXCEPT SELECT 2)"] {
+            check_val_accept(sql, dialect)
+        }
+        for sql in ["SELECT (x,y) FROM t", "SELECT ((SELECT 1) ORDER BY 1)", "SELECT a ||= 'x'",
+            "SELECT @a | = 2", "SELECT @a ||=", "SELECT @a ||= 1 AS a", "SELECT a AS @v FROM t",
+            "SELECT x AS NULL FROM t", "SELECT x AS TOP FROM t", "SELECT x FROM t AS @v"] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        }
+    }
+}
+
+test "T-SQL GROUPING SETS, composite keys and distributed aggregate hints" {
+    for dialect in ["mssql", "fabric"] {
+        for keys in ["()", "ALL x", "x WITH ROLLUP", "x WITH (DISTRIBUTED_AGG), y",
+            "ROLLUP((x, y), z)", "GROUPING SETS ((x,y), (), CUBE(z), ROLLUP(x,y))",
+            "COALESCE(a, 0), CASE WHEN x IS NULL THEN 0 ELSE x END"] {
+            check_val_accept("SELECT COUNT(*) FROM t GROUP BY $keys", dialect)
+        }
+        check_val_accept("SELECT x FROM t ORDER BY CURRENT_TIMESTAMP, USER, NULL, IDENTITYCOL", dialect)
+        for keys in ["CUBE()", "ROLLUP(())", "ALL x WITH ROLLUP", "CUBE(x) WITH ROLLUP",
+            "x WITH (DISTRIBUTED_AGG), y WITH (DISTRIBUTED_AGG)", "GROUPING SETS (GROUPING SETS (x))",
+            "(x,y)", "x, ALL", "x WITH (DISTRIBUTED_AGG, x)", "x WITH (wrong)"] {
+            assert (try parse_sql_with_dialect("SELECT x FROM t GROUP BY $keys", dialect)).is_err()
+        }
+        for sql in ["SELECT x FROM t ORDER BY x, ALL", "SELECT x FROM t ORDER BY x NULLS FIRST",
+            "SELECT SUM(x) OVER (PARTITION BY ALL) FROM t", "SELECT SUM(x) OVER (ORDER BY ALL) FROM t"] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        }
+    }
+    for tail in ["GROUP BY ALL", "GROUP BY ALL HAVING COUNT(*) > 1", "ORDER BY ALL DESC OFFSET 1 ROW"] {
+        check_val_accept("SELECT x FROM t $tail", "fabric")
+        assert (try parse_sql_with_dialect("SELECT x FROM t $tail", "mssql")).is_err()
+    }
+}
+
+test "SQLFluff T-SQL modifiers and ordering extensions are scoped to lint" {
+    let config = fix_config(["LINT_LT_001"])
+    for sql in ["SELECT TOP @k x FROM t", "SELECT TOP @k(x) FROM t", "SELECT TOP @k (x) + 1 FROM t",
+        "SELECT TOP 1+2 * FROM t", "SELECT TOP -1 * FROM t",
+        "SELECT TOP 2 DISTINCT x FROM t", "SELECT TOP 1 TOP 2 x FROM t",
+        "SELECT TOP 101 PERCENT x FROM t", "SELECT x INTO @k FROM t", "SELECT x AS @v FROM t",
+        "SELECT (x,y) FROM t", "SELECT x FROM t QUALIFY x=1", "SELECT x FROM t ORDER BY x NULLS LAST",
+        "SELECT x FROM t GROUP BY ALL x WITH ROLLUP", "SELECT x FROM t GROUP BY ROLLUP(())",
+        "SELECT x FROM t ORDER BY x LIMIT 1"] {
+        assert (try parse_sql_with_dialect(sql, "mssql")).is_err()
+        assert !fix_errors(lint_source(sql, "mssql", config, .None), "PARSE_ERROR")
+    }
+    for sql in ["SELECT TOP FROM t", "SELECT x FROM t LIMIT 1", "SELECT TOP 1+ * FROM t"] {
+        assert fix_errors(lint_source(sql, "mssql", config, .None), "PARSE_ERROR")
+    }
+}
+
+test "T-SQL delimited field names are independent of reserved expression words" {
+    for dialect in ["mssql", "fabric"] {
+        for sql in ["SELECT 1 + [from], t.[where], [order] AS [select] FROM t",
+            "SELECT TOP 1 +2 * [FROM] AS n FROM t", "SELECT TRIM, t.TRIM, TRIM(t.v) FROM t",
+            "SELECT LEFT(v,1), RIGHT(v,1), COALESCE(v,0), NULLIF(v,0) FROM t",
+            "SELECT t.IDENTITYCOL, t.ROWGUIDCOL FROM t"] {
+            check_val_accept(sql, dialect)
+        }
+        for sql in ["SELECT 1 + FROM t", "SELECT t.from FROM t", "SELECT t.@v FROM t",
+            "SELECT x FROM t ORDER BY CASE",
+            "SELECT x FROM t ORDER BY WHERE", "SELECT SUM(SELECT) FROM t"] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        }
+    }
+}
+
+test "SQL Server session switches do not make ON or OFF scalar values" {
+    for dialect in ["mssql", "fabric"] {
+        check_val_accept("SET ANSI_NULLS ON; SET XACT_ABORT OFF", dialect)
+        check_val_accept("SET NOCOUNT, ANSI_WARNINGS ON", dialect)
+        for value in ["ON", "OFF"] {
+            assert (try parse_sql_with_dialect("SELECT 1 + $value FROM t", dialect)).is_err()
+        }
+    }
+    assert (try parse_sql_with_dialect("SELECT x FROM t GROUP BY ALL OPTION (RECOMPILE)", "mssql")).is_err()
+    check_val_accept("SELECT x FROM t GROUP BY ALL OPTION (RECOMPILE)", "fabric")
+}
+
+test "T-SQL stars require a complete table qualifier with at most three slots" {
+    for dialect in ["mssql", "fabric"] {
+        for item in ["t.*", ".t.*", "..t.*", "db..t.*", "[from].*", ".dbo.[t].*"] {
+            check_val_accept("SELECT $item FROM t", dialect)
+        }
+        for item in [".*", "...t.*", "srv.db.dbo.t.*", "db..*", "t.@v.*", "t.from.*", "COUNT(t.*)"] {
+            assert (try parse_sql_with_dialect("SELECT $item FROM t", dialect)).is_err()
+        }
+    }
+}
+
+test "T-SQL DEFAULT is an argument to a table function but not a scalar projection" {
+    for dialect in ["mssql", "fabric"] {
+        for table in ["dbo.f(DEFAULT,1)", "f(x, DEFAULT)", "::fn(DEFAULT)", "::[my fn](1,(SELECT 2))"] {
+            check_val_accept("SELECT * FROM $table AS t", dialect)
+        }
+        check_val_accept("SELECT * FROM master..sysprocesses AS p CROSS APPLY ::fn_get_sql(p.sql_handle)", dialect)
+        for sql in ["SELECT DEFAULT", "SELECT DEFAULT AS item FROM t", "SELECT x+DEFAULT FROM t",
+            "SELECT @x=DEFAULT", "SELECT x FROM t WHERE x=DEFAULT", "SELECT x FROM t ORDER BY DEFAULT",
+            "SELECT * FROM ::f(1=2)", "SELECT * FROM ::dbo.f(1)", "SELECT * FROM ::f(*)",
+            "SELECT * FROM f(DEFAULT + 1)", "SELECT * FROM dbo.f((DEFAULT))"] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        }
+    }
+}

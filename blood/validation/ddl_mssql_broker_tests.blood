@@ -1,0 +1,78 @@
+namespace flowscope
+
+test "Queue activation requires complete reader configuration on creation" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE QUEUE db.dbo.q WITH STATUS=ON, ACTIVATION (EXECUTE AS OWNER, MAX_QUEUE_READERS=4, PROCEDURE_NAME=db..p), RETENTION=OFF ON [PRIMARY]",
+            "CREATE QUEUE .dbo.q WITH ACTIVATION(STATUS=OFF), POISON_MESSAGE_HANDLING(STATUS=ON) ON 'fg'",
+            "ALTER QUEUE dbo.q WITH ACTIVATION(PROCEDURE_NAME=p, EXEC AS N'reader')",
+            "ALTER QUEUE q WITH STATUS=OFF, ACTIVATION(DROP)",
+            "DROP QUEUE db..q",
+        ] { check_utility(sql, d)? }
+        for sql in [
+            "CREATE QUEUE srv.db.dbo.q",
+            "CREATE QUEUE q WITH ACTIVATION(PROCEDURE_NAME=p, EXEC AS OWNER)",
+            "CREATE QUEUE q WITH ACTIVATION(DROP)",
+            "CREATE QUEUE q WITH POISON_MESSAGE_HANDLING(RETENTION=OFF)",
+            "ALTER QUEUE q WITH ACTIVATION(EXECUTE AS CALLER)",
+            "ALTER QUEUE q WITH ACTIVATION(MAX_QUEUE_READERS=0x01)",
+            "ALTER QUEUE q WITH STATUS=ON ON fg",
+            "ALTER QUEUE q",
+            "DROP QUEUE IF EXISTS q",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+    }
+}
+
+test "Messages, contracts and services preserve identifier and target boundaries" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE MESSAGE TYPE [//orders/submit] AUTHORIZATION dbo VALIDATION=VALID_XML WITH SCHEMA COLLECTION dbo.xmls",
+            "ALTER MESSAGE TYPE m VALIDATION=WELL_FORMED_XML",
+            "DROP MESSAGE TYPE [m]",
+            "CREATE CONTRACT c AUTHORIZATION u (m SENT BY INITIATOR, [r] SENT BY TARGET, [DEFAULT] SENT BY ANY)",
+            "CREATE SERVICE s AUTHORIZATION u ON QUEUE .dbo.q (c, [c2])",
+            "ALTER SERVICE s ON QUEUE dbo.q (DROP CONTRACT c, ADD CONTRACT c2)",
+            "ALTER SERVICE s (ADD CONTRACT c)",
+            "DROP CONTRACT c",
+            "DROP SERVICE s",
+        ] { check_utility(sql, d)? }
+        for sql in [
+            "CREATE MESSAGE TYPE dbo.m",
+            "CREATE MESSAGE TYPE m VALIDATION=VALID_XML",
+            "ALTER MESSAGE TYPE m VALIDATION=EMPTY WITH SCHEMA COLLECTION dbo.c",
+            "CREATE CONTRACT c (m SENT BY BOTH)",
+            "ALTER CONTRACT c (m SENT BY ANY)",
+            "CREATE SERVICE s ON QUEUE db.dbo.q",
+            "CREATE SERVICE s ON QUEUE q (ADD CONTRACT c)",
+            "ALTER SERVICE s (c)",
+            "DROP SERVICE s, t",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+    }
+}
+
+test "Broker priorities and routes distinguish local identifiers and remote strings" {
+    for d in ["mssql", "fabric"] {
+        for sql in [
+            "CREATE BROKER PRIORITY bp FOR CONVERSATION SET (CONTRACT_NAME=ANY, LOCAL_SERVICE_NAME=s, REMOTE_SERVICE_NAME=N'r', PRIORITY_LEVEL=DEFAULT)",
+            "ALTER BROKER PRIORITY bp FOR CONVERSATION SET (PRIORITY_LEVEL=3)",
+            "DROP BROKER PRIORITY bp",
+            "CREATE ROUTE r AUTHORIZATION dbo WITH ADDRESS='LOCAL', LIFETIME=80, SERVICE_NAME=N's'",
+            "ALTER ROUTE r WITH BROKER_INSTANCE='b', MIRROR_ADDRESS='m'",
+            "CREATE REMOTE SERVICE BINDING b TO SERVICE N's' WITH ANONYMOUS=OFF,USER=u",
+            "ALTER REMOTE SERVICE BINDING b WITH ANONYMOUS=ON",
+            "DROP REMOTE SERVICE BINDING b",
+            "DROP ROUTE r",
+        ] { check_utility(sql, d)? }
+        for sql in [
+            "CREATE BROKER PRIORITY bp FOR CONVERSATION SET (CONTRACT_NAME='c')",
+            "CREATE BROKER PRIORITY bp FOR CONVERSATION SET (REMOTE_SERVICE_NAME=remote1)",
+            "ALTER BROKER PRIORITY bp FOR CONVERSATION SET (PRIORITY_LEVEL=ANY)",
+            "ALTER BROKER PRIORITY bp FOR CONVERSATION SET (LOCAL_SERVICE_NAME=x,LOCAL_SERVICE_NAME=y)",
+            "CREATE ROUTE r WITH LIFETIME=1e3",
+            "ALTER ROUTE r WITH ADDRESS='x', ADDRESS='y'",
+            "CREATE REMOTE SERVICE BINDING b TO SERVICE remote1 WITH USER=u",
+            "ALTER REMOTE SERVICE BINDING b WITH USER='u'",
+            "ALTER REMOTE SERVICE BINDING b WITH ANONYMOUS=OFF,ANONYMOUS=ON",
+        ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
+    }
+}

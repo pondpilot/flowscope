@@ -1,0 +1,116 @@
+namespace flowscope
+
+// A condition in a handler declaration is either a built-in keyword,
+// SQLSTATE with a quoted value, or a user-defined condition name.
+priv fn cp_spark_handler(t: [Token], start: u64, mut words: Map<u64, CpWord>) {
+    if val_at(t, start + 2) != "FOR" { return }
+    cp_mark_words(t[start..start + 3], .Keyword, mut words)
+    let i = start + 3
+    while i < t.len() && t[i].ident() {
+        let key = t[i].upper
+        let builtin = key is "SQLSTATE" | "SQLEXCEPTION" | "SQLWARNING" | "NOT"
+        words.insert(t[i].start, if builtin { .Keyword } else { .Identifier })
+        i += 1
+        if key == "NOT" && val_at(t, i) == "FOUND" { words.insert(t[i].start, .Keyword); i += 1 }
+        if key == "SQLSTATE" && i < t.len() && t[i].kind == "string" { i += 1 }
+        if val_at(t, i) != "," { break }
+        i += 1
+    }
+}
+
+// The outer block is a single parsed statement. Visit the names of
+// each nested query in source order so they share the document's style.
+priv fn cp_spark_script(t: [Token], dialect: str, mut words: Map<u64, CpWord>) {
+    for i in 0..t.len() {
+        if t[i].depth != 0 || t[i].kind != "word" { continue }
+        let key = t[i].upper
+        let prev = if i > 0 { t[i - 1].upper } else { "" }
+        let next = val_at(t, i + 1)
+        if prev == "." { continue }
+        if next == ":" && (val_at(t, i + 2) is "BEGIN" | "FOR" | "LOOP" | "WHILE" | "REPEAT") {
+            words.insert(t[i].start, .Identifier)
+            words.insert(t[i + 2].start, .Keyword)
+        } else if (key is "LEAVE" | "ITERATE") || (prev == "END" && (key is "FOR" | "LOOP" | "WHILE" | "REPEAT")) {
+            words.insert(t[i].start, .Keyword)
+            let _ = cp_object_name(t, i + 1, .Identifier, mut words)
+        } else if key == "SIGNAL" && next != "SQLSTATE" {
+            words.insert(t[i].start, .Keyword)
+            let _ = cp_object_name(t, i + 1, .Identifier, mut words)
+        } else if key == "FOR" && val_at(t, i + 2) == "AS" {
+            words.insert(t[i].start, .Keyword)
+            words.insert(t[i + 1].start, .Identifier)
+        } else if key == "DO" {
+            words.insert(t[i].start, .Keyword)
+        } else if (prev is "" | ";" | "BEGIN" | "ATOMIC" | "DO" | "THEN" | "ELSE" | "LOOP" | "REPEAT" | "AS") {
+            if key is "SELECT" | "WITH" | "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "VALUES" {
+                let p = ValParser { t, i, sql: "", dialect }
+                if (try val_statement(mut p)).is_ok() && p.i > i { cp_query_names(t[i..p.i], dialect, mut words) }
+            } else if key == "SET" {
+                let end = i + 1
+                while end < t.len() && t[end].upper != ";" { end += 1 }
+                let _ = cp_spark_setting(t[i..end], dialect, mut words)
+            }
+        }
+    }
+}
+
+priv fn cp_spark_utility(t: [Token], dialect: str, mut words: Map<u64, CpWord>) {
+    let head = t[0].upper
+    let kind = val_at(t, 1)
+    if (head is "BEGIN" | "FOR" | "WHILE" | "REPEAT" | "LOOP" | "IF") || kind == ":" ||
+        (head == "CREATE" && t.any { token => token.word("PROCEDURE") }) { cp_spark_script(t, dialect, mut words) }
+    if (head is "CREATE" | "REMOVE") && kind == "WIDGET" {
+        let i: u64 = if head == "REMOVE" { 2 } else { 3 }
+        if i < t.len() {
+            cp_mark_words(t[..i], .Keyword, mut words)
+            words.insert(t[i].start, .Protected)
+        }
+    } else if head == "SHOW" && kind == "TBLPROPERTIES" {
+        let after = cp_object_name(t, 2, .Identifier, mut words)
+        if val_at(t, after) == "(" && cp_group_end(t, after) > after {
+            cp_spark_property(t[after + 1..cp_group_end(t, after)], mut words)
+        }
+    } else if head == "GENERATE" && val_at(t, 2) == "FOR" && val_at(t, 3) == "TABLE" {
+        // The manifest format is a fixed provider option, not a SQL name.
+        words.insert(t[1].start, .Protected)
+    } else if head == "ANALYZE" && (kind is "TABLE" | "TABLES") {
+        if kind == "TABLE" { let _ = cp_object_name(t, 2, .Identifier, mut words) }
+        else if val_at(t, 2) is "IN" | "FROM" { let _ = cp_object_name(t, 3, .Identifier, mut words) }
+        for i in 2..t.len() {
+            if t[i].word("COLUMNS") && t[i - 1].word("FOR") { let _ = cp_name_list(t, i + 1, mut words) }
+            if t[i].word("NOSCAN") && t[i - 1].word("STATISTICS") { words.insert(t[i].start, .Keyword) }
+        }
+    } else if head == "USE" && (kind is "CATALOG" | "SCHEMA" | "DATABASE") {
+        cp_mark_words(t[..2], .Keyword, mut words)
+        let _ = cp_object_name(t, 2, .Identifier, mut words)
+    } else if head == "ALTER" && (kind == "SHARE" || (kind == "EXTERNAL" && val_at(t, 2) == "LOCATION")) {
+        let at: u64 = if kind == "SHARE" { 2 } else { 3 }
+        cp_mark_words(t[..at], .Keyword, mut words)
+        let after = cp_object_name(t, at, .Identifier, mut words)
+        if (val_at(t, after) == "RENAME" && val_at(t, after + 1) == "TO") ||
+            ((val_at(t, after) is "ADD" | "REMOVE") && (val_at(t, after + 1) is "MODEL" | "TABLE" | "VIEW" | "SCHEMA" | "VOLUME")) {
+            cp_mark_words(t[after..after + 2], .Keyword, mut words)
+            let _ = cp_object_name(t, after + 2, .Identifier, mut words)
+        }
+    } else if (head == "REFRESH" && kind == "FUNCTION") ||
+        (head == "MSCK" && kind == "REPAIR" && val_at(t, 2) == "FUNCTION") {
+        let name: u64 = if head == "MSCK" { 3 } else { 2 }
+        cp_mark_words(t[..name], .Keyword, mut words)
+        let _ = cp_object_name(t, name, .Function, mut words)
+    } else if (head is "SET" | "UNSET") && kind == "TAG" && val_at(t, 2) == "ON" && t.len() > 3 {
+        let start: u64 = if t[3].word("EXTERNAL") && val_at(t, 4) == "METADATA" { 5 } else { 4 }
+        cp_mark_words(t[..start], .Keyword, mut words)
+        let role: CpWord = if t[3].word("FUNCTION") { .Function } else { .Identifier }
+        let after = cp_object_name(t, start, role, mut words)
+        cp_mark_words(t[after..], .Identifier, mut words)
+    } else if (head is "CREATE" | "ALTER" | "DROP") && kind == "GROUP" {
+        cp_mark_words(t[..2], .Keyword, mut words)
+        let _ = cp_object_name(t, 2, .Identifier, mut words)
+        for i in 3..t.len() {
+            if t[i].upper is "USER" | "GROUP" {
+                words.insert(t[i].start, .Keyword)
+                let _ = cp_name_list(t, i + 1, mut words)
+            }
+        }
+    }
+}

@@ -15,26 +15,27 @@ priv fn val_optional_name(mut p: ValParser) -> bool fails { ValError } {
     true
 }
 
-priv fn val_analyze(mut p: ValParser) fails { ValError } {
+priv fn val_reset(mut p: ValParser) fails { ValError } {
     p.i += 1
-    let _ = val_take(mut p, "TABLE")
-    if val_optional_name(mut p)? && val_key(p) == "(" { val_names(mut p)? }
-    loop {
-        if val_take(mut p, "PARTITION") { val_ddl_exprs(mut p)? }
-        else if val_take(mut p, "FOR") {
-            val_need(mut p, "COLUMNS")?
-            // FOR COLUMNS without a list is valid. A partial list is
-            // rewound as a unit so the first invalid clause is reported.
-            let start = p.i
-            if (try val_ddl_ident_list(mut p)).is_err() { p.i = start }
-        } else if val_take(mut p, "CACHE") { val_need(mut p, "METADATA")? }
-        else if val_take(mut p, "COMPUTE") { val_need(mut p, "STATISTICS")? }
-        else if !val_take(mut p, "NOSCAN") { break }
-    }
+    if p.dialect == "sparksql" { val_spark_config(mut p, true)?; return }
+    if val_in_family(p, "postgres") && (val_pair(mut p, "SESSION", "AUTHORIZATION") ||
+        val_pair(mut p, "TIME", "ZONE") || val_triple(mut p, "TRANSACTION", "ISOLATION", "LEVEL")) { return }
+    if val_in_family(p, "mysql") { val_mysql_reset(mut p)?; return }
+    if val_in_family(p, "databricks") && (val_key(p) is "" | ";") { return }
+    if p.dialect == "duckdb" { val_duck_setting(mut p, true)?; return }
+    if !val_take(mut p, "ALL") { val_name(mut p)? }
 }
 
 priv fn val_vacuum(mut p: ValParser) fails { ValError } {
     p.i += 1
+    if p.dialect == "duckdb" { val_duck_vacuum(mut p)?; return }
+    if val_in_family(p, "databricks") {
+        val_delta_target(mut p)?
+        if !val_take(mut p, "FULL") { let _ = val_take(mut p, "LITE") }
+        if val_take(mut p, "RETAIN") { val_uint(mut p)?; val_need(mut p, "HOURS")? }
+        if val_take(mut p, "DRY") { val_need(mut p, "RUN")? }
+        return
+    }
     let _ = val_take(mut p, "FULL")
     let _ = val_pair(mut p, "SORT", "ONLY")
     let _ = val_pair(mut p, "DELETE", "ONLY")
@@ -52,6 +53,7 @@ priv fn val_vacuum(mut p: ValParser) fails { ValError } {
 priv fn val_optimize(mut p: ValParser) fails { ValError } {
     p.i += 1
     val_need(mut p, "TABLE")?
+    if p.dialect == "clickhouse" { val_click_optimize(mut p)?; return }
     val_name(mut p)?
     if val_pair(mut p, "ON", "CLUSTER") { val_ident(mut p)? }
     if val_take(mut p, "PARTITION") {
@@ -67,60 +69,83 @@ priv fn val_msck(mut p: ValParser) fails { ValError } {
     let _ = val_take(mut p, "REPAIR")
     val_need(mut p, "TABLE")?
     val_name(mut p)?
-    if (val_key(p) is "ADD" | "DROP" | "SYNC") && val_next(p) == "PARTITIONS" { p.i += 1 }
+    if (val_key(p) is "ADD" | "DROP" | "SYNC") && val_next_is(p, "PARTITIONS") { p.i += 1 }
     let _ = val_take(mut p, "PARTITIONS")
 }
 
 priv fn val_attach(mut p: ValParser) fails { ValError } {
     p.i += 1
+    if p.dialect == "duckdb" { val_duck_attach(mut p)?; return }
     let _ = val_take(mut p, "DATABASE")
-    if p.dialect != "duckdb" {
-        val_expr(mut p)?
-        val_need(mut p, "AS")?
-        val_ident(mut p)?
-        return
-    }
-    val_if_not_exists(mut p)
+    val_expr(mut p)?
+    val_need(mut p, "AS")?
     val_ident(mut p)?
-    if val_take(mut p, "AS") { val_ident(mut p)? }
-    if !val_take(mut p, "(") { return }
-    loop {
-        if val_take(mut p, "READ_ONLY") {
-            if !val_take(mut p, "TRUE") { let _ = val_take(mut p, "FALSE") }
-        } else if val_take(mut p, "TYPE") {
-            val_ident(mut p)?
-        } else { fail val_expected(p, "expected one of: ), READ_ONLY, TYPE") }
-        if val_take(mut p, ")") { return }
-        if !val_take(mut p, ",") { fail val_expected(p, "expected one of: ')', ','") }
-    }
 }
 
 priv fn val_load(mut p: ValParser) fails { ValError } {
     p.i += 1
-    if p.dialect is "generic" | "postgres" | "duckdb" {
+    let data = p.dialect == "generic" && val_matches(p, "DATA") && (val_next(p) is "LOCAL" | "INPATH")
+    if p.dialect == "duckdb" {
+        val_duck_command_name(mut p, true)?
+        if val_take(mut p, "FROM") { val_duck_provider(mut p)? }
+        if val_take(mut p, "AS") { val_duck_command_name(mut p)? }
+        return
+    }
+    if !data && (dialect_family(p.dialect) is "generic" | "postgres") {
         val_ident(mut p)?
         return
     }
-    if !val_take(mut p, "DATA") || p.dialect != "hive" {
+    if val_in_family(p, "mysql") && (val_key(p) is "DATA" | "XML") { val_mysql_load(mut p)?; return }
+    if p.dialect == "bigquery" {
+        val_need(mut p, "DATA")?
+        val_bigquery_load(mut p)?
+        return
+    }
+    if !val_take(mut p, "DATA") || (!data && !(dialect_family(p.dialect) is "hive" | "databricks")) {
         fail val_expected(p, "`DATA` or an extension name after `LOAD`")
     }
     let _ = val_take(mut p, "LOCAL")
     val_need(mut p, "INPATH")?
-    val_literal_string(mut p)?
+    if data { val_ddl_quoted(mut p)? } else { val_literal_string(mut p)? }
     let _ = val_take(mut p, "OVERWRITE")
     val_need(mut p, "INTO")?
     val_need(mut p, "TABLE")?
     val_name(mut p)?
     if val_take(mut p, "PARTITION") { val_ddl_exprs(mut p)? }
-    if val_take(mut p, "INPUTFORMAT") {
-        val_expr(mut p)?
-        val_need(mut p, "SERDE")?
-        val_expr(mut p)?
+    if (data || val_in_family(p, "hive")) && val_take(mut p, "INPUTFORMAT") {
+        val_ddl_quoted(mut p)?
+        if !data || val_matches(p, "SERDE") {
+            val_need(mut p, "SERDE")?
+            val_ddl_quoted(mut p)?
+        }
     }
+}
+
+priv fn val_bigquery_load(mut p: ValParser) fails { ValError } {
+    let append = val_take(mut p, "INTO")
+    if !append { val_need(mut p, "OVERWRITE")? }
+    // TABLE is part of the temporary modifier. On its own it names
+    // the destination, as in LOAD DATA INTO table FROM FILES(...).
+    if val_take(mut p, "TEMP") || val_take(mut p, "TEMPORARY") { val_need(mut p, "TABLE")? }
+    if val_matches(p, "FROM") { fail val_expected(p, "target table") }
+    val_table_name(mut p)?
+    if val_matches(p, "(") { val_bigquery_load_columns(mut p, false)? }
+    if append && (val_key(p) is "OVERWRITE" | "PARTITIONS") { val_bigquery_load_partition(mut p)? }
+    val_bigquery_layout(mut p)?
+    if val_take(mut p, "OPTIONS") { val_sql_options(mut p, false)? }
+    val_need(mut p, "FROM")?
+    val_need(mut p, "FILES")?
+    val_sql_options(mut p, false)?
+    if val_pair(mut p, "WITH", "PARTITION") {
+        val_need(mut p, "COLUMNS")?
+        if val_matches(p, "(") { val_bigquery_load_columns(mut p, true)? }
+    }
+    if val_pair(mut p, "WITH", "CONNECTION") { val_bigquery_connection(mut p)? }
 }
 
 priv fn val_cache(mut p: ValParser) fails { ValError } {
     p.i += 1
+    if val_in_family(p, "databricks") { val_spark_cache(mut p)?; return }
     if !val_take(mut p, "TABLE") {
         val_name(mut p)?
         if !val_take(mut p, "TABLE") {
@@ -129,7 +154,20 @@ priv fn val_cache(mut p: ValParser) fails { ValError } {
         }
     }
     val_name(mut p)?
-    if val_take(mut p, "OPTIONS") { val_sql_options(mut p)? }
+    if val_take(mut p, "OPTIONS") {
+        if p.dialect != "generic" { val_sql_options(mut p)? }
+        else if !val_take_empty_list(mut p) {
+            val_need(mut p, "(")?
+            loop {
+                if val_kind(p, "string") && val_key(p).starts_with("N'") { p.i += 1 }
+                else { val_ident(mut p)? }
+                val_need(mut p, "=")?
+                val_expr(mut p)?
+                if !val_take(mut p, ",") { break }
+            }
+            val_need(mut p, ")")?
+        }
+    }
     // Only EOF ends a query-less CACHE in the strict parser. The analyzer
     // retries individual statement slices without their final semicolons.
     if p.i == p.t.len() { return }
@@ -140,11 +178,63 @@ priv fn val_cache(mut p: ValParser) fails { ValError } {
 
 priv fn val_export_data(mut p: ValParser) fails { ValError } {
     p.i += 1
+    if p.dialect == "bigquery" { let _ = val_bigquery_export(mut p)?; return }
     val_need(mut p, "DATA")?
     if val_pair(mut p, "WITH", "CONNECTION") { val_name(mut p)? }
     val_need(mut p, "OPTIONS")?
     val_sql_options(mut p, false)?
     val_need(mut p, "AS")?
+    val_query(mut p)?
+}
+
+// After EXPORT, only a query or a metadata table supplies rows. The
+// destination, connection and model never become table references.
+priv fn val_bigquery_export(mut p: ValParser) -> Option<(Span, bool)> fails { ValError } {
+    let data = val_take(mut p, "DATA")
+    let input: Option<(Span, bool)> = .None
+    if !data && val_pair(mut p, "TABLE", "METADATA") {
+        val_need(mut p, "FROM")?
+        let table = p.i
+        val_bigquery_path(mut p, .Table)?
+        input = .Some((Span { start: table, end: p.i }, false))
+    } else if !data {
+        val_need(mut p, "MODEL")?
+        val_bigquery_path(mut p)?
+    }
+    if val_pair(mut p, "WITH", "CONNECTION") { val_bigquery_connection(mut p)? }
+    if !data {
+        if val_take(mut p, "OPTIONS") { val_sql_options(mut p)? }
+        return input
+    }
+    val_need(mut p, "OPTIONS")?
+    val_sql_options(mut p, false)?
+    val_need(mut p, "AS")?
+    let query = p.i
+    val_bigquery_definition(mut p)?
+    .Some((Span { start: query, end: p.i }, true))
+}
+
+priv fn val_athena_functions(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    loop {
+        val_need(mut p, "EXTERNAL")?
+        val_need(mut p, "FUNCTION")?
+        val_ident(mut p)?
+        val_need(mut p, "(")?
+        if !val_take(mut p, ")") {
+            loop {
+                val_ident(mut p)?
+                val_type(mut p)?
+                if !val_take(mut p, ",") { break }
+            }
+            val_need(mut p, ")")?
+        }
+        val_need(mut p, "RETURNS")?
+        val_type(mut p)?
+        val_need(mut p, "LAMBDA")?
+        val_comment_value(mut p)?
+        if !val_take(mut p, ",") { break }
+    }
     val_query(mut p)?
 }
 
@@ -155,8 +245,14 @@ priv fn val_channel(mut p: ValParser) fails { ValError } {
         p.i += 1
         return
     }
-    let notify = val_key(p) == "NOTIFY"
+    let notify = val_matches(p, "NOTIFY")
     p.i += 1
     val_ident(mut p)?
-    if notify && val_take(mut p, ",") { val_literal_string(mut p)? }
+    if notify && val_take(mut p, ",") {
+        if !val_kind(p, "string") || !(val_plain_literal(p) || val_key(p).starts_with("E'") ||
+            val_key(p).starts_with("U&'") || val_key(p).starts_with("$")) {
+            fail val_expected(p, "literal string")
+        }
+        p.i += 1
+    }
 }

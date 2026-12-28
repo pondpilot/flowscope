@@ -1,0 +1,188 @@
+namespace flowscope
+
+// Check occurrence order as well as counts. Structural keywords can
+// otherwise mask missing names at the same position in the list.
+priv fn rf_write_names(sql: str, dialect: str, expected: str) fails { std.json.Bad } {
+    let cfg = r#"{"RF06":{"prefer_quoted_identifiers":true}}"#
+    let issues = rf_test(sql, dialect, cfg)?
+    let names: Vec<str> = []
+    for issue in issues {
+        if issue.code != "LINT_RF_006" { continue }
+        assert issue.autofix.is_none()
+        if issue.span is .Some(span) { names.push(sql[span.start..span.end].clone()) }
+    }
+    assert names.len() == rf_test_count(issues, "LINT_RF_006")
+    assert std.text.join(names, " ") == expected
+}
+
+test "Postgres RETURNING WITH declares row aliases independently of output names" {
+    let update = "UPDATE products SET price=DEFAULT RETURNING WITH (OLD AS o, NEW AS n) o.price AS prev, n.price AS now_price"
+    rf_write_names(update, "postgres", "products price o n o price prev n price now_price")?
+    let delete = "DELETE FROM products RETURNING WITH (OLD AS gone) gone.id"
+    rf_write_names(delete, "postgres", "products gone gone id")?
+    let insert = "INSERT INTO products(id) VALUES (1) RETURNING WITH (NEW AS made) made.id"
+    rf_write_names(insert, "postgres", "products id made made id")?
+    let merge = "MERGE INTO dst d USING src s ON d.id=s.id WHEN MATCHED THEN UPDATE SET val=s.val RETURNING WITH (OLD AS o, NEW AS n) o.val, n.val"
+    rf_write_names(merge, "postgres", "dst d src s d id s id val s val o n o val n val")?
+    rf_write_names("UPDATE t SET (a,b)=(1,DEFAULT) WHERE CURRENT OF mycursor", "postgres", "t a b mycursor")?
+    rf_write_names("UPDATE t SET a=t.field RETURNING t.old AS old_name", "postgres", "t a t field t old old_name")?
+}
+
+test "Nested write expressions have independent SELECT scopes for references and alias fixes" {
+    let cfg = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    let sql = "INSERT INTO t (a,b) VALUES (1,2) ON CONFLICT (a) WHERE active DO UPDATE SET b=(SELECT x FROM z c WHERE a=c.id) RETURNING b"
+    rf_write_names(sql, "postgres", "t a b a active b x z c a c id b")?
+    let issues = rf_test(sql, "postgres", cfg)?
+    assert rf_test_count(issues, "LINT_RF_001") == 0
+    assert rf_test_fix(sql, issues, "LINT_RF_003") ==
+        sql.replace("SELECT x", "SELECT c.x").replace("WHERE a=", "WHERE c.a=")
+    let aliases = al_test(sql, "postgres", "LINT_AL_001")
+    assert aliases.len() == 1 && al_test_fix(sql, aliases[0]) == sql.replace("z c", "z AS c")
+
+    let row = "INSERT INTO dst VALUES ((SELECT x, bad.id FROM src s))"
+    let refs = rf_test(row, "postgres", cfg)?
+    assert rf_test_count(refs, "LINT_RF_001") == 1
+    assert rf_test_fix(row, refs, "LINT_RF_003") == row.replace("SELECT x", "SELECT s.x")
+    assert al_test(row, "postgres", "LINT_AL_001").len() == 1
+    assert al_test(row, "generic", "LINT_AL_001").is_empty()
+
+    let set = "INSERT INTO dst SET x=(SELECT y FROM src s) ON DUPLICATE KEY UPDATE x=(SELECT z FROM archive a)"
+    rf_write_names(set, "mysql", "dst x y src s x z archive a")?
+    assert rf_test_fix(set, rf_test(set, "mysql", cfg)?, "LINT_RF_003") ==
+        set.replace("SELECT y", "SELECT s.y").replace("SELECT z", "SELECT a.z")
+    assert al_test(set, "mysql", "LINT_AL_001").len() == 2
+}
+
+test "Each SQLite ON CONFLICT ends before the next target and RETURNING" {
+    let sql = "INSERT INTO tab(a, b) SELECT a, b FROM src WHERE true ON CONFLICT (a) DO NOTHING ON CONFLICT DO UPDATE SET b=excluded.b RETURNING a,b"
+    rf_write_names(sql, "sqlite", "tab a b a b src a b excluded b a b")?
+    let refs = rf_test(sql, "sqlite", r#"{"RF03":{"single_table_references":"qualified"}}"#)?
+    assert rf_test_count(refs, "LINT_RF_001") == 0
+    assert rf_test_fix(sql, refs, "LINT_RF_003") == sql.replace("SELECT a, b", "SELECT src.a, src.b")
+    let second = "INSERT INTO tab(a,b) VALUES(1,2) ON CONFLICT (a) DO UPDATE SET b=excluded.b WHERE b>0 ON CONFLICT (b) DO NOTHING RETURNING a,b"
+    rf_write_names(second, "sqlite", "tab a b a b excluded b b b a b")?
+    let idx = "UPDATE t INDEXED BY idx SET note=2 WHERE v COLLATE NOCASE = 1"
+    rf_write_names(idx, "sqlite", "t idx note v NOCASE")?
+    rf_write_names("DELETE FROM t NOT INDEXED WHERE x = 1", "sqlite", "t x")?
+}
+
+test "MySQL row aliases, DELETE targets and partitions are identifiers" {
+    for d in ["mysql", "mariadb"] {
+        let rows = "INSERT INTO tab (a, b) VALUES (1, 2) AS incoming(x,y) ON DUPLICATE KEY UPDATE a=incoming.x"
+        rf_write_names(rows, d, "tab a b incoming x y a incoming x")?
+        let source = "INSERT INTO tab (a,b) TABLE src AS incoming(x,y) ON DUPLICATE KEY UPDATE b=x+y"
+        rf_write_names(source, d, "tab a b src incoming x y b x y")?
+        let set = "INSERT INTO tab SET a=1,b=2 AS incoming ON DUPLICATE KEY UPDATE b=incoming.b"
+        rf_write_names(set, d, "tab a b incoming b incoming b")?
+        let delete = "DELETE LOW_PRIORITY QUICK IGNORE d.*, s.* FROM dst d JOIN src s ON d.id=s.id"
+        rf_write_names(delete, d, "d s dst d src s d id s id")?
+        rf_write_names("DELETE FROM dst PARTITION(p1,p2) WHERE id=1", d, "dst p1 p2 id")?
+        rf_write_names("UPDATE dst PARTITION(p1,p2) SET v=1 WHERE id=2", d, "dst p1 p2 v id")?
+    }
+}
+
+test "A load label and its destination columns precede the INSERT source" {
+    let doris = "INSERT INTO dst PARTITION(p1, p2) WITH LABEL run_3 (c1, c2) SELECT id, name FROM src"
+    rf_write_names(doris, "doris", "dst p1 p2 run_3 c1 c2 id name src")?
+    let starrocks = "INSERT OVERWRITE dst PARTITION (q1) WITH LABEL run_4 SELECT x FROM src"
+    rf_write_names(starrocks, "starrocks", "dst q1 run_4 x src")?
+}
+
+test "Oracle collection targets are distinct from host binds and log tables" {
+    rf_write_names("SELECT x,y BULK COLLECT INTO list_x, list_y FROM src", "oracle", "x y list_x list_y src")?
+    rf_write_names("SELECT x INTO :id FROM src", "oracle", "x src")?
+    let log = "INSERT INTO dst SELECT x FROM src WHERE x>0 LOG ERRORS INTO errlog ('load') REJECT LIMIT 10"
+    rf_write_names(log, "oracle", "dst x src x errlog")?
+    let returning = "INSERT INTO dst VALUES(1) RETURNING OLD id, NEW x INTO :id, result"
+    rf_write_names(returning, "oracle", "dst id x result")?
+}
+
+test "Spark INSERT replacement predicates and MERGE star lists keep their own names" {
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let evolution = "INSERT WITH SCHEMA EVOLUTION INTO dst SELECT id FROM src"
+    rf_write_names(evolution, "databricks", "dst id src")?
+    assert rf_test_fix(evolution, rf_test(evolution, "databricks", cfg)?, "LINT_RF_003") ==
+        evolution.replace("SELECT id", "SELECT src.id")
+    let sql = "INSERT INTO dst AS d REPLACE ON d.id=s.id AND d.x=s.x (SELECT id, x FROM src) AS s"
+    rf_write_names(sql, "databricks", "dst d d id s id d x s x id x src s")?
+    let result = rf_test(sql, "databricks", cfg)?
+    assert rf_test_count(result, "LINT_RF_001") == 0
+    assert rf_test_fix(sql, result, "LINT_RF_003") == sql.replace("SELECT id, x", "SELECT src.id, src.x")
+    let nested = "INSERT INTO dst REPLACE ON id IN (SELECT id FROM other) AND s.id=dst.id SELECT id FROM src s"
+    rf_write_names(nested, "databricks", "dst id id other s id dst id id src s")?
+    assert rf_test_fix(nested, rf_test(nested, "databricks", cfg)?, "LINT_RF_003") ==
+        nested.replace("id FROM other", "other.id FROM other").replace("id FROM src", "s.id FROM src")
+    assert al_test(nested, "databricks", "LINT_AL_001").len() == 1
+    for condition in ["USING (id, kind)", "WHERE id=1 AND kind=2"] {
+        rf_write_names("INSERT INTO dst REPLACE $condition SELECT x FROM src", "sparksql", "dst id kind x src")?
+    }
+    let merge = "MERGE INTO dst d USING src s ON d.id=s.id WHEN MATCHED THEN UPDATE SET * EXCEPT (last_change) WHEN NOT MATCHED THEN INSERT * EXCEPT (last_change)"
+    rf_write_names(merge, "sparksql", "dst d src s d id s id last_change last_change")?
+}
+
+test "TABLE has an input name and no SELECT projection, including when grouped" {
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    for d in ["postgres", "duckdb", "greenplum", "materialize", "redshift"] {
+        rf_write_names("INSERT INTO dst (TABLE src ORDER BY id)", d, "dst src id")?
+        rf_write_names("TABLE sc.src ORDER BY x", d, "sc src x")?
+        rf_write_names("SELECT * FROM (TABLE src) AS v", d, "src v")?
+        let set = "TABLE src UNION ALL SELECT x FROM orders"
+        rf_write_names(set, d, "src x orders")?
+        assert rf_test_fix(set, rf_test(set, d, cfg)?, "LINT_RF_003") == set.replace("SELECT x", "SELECT orders.x")
+    }
+    rf_write_names("INSERT INTO t (table, col1) SELECT x,y FROM q", "duckdb", "t table col1 x y q")?
+    rf_write_names("INSERT INTO t DESCRIBE src", "duckdb", "t src")?
+}
+
+test "Oracle inline view and write actions own distinct input expressions" {
+    let sql = "INSERT INTO (SELECT a FROM test x WHERE city=1 WITH CHECK OPTION) VALUES (1)"
+    rf_write_names(sql, "oracle", "a test x city")?
+    let cfg = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    assert rf_test_fix(sql, rf_test(sql, "oracle", cfg)?, "LINT_RF_003") ==
+        sql.replace("SELECT a", "SELECT x.a").replace("WHERE city", "WHERE x.city")
+    assert al_test(sql, "oracle", "LINT_AL_001").is_empty()
+    assert al_test(sql, "oracle", "LINT_AL_005").len() == 1
+    rf_write_names("INSERT INTO t tgt VALUES(1)", "oracle", "t tgt")?
+    rf_write_names("INSERT INTO t SELECT x FROM src LOG ERRORS INTO sc.errlog", "oracle", "t x src sc errlog")?
+    let merge = "MERGE INTO dst d USING src s ON (d.id=s.id) WHEN MATCHED THEN UPDATE SET a=s.y WHERE d.id>0 DELETE WHERE d.x<0 WHEN NOT MATCHED THEN INSERT (id,a) VALUES (s.id,s.y) WHERE s.x>1"
+    rf_write_names(merge, "oracle", "dst d src s d id s id a s y d id d x id a s id s y s x")?
+    rf_write_names(merge.replace("INSERT (id,a)", "INSERT (d.id,d.a)"), "oracle",
+        "dst d src s d id s id a s y d id d x d id d a s id s y s x")?
+    rf_write_names("MERGE INTO dst d USING src s ON d.id=s.id REMOVE DUPLICATES", "redshift", "dst d src s d id s id")?
+}
+
+test "RF01 distinguishes DELETE target aliases from UPDATE and an explicit DELETE target list" {
+    let cfg = r#"{"RF01":{"force_enable":true}}"#
+    let predicate = "WHERE EXISTS (SELECT s.id FROM sales s WHERE s.id=d.id)"
+    let sql = "DELETE FROM dst AS d $predicate"
+    for d in ["mysql", "databricks", "sparksql", "ansi"] {
+        assert rf_test_count(rf_test(sql, d, cfg)?, "LINT_RF_001") == 1
+        assert rf_test_count(rf_test(sql.replace("d.id", "dst.id"), d, cfg)?, "LINT_RF_001") == 0
+        assert rf_test_count(rf_test("UPDATE dst AS d SET x=1 $predicate", d, cfg)?, "LINT_RF_001") == 0
+    }
+    for d in ["postgres", "duckdb", "snowflake"] {
+        assert rf_test_count(rf_test(sql, d, cfg)?, "LINT_RF_001") == 0
+        assert rf_test_count(rf_test(sql.replace("d.id", "bad.id"), d, cfg)?, "LINT_RF_001") == 1
+    }
+    for d in ["postgres", "duckdb", "snowflake"] {
+        let using = "DELETE FROM dst USING src AS d, other AS e $predicate"
+        assert rf_test_count(rf_test(using, d, cfg)?, "LINT_RF_001") == 0
+        assert rf_test_count(rf_test(using.replace("d.id", "e.id"), d, cfg)?, "LINT_RF_001") == 0
+        assert rf_test_count(rf_test(using.replace("d.id", "src.id"), d, cfg)?, "LINT_RF_001") == 1
+    }
+    for d in ["mssql", "mysql"] {
+        let target = "DELETE d FROM dst AS d JOIN other AS o ON d.id=o.id $predicate"
+        assert rf_test_count(rf_test(target, d, cfg)?, "LINT_RF_001") == 0
+        assert rf_test_count(rf_test(target.replace("s.id=d.id", "s.id=o.id"), d, cfg)?, "LINT_RF_001") == 1
+    }
+}
+
+test "Positioned writes and temporal DELETE identify cursors and period names" {
+    rf_write_names("UPDATE t SET a=1 WHERE CURRENT OF GLOBAL cur", "mssql", "t a cur")?
+    rf_write_names("DELETE FROM t WHERE CURRENT OF @cur", "mssql", "t")?
+    rf_write_names("DELETE FROM t WHERE city=1 OPTION (HASH JOIN)", "mssql", "t city")?
+    rf_write_names("DELETE TOP (1) dbo.t FROM dbo.t WHERE amount=4", "mssql", "dbo t dbo t amount")?
+    rf_write_names("DELETE HISTORY FROM t PARTITION(q1,q2) BEFORE SYSTEM_TIME NOW()", "mariadb", "t q1 q2")?
+    rf_write_names("DELETE FROM t FOR PORTION OF year_col FROM 1 TO 2 WHERE x=1", "mariadb", "t year_col x")?
+    rf_write_names("UPDATE t FOR PORTION OF year_col FROM 1 TO 2 SET x=1", "mariadb", "t year_col x")?
+}

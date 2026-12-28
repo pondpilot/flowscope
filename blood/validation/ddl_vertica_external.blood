@@ -1,0 +1,52 @@
+namespace flowscope
+
+// AS COPY describes a file format, not a selectable. File and field
+// attributes overlap, but reject limits and row skips only apply to files.
+priv fn val_vertica_external(mut p: ValParser) fails { ValError } {
+    val_if_not_exists(mut p)
+    val_table_name(mut p)?
+    if val_next_is(p, ")") { fail val_expected(p, "column definitions") }
+    val_columns(mut p)?
+    if val_key(p) is "INCLUDE" | "EXCLUDE" { val_vertica_privileges(mut p)? }
+    val_need(mut p, "AS")?
+    val_need(mut p, "COPY")?
+    if val_pair(mut p, "COLUMN", "OPTION") || val_matches(p, "(") {
+        val_need(mut p, "(")?
+        loop {
+            val_name(mut p)?
+            if val_take(mut p, "AS") { val_expr(mut p)? }
+            else { val_vertica_copy_options(mut p, true)? }
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+    }
+    val_need(mut p, "FROM")?
+    val_comment_value(mut p)?
+    while val_take(mut p, ",") { val_comment_value(mut p)? }
+    if val_take(mut p, "NATIVE") { let _ = val_take(mut p, "VARCHAR") }
+    else if !val_take(mut p, "ORC") { let _ = val_take(mut p, "PARQUET") }
+    val_vertica_copy_options(mut p, false)?
+}
+
+priv fn val_vertica_copy_options(mut p: ValParser, column: bool) fails { ValError } {
+    loop {
+        if val_take(mut p, "DELIMITER") || val_take(mut p, "ESCAPE") || val_take(mut p, "NULL") {
+            let _ = val_take(mut p, "AS")
+            val_comment_value(mut p)?
+        } else if val_take(mut p, "ENCLOSED") {
+            let _ = val_take(mut p, "BY")
+            val_comment_value(mut p)?
+        } else if val_take(mut p, "FORMAT") || val_take(mut p, "TRIM") { val_comment_value(mut p)? }
+        else if val_take(mut p, "FILLER") { val_type(mut p)? }
+        else if val_take(mut p, "ENFORCELENGTH") || val_pair(mut p, "NO", "ESCAPE") { continue }
+        else if column { break }
+        else if val_take(mut p, "EXCEPTION") || val_pair(mut p, "RECORD", "TERMINATOR") || val_pair(mut p, "REJECTED", "DATA") {
+            val_comment_value(mut p)?
+        } else if val_take(mut p, "SKIP") {
+            let _ = val_take(mut p, "BYTES")
+            val_uint(mut p)?
+        } else if val_take(mut p, "REJECTMAX") { val_uint(mut p)? }
+        else if !val_pair(mut p, "TRAILING", "NULLCOLS") && !val_pair(mut p, "ERROR", "TOLERANCE") &&
+            !val_triple(mut p, "ABORT", "ON", "ERROR") { break }
+    }
+}

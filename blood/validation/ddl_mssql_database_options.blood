@@ -1,0 +1,194 @@
+namespace flowscope
+
+priv fn val_mssql_db_filestream(mut p: ValParser, create: bool) fails { ValError } {
+    let grouped = val_take(mut p, "(")
+    if !grouped && (create || !p.lint_extensions) { fail val_expected(p, "(") }
+    let seen = Set.new<str>()
+    loop {
+        let key = val_mssql_setting(mut p, mut seen)?
+        if p.t[key].word("DIRECTORY_NAME") {
+            if !grouped || !val_take(mut p, "NULL") { val_mssql_text(mut p)? }
+        } else if p.t[key].word("NON_TRANSACTED_ACCESS") {
+            if !(val_key(p) is "OFF" | "READ_ONLY" | "FULL") { fail val_expected(p, "OFF, READ_ONLY or FULL") }
+            p.i += 1
+        } else { p.i = key; fail val_expected(p, "FILESTREAM option") }
+        if !grouped || !val_take(mut p, ",") { break }
+    }
+    if grouped { val_need(mut p, ")")? }
+}
+
+// CREATE requires distinct options. In ALTER only the shared list of
+// database defaults and FILESTREAM goes through the same check.
+priv fn val_mssql_db_options(mut p: ValParser, create: bool, grouped: bool = false) fails { ValError } {
+    let seen = Set.new<str>()
+    loop {
+        let key = p.i
+        if !val_kind(p, "word") { fail val_expected(p, "database option") }
+        let distinct = create || grouped || (val_key(p) is "DEFAULT_LANGUAGE" | "DEFAULT_FULLTEXT_LANGUAGE" |
+            "FILESTREAM" | "NESTED_TRIGGERS" | "TRANSFORM_NOISE_WORDS" | "TWO_DIGIT_YEAR_CUTOFF")
+        if distinct && !seen.insert(val_key(p).to_owned()) { fail val_expected(p, "distinct database option") }
+        p.i += 1
+        if grouped && !p.lint_extensions && !(p.t[key].upper is "AUTOGROW" | "REPLICATED_SIZE" | "DISTRIBUTED_SIZE" | "LOG_SIZE") {
+            p.i = key
+            fail val_expected(p, "a warehouse database option")
+        }
+        match p.t[key].upper {
+            "FILESTREAM" => val_mssql_db_filestream(mut p, create)?,
+            "DB_CHAINING" | "TRUSTWORTHY" | "DATA_RETENTION" => val_mssql_ddl_switch(mut p)?,
+            "RESTRICTED_USER" | "ENABLE_BROKER" | "NEW_BROKER" | "ERROR_BROKER_CONVERSATIONS" => (),
+            "NESTED_TRIGGERS" | "TRANSFORM_NOISE_WORDS" => {
+                val_need(mut p, "=")?
+                val_mssql_ddl_switch(mut p)?
+            },
+            "DEFAULT_FULLTEXT_LANGUAGE" | "DEFAULT_LANGUAGE" => {
+                val_need(mut p, "=")?
+                if val_kind(p, "number") { val_mssql_integer(mut p)? }
+                else if create && p.lint_extensions && val_kind(p, "string") { val_mssql_text(mut p)? }
+                else { val_mssql_source_ident(mut p)? }
+            },
+            "TWO_DIGIT_YEAR_CUTOFF" => { val_need(mut p, "=")?; val_mssql_integer(mut p)? },
+            "PERSISTENT_LOG_BUFFER" => {
+                val_need(mut p, "=")?
+                if create || !val_take(mut p, "OFF") {
+                    val_need(mut p, "ON")?
+                    val_need(mut p, "(")?
+                    val_need(mut p, "DIRECTORY_NAME")?
+                    val_need(mut p, "=")?
+                    val_mssql_text(mut p)?
+                    val_need(mut p, ")")?
+                }
+            },
+            "LEDGER" if create => { val_need(mut p, "=")?; val_mssql_ddl_switch(mut p)? },
+            "CATALOG_COLLATION" if create => {
+                val_need(mut p, "=")?
+                let name = p.i
+                val_mssql_source_ident(mut p)?
+                if !p.lint_extensions && !(val_mssql_type_word(p.t, name) is "DATABASE_DEFAULT" | "SQL_LATIN1_GENERAL_CP1_CI_AS") {
+                    p.i = name
+                    fail val_expected(p, "DATABASE_DEFAULT or SQL_Latin1_General_CP1_CI_AS")
+                }
+            },
+            "AUTOGROW" if grouped => { val_need(mut p, "=")?; val_mssql_ddl_switch(mut p)? },
+            "REPLICATED_SIZE" | "DISTRIBUTED_SIZE" | "LOG_SIZE" if grouped => {
+                val_need(mut p, "=")?
+                val_mssql_db_size(mut p, key)?
+            },
+            _ if !create => val_mssql_db_set(mut p, key)?,
+            _ => { p.i = key; fail val_expected(p, "CREATE DATABASE option") },
+        }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_mssql_db_set(mut p: ValParser, key: u64) fails { ValError } {
+    match p.t[key].upper {
+        "ONLINE" | "OFFLINE" | "EMERGENCY" | "MULTI_USER" | "SINGLE_USER" |
+        "READ_ONLY" | "READ_WRITE" | "DISABLE_BROKER" => (),
+        "RECOVERY" => {
+            if !(val_key(p) is "FULL" | "SIMPLE" | "BULK_LOGGED") { fail val_expected(p, "FULL, SIMPLE or BULK_LOGGED") }
+            p.i += 1
+        },
+        "PAGE_VERIFY" => {
+            if !(val_key(p) is "NONE" | "CHECKSUM" | "TORN_PAGE_DETECTION") {
+                fail val_expected(p, "NONE, CHECKSUM or TORN_PAGE_DETECTION")
+            }
+            p.i += 1
+        },
+        "DELAYED_DURABILITY" => {
+            val_need(mut p, "=")?
+            if !(val_key(p) is "DISABLED" | "ALLOWED" | "FORCED") { fail val_expected(p, "DISABLED, ALLOWED or FORCED") }
+            p.i += 1
+        },
+        "COMPATIBILITY_LEVEL" => { val_need(mut p, "=")?; val_mssql_integer(mut p)? },
+        "CURSOR_DEFAULT" => {
+            if !val_take(mut p, "LOCAL") && !val_take(mut p, "GLOBAL") { fail val_expected(p, "LOCAL or GLOBAL") }
+        },
+        "AUTO_CREATE_STATISTICS" => {
+            if p.lint_extensions { let _ = val_take(mut p, "=") }
+            if val_take(mut p, "OFF") { return }
+            if !p.lint_extensions || !val_matches(p, "(") { val_need(mut p, "ON")? }
+            if val_take(mut p, "(") {
+                val_need(mut p, "INCREMENTAL")?
+                val_need(mut p, "=")?
+                val_mssql_ddl_switch(mut p)?
+                val_need(mut p, ")")?
+            }
+        },
+        "ACCELERATED_DATABASE_RECOVERY" => {
+            // The filegroup form also supports the legacy ON (...) spelling.
+            let equals = val_take(mut p, "=")
+            if (equals || p.lint_extensions) && val_take(mut p, "OFF") { return }
+            val_need(mut p, "ON")?
+            if !equals && !p.lint_extensions || val_matches(p, "(") {
+                val_need(mut p, "(")?
+                val_need(mut p, "PERSISTENT_VERSION_STORE_FILEGROUP")?
+                val_need(mut p, "=")?
+                val_mssql_source_ident(mut p)?
+                val_need(mut p, ")")?
+            }
+        },
+        "CONTAINMENT" => val_mssql_db_containment(mut p)?,
+        "HADR" => {
+            if val_pair(mut p, "AVAILABILITY", "GROUP") {
+                val_need(mut p, "=")?
+                val_mssql_source_ident(mut p)?
+            } else if !val_take(mut p, "SUSPEND") && !val_take(mut p, "RESUME") { val_need(mut p, "OFF")? }
+        },
+        "TARGET_RECOVERY_TIME" => {
+            val_need(mut p, "=")?
+            val_mssql_integer(mut p)?
+            if !val_take(mut p, "SECONDS") { val_need(mut p, "MINUTES")? }
+        },
+        "PARTNER" | "WITNESS" => val_mssql_db_partner(mut p, p.t[key].word("WITNESS"))?,
+        "PARAMETERIZATION" => { if !val_take(mut p, "SIMPLE") { val_need(mut p, "FORCED")? } },
+        "QUERY_STORE" | "CHANGE_TRACKING" | "REMOTE_DATA_ARCHIVE" | "AUTOMATIC_TUNING" => val_mssql_db_details(mut p, key)?,
+        "MEMORY_OPTIMIZED_ELEVATE_TO_SNAPSHOT" | "OPTIMIZED_LOCKING" => {
+            if !p.lint_extensions || val_matches(p, "=") { val_need(mut p, "=")? }
+            val_mssql_ddl_switch(mut p)?
+        },
+        "AUTO_CLOSE" | "AUTO_SHRINK" | "AUTO_UPDATE_STATISTICS" | "AUTO_UPDATE_STATISTICS_ASYNC" |
+        "ANSI_NULL_DEFAULT" | "ANSI_NULLS" | "ANSI_PADDING" | "ANSI_WARNINGS" | "ARITHABORT" |
+        "CONCAT_NULL_YIELDS_NULL" | "NUMERIC_ROUNDABORT" | "QUOTED_IDENTIFIER" | "RECURSIVE_TRIGGERS" |
+        "CURSOR_CLOSE_ON_COMMIT" | "ALLOW_SNAPSHOT_ISOLATION" | "READ_COMMITTED_SNAPSHOT" |
+        "DATE_CORRELATION_OPTIMIZATION" | "ENCRYPTION" | "HONOR_BROKER_PRIORITY" |
+        "TORN_PAGE_DETECTION" | "MIXED_PAGE_ALLOCATION" | "SUPPLEMENTAL_LOGGING" |
+        "TEMPORAL_HISTORY_RETENTION" | "VARDECIMAL_STORAGE_FORMAT" => {
+            if p.lint_extensions { let _ = val_take(mut p, "=") }
+            val_mssql_ddl_switch(mut p)?
+        },
+        _ => { p.i = key; fail val_expected(p, "ALTER DATABASE option") },
+    }
+}
+
+// Scoped options set one value at a time. The generic form accepts
+// an identifier, string, signed integer or switch. Only a secondary
+// can inherit the value from the primary database.
+priv fn val_mssql_db_scoped(mut p: ValParser) fails { ValError } {
+    let secondary = val_take(mut p, "FOR")
+    if secondary { val_need(mut p, "SECONDARY")? }
+    if val_take(mut p, "CLEAR") {
+        val_need(mut p, "PROCEDURE_CACHE")?
+        if val_kind(p, "number") { val_mssql_binary(mut p)? }
+        return
+    }
+    val_need(mut p, "SET")?
+    let option = p.i
+    val_mssql_source_ident(mut p, "database scoped configuration name")?
+    val_need(mut p, "=")?
+    if (secondary || p.lint_extensions) && val_take(mut p, "PRIMARY") { return }
+    match p.t[option].upper {
+        "ELEVATE_ONLINE" | "ELEVATE_RESUMABLE" => {
+            if !(val_key(p) is "OFF" | "WHEN_SUPPORTED" | "FAIL_UNSUPPORTED") {
+                fail val_expected(p, "OFF, WHEN_SUPPORTED or FAIL_UNSUPPORTED")
+            }
+            p.i += 1
+        },
+        "MAXDOP" => val_mssql_integer(mut p)?,
+        "LEGACY_CARDINALITY_ESTIMATION" | "PARAMETER_SNIFFING" | "QUERY_OPTIMIZER_HOTFIXES" => val_mssql_ddl_switch(mut p)?,
+        _ => {
+            if val_take(mut p, "-") || val_kind(p, "number") { val_mssql_integer(mut p)? }
+            else if val_kind(p, "string") { val_mssql_text(mut p)? }
+            else if !val_take(mut p, "ON") && !val_take(mut p, "OFF") { val_mssql_source_ident(mut p)? }
+        },
+    }
+}

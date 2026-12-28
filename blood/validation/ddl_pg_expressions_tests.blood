@@ -1,0 +1,72 @@
+namespace flowscope
+
+test "PostgreSQL SQL JSON index calls use their own argument grammar" {
+    check_val_accept(r"CREATE INDEX ix ON docs (JSON_QUERY(js, '$.items ? (@ == $n)' PASSING 42 AS n))", "postgres")
+    check_val_accept("CREATE INDEX ix ON docs (JSON_VALUE(js, '$.price' RETURNING int DEFAULT 0 ON ERROR), JSON_EXISTS(js, '$.key'))", "postgres")
+    check_val_accept("CREATE INDEX ix ON docs (XMLSERIALIZE(CONTENT item AS text), COLLATION FOR (label))", "postgres")
+    check_val_error("CREATE INDEX ix ON docs (JSON_QUERY(js, '$' PASSING 1))", "postgres", "AS, found: )")
+    check_val_error("CREATE INDEX ix ON docs (JSON_VALUE(js, '$') + 1)", "postgres", "Expected: ), found: +")
+    check_val_error("CREATE INDEX ix ON docs (JSON_EXISTS(js))", "postgres", "Expected: ,, found: )")
+}
+
+test "PostgreSQL statistics permit names and calls but require grouping for other expressions" {
+    check_utility("CREATE STATISTICS IF NOT EXISTS app.s (dependencies, mcv) ON x, lower(label), (y + z) FROM app.t", "postgres")?
+    check_utility("CREATE STATISTICS ON JSON_VALUE(js, '$.rank' RETURNING int), (label COLLATE \"C\") FROM docs", "postgres")?
+    check_val_error("CREATE STATISTICS s ON x + y FROM t", "postgres", "FROM, found: +")
+    check_val_error("CREATE STATISTICS s ON (x, y) FROM t", "postgres", "Expected: ), found: ,")
+    check_val_error("CREATE STATISTICS IF NOT EXISTS ON x, y FROM t", "postgres", "identifier, found: ON")
+    check_val_error("CREATE STATISTICS s ON x COLLATE \"C\" FROM t", "postgres", "FROM, found: COLLATE")
+    check_val_error("CREATE STATISTICS s ON x, FROM t", "postgres", "identifier, found: FROM")
+}
+
+test "PostgreSQL defaults distinguish outer predicates from parenthesized expressions and constraints" {
+    check_val_accept("CREATE TABLE t (x int DEFAULT 100 + (200-199) * 2 NOT NULL, y bool DEFAULT (1 IN (1, 2)), z bool DEFAULT 1 < 2)", "postgres")
+    check_val_accept("CREATE TABLE t (\"with\" text, d bool DEFAULT 1 IS NOT DISTINCT FROM 1, x bool DEFAULT CASE WHEN 1 IN (1,2) THEN true ELSE false END)", "postgres")
+    check_val_accept("CREATE TABLE t (id int DEFAULT nextval('seq'::regclass) NOT NULL, stamp timestamptz DEFAULT CURRENT_TIMESTAMP)", "postgres")
+    check_val_error("CREATE TABLE t (x bool DEFAULT 1 IN (1,2))", "postgres", "after column definition, found: IN")
+    check_val_error("CREATE TABLE t (x bool DEFAULT true AND false)", "postgres", "after column definition, found: AND")
+    check_val_error("CREATE TABLE t (x bool DEFAULT NOT NULL)", "postgres", "a default expression, found: NOT")
+    check_val_error("CREATE TABLE t (WITH ORDINALITY)", "postgres", "column name or constraint definition, found: WITH")
+    check_val_error("CREATE TABLE t (WITH custom_type)", "postgres", "column name or constraint definition, found: WITH")
+}
+
+test "PostgreSQL publication objects reserve CURRENT_SCHEMA for schema lists" {
+    check_utility("CREATE PUBLICATION pub FOR TABLES IN SCHEMA CURRENT_SCHEMA", "postgres")?
+    check_utility("CREATE PUBLICATION pub FOR TABLE \"current_schema\", app.events", "postgres")?
+    check_val_error("CREATE PUBLICATION pub FOR TABLE CURRENT_SCHEMA", "postgres", "a publication table name")
+    check_val_error("ALTER PUBLICATION pub ADD TABLE app.t, CURRENT_SCHEMA", "postgres", "a publication table name")
+}
+
+test "PostgreSQL operator properties validate booleans and reserve the argument arrow" {
+    check_utility("ALTER OPERATOR === (boolean, real) SET (MERGES = false, HASHES = true)", "postgres")?
+    check_utility("CREATE OPERATOR === (LEFTARG=int, RIGHTARG=int, FUNCTION=cmp, SORT1, SORT2, LTCMP = <, GTCMP = OPERATOR(pg_catalog.>))", "postgres")?
+    check_utility("CREATE OPERATOR ==> (LEFTARG=int, RIGHTARG=int, FUNCTION=cmp, HASHES)", "postgres")?
+    check_val_error("CREATE OPERATOR => (RIGHTARG=int, PROCEDURE=f)", "postgres", "operator name, found: =>")
+    check_val_error("DROP OPERATOR public.=> (int,int)", "postgres", "operator name, found: =>")
+    check_val_error("ALTER OPERATOR === (boolean, real) SET (MERGES = invalid)", "postgres", "a boolean operator property")
+    check_val_error("CREATE OPERATOR === (FUNCTION=cmp, SORT1 = )", "postgres", "operator name, found: )")
+    check_val_error("CREATE OPERATOR === (FUNCTION=cmp, invalid_att=int)", "postgres", "one of FUNCTION or PROCEDURE")
+}
+
+test "PostgreSQL extension scripts can name operator properties as validated strings" {
+    check_utility("CREATE OPERATOR === (LEFTARG=int4, RIGHTARG=int4, FUNCTION=int4eq, COMMUTATOR = '===', NEGATOR = '!==')", "postgres")?
+    check_utility("CREATE OPERATOR <-> (LEFTARG=cube, RIGHTARG=cube, PROCEDURE=cube_distance, COMMUTATOR = '<->')", "postgres")?
+    check_utility("CREATE AGGREGATE smallest(integer) (SFUNC=int4smaller, STYPE=integer, SORTOP='<')", "postgres")?
+    check_val_error("CREATE OPERATOR #@ (FUNCTION=cmp, COMMUTATOR = 'foo')", "postgres", "a valid operator name")
+    check_val_error("CREATE OPERATOR #@ (FUNCTION=cmp, NEGATOR = '!=')", "postgres", "a valid operator name")
+    check_val_error("CREATE OPERATOR #@ (FUNCTION=cmp, NEGATOR = '--')", "postgres", "a valid operator name")
+    check_val_error("CREATE OPERATOR #@ (FUNCTION=cmp, NEGATOR = '<=-')", "postgres", "a valid operator name")
+    check_val_error("CREATE OPERATOR #@ (FUNCTION=cmp, COMMUTATOR = '')", "postgres", "a valid operator name")
+    check_val_error("CREATE OPERATOR '<->' (FUNCTION=cmp)", "postgres", "operator name, found:")
+    check_val_error("CREATE OPERATOR <=- (FUNCTION=cmp)", "postgres", "Expected: (, found: -")
+}
+
+test "PostgreSQL extension base types use positive fixed sizes or the two internal sentinels" {
+    check_val_accept("CREATE TYPE doc (INTERNALLENGTH = -1, INPUT=doc_in, OUTPUT=doc_out, STORAGE=EXTENDED)", "postgres")
+    check_val_accept("CREATE TYPE cstr (INPUT=cstr_in, OUTPUT=cstr_out, INTERNALLENGTH = -2, ALIGNMENT=char)", "postgres")
+    check_val_accept("CREATE TYPE wide (INPUT=wide_in, OUTPUT=wide_out, INTERNALLENGTH = 0x_10)", "postgres")
+    check_val_accept("CREATE TYPE dyn (INPUT=dyn_in, OUTPUT=dyn_out, INTERNALLENGTH = 'variable')", "postgres")
+    check_val_error("CREATE TYPE t (INTERNALLENGTH = -3)", "postgres", "an internal length of -1 or -2")
+    check_val_error("CREATE TYPE t (INTERNALLENGTH = 0)", "postgres", "an internal length from 1 to 32767")
+    check_val_error("CREATE TYPE t (INTERNALLENGTH = 1.5)", "postgres", "literal int, found: 1.5")
+}

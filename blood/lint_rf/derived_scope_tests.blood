@@ -1,0 +1,86 @@
+namespace flowscope
+
+test "RF03 protects DuckDB implicit lateral fields without blocking isolated sources" {
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let code = "LINT_RF_003"
+    // If b has k and q has only y, the subquery returns b.k.
+    for source in ["b JOIN (SELECT k FROM q) d ON b.k=d.k", "b, (SELECT k FROM q) d",
+        "(b JOIN LATERAL (SELECT k FROM q) d ON b.k=d.k)",
+        "b CROSS JOIN ((SELECT k FROM q) UNION ALL SELECT 2) d",
+        "b CROSS JOIN (WITH w AS (SELECT k FROM q) SELECT w.k FROM w) d",
+        "b CROSS JOIN (VALUES ((SELECT k FROM q))) d(k)"] {
+        let sql = "SELECT d.k FROM $source"
+        let issues = lint_test_findings(sql, "duckdb", code, cfg)?
+        assert issues.len() == 1 && issues[0].autofix.is_none()
+    }
+    for suffix in ["", " CROSS JOIN b"] {
+        let sql = "SELECT d.y FROM (SELECT y FROM q) d$suffix"
+        let issues = lint_test_findings(sql, "duckdb", code, cfg)?
+        assert rf_test_fix(sql, issues, code) == sql.replace("SELECT y", "SELECT q.y")
+    }
+    let sql = "SELECT d.k FROM b CROSS JOIN (SELECT k FROM q AS i) d"
+    rf_stable_alias_fix(sql, "duckdb", rf_combined_aliases("LINT_AL_005")?, sql.replace("q AS i", "q"))
+}
+
+test "RF03 and RF01 distinguish derived references from local shadowing" {
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let code = "LINT_RF_003"
+    let sql = "SELECT a.id FROM outertab a JOIN (SELECT x FROM child i WHERE a.x=i.x) d ON d.id=a.id"
+    assert lint_test_findings(sql, "postgres", "LINT_RF_001")?.is_empty()
+    let issues = lint_test_findings(sql, "postgres", code, cfg)?
+    assert issues.len() == 1 && issues[0].autofix.is_none()
+    let shadow = sql.replace("child i WHERE a.x=i.x", "child a WHERE a.x>1")
+    let local = lint_test_findings(shadow, "postgres", code, cfg)?
+    assert rf_test_fix(shadow, local, code) == shadow.replace("SELECT x", "SELECT a.x")
+    let bad = sql.replace("a.x=i.x", "bad.x=i.x")
+    assert lint_test_findings(bad, "postgres", "LINT_RF_001")?.len() == 1
+    let field = "SELECT a.k FROM outsrc a JOIN (SELECT d.k FROM b i) d ON a.k=d.k"
+    for dialect in ["bigquery", "redshift", "hive"] {
+        let fields = lint_test_findings(field, dialect, code, cfg)?
+        assert rf_test_fix(field, fields, code) == field.replace("SELECT d.k", "SELECT i.d.k")
+    }
+}
+
+test "RF03 preserves qualifiers that distinguish columns exposed by UNNEST" {
+    let sql = "SELECT d.k FROM b JOIN UNNEST([1]) d(k) ON b.k=d.k"
+    let code = "LINT_RF_003"
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"unqualified"}}"#
+    let issues = lint_test_findings(sql, "duckdb", code, cfg)?
+    assert issues.len() == 1 && issues[0].autofix.is_none()
+    let distinct = sql.replace("b.k", "b.id")
+    let editable = lint_test_findings(distinct, "duckdb", code, cfg)?
+    assert rf_test_fix(distinct, editable, code) == distinct.replace("b.id", "id")
+}
+
+test "DuckDB maintains references to generated expression names across SELECT scopes" {
+    let code = "LINT_RF_003"
+    let style = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    for sql in [
+        "SELECT d.\"(k + 1)\" FROM (SELECT k + 1 FROM b AS t) d",
+        "WITH d AS (SELECT SUM(k) FROM b AS t) SELECT d.\"sum(k)\" FROM d",
+    ] {
+        let refs = lint_test_findings(sql, "duckdb", code, style)?
+        assert refs.len() == 1 && refs[0].autofix.is_none()
+    }
+    let batch = "SELECT d.\"(k + 1)\" FROM (SELECT k + 1, k AS z FROM b AS t) d; SELECT k + 1 FROM b AS t"
+    let refs = lint_test_findings(batch, "duckdb", code, style)?
+    assert rf_test_fix(batch, refs, code) == batch.replace("k AS z", "t.k AS z").replace("; SELECT k", "; SELECT t.k")
+    let expand = r#"{"AL07":{"force_enable":true}}"#
+    let named = "SELECT d.\"(t.k + 1)\" FROM (SELECT t.k + 1 FROM b AS t) d"
+    let issues = lint_test_findings(named, "duckdb", "LINT_AL_007", expand)?
+    assert issues.len() == 1 && issues[0].autofix.is_none()
+    let stable = named.replace(" + 1 FROM", " + 1 AS \"(t.k + 1)\" FROM")
+    let edits = lint_test_findings(stable, "duckdb", "LINT_AL_007", expand)?
+    assert edits.len() == 1 && al_test_fix(stable, edits[0]) == stable.replace("SELECT t.k", "SELECT b.k").replace(" AS t)", ")")
+}
+
+test "RF03 does not infer a complete DuckDB sibling schema from the left side of UNION BY NAME" {
+    let sql = "SELECT d.k FROM (SELECT a.x FROM a UNION ALL BY NAME SELECT b.k FROM b) c, (SELECT k FROM q) d"
+    let code = "LINT_RF_003"
+    let style = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let refs = lint_test_findings(sql, "duckdb", code, style)?
+    assert refs.len() == 1 && refs[0].autofix.is_none()
+    let simple = sql.replace(" UNION ALL BY NAME SELECT b.k FROM b", "")
+    let edits = lint_test_findings(simple, "duckdb", code, style)?
+    assert rf_test_fix(simple, edits, code) == simple.replace("SELECT k", "SELECT q.k")
+}

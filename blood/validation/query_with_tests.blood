@@ -1,0 +1,308 @@
+namespace flowscope
+
+test "PostgreSQL set operands and stored queries cannot use data-changing statements as SELECTs" {
+    for sql in [
+        "WITH a AS (DELETE FROM t RETURNING *) SELECT * FROM a",
+        "WITH RECURSIVE a AS (UPDATE t SET x=1 RETURNING x) SELECT * FROM a",
+        "WITH a AS (SELECT 1) UPDATE t SET x=1",
+        "COPY (DELETE FROM t RETURNING x) TO STDOUT",
+        "COPY (WITH v AS (SELECT 1) UPDATE t SET x=1 RETURNING x) TO STDOUT",
+        "SELECT 1 UNION (WITH v AS (SELECT 1) SELECT * FROM v)",
+    ] { check_val_accept(sql, "postgres") }
+    for dialect in ["postgres", "greenplum", "redshift"] {
+        for sql in [
+            "SELECT 1 UNION (DELETE FROM t)",
+            "SELECT 1 UNION ((DELETE FROM t RETURNING id))",
+            "SELECT 1 UNION (WITH v AS (SELECT 1) UPDATE t SET x=1 RETURNING x)",
+            "CREATE TABLE dst AS DELETE FROM src",
+            "CREATE VIEW vw AS UPDATE src SET x=2",
+            "INSERT INTO dst DELETE FROM src",
+            "INSERT INTO dst (SELECT 1 UNION (DELETE FROM src))",
+        ] { check_val_error(sql, dialect, "a SELECT query") }
+    }
+}
+
+test "ClickHouse keyed recursion and scalar WITH lists retain their boundaries" {
+    let sql = "WITH RECURSIVE reach USING KEY (node) AS (SELECT 1 AS node UNION ALL SELECT e.v FROM reach r INNER JOIN edges e ON e.u = r.node) SELECT node FROM reach"
+    check_val_accept(sql, "clickhouse")
+    check_val_accept("WITH (SELECT sum(n) FROM t) AS total, total*2 AS doubled, SELECT total, doubled", "clickhouse")
+    check_val_accept("WITH x AS (SELECT id FROM t) FROM x SELECT id", "clickhouse")
+    check_val_accept("WITH x AS (SELECT id FROM t), SELECT id FROM x", "clickhouse")
+    // The primary WITH grammar must reject a trailing comma before FROM.
+    let extra = "WITH x AS (SELECT id FROM t), FROM x SELECT id"
+    let tokens = lex(extra, "clickhouse")
+    assert !parse_completion_statement(extra, tokens.view_of(), "clickhouse")
+    assert (try parse_sql_with_dialect(extra, "clickhouse")).is_err()
+    check_val_accept("WITH RECURSIVE q AS (SELECT from, to, label FROM graph g) SELECT * FROM q", "clickhouse")
+    check_val_error("WITH RECURSIVE q USING KEY () AS (SELECT 1) SELECT * FROM q", "clickhouse", "Expected: identifier")
+    check_val_error("WITH RECURSIVE q USING KEY (x+1) AS (SELECT 1) SELECT * FROM q", "clickhouse", "Expected: )")
+    check_val_error("WITH q USING KEY (k) AS (SELECT k FROM t) SELECT * FROM q", "clickhouse", "Expected: AS")
+    check_val_error("WITH 1 AS x,, SELECT x", "clickhouse", "Expected: an expression")
+    // A lone FROM is a column name. It cannot take an implicit alias.
+    check_val_accept("SELECT FROM", "clickhouse")
+    check_val_accept("SELECT from;", "clickhouse")
+    check_val_accept("SELECT from WHERE x=1", "clickhouse")
+    check_val_accept("SELECT from AS x FROM t", "clickhouse")
+    check_val_accept("SELECT from FROM t", "clickhouse")
+    check_val_error("SELECT FROM t", "clickhouse", "end of statement, found: t")
+    check_val_error("SELECT * FROM", "clickhouse", "identifier, found: EOF")
+    check_val_error("SELECT FROM AS", "clickhouse", "an identifier after AS")
+    check_val_error("SELECT", "clickhouse", "an expression")
+}
+
+test "WITH declarations distinguish scalar bindings, materialization and the query body" {
+    for dialect in ["postgres", "greenplum", "sqlite", "duckdb"] {
+        check_val_accept("WITH q AS NOT MATERIALIZED (SELECT x FROM t) SELECT * FROM q", dialect)
+        check_val_error("WITH q AS MATERIALIZED SELECT x FROM t", dialect, "Expected: (, found: SELECT")
+    }
+    check_val_accept("WITH 3 AS n, sum(v) AS total, q(x) AS MATERIALIZED (SELECT v FROM t) SELECT total FROM q", "clickhouse")
+    check_val_accept("WITH (SELECT max(x) FROM t) AS m SELECT m + 1", "clickhouse")
+    check_val_error("WITH sum(v) AS SELECT 1", "clickhouse", "Expected: a scalar alias")
+    check_val_error("WITH 3 AS n SELECT n", "postgres", "Expected: identifier")
+    check_val_accept("WITH RECURSIVE q(k,v) USING KEY (k,max(v)) AS (VALUES (1,2)) FROM q", "duckdb")
+    check_val_error("WITH q(k,v) USING KEY (k) AS (VALUES (1,2)) FROM q", "duckdb", "Expected: AS, found: USING")
+    check_val_error("WITH RECURSIVE q(k) USING KEY () AS (VALUES (1)) FROM q", "duckdb", "Expected: an expression")
+    check_val_accept("WITH RECURSIVE q(n) AS (SELECT 1) SEARCH BREADTH FIRST BY n SET ord CYCLE n SET seen USING path SELECT * FROM q", "postgres")
+    check_val_error("WITH RECURSIVE q(n) AS (SELECT 1) CYCLE n SET seen SELECT * FROM q", "postgres", "Expected: USING")
+}
+
+test "WITH item boundaries agree when revisiting a validated query" {
+    let sql = "42 AS n, q(v) AS (SELECT n FROM t) SELECT * FROM q"
+    let t = lex(sql, "clickhouse")
+    for validated in [true, false] {
+        let p = ValParser { t: t.view_of(), sql, dialect: "clickhouse" }
+        assert val_cte_item(mut p, false, validated)?.is_none()
+        assert val_take(mut p, ",") && val_key(p) == "Q"
+        let span = val_cte_item(mut p, false, validated)?
+        assert span == .Some(Span { start: 10, end: 14 })
+        assert val_key(p) == "SELECT"
+    }
+}
+
+test "Trino inline functions precede CTEs and distinguish routine boundaries" {
+    check_val_accept("WITH FUNCTION f(x INTEGER) RETURNS INTEGER DETERMINISTIC RETURN x + 1 WITH t AS (SELECT 1 AS x) SELECT f(x) FROM t", "trino")
+    check_val_accept("WITH FUNCTION f() RETURNS INTEGER LANGUAGE SQL RETURN 1, FUNCTION g(y INTEGER) RETURNS INTEGER RETURN y SELECT g(f())", "trino")
+    check_val_accept("WITH function(n) AS (SELECT 1) SELECT * FROM function", "trino")
+    check_val_accept("WITH FUNCTION f(a INT) RETURNS INT BEGIN DECLARE i INT DEFAULT 0; top: WHILE i<a DO SET i=i+1; IF i>8 THEN LEAVE top; END IF; END WHILE; RETURN i; END SELECT f(10)", "trino")
+    check_val_accept("WITH FUNCTION f(a INT) RETURNS INT BEGIN CASE a WHEN 0 THEN RETURN 1; ELSE RETURN 2; END CASE; END SELECT f(0)", "trino")
+    check_val_error("WITH FUNCTION f(n INT) RETURNS INT LANGUAGE SQL LANGUAGE SQL RETURN 1 SELECT f(1)", "trino", "Repeated function characteristic")
+    check_val_error("WITH FUNCTION f(n INT) RETURNS INT BEGIN RETURN n END SELECT f(1)", "trino", "Expected: ;, found: END")
+    check_val_error("WITH FUNCTION f(n INT) RETURNS INT BEGIN SET n=1; nonsense; END SELECT f(1)", "trino", "Expected: a routine statement")
+}
+
+test "pipe queries, FROM-first branches and set alignment respect their boundaries" {
+    check_val_accept("FROM sales |> AGGREGATE sum(qty) AS n GROUP AND ORDER BY product DESC |> LIMIT 10", "bigquery")
+    check_val_accept("WITH t AS (FROM base) FROM t |> DISTINCT |> WHERE x IS NOT NULL |> SELECT x", "bigquery")
+    check_val_accept("FROM a |> WITH q AS (SELECT 1 AS k), |> JOIN q USING (k) |> SELECT DISTINCT k", "bigquery")
+    check_val_accept("SELECT * FROM (FROM t |> DROP a,b |> SELECT x) q", "bigquery")
+    check_val_accept("SELECT a FROM t FULL OUTER UNION ALL BY NAME ON (a) SELECT a FROM u", "bigquery")
+    check_val_accept("SELECT a FROM t UNION ALL STRICT CORRESPONDING BY (a) SELECT a FROM u", "bigquery")
+    check_val_accept("SELECT a FROM t ORDER BY a LIMIT 1 UNION ALL SELECT a FROM u SETTINGS max_threads = 1", "clickhouse")
+    check_val_error("FROM t |> DROP a b", "bigquery", "end of statement, found: b")
+    check_val_error("FROM t |> DROP |> SELECT x", "bigquery", "Expected: identifier")
+    check_val_error("FROM t |> AGGREGATE COUNT(*) GROUP AND BY k", "bigquery", "Expected: ORDER")
+    check_val_error("SELECT a FROM t FULL UNION ALL BY NAME ON () SELECT a FROM u", "bigquery", "Expected: identifier")
+    check_val_error("FROM t |> WITH q AS (SELECT 1", "bigquery", "Expected: )")
+    check_val_error("FROM t |> SELECT x", "postgres", "Expected a valid binary operator after '|>'")
+}
+
+test "name alignment keeps join prefixes distinct from set and pipe operators" {
+    for dialect in ["generic", "bigquery"] {
+        check_val_accept("SELECT x FROM t LEFT JOIN s USING (x) FULL OUTER UNION ALL BY NAME ON (x) SELECT x FROM z", dialect)
+        check_val_accept("SELECT 1 AS a INNER UNION ALL BY NAME SELECT 2 AS a", dialect)
+        check_val_accept("FROM x |> SELECT a |> LEFT OUTER UNION ALL BY NAME (SELECT a FROM y), (SELECT a FROM z)", dialect)
+        check_val_accept("FROM x |> FULL INTERSECT DISTINCT BY NAME ON (a) (SELECT a FROM y)", dialect)
+        check_val_accept("FROM x |> UNION ALL STRICT CORRESPONDING BY (a) (SELECT a FROM y)", dialect)
+        check_val_error("FROM x |> LEFT OUTER EXCEPT ALL BY NAME (SELECT a FROM y)", dialect, "EXCEPT pipe operator requires DISTINCT")
+        check_val_error("FROM x |> FULL UNION ALL BY NAME ON () (SELECT a FROM y)", dialect, "Expected: identifier")
+        check_val_error("FROM x |> UNION ALL BY NAME SELECT a FROM y", dialect, "Expected: (")
+    }
+    check_val_error("SELECT * FROM a LEFT UNION ALL SELECT * FROM b", "generic", "expected OUTER, SEMI, ANTI or JOIN")
+    check_val_error("SELECT * FROM a LEFT UNION ALL BY NAME SELECT * FROM b", "postgres", "expected OUTER, SEMI, ANTI or JOIN")
+}
+
+test "VALUES scalar rows and aliases stay dialect-specific" {
+    for dialect in ["trino", "presto", "athena", "db2", "sparksql", "exasol"] {
+        check_val_accept("SELECT * FROM (VALUES 1,2,3) t(x)", dialect)
+        check_val_error("VALUES 1,", dialect, "Expected: an expression")
+    }
+    check_val_accept("SELECT * FROM (VALUES (1,2), (3,4)) AS (a,b)", "sparksql")
+    check_val_accept("SELECT * FROM VALUES 1,2, VALUES 3,4", "sparksql")
+    check_val_accept("WITH t AS (VALUES (1) AS x(n)) SELECT n FROM t", "exasol")
+    check_val_accept("SELECT * FROM VALUES BETWEEN 1 AND 10 WITH STEP 2 AS v(n)", "exasol")
+    check_val_accept("SELECT name FROM t UNION VALUES ('foo' AS name)", "impala")
+    check_val_accept("FROM src INSERT INTO TABLE p SELECT x INSERT OVERWRITE TABLE q SELECT y", "hive")
+    check_val_accept("SELECT explode(xs) AS (k,v) FROM t", "hive")
+    check_val_accept("SELECT t.* EXCEPT (t.a,t.b) FROM t", "sparksql")
+    check_val_error("VALUES 1,2", "postgres", "Expected: (, found: 1")
+    check_val_error("FROM src INSERT INTO TABLE p", "hive", "subquery in the query body")
+    check_val_error("SELECT * EXCEPT (a,) FROM t", "sparksql", "Expected: identifier")
+}
+
+test "DML source queries preserve upsert and statement boundaries" {
+    check_val_accept("INSERT INTO t SELECT 1 ON CONFLICT (k) DO NOTHING", "postgres")
+    check_val_accept("INSERT INTO t SELECT 1 ON DUPLICATE KEY UPDATE k=1", "mysql")
+    check_val_accept("WITH source AS (VALUES ('x') AS t(v)) SELECT v FROM source", "databricks")
+    assert parse_sql_with_dialect("INSERT INTO students TABLE visiting_students; SELECT 1;", "databricks")?.len() == 2
+    let sql = "employees RETURN last_name INTO :x"
+    let t = lex(sql, "oracle")
+    let p = ValParser { t: t.view_of(), sql, dialect: "oracle" }
+    val_tables(mut p)?
+    assert val_key(p) == "RETURN"
+}
+
+test "schema routine bodies remain distinct from inline WITH FUNCTION" {
+    let sql = "FUNCTION catalog.s.f(n INT) RETURNS INT AS 'SELECT 1' LANGUAGE SQL"
+    let t = lex(sql, "trino")
+    let p = ValParser { t: t.view_of(), sql, dialect: "trino" }
+    val_trino_function(mut p, true)?
+    assert p.i == t.len()
+    check_val_error("WITH FUNCTION f() RETURNS INT AS 'SELECT 1' SELECT f()", "trino", "Expected: BEGIN")
+    check_val_error("WITH FUNCTION s.f() RETURNS INT RETURN 1 SELECT f()", "trino", "Expected: (, found: .")
+}
+
+test "CTE parentheses distinguish body, column list and FROM-first pipes" {
+    for dialect in ["ansi", "snowflake", "databricks", "sparksql"] {
+        check_val_accept("WITH q (SELECT id FROM src) SELECT id FROM q", dialect)
+        check_val_accept("WITH q(id) AS (SELECT x FROM t) SELECT id FROM q", dialect)
+        check_val_error("WITH q (id, x) SELECT 1", dialect, "Expected: AS")
+    }
+    check_val_accept("WITH q (SELECT x FROM src) INSERT INTO dst VALUES (1)", "ansi")
+    check_val_accept("WITH q (SEL x FROM src) SEL x FROM q", "teradata")
+    check_val_accept("WITH x AS (SELECT 1 AS n) FROM x |> DISTINCT |> SELECT n", "generic")
+    check_val_accept("WITH x AS (SELECT 1 AS n) FROM x |> EXTEND n + 1 AS m", "generic")
+    check_val_error("WITH x AS (SELECT 1 AS n) FROM x |> DISTINCT n", "generic", "end of statement, found: n")
+}
+
+test "Snowflake anonymous procedure declarations must call their own name" {
+    check_val_accept(r"WITH myproc AS PROCEDURE(x INT) RETURNS INT LANGUAGE SQL EXECUTE AS CALLER AS $$BEGIN RETURN x; END;$$ CALL myproc(1)", "snowflake")
+    check_val_error("WITH p AS PROCEDURE() RETURNS INT AS 'return 1' SELECT 1", "snowflake", "Expected: CALL")
+    check_val_error("WITH p AS PROCEDURE() RETURNS INT AS 'return 1' CALL q()", "snowflake", "Expected: the anonymous procedure name")
+    check_val_error("WITH p AS PROCEDURE() RETURNS INT AS 'return 1' CALL p()", "postgres", "Expected: (")
+}
+
+test "generic statement CTEs can supply a CREATE TABLE AS query" {
+    let sql = "WITH cte AS (SELECT b FROM y) CREATE TABLE s AS SELECT * FROM cte"
+    let rows = parse_sql("$sql; $sql")?
+    assert rows.len() == 2 && rows[0].kind == "WITH" && rows[1].kind == "WITH"
+    check_val_accept("WITH a AS (SELECT * FROM src), b AS (SELECT * FROM a) CREATE TABLE dst AS WITH c AS (SELECT id FROM b) SELECT * FROM c", "generic")
+    check_val_accept("WITH a AS (SELECT * FROM (SELECT * FROM src)) CREATE TABLE dst AS (SELECT * FROM a)", "generic")
+    check_val_error("WITH a AS (SELECT 1) CREATE TABLE dst", "generic", "AS and a query after CREATE TABLE")
+    check_val_error("WITH a AS (SELECT 1) CREATE TABLE dst (x INT)", "generic", "AS and a query after CREATE TABLE")
+    check_val_error("WITH a AS (SELECT 1) CREATE TABLE dst AS", "generic", "a query after CREATE TABLE AS")
+    check_val_error("WITH a AS (SELECT 1) CREATE TABLE dst AS SELECT * FROM", "generic", "Expected: identifier")
+    check_val_error("WITH a AS (SELECT 1) CREATE TABLE dst AS DELETE FROM a", "generic", "a query after CREATE TABLE AS")
+    check_val_error("WITH a AS (SELECT 1) CREATE VIEW dst AS SELECT * FROM a", "generic", "query body, found: CREATE")
+    for nested in ["SELECT * FROM ($sql) t", "WITH outer_q AS ($sql) SELECT * FROM outer_q",
+        "CREATE TABLE outer_t AS $sql", "INSERT INTO outer_t $sql"] {
+        assert (try parse_sql(nested)).is_err()
+    }
+    for dialect in ["postgres", "sparksql", "mysql"] {
+        check_val_error(sql, dialect, "query body, found: CREATE")
+    }
+}
+
+test "PostgreSQL CYCLE marks can be typed constants" {
+    let prefix = "WITH RECURSIVE walk(n) AS (SELECT 1) CYCLE n SET loop_mark TO"
+    check_val_accept("$prefix point '(1,1)' DEFAULT point '(0,0)' USING path SELECT * FROM walk", "postgres")
+    check_val_accept("$prefix s.state 'seen' DEFAULT s.state 'new' USING path SELECT * FROM walk", "postgres")
+    check_val_accept("$prefix true DEFAULT false USING path SELECT * FROM walk", "postgres")
+    check_val_error("$prefix n DEFAULT false USING path SELECT * FROM walk", "postgres", "a string literal")
+    check_val_error("$prefix 1+1 DEFAULT 0 USING path SELECT * FROM walk", "postgres", "Expected: DEFAULT")
+}
+
+test "T-SQL CTE visitors distinguish a recursive modifier in linting from a CTE named recursive" {
+    for dialect in ["mssql", "fabric"] {
+        for prefix in ["recursive", "recursive(id)"] {
+            let sql = "WITH $prefix AS (SELECT id FROM src) SELECT id FROM recursive"
+            check_val_accept(sql, dialect)
+            let tokens = lex(sql, dialect)
+            for lint in [false, true] {
+                let (body, items) = query_with_ranges(tokens, 0, tokens.len(), dialect, lint)
+                assert items.len() == 1 && tokens[items[0].name].word("RECURSIVE")
+                assert tokens[body].word("SELECT") && tokens[items[0].query.end - 1].word("SRC")
+            }
+        }
+        let sql = "WITH RECURSIVE c(id) AS (SELECT id FROM src), d AS (SELECT id FROM c) SELECT * FROM d"
+        let tokens = lex(sql, dialect)
+        let ranges: Vec<Span> = []
+        assert (try val_parse_once(sql, tokens.view_of(), dialect)).is_err()
+        val_parse_attempt(sql, tokens.view_of(), dialect, mut ranges, true)?
+        let (_, strict) = query_with_ranges(tokens, 0, tokens.len(), dialect)
+        let (body, items) = query_with_ranges(tokens, 0, tokens.len(), dialect, true)
+        assert strict.is_empty() && items.len() == 2 && tokens[body].word("SELECT")
+        assert tokens[items[0].name].word("C") && tokens[items[1].name].word("D")
+        assert tokens[items[0].columns.start].word("ID")
+    }
+}
+
+test "PostgreSQL RECURSIVE can name a CTE after WITH" {
+    check_val_accept("WITH recursive AS (SELECT id FROM src) SELECT id FROM recursive", "postgres")
+    check_val_accept("WITH RECURSIVE(n) AS NOT MATERIALIZED (VALUES (1)) SELECT n FROM recursive", "postgres")
+    check_val_accept("WITH RECURSIVE recursive(n) AS (VALUES (1)) SELECT n FROM recursive", "postgres")
+    check_val_error("WITH RECURSIVE(n) AS SELECT n FROM recursive", "postgres", "Expected: (")
+    check_val_error("WITH RECURSIVE(n) AS (VALUES (1)) SELECT n FROM recursive", "duckdb", "identifier")
+}
+
+test "PostgreSQL CTEs require column identifiers instead of typed fields or reserved words" {
+    check_val_accept("WITH \"left\"(\"user\") AS (SELECT 1) SELECT * FROM \"left\"", "postgres")
+    check_val_accept("WITH x(year, day) AS (SELECT 1, 2) SELECT * FROM x", "postgres")
+    check_val_error("WITH user AS (SELECT 1) SELECT 42", "postgres", "identifier, found: user")
+    check_val_error("WITH x(left) AS (SELECT 1) SELECT 42", "postgres", "identifier, found: left")
+    check_val_error("WITH x(k int) AS (SELECT 1) SELECT 42", "postgres", "Expected: ), found: int")
+}
+
+test "Trino statement session properties precede functions and ordinary WITH clauses" {
+    check_val_accept("WITH SESSION time_zone_id='UTC', hive.foo=cast(true AS varchar) SELECT a FROM t", "trino")
+    check_val_accept("WITH SESSION k=1 WITH FUNCTION f() RETURNS INT RETURN 2 WITH data AS (SELECT k FROM t) SELECT f(), k FROM data", "trino")
+    check_val_accept("WITH SESSION k=1 WITH RECURSIVE t(n) AS (VALUES 1) TABLE t", "trino")
+    check_val_accept("WITH session(n) AS (VALUES 1) SELECT n FROM session", "trino")
+    check_val_error("WITH SELECT AS (VALUES 1) SELECT 1", "trino", "identifier, found: SELECT")
+    check_val_error("WITH SESSION k=1, SELECT 1", "trino", "Expected: identifier")
+    check_val_error("WITH SESSION a.=1 SELECT 1", "trino", "Expected: identifier")
+    check_val_error("WITH SESSION k=", "trino", "an expression, found: EOF")
+    check_val_error("WITH SESSION a=1 WITH SESSION b=2 SELECT 1", "trino", "a matching WITH item")
+    check_val_error("WITH FUNCTION f() RETURNS INT RETURN 1 WITH SESSION b=2 SELECT 1", "trino", "a matching WITH item")
+    check_val_error("WITH x AS (WITH SESSION a=1 SELECT 1) SELECT * FROM x", "trino", "WITH SESSION at the outer query")
+    check_val_error("INSERT INTO dst WITH SESSION a=1 SELECT 1", "trino", "WITH SESSION at the outer query")
+    check_val_error("WITH SESSION a=1 UPDATE t SET x=1", "trino", "a SELECT query")
+    check_val_error("WITH SESSION a=1 SELECT 1", "presto", "Expected: AS")
+}
+
+test "Trino language bodies open on a new line within dollar quotes" {
+    check_val_accept(r#"WITH FUNCTION twice(x bigint) RETURNS bigint LANGUAGE TESTING WITH (handler = 'correct') AS $$
+magic
+$$ SELECT twice(k) FROM src"#, "trino")
+    check_val_error(r"WITH FUNCTION f() RETURNS INT LANGUAGE TESTING AS $$ body $$ SELECT f()", "trino", "a newline after the opening dollar quotes")
+    check_val_error("WITH FUNCTION f() RETURNS INT LANGUAGE TESTING AS 'body' SELECT f()", "trino", "Expected: BEGIN")
+}
+
+test "SQLite CTE declarations accept names without sort or type suffixes" {
+    check_val_accept("WITH 'left'('right') AS (VALUES(1)) SELECT * FROM 'left'", "sqlite")
+    check_val_accept("WITH RECURSIVE recursive(LEFT) AS (SELECT 1) SELECT * FROM recursive", "sqlite")
+    check_val_error("WITH SELECT AS (VALUES(1)) SELECT 1", "sqlite", "identifier, found: SELECT")
+    check_val_error("WITH c(NULL) AS (VALUES(1)) SELECT 1", "sqlite", "identifier, found: NULL")
+    check_val_error("WITH c(x ASC) AS (VALUES(1)) SELECT * FROM c", "sqlite", "Expected: ), found: ASC")
+    check_val_error("WITH c(x INT) AS (VALUES(1)) SELECT * FROM c", "sqlite", "Expected: ), found: INT")
+}
+
+test "SQLite WITH prefixes a modifying statement but each CTE body stays a query" {
+    check_val_accept("WITH q AS (VALUES(3)) REPLACE INTO t SELECT * FROM q RETURNING *", "sqlite")
+    check_val_accept("EXPLAIN QUERY PLAN WITH q AS (VALUES(3)) REPLACE INTO t SELECT * FROM q", "sqlite")
+    check_val_accept("INSERT INTO t WITH q AS (VALUES(3)) SELECT * FROM q", "sqlite")
+    check_val_error("INSERT INTO t WITH q AS (VALUES(3)) REPLACE INTO t SELECT * FROM q", "sqlite", "a SELECT query")
+    check_val_error("CREATE VIEW v AS WITH c AS (SELECT 1) UPDATE t SET n=3", "sqlite", "a SELECT query")
+    for body in ["INSERT INTO t VALUES(1)", "UPDATE t SET n=3", "DELETE FROM t", "REPLACE INTO t VALUES(2)"] {
+        check_val_error("WITH q AS ($body RETURNING n) SELECT * FROM q", "sqlite", "a SELECT query")
+    }
+}
+
+test "ClickHouse set members may declare their own CTEs or scalar aliases" {
+    check_val_accept("WITH 1 AS end SELECT end UNION ALL WITH 2 AS n SELECT n", "clickhouse")
+    check_val_accept("SELECT x FROM a INTERSECT WITH q AS (SELECT x FROM b) SELECT x FROM q", "clickhouse")
+    check_val_accept("SELECT 1 EXCEPT WITH 2 AS x FROM t SELECT x", "clickhouse")
+    check_val_accept("WITH RECURSIVE t USING KEY (k) AS (SELECT 1 AS k UNION ALL WITH q AS (SELECT 2 AS k) SELECT k+1 FROM t WHERE k<3) SELECT * FROM t", "clickhouse")
+    check_val_error("SELECT 1 UNION ALL WITH 2 AS x", "clickhouse", "SELECT or FROM after WITH")
+    check_val_error("SELECT 1 UNION ALL WITH 2 AS x VALUES (2)", "clickhouse", "SELECT or FROM after WITH")
+    check_val_error("SELECT 1 UNION ALL WITH 2 AS x SELECT x", "postgres", "subquery in the query body")
+}

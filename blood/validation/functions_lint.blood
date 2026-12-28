@@ -1,0 +1,356 @@
+namespace flowscope
+
+@derive(Copy, Eq)
+priv enum ValCallClause { With, Projection, Sources, Group, Order, Other }
+
+@derive(Copy, Eq)
+priv enum ValCallBoundary { Visit, Argument, Scalar }
+
+// A function may contain an unparenthesized SELECT. Delimit its local
+// scope before handing the remaining arguments back to the call. The
+// list being parsed determines which commas the SELECT can own.
+priv fn val_lint_call_query_end(
+    t: [Token], start: u64, limit: u64, dialect: view str, mode: ValCallBoundary = .Visit,
+) -> u64 {
+    if start >= limit { return start }
+    let validate = mode == .Argument
+    let depth = t[start].depth
+    let tsql = dialect is "mssql" | "fabric"
+    let keys = tsql || (dialect is "sqlite" | "trino")
+    let source_list = keys || dialect == "duckdb"
+    // These grammars allow FROM and WHERE in repeated call expressions.
+    // Validate the contiguous SQL as a query, but keep those later
+    // expressions outside the first argument for reference visitors.
+    let repeated = validate && (dialect is "ansi" | "db2" | "clickhouse" | "databricks" | "teradata")
+    let clause: ValCallClause = if t[start].word("WITH") { .With }
+        else if t[start].word("FROM") { .Sources } else { .Projection }
+    let compound = false
+    let i = start + 1
+    while i < limit && t[i].depth >= depth {
+        if t[i].depth == depth && t[i - 1].text != "." &&
+            !(dialect == "duckdb" && t[i - 1].text == "$" && val_duck_named_marker(t, i - 1)) {
+            let key = t[i].upper
+            if key == "," && mode == .Scalar {
+                // A parenthesized scalar SELECT has a single target.
+                // Source, grouping and sort lists still own their commas.
+                if clause == .Projection { return i }
+            } else if key == "," {
+                if i + 1 < limit && t[i + 1].depth < depth { return i + 1 }
+                if i + 1 >= limit || t[i + 1].word("SELECT") &&
+                    (validate || !(tsql && clause == .Projection || keys && clause == .Order)) {
+                    return i
+                }
+                if clause == .Projection {
+                    if !tsql && !compound && !repeated { return i }
+                } else if clause == .Sources {
+                    if (!source_list && !repeated) || !(t[i + 1].ident() || t[i + 1].text == "(") { return i }
+                    // A windowed scalar call starts the next argument.
+                    // A table function can continue the source list.
+                    if validate && t[i + 1].ident() && i + 2 < limit && t[i + 2].text == "(" &&
+                        val_at(t, val_group_end(t, i + 2)) == "OVER" { return i }
+                    if dialect != "duckdb" && i + 2 < limit && t[i + 2].kind == "operator" {
+                        // A source followed by a sign ends the query at
+                        // the sign. Validate the signed value together.
+                        return if !validate && source_list { i + 2 } else { i }
+                    }
+                } else if clause != .With && !(keys && (clause is .Group | .Order)) { return i }
+            } else if key == "SELECT" {
+                clause = .Projection
+            } else if val_lint_call_operator(t, i) {
+                compound = true
+            } else if key == "FROM" {
+                clause = .Sources
+            } else if (key is "ORDER" | "GROUP") && val_at(t, i + 1) == "BY" {
+                clause = if key == "ORDER" { .Order } else { .Group }
+            } else if key is "WHERE" | "HAVING" | "QUALIFY" | "LIMIT" | "OFFSET" | "FETCH" | "WINDOW" {
+                clause = .Other
+            }
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn val_lint_call_query(mut p: ValParser, stop: u64 = 0) fails { ValError } {
+    let start = p.i
+    let d = p.dialect
+    let compound = (d is "postgres" | "greenplum" | "materialize" | "redshift" | "duckdb" | "vertica") &&
+        start > 0 && p.t[start - 1].text == "("
+    let depth = p.t[start].depth
+    let end = if stop > start { stop } else { val_lint_call_query_end(p.t, start, p.t.len(), d, .Argument) }
+    let grouped = false
+    if stop == 0 && p.t[start].word("SELECT") {
+        if compound {
+            end = val_lint_argument_set(p, end)?
+        } else {
+            for i in start + 2..end {
+                if p.t[i].depth != depth || (p.t[i - 1].upper is "." | "," | "AS" | "FROM" | "BY") ||
+                    !val_lint_set_call(p.t, i, d) { continue }
+                end = i
+                grouped = true
+                break
+            }
+        }
+    }
+    if p.t[start].word("SELECT") {
+        let at = if val_next(p) is "ALL" | "DISTINCT" { start + 2 } else { start + 1 }
+        if val_at(p.t, at) is "" | ")" | "," | "FROM" | "UNION" | "WHERE" | "IN" | "AS" {
+            fail val_expected(p, "a SELECT expression")
+        }
+    }
+    let ordered = false
+    let limited = false
+    for i in start + 1..end {
+        if p.t[i].depth == depth {
+            let key = p.t[i].upper
+            if key == "ORDER" && val_at(p.t, i + 1) == "BY" { ordered = true }
+            if key == "LIMIT" { limited = true }
+            if key == "OFFSET" && i > start + 1 && p.t[i - 1].text != "." &&
+                (limited && (d is "databricks" | "sparksql") || !limited && !(d is "duckdb" | "mssql" | "fabric") &&
+                    !(ordered && (d is "greenplum" | "materialize" | "postgres" | "redshift" | "sqlite" | "trino"))) {
+                fail val_expected(p, "a row limit before OFFSET")
+            }
+        }
+    }
+    // An alias named DEFAULT is allowed in fewer profiles than a
+    // standalone DEFAULT value. Keep qualified names out of this check.
+    if end > start + 2 && p.t[end - 1].word("DEFAULT") && !(p.t[end - 2].upper is "." | "FROM" | "AS") &&
+        !(d is "ansi" | "athena" | "clickhouse" |
+        "databricks" | "db2" | "flink" | "hive" | "materialize" | "mssql" | "fabric" | "sparksql" |
+        "teradata" | "trino") { fail val_expected(p, "a SELECT expression") }
+    if p.t[end - 1].text == "," || p.t[end - 1].word("FROM") &&
+        (end == start + 1 || !(p.t[end - 2].text is "." | ",")) || (val_next_is(p, "DEFAULT") &&
+        (d is "oracle" | "postgres" | "greenplum" | "redshift" | "sqlite" | "duckdb" | "snowflake" |
+            "impala" | "bigquery" | "exasol" | "vertica")) {
+        fail val_expected(p, "a SELECT expression")
+    }
+    // Keep outer offsets and recursion depth. A comma in the caller's
+    // list must not become a FROM item or the next SELECT projection.
+    let q = ValParser { t: p.t[0..end], sql: p.sql, dialect: d, i: start, level: p.level,
+        lint_extensions: true, spark_no_parameters: p.spark_no_parameters,
+        bigquery_definition: p.bigquery_definition, mysql_output: p.mysql_output,
+        duck_stored_query: p.duck_stored_query }
+    if compound || d == "duckdb" && p.t[start].word("FROM") { val_query(mut q, .ReadOnly)? }
+    else {
+        val_enter(mut q)?
+        // SQLFluff accepts ORDER BY here without requiring a T-SQL TOP.
+        let tail: ValQueryContext = if d is "mssql" | "fabric" { .Statement } else { .ReadOnly }
+        val_lint_row_select(mut q, tail)?
+    }
+    if q.i != end { fail val_expected(q, "end of the SELECT argument") }
+    p.i = end
+    if grouped { val_lint_set_tail(mut p)? }
+}
+
+// SQLFluff can read a predicate as a call containing separate queries.
+// Only split at an unambiguous sibling. A comma before a scalar subquery
+// in a projection, source or sort list still belongs to that list.
+priv fn val_lint_predicate_queries(mut p: ValParser) -> bool fails { ValError } {
+    if !p.lint_extensions || p.i < 2 || !val_matches(p, "SELECT") || p.expression_context != .Ordinary ||
+        p.mysql_output == .Procedure { return false }
+    let end = val_lint_call_query_end(p.t, p.i, p.t.len(), p.dialect, .Argument)
+    if val_at(p.t, end) != "," { return false }
+    let next = val_at(p.t, end + 1)
+    if next != "SELECT" && !(next == "(" && val_at(p.t, end + 2) == "SELECT") { return false }
+    let predicate = p.t[p.i - 2].upper
+    let negated = predicate == "EXISTS" && p.i >= 3 && p.t[p.i - 3].word("NOT")
+    let scalar = false
+    let projection = true
+    for i in p.i + 1..end {
+        if p.t[i].depth != p.t[p.i].depth || p.t[i - 1].text == "." { continue }
+        let key = p.t[i].upper
+        if key == "," && projection && predicate == "IN" && !(p.dialect is "mssql" | "fabric") { return false }
+        if key is "WHERE" | "HAVING" | "QUALIFY" | "LIMIT" | "OFFSET" { scalar = true; projection = false }
+        if key is "FROM" | "ORDER" | "GROUP" | "WINDOW" { scalar = false; projection = false }
+        if key is "UNION" | "INTERSECT" | "EXCEPT" { return false }
+    }
+    if next == "(" && !scalar { return false }
+    // A single SELECT list can include another SELECT as an item.
+    // After its clauses the dialect must permit repeated arguments.
+    if !projection && (negated && !(p.dialect is "sqlite" | "trino") ||
+        (p.dialect is "mssql" | "fabric") && predicate != "IN" ||
+        p.dialect == "duckdb" && predicate == "IN") { return false }
+    if p.dialect == "clickhouse" {
+        if projection { return false }
+        let i = end + 1
+        while i < p.t.len() && p.t[i].depth >= p.t[p.i].depth {
+            if p.t[i].depth == p.t[p.i].depth && p.t[i].word("UNION") { return false }
+            i += 1
+        }
+    }
+    val_lint_call_query(mut p, end)?
+    while val_take(mut p, ",") {
+        if val_take(mut p, "(") {
+            val_query(mut p, .ReadOnly)?
+            if p.i > 1 && p.t[p.i - 1].word("FROM") && p.t[p.i - 2].text != "." {
+                fail val_expected(p, "a FROM source")
+            }
+            val_need(mut p, ")")?
+        } else {
+            if !val_matches(p, "SELECT") { fail val_expected(p, "a SELECT argument") }
+            val_lint_call_query(mut p)?
+        }
+    }
+    val_need(mut p, ")")?
+    true
+}
+
+// SQLFluff permits adjacent expressions in the contents of a call.
+// Limit the additional grammar to simple atoms. Operators on the last
+// atom, clauses and lambdas belong to the regular expression parser.
+priv fn val_lint_call_atom(t: [Token], i: u64, d: view str) -> u64 {
+    if i >= t.len() { return i }
+    let token = t[i]
+    if d == "bigquery" && token.text == "?" { return i + 1 }
+    if d == "oracle" && token.word("CONNECT_BY_ROOT") { return i }
+    if d == "bigquery" && (token.upper is "ARRAY" | "STRUCT" | "RANGE") && i + 1 < t.len() &&
+        t[i + 1].kind == "quoted" { return i }
+    if token.text.starts_with("@") {
+        if d is "bigquery" | "mysql" | "mariadb" | "doris" | "starrocks" | "sqlite" |
+            "mssql" | "fabric" | "snowflake" | "duckdb" | "postgres" | "redshift" | "greenplum" | "materialize" {
+            return val_lint_at_value(t, i, d)
+        }
+        return i
+    }
+    if (token.kind is "string" | "number") || (token.upper is "TRUE" | "FALSE" | "NULL") { return i + 1 }
+    if token.kind == "word" && token.upper.starts_with("0X") && token.text.len() > 2 &&
+        lex_digits(token.text, 2, 16, false) == token.text.len() { return i + 1 }
+    if token.text == "[" && i + 2 < t.len() && t[i + 2].text == "]" &&
+        (t[i + 1].kind == "number" || val_lint_literal_name(t, i + 1, d)) { return i + 3 }
+    if token.upper is "CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_TIMESTAMP" {
+        if i + 2 < t.len() && (t[i + 1].text == "(" && t[i + 2].text == ")") {
+            if d is "mssql" | "fabric" { return i }
+            return i + 3
+        }
+        return i + 1
+    }
+    if token.word("PRIOR") && d != "oracle" &&
+        (!(d is "exasol" | "mssql" | "fabric" | "vertica") || val_lint_prior(t, i, d)) { return i + 1 }
+    if token.word("INTERVAL") && i + 1 < t.len() &&
+        (t[i + 1].kind == "quoted" || val_lint_literal_name(t, i + 1, d) ||
+            (t[i + 1].kind == "number" && !t[i + 1].upper.starts_with("0X") && (d is "snowflake" | "trino"))) &&
+        (d is "duckdb" | "postgres" | "greenplum" | "materialize" | "redshift" | "mssql" |
+            "fabric" | "sqlite" | "trino" | "snowflake" | "vertica" | "databricks" | "sparksql") { return i + 1 }
+    if !val_lint_literal_name(t, i, d) || (token.upper is "SELECT" | "FROM" | "WHERE" | "AS" | "IGNORE" |
+        "RESPECT" | "OVER" | "FILTER" | "WITHIN" | "PARTITION" | "ORDER" | "GROUP" | "LIMIT" | "OFFSET" |
+        "HAVING" | "WITH" | "INTO" | "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "SET" | "USING" |
+        "RETURNING" | "ON" | "SEPARATOR" | "FOR" | "TO" | "DISTINCT") { return i }
+    if (token.upper is "ASC" | "DESC") && (d is "mssql" | "fabric" | "vertica") { return i }
+    if token.word("ARRAY") && (d is "duckdb" | "exasol" | "redshift" | "vertica") { return i }
+    let end = i + 1
+    while end + 1 < t.len() && t[end].text == "." && t[end + 1].ident() { end += 2 }
+    if end + 2 < t.len() && t[end].text == "(" && t[end + 2].text == ")" &&
+        (t[end + 1].kind == "number" || t[end + 1].word("NULL") || val_lint_literal_name(t, end + 1, d)) {
+        end += 3
+    }
+    if end < t.len() && t[end].kind == "string" && t[end - 1].end == t[end].start && token.word("N") { end += 1 }
+    end
+}
+
+// A CAST owns its AS and type. Other calls own their separators and
+// suffixes. Commit only after two complete expressions and a boundary.
+priv fn val_lint_call_pair(mut p: ValParser, cast: bool = false) -> bool fails { ValError } {
+    let t = p.t
+    let i = p.i
+    if i + 1 >= t.len() || (t[i + 1].text is "," | ")") { return false }
+    let end = val_lint_call_atom(t, i, p.dialect)
+    if end <= i || end >= t.len() { return false }
+    if !cast && t[end - 1].end < t[end].start && val_lint_set_call(t, end, p.dialect, false) {
+        p.i = end
+        val_lint_set_tail(mut p, false)?
+        return true
+    }
+    if t[i].text.starts_with("@") && p.dialect == "redshift" { return false }
+    if cast && (p.dialect is "mssql" | "fabric") && t[end].kind == "word" &&
+        !(t[end].upper is "TRUE" | "FALSE" | "NULL") && !t[end].text.starts_with("@") { return false }
+    if p.dialect == "sparksql" && val_spark_string(t[end]) &&
+        (t[i].upper is "DATE" | "TIME" | "TIMESTAMP" | "TIMESTAMP_NTZ" | "TIMESTAMP_LTZ") { return false }
+    loop {
+        if end >= t.len() || t[end - 1].end >= t[end].start { return false }
+        // Only a prefix NOT can start the next expression. Leave
+        // predicates such as NOT IN attached to the preceding operand.
+        if t[end].word("NOT") {
+            if !val_lint_operand_follows(t, end) { return false }
+            p.i = end
+            if val_precedence(p) > 0 { p.i = i; return false }
+            val_expr(mut p)?
+            if cast && val_matches(p, "AS") || !cast && (val_key(p) is "," | ")") { return true }
+            fail val_expected(p, "end of the function argument")
+        }
+        let next = val_lint_call_atom(t, end, p.dialect)
+        if next == end { return false }
+        end = next
+        p.i = end
+        if val_precedence(p) > 0 {
+            let _ = val_infix(mut p, 0)?
+            if cast && val_matches(p, "AS") || !cast && (val_key(p) is "," | ")") { return true }
+            fail val_expected(p, "end of the function argument")
+        }
+        if cast && val_at(t, end) == "AS" || !cast && (val_at(t, end) is "," | ")") { return true }
+        p.i = i
+    }
+}
+
+// A single argument may have CAST-like contents even when the
+// routine has another name. AS must be followed by a complete type.
+priv fn val_lint_argument_cast(mut p: ValParser, start: u64) -> bool fails { ValError } {
+    if !p.lint_extensions || start == 0 || start >= p.i || p.t[start - 1].text != "(" ||
+        (p.t[start].upper is "SELECT" | "FROM" | "*" | "WITH") || !val_matches(p, "AS") { return false }
+    let d = p.dialect
+    let family = dialect_family(d)
+    if family == "mssql" && p.t[p.i - 1].text == "*" { return false }
+    p.i += 1
+    if p.i >= p.t.len() || !val_lint_literal_name(p.t, p.i, d) && !val_builtin_type(p.t, p.i, d) ||
+        (family is "hive" | "trino" | "snowflake" | "exasol" || d == "sparksql") &&
+        !val_builtin_type(p.t, p.i, d) && !val_lint_literal_datatype(val_key(p), d, val_next_is(p, "(")) {
+        fail val_expected(p, "a data type in the argument")
+    }
+    // A schema may qualify a type. Further dots would be an
+    // expression, as would empty arguments between modifiers.
+    if val_next_is(p, ".") && ((d is "mysql" | "mariadb" | "starrocks" | "sqlite" | "teradata") ||
+        !val_lint_literal_name(p.t, p.i + 2, d) || val_at(p.t, p.i + 3) == ".") {
+        fail val_expected(p, "a type name")
+    }
+    if val_next_is(p, "<") && val_matches(p, "STRUCT") && (family == "hive" || d is "athena" | "doris") {
+        fail val_expected(p, "a scalar type")
+    }
+    let target = p.i
+    if d == "redshift" && val_next_is(p, ".") { val_type(mut p)? }
+    else { val_cast_target(mut p)? }
+    for i in target + 1..p.i {
+        if p.t[i].text == "," && ((p.t[i - 1].text is "(" | ",") || val_at(p.t, i + 1) == ")") {
+            fail val_expected(p, "a type modifier")
+        }
+    }
+    while val_pair(mut p, "[", "]") || val_take(mut p, "[]") {}
+    val_need(mut p, ")")?
+    true
+}
+
+priv fn val_lint_call_argument(mut p: ValParser) -> bool fails { ValError } {
+    // A call can contain a separate value after its star. This does not
+    // make a bare wildcard a scalar operand in a projection.
+    if val_matches(p, "*") && (val_next_is(p, "(") || val_lint_call_atom(p.t, p.i + 1, p.dialect) > p.i + 1 ||
+        (val_next(p) is "+" | "-") && p.i + 2 < p.t.len() && p.t[p.i + 2].kind == "number") {
+        p.i += 1
+        val_expr(mut p)?
+        return true
+    }
+    if p.dialect == "duckdb" && val_matches(p, "FROM") && (val_next(p) is ")" | ",") {
+        fail val_expected(p, "a FROM source")
+    }
+    if p.dialect == "duckdb" && val_has_pair(p, "ARRAY", "@") {
+        fail val_expected(p, "an ARRAY constructor")
+    }
+    if (val_matches(p, "SELECT") || p.dialect == "duckdb" && val_matches(p, "FROM")) &&
+        !(val_next(p) is ")" | "," | "." | "=>" | ":=") ||
+        val_matches(p, "WITH") && !val_next_is(p, "(") &&
+        (p.dialect is "ansi" | "clickhouse" | "databricks" | "db2" | "sqlite" | "teradata") {
+        if p.expression_context != .Ordinary || p.mysql_output == .Procedure {
+            fail val_expected(p, "an argument without a subquery")
+        }
+        val_lint_call_query(mut p)?
+        return true
+    }
+    val_lint_call_pair(mut p)?
+}

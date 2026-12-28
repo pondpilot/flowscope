@@ -1,0 +1,71 @@
+namespace flowscope
+
+test "RF distinguishes replacement targets from input aliases in each wildcard grammar" {
+    let q = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let code = "LINT_RF_003"
+    let sql = "SELECT * REPLACE (a+1 AS a,b+1 AS b) FROM tab t ORDER BY a,b"
+    for d in ["bigquery", "snowflake"] {
+        let refs = lint_test_findings(sql, d, code, q)?
+        assert refs.len() == 4
+        assert rf_test_fix(sql, refs, code) == "SELECT * REPLACE (t.a+1 AS a,t.b+1 AS b) FROM tab t ORDER BY a,b"
+    }
+    let duck = lint_test_findings(sql, "duckdb", code, q)?
+    assert duck.len() == 2
+    assert rf_test_fix(sql, duck, code) == "SELECT * REPLACE (a+1 AS a,t.b+1 AS b) FROM tab t ORDER BY a,b"
+    let nested = "SELECT * REPLACE (STRUCT(a AS x) AS y), x, y FROM tab t"
+    let fields = lint_test_findings(nested, "bigquery", code, q)?
+    assert fields.len() == 2 && rf_test_fix(nested, fields, code) == nested.replace("(a AS x", "(t.a AS x")
+    let quoted = r#"SELECT * REPLACE ("a!" AS "b!") FROM tab t"#
+    assert lint_test_findings(quoted, "duckdb", "LINT_RF_005")?.len() == 2
+}
+
+test "RF02 uses one alias per wildcard item and visits every replacement input" {
+    let code = "LINT_RF_002"
+    let sql = "SELECT * REPLACE (k+1 AS a, a AS x), a, x FROM tab t JOIN u ON t.k=u.k"
+    let issues = lint_test_findings(sql, "duckdb", code)?
+    assert issues.len() == 4
+    assert issues[0].span == .Some(Span { start: 7, end: 8 })
+    assert issues[2].span == .Some(Span { start: 28, end: 29 })
+    assert issues[3].span == .Some(Span { start: 40, end: 41 })
+    let access = "SELECT t.arr[OFFSET(0)].* EXCEPT (x) FROM tab t JOIN other u ON t.k=u.k"
+    assert lint_test_findings(access, "bigquery", code)?.is_empty()
+    rf_write_names(access, "bigquery", "t arr x tab t other u t k u k")?
+}
+
+test "DuckDB COLUMNS keeps its wildcard, field ranges and ordering references separate" {
+    let code = "LINT_RF_003"
+    let q = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let u = r#"{"RF03":{"force_enable":true,"single_table_references":"unqualified"}}"#
+    let sql = "SELECT COLUMNS(* REPLACE(0-x AS x,0-y AS y)) FROM input t ORDER BY y"
+    let issues = lint_test_findings(sql, "duckdb", code, q)?
+    // Rebinding the final y to the input column reverses the sort.
+    assert issues.len() == 2 && rf_test_fix(sql, issues, code) == sql.replace("0-y", "0-t.y")
+    rf_write_names(sql, "duckdb", "x x y y input t y")?
+    let nested = "SELECT min(COLUMNS(t.* REPLACE(t.x AS x))) FROM tab t"
+    let refs = lint_test_findings(nested, "duckdb", code, u)?
+    assert refs.len() == 2 && rf_test_fix(nested, refs, code) == "SELECT min(COLUMNS(* REPLACE(x AS x))) FROM tab t"
+    let plain = "SELECT * REPLACE (a+1) AS b RENAME a AS c FROM tab t"
+    rf_write_names(plain, "duckdb", "a b a c tab t")?
+    let fixed = rf_test_fix(plain, lint_test_findings(plain, "duckdb", code, q)?, code)
+    assert fixed == "SELECT * REPLACE (t.a+1) AS b RENAME t.a AS c FROM tab t"
+    let grouped = "SELECT min(COLUMNS(* EXCLUDE (x,y) REPLACE (z+1 AS z))) FROM tab t JOIN u ON t.k=u.k"
+    assert lint_test_findings(grouped, "duckdb", "LINT_RF_002")?.len() == 4
+}
+
+test "RF03 keeps a qualified row argument intact while correcting adjacent columns" {
+    let code = "LINT_RF_003"
+    let u = r#"{"RF03":{"force_enable":true,"single_table_references":"unqualified"}}"#
+    let sql = "SELECT count(t.*), t.id FROM tab t"
+    let refs = lint_test_findings(sql, "postgres", code, u)?
+    assert refs.len() == 2 && refs[0].autofix.is_none()
+    assert rf_test_fix(sql, refs, code) == "SELECT count(t.*), id FROM tab t"
+    let q = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let call = "SELECT COUNT(t.*) FROM tab t"
+    let names = lint_test_findings(call, "mssql", code, q)?
+    assert names.len() == 1 && names[0].span == .Some(Span { start: 13, end: 15 }) && names[0].autofix.is_none()
+    assert lint_test_findings(call, "oracle", code, u)?.is_empty()
+    let bare = "SELECT COUNT(*) FROM tab t JOIN other u ON t.k=u.k"
+    assert lint_test_findings(bare, "postgres", "LINT_RF_002")?.is_empty()
+    let multi = "SELECT f(*, id) FROM tab t JOIN other u ON t.k=u.k"
+    assert lint_test_findings(multi, "oracle", "LINT_RF_002")?.len() == 2
+}

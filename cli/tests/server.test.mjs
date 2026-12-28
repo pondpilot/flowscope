@@ -53,6 +53,48 @@ test('embedded UI, REST analysis, schema, templates, completions and exports', a
   assert.equal(templated.summary.hasErrors, false);
   assert.ok(templated.nodes.some((n) => n.label === 'orders'));
   assert.ok(templated.nodes.some((n) => n.label === 'total'));
+  const conditional =
+    '{% if table %}SELECT COUNT(1) AS n{% else %}SELECT COUNT(1) AS m{% endif %}\n';
+  const branches = { sql: conditional, enabled_rules: ['CV04'] };
+  const checked = await analyze(branches);
+  assert.equal(checked.statements.length, 1);
+  assert.equal(checked.statements[0].resolvedSql, 'SELECT COUNT(1) AS n');
+  const counts = checked.issues.filter((issue) => issue.code === 'LINT_CV_004');
+  assert.deepEqual(
+    counts.map((issue) => Boolean(issue.autofix)),
+    [true, false]
+  );
+  const primary = await analyze({
+    ...branches,
+    rule_configs: { core: { render_variant_limit: 1 } },
+  });
+  assert.deepEqual(
+    primary.issues.filter((issue) => issue.code === 'LINT_CV_004'),
+    [counts[0]]
+  );
+  const fixed = await (await post('lint-fix', { sql: conditional })).json();
+  assert.equal(fixed.sql, conditional.replace('COUNT(1) AS n', 'COUNT(*) AS n'));
+  const unbound = conditional.replace('if table', 'if missing');
+  const strict = await analyze({ sql: unbound, enable_linting: true });
+  assert.ok(strict.issues.some((issue) => issue.code === 'TEMPLATE_ERROR'));
+  const inferred = await (await post('lint-fix', { sql: unbound })).json();
+  assert.equal(inferred.sql, unbound.replace('COUNT(1) AS n', 'COUNT(*) AS n'));
+  const tags = { sql: "SELECT '{{1}}{{1}}'\n", enabled_rules: ['JJ01'] };
+  const tagged = await analyze(tags);
+  const spacing = tagged.issues.filter((issue) => issue.code === 'LINT_JJ_001');
+  assert.deepEqual(
+    spacing.map((issue) => issue.autofix.edits[0].span.start),
+    [8, 13]
+  );
+  const padded = await (await post('lint-fix', { ...tags, unsafe_fixes: true })).json();
+  assert.equal(padded.sql, "SELECT '{{ 1 }}{{ 1 }}'\n");
+  const literal = await (
+    await post('lint-fix', { ...tags, unsafe_fixes: true, template_mode: 'raw' })
+  ).json();
+  assert.equal(literal.sql, tags.sql);
+  const rawSource = conditional.toLowerCase();
+  const rawFix = await (await post('lint-fix', { sql: rawSource, template_mode: 'raw' })).json();
+  assert.equal(rawFix.sql, rawSource);
   const raw = await analyze({ sql: 'SELECT * FROM {{table}}', template_mode: 'raw' });
   assert.ok(raw.summary.hasErrors);
   const files = [{ name: 'count.sql', content: 'SELECT COUNT(1) FROM orders\n' }];
@@ -132,6 +174,17 @@ test('stdin and lint fixes use the same rules as the native file path', async (t
   ).json();
   assert.ok(result.issues.some((issue) => issue.code === 'LINT_AM_002'));
   const fix = async (input) => (await post('lint-fix', input)).json();
+  const parameterized = {
+    sql: 'SELECT COUNT(1) AS n FROM :tbl\n',
+    enabled_rules: ['CV04'],
+    rule_configs: {
+      core: { templater: 'placeholder' },
+      templater: { placeholder: { param_style: 'colon', tbl: 'orders' } },
+    },
+  };
+  const bound = await (await post('analyze', parameterized)).json();
+  assert.equal(bound.statements[0].resolvedSql, 'SELECT COUNT(1) AS n FROM orders');
+  assert.equal((await fix(parameterized)).sql, 'SELECT COUNT(*) AS n FROM :tbl\n');
   const simple = await fix({ sql: 'SELECT COUNT (1) FROM t' });
   assert.equal(simple.sql, 'SELECT COUNT(*) FROM t\n');
   assert.ok(simple.changed && simple.fix_counts.total > 0);

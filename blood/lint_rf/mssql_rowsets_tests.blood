@@ -1,0 +1,96 @@
+namespace flowscope
+
+// Microsoft's PREDICT example selects d.* and p.Score. SQLFluff
+// 4.6.1 reports RF01 at d even though DATA defines that input alias.
+test "PREDICT exposes separate input and prediction qualifiers" {
+    let from = "FROM PREDICT(MODEL=@m, DATA=dbo.mytable AS d) WITH (score FLOAT) AS p"
+    for dialect in ["mssql", "fabric"] {
+        for projection in ["d.*, p.score", "d.x, p.*", "(SELECT d.id FROM other_tab AS o), p.score"] {
+            let sql = "SELECT $projection $from WHERE d.id > 0"
+            assert (try parse_sql_with_dialect(sql, dialect)).is_ok()
+            assert lint_test_findings(sql, dialect, "LINT_RF_001")?.is_empty()
+        }
+        let bad = "SELECT bad.x, d.*, p.score $from"
+        let unknown = lint_test_findings(bad, dialect, "LINT_RF_001")?
+        assert unknown.len() == 1 && unknown[0].span == .Some(Span { start: 7, end: 10 })
+        let hidden = "SELECT mytable.id, d.x, p.score $from"
+        assert lint_test_findings(hidden, dialect, "LINT_RF_001")?.len() == 1
+        let quoted = from.replace(" AS d)", " AS [doc.src])")
+        let names = "SELECT [doc.src].id, p.score $quoted"
+        assert lint_test_findings(names, dialect, "LINT_RF_001")?.is_empty()
+    }
+}
+
+test "PREDICT scalar arguments can see prior tables but cannot capture the rowset names" {
+    let input = "DATA=dbo.docs AS d) WITH (score FLOAT) AS p"
+    let rule = "LINT_RF_001"
+    for model in ["d.x", "p.x", "(SELECT d.x FROM cfg AS u)", "(SELECT p.x FROM cfg AS u)"] {
+        let sql = "SELECT d.id, p.score FROM PREDICT(MODEL=$model, $input"
+        assert (try parse_sql_with_dialect(sql, "mssql")).is_ok()
+        let issues = lint_test_findings(sql, "mssql", rule)?
+        assert issues.len() == 1
+        let .Some(at) = issues[0].span else { assert false }
+        assert at.start > 30 && at.end == at.start + 1
+    }
+    for model in ["u.x", "(SELECT d.x FROM cfg AS d)", "(SELECT u.x FROM cfg AS c)"] {
+        let sql = "SELECT d.id, p.score FROM cfg AS u CROSS APPLY PREDICT(MODEL=$model, $input"
+        assert lint_test_findings(sql, "mssql", rule)?.is_empty()
+    }
+    let later = "SELECT d.id FROM PREDICT(MODEL=x.id, $input CROSS APPLY PREDICT(MODEL=d.id, DATA=src AS x) WITH (v int) AS q"
+    let bad = lint_test_findings(later, "mssql", rule)?
+    assert bad.len() == 1 && bad[0].span == .Some(Span { start: 31, end: 32 })
+}
+
+test "PREDICT bindings do not escape a derived table, CTE, set operand or unrelated subquery" {
+    let item = "SELECT d.id FROM PREDICT(MODEL=@m, DATA=src AS d) WITH (score FLOAT) AS p"
+    for sql in ["SELECT d.id FROM ($item) AS q", "WITH c AS ($item) SELECT d.id FROM c",
+                "$item UNION ALL SELECT d.id FROM other_tab", "SELECT ($item), (SELECT d.x FROM other_tab)",
+                "SELECT q.id FROM ($item) AS q JOIN (SELECT d.id FROM t) AS r ON r.id=q.id"] {
+        assert (try parse_sql_with_dialect(sql, "mssql")).is_ok()
+        let issues = lint_test_findings(sql, "mssql", "LINT_RF_001")?
+        assert issues.len() == 1
+        let .Some(at) = issues[0].span else { assert false }
+        assert sql[at.start..at.end] == "d"
+    }
+}
+
+test "RF03 retains qualifiers on rowsets with input and generated columns" {
+    let from = "FROM PREDICT(MODEL=@m, DATA=src AS d) WITH (score FLOAT) AS p"
+    let qualified = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    let unqualified = r#"{"RF03":{"single_table_references":"unqualified"}}"#
+    for (sql, cfg) in [("SELECT id $from", qualified), ("SELECT d.*, p.score $from", unqualified)] {
+        let issues = lint_test_findings(sql, "mssql", "LINT_RF_003", cfg)?
+        assert !issues.is_empty() && rf_test_fix(sql, issues, "LINT_RF_003") == sql
+    }
+}
+
+test "SQL Server vector input, generated distance and FORCE_ANN_ONLY have distinct roles" {
+    let first = "VECTOR_SEARCH(TABLE=dbo.docs AS d, COLUMN=embedding, SIMILAR_TO=@q, METRIC='cosine')"
+    for opt in ["", " WITH(FORCE_ANN_ONLY)"] {
+        let sql = "SELECT d.id, r.distance FROM $first$opt AS r WHERE d.id>0"
+        assert (try parse_sql_with_dialect(sql, "mssql")).is_ok()
+        assert lint_test_findings(sql, "mssql", "LINT_RF_001")?.is_empty()
+        assert lint_test_findings(sql, "mssql", "LINT_AL_005")?.is_empty()
+        rf_write_names(sql, "mssql", "d id r distance dbo docs d embedding r d id")?
+        let bad = sql.replace("@q", "d.query_vector")
+        assert lint_test_findings(bad, "mssql", "LINT_RF_001")?.len() == 1
+    }
+}
+
+test "PREDICT parses provider tables and TVF arguments without inventing references" {
+    let prefix = "SELECT d.id, p.score FROM PREDICT(MODEL=@m, DATA="
+    let suffix = " AS d) WITH (score FLOAT) AS p"
+    for (source, names) in [("db..src", "db src"), ("dbo.fn(DEFAULT, bad.col)", "dbo bad col"),
+        ("OPENQUERY(srv,'SELECT x FROM t')", "srv"), ("OPENROWSET('p','c',db.dbo.t)", "db dbo t"),
+        ("OPENDATASOURCE('p','c').db.dbo.t", "db dbo t")] {
+        let sql = "$prefix$source$suffix"
+        rf_write_names(sql, "mssql", "d id p score $names d score p")?
+        assert (try parse_sql_with_dialect(sql, "mssql")).is_ok()
+        let count: u64 = if source == "dbo.fn(DEFAULT, bad.col)" { 1 } else { 0 }
+        assert lint_test_findings(sql, "mssql", "LINT_RF_001")?.len() == count
+    }
+    assert (try parse_sql_with_dialect("${prefix}dbo.fn(bad.col)$suffix", "mssql")).is_err()
+    let normal = "SELECT s.value FROM PREDICT(key1, src.val) AS s"
+    assert lint_test_findings(normal, "mssql", "LINT_RF_001")?.len() == 1
+    rf_write_names(normal, "mssql", "s value key1 src val s")?
+}

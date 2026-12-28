@@ -1,0 +1,48 @@
+namespace flowscope
+
+// LANGUAGE packages name the file inside the payload. LIBRARY packages
+// instead name the language in a separate WITH clause after the file list.
+priv fn val_mssql_language(mut p: ValParser, verb: view str) fails { ValError } {
+    let language = val_matches(p, "LANGUAGE")
+    p.i += 1
+    val_mssql_source_ident(mut p)?
+    if val_take(mut p, "AUTHORIZATION") { val_mssql_source_ident(mut p)? }
+    if verb == "DROP" { return }
+    if verb == "CREATE" { val_need(mut p, "FROM")? }
+    else if language && val_take(mut p, "REMOVE") {
+        val_need(mut p, "PLATFORM")?
+        val_mssql_source_ident(mut p)?
+        return
+    } else if !language || !val_take(mut p, "ADD") { val_need(mut p, "SET")? }
+    loop {
+        val_need(mut p, "(")?
+        val_need(mut p, "CONTENT")?
+        val_need(mut p, "=")?
+        if val_kind(p, "number") { val_mssql_binary(mut p, true)? } else { val_mssql_text(mut p)? }
+        if language {
+            val_need(mut p, ",")?
+            val_need(mut p, "FILE_NAME")?
+            val_need(mut p, "=")?
+            val_mssql_text(mut p, true)?
+        }
+        while val_take(mut p, ",") {
+            if language && (val_take(mut p, "PARAMETERS") || val_take(mut p, "ENVIRONMENT_VARIABLES")) {
+                val_need(mut p, "=")?
+                val_mssql_text(mut p, true)?
+            } else {
+                val_need(mut p, "PLATFORM")?
+                val_need(mut p, "=")?
+                val_mssql_source_ident(mut p)?
+            }
+        }
+        val_need(mut p, ")")?
+        if verb != "CREATE" || !val_take(mut p, ",") { break }
+    }
+    if language { return }
+    val_need(mut p, "WITH")?
+    val_need(mut p, "(")?
+    val_need(mut p, "LANGUAGE")?
+    val_need(mut p, "=")?
+    val_mssql_text(mut p, true)?
+    val_need(mut p, ")")?
+}

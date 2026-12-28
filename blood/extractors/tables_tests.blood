@@ -16,7 +16,8 @@ test "extract_tables visits nested joins, derived tables and set operands in ord
     assert extract_tables(derived) == ["a", "b", "c", "d"]
     let set = parse_sql("SELECT * FROM a UNION ALL SELECT * FROM b INTERSECT SELECT * FROM a EXCEPT (SELECT * FROM c)")?
     assert extract_tables(set) == ["a", "b", "a", "c"]
-    assert extract_tables(parse_sql("SELECT 1 UNION TABLE schema_name.tbl")?) == ["tbl"]
+    assert extract_tables(parse_sql("SELECT 1 UNION TABLE schema_name.tbl")?) == ["schema_name.tbl"]
+    assert extract_tables(parse_sql("SELECT 1 UNION TABLE tbl UNION TABLE db.tbl")?) == ["tbl", "db.tbl"]
     let values = parse_sql("SELECT * FROM (VALUES (1) EXCEPT SELECT x FROM t JOIN u USING(x)) d")?
     assert extract_tables(values) == ["t", "u"]
 }
@@ -81,7 +82,9 @@ test "extract_tables omits CTE definitions and expression subqueries" {
     assert extract_tables(parse_sql(sql)?) == ["t", "t"]
     assert extract_tables(parse_sql("SELECT x IS NOT DISTINCT FROM y FROM z")?) == ["z"]
     assert extract_tables(parse_sql("SELECT t.from, t.and FROM people t")?) == ["people"]
-    assert extract_tables(parse_sql("SELECT x + FROM y FROM t")?) == ["t"]
+    assert extract_tables(parse_sql(r#"SELECT x + "FROM" AS y FROM t"#)?) == ["t"]
+    let .Err(e) = try parse_sql("SELECT x + FROM y FROM t") else { assert false; return }
+    assert e.message == "sql parser error: Expected: an expression, found: FROM at Line: 1, Column: 12"
 }
 
 test "extract_tables honors a trailing comma after one or more DuckDB CTEs" {
@@ -118,21 +121,39 @@ test "extract_tables distinguishes set operators from calls and aliases" {
     assert extract_tables(parse_sql_with_dialect(wildcard, "bigquery")?) == ["users", "people"]
 }
 
-test "extract_tables visits joins and set operands only in the query body before pipe stages" {
-    let joined = parse_sql("SELECT * FROM base JOIN src USING(id) |> LEFT JOIN extra ON src.id=extra.id |> SELECT base.*")?
-    assert extract_tables(joined) == ["base", "src"]
+test "extract_tables visits BigQuery pipe inputs and preserves generic query boundaries" {
+    let join = "SELECT * FROM base JOIN src USING(id) |> LEFT JOIN extra ON src.id=extra.id |> SELECT base.*"
     let sql = "SELECT * FROM base UNION ALL SELECT * FROM other |> UNION ALL (SELECT * FROM third)"
+    let joined = parse_sql_with_dialect(join, "generic")?
+    assert extract_tables(joined) == ["base", "src"]
+    let generic = parse_sql_with_dialect(sql, "generic")?
+    assert generic[0].kind == "UNION" && extract_tables(generic) == ["base", "other"]
+    assert extract_tables(parse_sql_with_dialect(join, "bigquery")?) == ["base", "src", "extra"]
     let set = parse_sql_with_dialect(sql, "bigquery")?
-    assert set[0].kind == "UNION" && extract_tables(set) == ["base", "other"]
+    assert set[0].kind == "UNION" && extract_tables(set) == ["base", "other", "third"]
 }
 
 test "extract_tables uses the grammar that accepted the whole document" {
     let query = "SELECT * FROM values(1) v"
     assert extract_tables(parse_sql(query)?).is_empty()
-    let json = parse_sql("$query; SELECT data ? 'id' FROM docs")?
-    assert extract_tables(json) == ["values", "docs"]
-    let comma = parse_sql("$query; UPDATE dst SET x=a::int, FROM src")?
-    assert extract_tables(comma) == ["dst", "src"]
+    // PostgreSQL requires a parenthesized VALUES relation and cannot
+    // parse the generic bare VALUES function during document fallback.
+    assert (try parse_sql_with_dialect(query, "postgres")).is_err()
+    assert (try parse_sql("$query; SELECT data ? 'id' FROM docs")).is_err()
+    assert extract_tables(parse_sql_with_dialect("SELECT * FROM (VALUES (1)) v", "postgres")?).is_empty()
+    let array = "SELECT * FROM UNNEST((SELECT a FROM src)) AS v"
+    assert extract_tables(parse_sql(array)?).is_empty()
+    let json = parse_sql("$array; SELECT data ? 'id' FROM docs")?
+    assert json.len() == 2 && json[0].dialect == "postgres" && json[1].dialect == "postgres"
+    assert extract_tables(json) == ["src", "docs"]
+    let update = parse_sql("$query; UPDATE dst SET x=a::int FROM src")?
+    assert update.len() == 2 && update[0].dialect == "generic" && update[1].dialect == "generic"
+    assert extract_tables(update) == ["dst", "src"]
+    let comma = parse_sql("$query; SELECT a::int, FROM src")?
+    assert comma.len() == 2 && comma[0].dialect == "generic" && comma[1].dialect == "generic"
+    assert extract_tables(comma) == ["src"]
+    let .Err(invalid) = try parse_sql("$query; UPDATE dst SET x=a::int, FROM src") else { assert false; return }
+    assert invalid.message == "sql parser error: Expected: =, found: src at Line: 1, Column: 58"
 }
 
 test "extract_tables distinguishes DML clause names from columns and targets" {
@@ -150,8 +171,12 @@ test "extract_tables distinguishes projection wildcards from multiplication" {
     assert extract_tables(parse_sql("SELECT DISTINCT ON (x) * FROM t")?) == ["t"]
     let sql = "SELECT SQL_NO_CACHE * FROM t"
     assert extract_tables(parse_sql_with_dialect(sql, "mysql")?) == ["t"]
-    assert extract_tables(parse_sql(sql)?).is_empty()
-    assert extract_tables(parse_sql("SELECT 123 * FROM t")?).is_empty()
+    assert extract_tables(parse_sql("SELECT SQL_NO_CACHE * qty FROM t")?) == ["t"]
+    assert extract_tables(parse_sql("SELECT 123 * qty AS total FROM t")?) == ["t"]
+    let .Err(modifier) = try parse_sql(sql) else { assert false; return }
+    assert modifier.message == "sql parser error: Expected: an expression, found: FROM at Line: 1, Column: 23"
+    let .Err(number) = try parse_sql("SELECT 123 * FROM t") else { assert false; return }
+    assert number.message == "sql parser error: Expected: an expression, found: FROM at Line: 1, Column: 14"
 }
 
 test "extract_tables distinguishes plain table calls from specialized factors" {

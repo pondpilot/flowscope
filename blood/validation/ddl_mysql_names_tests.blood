@@ -1,0 +1,145 @@
+namespace flowscope
+
+test "MariaDB column definitions admit a field qualifier but key parts do not" {
+    for sql in [
+        "CREATE TABLE t (t.c INT, .z TEXT, t.index VARCHAR(10))",
+        "CREATE TABLE db.t (db.t.a INT, `t`.`select` TEXT)",
+        "ALTER TABLE t ADD t.x INT", "ALTER TABLE t MODIFY .x INT", "ALTER TABLE t CHANGE t.x t.y DATE",
+    ] {
+        check_utility(sql, "mariadb")?
+        assert (try parse_sql_with_dialect(sql, "mysql")).is_err()
+    }
+    for sql in [
+        "CREATE TABLE t (t. INT)", "CREATE TABLE t (t. select INT)", "CREATE TABLE t (a.b.c.d INT)",
+        "CREATE TABLE t (.a.c INT)", "CREATE TABLE t (a INT, PRIMARY KEY (t.a))",
+    ] {
+        assert (try parse_sql_input(sql, "mariadb", true)).is_err()
+    }
+}
+
+test "MySQL dotted identifiers override reserved words only with adjacent unquoted components" {
+    for dialect in ["mysql", "mariadb"] {
+        check_utility("DROP TABLE select.k, select.select, d .select, `d`.select", dialect)?
+        check_utility("DROP TABLE d.123, select.0x10, d.7x, d. 7x", dialect)?
+        check_utility("CREATE PROCEDURE select.k() SELECT 1", dialect)?
+        check_utility("CREATE VIEW table.v AS SELECT 1", dialect)?
+        check_utility("CREATE TABLE db._utf8mb4 (`_latin1` INT, _other TEXT)", dialect)?
+        check_utility("CREATE TABLE `_binary` (_k INT)", dialect)?
+        for name in [
+            "select .k", "select. k", "select.`k`", "select.*", "select./*gap*/k",
+            "d. 123", "d .123", "`d`.123", "select.1e+2", "123.t", "d.1.5",
+            "_utf8mb4", "_binary", "_latin1.k", "t. _utf8mb4",
+        ] {
+            assert (try parse_sql_input("DROP TABLE $name", dialect, true)).is_err()
+        }
+        check_val_error("CREATE TABLE t (_utf8mb4 INT)", dialect, "identifier, found: _utf8mb4")
+        check_val_error("CREATE PROCEDURE _latin1() SELECT 1", dialect, "identifier, found: _latin1")
+    }
+}
+
+test "MySQL routine names distinguish qualified identifiers, keywords and calls" {
+    for dialect in ["mysql", "mariadb"] {
+        check_utility("CREATE PROCEDURE db.select() SELECT 1", dialect)?
+        check_utility("CREATE PROCEDURE db .select() SELECT 1", dialect)?
+        check_utility("CREATE PROCEDURE db. `select`() SELECT 1", dialect)?
+        check_utility("CREATE PROCEDURE db. count () SELECT 1", dialect)?
+        check_utility("CREATE PROCEDURE count () SELECT 1", dialect)?
+        check_utility("CREATE PROCEDURE adddate() SELECT 1", dialect)?
+        check_utility("CREATE TABLE system_user(i INT)", dialect)?
+        check_utility("CREATE PROCEDURE db.count() SELECT 1", dialect)?
+        check_utility("CREATE PROCEDURE `count`(`order` INT) SELECT 1", dialect)?
+        check_utility("CREATE FUNCTION f(x INT) RETURNS INT IF x THEN RETURN 1; ELSE RETURN 0; END IF", dialect)?
+        check_val_error("CREATE PROCEDURE count() SELECT 1", dialect, "routine name, found: count")
+        check_val_error("CREATE PROCEDURE db. select() SELECT 1", dialect, "identifier, found: select")
+        check_val_error("CREATE PROCEDURE db./*gap*/select() SELECT 1", dialect, "identifier, found: select")
+        check_val_error("CREATE PROCEDURE db. count() SELECT 1", dialect, "identifier, found: count")
+        check_val_error("CREATE PROCEDURE select() SELECT 1", dialect, "identifier, found: select")
+        check_val_error("CREATE PROCEDURE p(order INT) SELECT 1", dialect, "identifier, found: order")
+        check_val_error("CREATE PROCEDURE p(@x INT) SELECT 1", dialect, "identifier, found: @x")
+        check_val_error("CREATE PROCEDURE 'p'() SELECT 1", dialect, "identifier, found: 'p'")
+        check_val_error("CREATE PROCEDURE a.b.p() SELECT 1", dialect, "Expected: (, found: .")
+    }
+    check_utility("CREATE PROCEDURE p(returning INT) SELECT 1", "mysql")?
+    check_utility("CREATE PROCEDURE p(rank INT) SELECT 1", "mariadb")?
+    check_val_error("CREATE PROCEDURE p(returning INT) SELECT 1", "mariadb", "identifier, found: returning")
+    check_val_error("CREATE PROCEDURE p(rank INT) SELECT 1", "mysql", "identifier, found: rank")
+}
+
+test "MariaDB routine parameters and declarations support anchored and composite types" {
+    check_utility("CREATE PROCEDURE p(a TYPE OF db.t.col, b ROW TYPE OF d.t, c ROW(a INT, b VARCHAR(9))) BEGIN END", "mariadb")?
+    check_utility("CREATE FUNCTION f(x ROW TYPE OF t) RETURNS INT RETURN x.a", "mariadb")?
+    check_utility("CREATE PROCEDURE p() BEGIN DECLARE a INT; DECLARE b TYPE OF a; DECLARE rec ROW TYPE OF d.t; DECLARE r ROW(a INT UNSIGNED, b VARCHAR(9)); END", "mariadb")?
+    check_utility("CREATE PROCEDURE p() BEGIN DECLARE c CURSOR FOR SELECT 1; BEGIN DECLARE rec ROW TYPE OF c; END; END", "mariadb")?
+    for sql in [
+        "CREATE PROCEDURE p(x TYPE OF t) SELECT 1",
+        "CREATE PROCEDURE p(x TYPE OF d.t.x.y) SELECT 1",
+        "CREATE PROCEDURE p(x ROW TYPE OF d.t.f) SELECT 1",
+        "CREATE PROCEDURE p(x ROW TYPE OF) SELECT 1",
+        "CREATE PROCEDURE p(x ROW()) SELECT 1",
+        "CREATE PROCEDURE p(x ROW(a INT,)) SELECT 1",
+        "CREATE PROCEDURE p(x ROW(a INT NOT NULL)) SELECT 1",
+        "CREATE PROCEDURE p(x ROW(a ROW(b INT))) SELECT 1",
+        "CREATE PROCEDURE p(x ROW(a TYPE OF t.col)) SELECT 1",
+        "CREATE PROCEDURE p() BEGIN DECLARE a TYPE OF d.t.a.x; END",
+        "CREATE FUNCTION f() RETURNS ROW(a INT) RETURN NULL",
+        "CREATE TABLE t (x ROW(a INT))",
+        "ALTER TABLE t MODIFY x ROW TYPE OF d.t",
+    ] {
+        assert (try parse_sql_with_dialect(sql, "mariadb")).is_err()
+    }
+    check_val_error("CREATE PROCEDURE p(x ROW TYPE OF t) SELECT 1", "mysql", "data type name, found: ROW")
+    check_val_error("CREATE PROCEDURE p(x TYPE OF t.a) SELECT 1", "mysql", "data type name, found: TYPE")
+}
+
+test "MySQL accounts accept mixed quoting and contiguous hostnames" {
+    for dialect in ["mysql", "mariadb"] {
+        check_utility("CREATE USER app@'%', admin@`h`, 'ops'@db.example.org, reader@47.9.9.9", dialect)?
+        check_utility("DROP USER foo@'127.%', 'a@b'@'c', test@one.42.org", dialect)?
+        check_utility("CREATE USER a@; DROP USER 'a'@; ALTER USER CURRENT_USER()", dialect)?
+        check_utility("CREATE DEFINER=trig_u@xyz.com TRIGGER tr BEFORE INSERT ON t FOR EACH ROW SET @x = 1", dialect)?
+        check_utility("CREATE DEFINER=a@'' FUNCTION f() RETURNS INT RETURN 1", dialect)?
+        for sql in [
+            "CREATE USER @host",
+            "CREATE USER 42@localhost",
+            "CREATE USER user1@host .org",
+            "CREATE USER user1@ host",
+            "DROP USER user1@host@next",
+            "DROP USER user1@@bad",
+            "CREATE USER user1@foo-bar",
+            "CREATE USER user1@192.168.1.%",
+            "CREATE USER 'u'@%.example.org",
+            "CREATE USER 'u'@'host'.t",
+            "CREATE USER current_user@host",
+        ] {
+            assert (try parse_sql_input(sql, dialect, true)).is_err()
+        }
+    }
+    check_utility("ALTER USER reader DEFAULT ROLE ALL", "mysql")?
+    check_val_error("ALTER USER reader DEFAULT ROLE ALL, other", "mysql", "end of statement, found: ,")
+    check_val_error("ALTER USER reader DEFAULT ROLE ALL EXCEPT x", "mysql", "end of statement, found: EXCEPT")
+    check_val_error("ALTER USER reader DEFAULT ROLE DEFAULT", "mysql", "identifier, found: DEFAULT")
+}
+
+test "MySQL SQLFluff partition definitions without parentheses are lint-only" {
+    for dialect in ["mysql", "mariadb"] {
+        for sql in [
+            "CREATE TABLE t (c INT) PARTITION BY HASH(c) PARTITION p VALUES LESS THAN 50 ENGINE=InnoDB COMMENT='a'",
+            "CREATE TABLE t (c INT) PARTITION BY RANGE(c) (PARTITION p VALUES LESS THAN 50)",
+        ] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+            let _ = parse_sql_input(sql, dialect, true)?
+        }
+        for sql in [
+            "CREATE TABLE t (c INT) PARTITION BY HASH(c) PARTITION",
+            "CREATE TABLE t (c INT) PARTITION BY HASH(c) PARTITION p VALUES LESS THAN",
+            "CREATE TABLE t (c INT) PARTITION BY HASH(c) PARTITION p VALUES LESS THAN 50 ENGINE=",
+            "CREATE TABLE t (c INT) PARTITION BY HASH(c) PARTITION p VALUES IN (1,2)",
+            "CREATE TABLE t (c INT) PARTITION BY HASH(c) PARTITION p VALUES LESS THAN (50)",
+        ] {
+            assert (try parse_sql_input(sql, dialect, true)).is_err()
+        }
+    }
+    let sql = "CREATE TABLE t (c INT) PARTITION BY LINEAR HASH(c) PARTITIONS 1 SUBPARTITION BY KEY(c) SUBPARTITIONS 1 PARTITION p VALUES LESS THAN 50 ENGINE = InnoDB COMMENT='comment'"
+    check_val_error(sql, "mariadb", "end of statement, found: PARTITION")
+    let _ = parse_sql_input(sql, "mariadb", true)?
+}

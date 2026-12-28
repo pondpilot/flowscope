@@ -95,7 +95,7 @@ priv fn indent_structural(lines: Vec<IndentLine>, options: IndentOptions) -> Vec
 
 priv fn indent_content_violation(lines: Vec<IndentLine>, index: u64, expected: u64) -> bool {
     for i in index + 1..lines.len() {
-        if lines[i].text.is_empty() { continue }
+        if lines[i].text.is_empty() || lines[i].inside_quote { continue }
         if lines[i].template_only && !(lines[i].text.starts_with("{{") && lines[i].text.contains("}}")) {
             continue
         }
@@ -154,7 +154,7 @@ priv fn indent_detect(lines: Vec<IndentLine>, options: IndentOptions, mssql: boo
             if indent_join(lines[prior]) { last_join = .Some(prior) }
         }
         let .Some(line) = lines.get_view(i) else { continue }
-        if line.text.is_empty() || line.template_only { continue }
+        if line.text.is_empty() || line.template_only || line.inside_quote { continue }
         if line.first == "ELSE" {
             if line.has_end || (i == 0 && mssql) { return true }
             if last_branch is .Some(width) && line.width > width { return true }

@@ -1,0 +1,105 @@
+namespace flowscope
+
+test "RF06 recognizes full text index names and leaves LANGUAGE strings alone" {
+    let sql = "CREATE FULLTEXT INDEX ON [DOCS] ([BODY] TYPE COLUMN [EXT] LANGUAGE 'FRENCH') KEY INDEX [UNIQ] ON ([CATALOG_A], FILEGROUP [FG]) WITH (STOPLIST = [SL], SEARCH PROPERTY LIST = [PL])"
+    let expected = "CREATE FULLTEXT INDEX ON DOCS (BODY TYPE COLUMN EXT LANGUAGE 'FRENCH') KEY INDEX UNIQ ON (CATALOG_A, FILEGROUP FG) WITH (STOPLIST = SL, SEARCH PROPERTY LIST = PL)"
+    assert !statement_spans(sql, "mssql").is_empty()
+    let issues = rf_test(sql, "mssql", "{}")?
+    assert rf_test_count(issues, "LINT_RF_006") == 8
+    assert rf_test_fix(sql, issues, "LINT_RF_006") == expected
+    for stmt in [
+        "ALTER FULLTEXT INDEX ON [DOCS] ADD ([SUMMARY] LANGUAGE 1033, [TITLE])",
+        "ALTER FULLTEXT INDEX ON [DOCS] ALTER COLUMN [SUMMARY] ADD STATISTICAL_SEMANTICS",
+        "DROP FULLTEXT INDEX ON [DOCS]",
+        "CREATE FULLTEXT STOPLIST [STOP] FROM [DB].[SL] AUTHORIZATION [LOGIN]",
+        "CREATE FULLTEXT CATALOG [CAT] ON FILEGROUP [FG] IN PATH 'C:\\MyCatalog' AS DEFAULT",
+    ] {
+        assert !statement_spans(stmt, "mssql").is_empty()
+        let result = rf_test(stmt, "mssql", "{}")?
+        assert rf_test_count(result, "LINT_RF_005") == 0
+        assert rf_test_fix(stmt, result, "LINT_RF_006") == stmt.replace("[", "").replace("]", "")
+    }
+}
+
+test "RF06 visits the object and column slots of T-SQL table options" {
+    for sql in [
+        "CREATE TABLE [STAGE_T] WITH (DISTRIBUTION=HASH([ID]), HEAP) AS SELECT * FROM [SRC_T]",
+        "CREATE TABLE t ([ID] INT) WITH (CLUSTERED INDEX ([ID]), DISTRIBUTION=HASH([ID]))",
+        "CREATE TABLE t ([BEGIN_DT] DATETIME2, [END_DT] DATETIME2, PERIOD FOR SYSTEM_TIME ([BEGIN_DT], [END_DT]))",
+        "ALTER TABLE t SET (SYSTEM_VERSIONING = ON (HISTORY_TABLE = [AUDIT].[OLD_ROWS]))",
+        "ALTER TABLE [T] SWITCH PARTITION 1 TO [DBO].[T_COPY] PARTITION 2 WITH (TRUNCATE_TARGET = ON)",
+        "CREATE STATISTICS [MY_STATS] ON [DB].[ROWS_IN] ([C1], [C2]) WHERE [C1] IS NOT NULL",
+        "RENAME OBJECT [SCHEMA_A].[TEST1] TO [TEST2]",
+    ] {
+        assert !statement_spans(sql, "mssql").is_empty()
+        let result = rf_test(sql, "mssql", "{}")?
+        assert rf_test_count(result, "LINT_RF_004") == 0
+        assert rf_test_fix(sql, result, "LINT_RF_006") == sql.replace("[", "").replace("]", "")
+    }
+}
+
+test "RF06 handles procedure declarations, view bodies and delimited function tokens" {
+    let action = "CREATE OR ALTER PROCEDURE [GET_ROWS] AS INSERT INTO [DEST_T] ([ID]) SELECT [SC].[FUNC]([ID]) FROM [DATA_T]"
+    assert rf_test_fix(action, rf_test(action, "mssql", "{}")?, "LINT_RF_006") ==
+        "CREATE OR ALTER PROCEDURE GET_ROWS AS INSERT INTO DEST_T (ID) SELECT SC.[FUNC](ID) FROM DATA_T"
+    let block = "CREATE PROC [GET_ROWS] AS BEGIN SELECT [ID] FROM [DATA_T]; END"
+    // The statement parser keeps a procedure together across semicolons.
+    let issues = lint_test_findings(block, "mssql", "LINT_RF_006")?
+    assert rf_test_fix(block, issues, "LINT_RF_006") ==
+        "CREATE PROC GET_ROWS AS BEGIN SELECT ID FROM DATA_T; END"
+    let view = "ALTER VIEW [V] AS SELECT a.id, val FROM [SRC] AS a"
+    assert rf_test_fix(view, rf_test(view, "mssql", "{}")?, "LINT_RF_003") ==
+        "ALTER VIEW [V] AS SELECT a.id, a.val FROM [SRC] AS a"
+    let types = "CREATE TABLE t (i [BIGINT], c [MY TYPE])"
+    let typed = rf_test(types, "mssql", "{}")?
+    assert rf_test_count(typed, "LINT_RF_005") == 1 && rf_test_count(typed, "LINT_RF_006") == 0
+}
+
+test "RF01 and RF03 distinguish MINUS, defaults and variables from SQL names" {
+    let sql = "SELECT a.id, Minus, f(DEFAULT), @v FROM my_table AS a"
+    let result = rf_test(sql, "mssql", "{}")?
+    assert rf_test_count(result, "LINT_RF_001") == 0 && rf_test_count(result, "LINT_RF_005") == 0
+    assert rf_test_fix(sql, result, "LINT_RF_003") == sql.replace("Minus", "a.Minus")
+    assert rf_test("SELECT @id, @@SESSION.sql_mode FROM t", "mysql", "{}")?.is_empty()
+    assert rf_test("SELECT @flag FROM @rows", "mssql", "{}")?.is_empty()
+    assert rf_test("SELECT * FROM ##tmp", "mssql", "{}")?.is_empty()
+    assert rf_test_count(rf_test("SELECT * FROM [#tmp]", "mssql", "{}")?, "LINT_RF_005") == 1
+    let pipeline = r"SELECT * FROM ${catalog}.`bad-table`"
+    assert rf_test_count(rf_test(pipeline, "databricks", "{}")?, "LINT_RF_005") == 1
+}
+
+test "RF06 checks SQL Server result and variable schemas without rewriting dynamic SQL" {
+    for sql in [
+        "DECLARE @a TABLE ([ID] INT, CONSTRAINT [PK_ONE] PRIMARY KEY ([ID]))",
+        "DECLARE @a TABLE ([ID] INT), @b TABLE ([X] INT)",
+        "CREATE TYPE [ROW_DATA] AS TABLE ([ID] INT, [ITEM] VARCHAR(20))",
+        "EXEC @rc = [DB].[PROC_A] @x=1",
+        "EXEC ('query') WITH RESULT SETS (([A] INT),([B] INT))",
+        "SELECT [ID] FROM OPENROWSET(BULK 'f', FORMAT='CSV') WITH ([ID] INT) AS [F]",
+        "CREATE TABLE t ([ID] INT CONSTRAINT [PK_X] PRIMARY KEY CLUSTERED ([ID] ASC))",
+    ] {
+        let issues = lint_test_findings(sql, "mssql", "LINT_RF_006")?
+        assert rf_test_fix(sql, issues, "LINT_RF_006") == sql.replace("[", "").replace("]", "")
+    }
+    assert lint_test_findings("EXEC (N'SELECT [ID] FROM [T]')", "mssql", "LINT_RF_006")?.is_empty()
+}
+
+test "RF06 visits T-SQL logical names independently of file, session and model values" {
+    for sql in [
+        "CREATE DATABASE [DB] ON (NAME = [FOO], FILENAME = N'x') LOG ON (NAME=[LOG1], FILENAME = N'y')",
+        "ALTER DATABASE [DB] ADD FILEGROUP [GROUP_1]",
+        "ALTER DATABASE [DB] REMOVE FILE [PRIMARY_1]",
+        "DROP LOGIN [LOGIN_1]",
+        "DENY ALL PRIVILEGES ON SomeObject TO [PERSON]",
+        "CREATE EVENT SESSION [SESS] ON SERVER ADD EVENT [CLS].[EVT]",
+        "CREATE EXTERNAL MODEL [AI_TEXT] WITH (LOCATION='uri', MODEL='name', MODEL_TYPE=EMBEDDINGS, API_FORMAT='a', CREDENTIAL=[REMOTE])",
+    ] {
+        let refs = rf_test(sql, "mssql", "{}")?
+        assert rf_test_count(refs, "LINT_RF_005") == 0
+        assert rf_test_fix(sql, refs, "LINT_RF_006") == sql.replace("[", "").replace("]", "")
+    }
+    let paths = "ALTER DATABASE db ADD FILE (NAME = [data 3], FILENAME = N'D:\\data\\data3.ndf')"
+    assert lint_test_findings(paths, "mssql", "LINT_RF_005")?.len() == 1
+    let login = "CREATE LOGIN person WITH PASSWORD='bad value!'"
+    assert lint_test_findings(login, "mssql", "LINT_RF_005")?.is_empty()
+}

@@ -1,0 +1,260 @@
+namespace flowscope
+
+test "AL01 and AL05 protect contextual source modifiers and join prefixes" {
+    for (dialect, source) in [
+        ("clickhouse", "events FINAL"),
+        ("clickhouse", "events FINAL SAMPLE 0.1"),
+        ("clickhouse", "events ANY INNER JOIN others ON events.id=others.id"),
+        ("duckdb", "events POSITIONAL JOIN others"),
+        ("duckdb", "(DESCRIBE events)"),
+        ("duckdb", "(SHOW TABLES)"),
+        ("databricks", "STREAM events"),
+        ("databricks", "STREAM read_files('/landing/events')"),
+        ("mssql", "dbo.events OPTION (EXPAND VIEWS)"),
+    ] {
+        let sql = "SELECT * FROM $source"
+        assert !statement_spans(sql, dialect).is_empty()
+        assert al_test(sql, dialect, "LINT_AL_001").is_empty()
+        assert al_test(sql, dialect, "LINT_AL_005").is_empty()
+    }
+    for (dialect, source) in [("databricks", "STREAM events"), ("duckdb", "events"), ("clickhouse", "events")] {
+        let sql = "SELECT e.id FROM $source e"
+        let issues = al_test(sql, dialect, "LINT_AL_001")
+        assert issues.len() == 1 && al_test_fix(sql, issues[0]) == "SELECT e.id FROM $source AS e"
+    }
+    assert al_test("SELECT s.id FROM stream AS s", "databricks", "LINT_AL_005").is_empty()
+    assert al_test("SELECT 1 FROM events AS final", "clickhouse", "LINT_AL_005").len() == 1
+}
+
+test "AL05 retains aliases used in Redshift array paths and aliases inside parentheses" {
+    let nested = "SELECT 1 FROM records AS r LEFT JOIN r.events.entries AS e ON TRUE"
+    assert al_test(nested, "redshift", "LINT_AL_005").is_empty()
+    let ordinary = nested.replace("r.events.entries", "archive.events.entries")
+    assert al_test(ordinary, "redshift", "LINT_AL_005").len() == 2
+    assert al_test("SELECT * FROM (records r)", "ansi", "LINT_AL_005").is_empty()
+    assert al_test("SELECT * FROM (records) r", "ansi", "LINT_AL_005").len() == 1
+}
+
+test "AL02 distinguishes complete dialect expressions from aliases following them" {
+    for (dialect, expr) in [
+        ("mysql", "_utf8mb4'event'"),
+        ("mariadb", "_binary 'abc'"),
+        ("mysql", "BINARY code"),
+        ("mariadb", "BINARY code"),
+        ("bigquery", "Br'quoted'"),
+        ("duckdb", "INTERVAL (random() * 10) MICROSECONDS"),
+        ("duckdb", "INTERVAL 2 WEEKS"),
+        ("duckdb", "n!"),
+        ("hive", "4 SECONDS"),
+        ("postgres", "doc IS NOT JSON ARRAY WITHOUT UNIQUE KEYS"),
+        ("postgres", "doc IS JSON OBJECT"),
+        ("sparksql", "TIMESTAMP_LTZ '2025-01-01'"),
+        ("sqlite", "0X1DEF"),
+    ] {
+        let sql = "SELECT $expr FROM t"
+        assert !statement_spans(sql, dialect).is_empty()
+        assert al_test(sql, dialect, "LINT_AL_002").is_empty()
+        let with_alias = "SELECT $expr result_name FROM t"
+        let issues = al_test(with_alias, dialect, "LINT_AL_002")
+        assert issues.len() == 1
+        assert al_test_fix(with_alias, issues[0]) == "SELECT $expr AS result_name FROM t"
+    }
+    assert al_test("SELECT 0 X1DEF", "sqlite", "LINT_AL_002").len() == 1
+}
+
+test "AL02 and AM04 share SELECT modifiers with reference checks" {
+    for dialect in ["mysql", "mariadb"] {
+        let sql = "SELECT SQL_CACHE * FROM t"
+        assert al_test(sql, dialect, "LINT_AL_002").is_empty()
+        let issues = am_test_issues(sql, dialect, .Null)
+        assert issues.len() == 1 && issues[0].code == "LINT_AM_004"
+        assert rf_ddl_names(sql, dialect)? == ["t"]
+    }
+    for modifier in ["NORMALIZE", "NORMALIZE ON MEETS OR OVERLAPS", "NORMALIZE ON OVERLAPS"] {
+        let sql = "SELECT $modifier project_name, duration FROM project"
+        assert al_test(sql, "teradata", "LINT_AL_002").is_empty()
+        assert rf_ddl_names(sql, "teradata")? == ["project_name", "duration", "project"]
+    }
+}
+
+
+test "AL01 and AL05 preserve targets and modifiers inside non-SELECT sources" {
+    for body in [
+        "DELETE records OUTPUT deleted.id",
+        "UPDATE records SET flag=1 OUTPUT inserted.id",
+        "INSERT INTO records(id) OUTPUT inserted.id VALUES (1)",
+    ] {
+        let sql = "SELECT q.id FROM ($body) AS q"
+        assert !statement_spans(sql, "mssql").is_empty()
+        assert al_test_config(sql, "mssql", .Null).is_empty()
+    }
+    for dialect in ["postgres", "snowflake"] {
+        let sql = "DELETE FROM dst d USING src s WHERE d.id = s.id"
+        assert al_test_config(sql, dialect, .Null).is_empty()
+        let nested = "DELETE FROM dst d WHERE d.id IN (SELECT s.id FROM src s)"
+        let inner = al_test(nested, dialect, "LINT_AL_001")
+        assert inner.len() == 1 && al_test_fix(nested, inner[0]) == nested.replace("src s", "src AS s")
+    }
+    let sampled = "SELECT * FROM src TABLESAMPLE(100M) AS s"
+    assert al_test(sampled, "hive", "LINT_AL_005").is_empty()
+    let pivot = "SELECT * FROM (PIVOT Cities ON Year USING sum(Population) GROUP BY Country) AS p"
+    let issues = al_test(pivot, "duckdb", "LINT_AL_005")
+    assert issues.len() == 1 && al_test_fix(pivot, issues[0]) == pivot.replace(" AS p", "")
+}
+
+test "AL01 distinguishes stage, ordinal, wrapper and unparenthesized VALUES aliases" {
+    let stage = r"SELECT t.$1, t.$2 FROM @stage/path (pattern => '.*csv') t"
+    let aliases = al_test_config(stage, "snowflake", .Null)
+    assert aliases.len() == 1 && aliases[0].code == "LINT_AL_001"
+    assert al_test_fix(stage, aliases[0]) == stage.replace(") t", ") AS t")
+    let offset = "SELECT v, pos FROM UNNEST([1, 2]) v WITH OFFSET pos"
+    let columns = al_test(offset, "ansi", "LINT_AL_001")
+    assert columns.len() == 2
+    assert al_test_fix(offset, columns[1]) == offset.replace("OFFSET pos", "OFFSET AS pos")
+    let values = "SELECT * FROM VALUES (1,2) t(a,b)"
+    assert al_test_config(values, "sparksql", .Null).is_empty()
+    assert al_test("SELECT * FROM (VALUES (1,2)) t(a,b)", "sparksql", "LINT_AL_001").len() == 1
+    let match_sql = "SELECT * FROM t MATCH_RECOGNIZE (ORDER BY a PATTERN (A+) DEFINE A AS true) m (x, y)"
+    assert al_test(match_sql, "trino", "LINT_AL_001").is_empty()
+}
+
+test "AL02 leaves sequence expressions intact and checks subsequent aliases" {
+    for expr in ["NEXT VALUE FOR seq", "NEXT VALUE FOR dbo.seq OVER (ORDER BY k)"] {
+        let sql = "SELECT $expr FROM t"
+        assert al_test(sql, "mssql", "LINT_AL_002").is_empty()
+        let with_alias = "SELECT $expr seq_no FROM t"
+        let issues = al_test(with_alias, "mssql", "LINT_AL_002")
+        assert issues.len() == 1
+        assert al_test_fix(with_alias, issues[0]) == "SELECT $expr AS seq_no FROM t"
+    }
+    let label = "SELECT _username 'display' FROM t"
+    let alias = al_test(label, "mysql", "LINT_AL_002")
+    assert alias.len() == 1 && al_test_fix(label, alias[0]) == "SELECT _username AS 'display' FROM t"
+    assert al_test("SELECT _gb18030'x'", "mysql", "LINT_AL_002").is_empty()
+    assert al_test("SELECT _gb18030'x'", "mariadb", "LINT_AL_002").len() == 1
+}
+
+test "AL09 leaves Hive value literals alone" {
+    let sql = "SELECT `timestamp` AS `timestamp` FROM student"
+    assert al_test(sql, "hive", "LINT_AL_009").is_empty()
+    let qualified = "SELECT s.`id` AS `id` FROM student AS s"
+    assert al_test(qualified, "hive", "LINT_AL_009").len() == 1
+}
+
+
+test "AL01 starts after UPDATE modifiers and Oracle time expressions" {
+    for dialect in ["mysql", "mariadb"] {
+        let sql = "UPDATE LOW_PRIORITY foo SET bar=7 LIMIT 4"
+        assert al_test_config(sql, dialect, .Null).is_empty()
+        let aliased = "UPDATE LOW_PRIORITY IGNORE foo f SET f.bar=7"
+        let aliases = al_test(aliased, dialect, "LINT_AL_001")
+        assert aliases.len() == 1 && al_test_fix(aliased, aliases[0]) == aliased.replace("foo f", "foo AS f")
+    }
+    let flashback = "SELECT a FROM t AS OF SCN 1000 e"
+    let issues = al_test(flashback, "oracle", "LINT_AL_005")
+    assert issues.len() == 1 && al_test_fix(flashback, issues[0]) == "SELECT a FROM t AS OF SCN 1000"
+    let time = "SELECT e.id FROM employees AS OF TIMESTAMP SYSTIMESTAMP - INTERVAL '1' HOUR e"
+    assert al_test_config(time, "oracle", .Null).is_empty()
+}
+
+test "AL02 and RF03 keep Oracle collection expressions separate from set queries" {
+    let bulk = "SELECT t.id, SYSDATE BULK COLLECT INTO ids, dates FROM t"
+    assert al_test(bulk, "oracle", "LINT_AL_002").is_empty()
+    assert al_test(bulk, "oracle", "LINT_AL_003").len() == 1
+    assert rf_test(bulk, "oracle", "{}")?.is_empty()
+    for op in ["UNION", "EXCEPT ALL", "INTERSECT DISTINCT"] {
+        let sql = "SELECT t.id, t.arr MULTISET $op t.other AS result_set FROM t"
+        assert al_test_config(sql, "oracle", .Null).is_empty()
+        assert rf_test(sql, "oracle", "{}")?.is_empty()
+    }
+}
+
+test "AL01 keeps contextual set names and visits each genuine query branch" {
+    let code = "LINT_AL_001"
+    let sql = "SELECT a.id, Minus, other FROM my_table a"
+    let names = al_test(sql, "mssql", code)
+    assert names.len() == 1 && al_test_fix(sql, names[0]) == sql.replace("table a", "table AS a")
+    let view = "ALTER VIEW v AS SELECT a.id FROM src a"
+    assert al_test(view, "mssql", code).len() == 1
+    let set = "SELECT a.id FROM src a MINUS SELECT b.id FROM src b"
+    assert al_test(set, "snowflake", code).len() == 2
+    assert al_test(set, "oracle", code).is_empty()
+}
+
+test "AL03 treats assignment and session parameters as values" {
+    let code = "LINT_AL_003"
+    for (dialect, sql) in [
+        ("mssql", "SELECT @p, @@ROWCOUNT, col FROM t"),
+        ("mysql", "SELECT @p, @@SESSION.sql_mode, col FROM t"),
+        ("bigquery", "SELECT @v, @p.id FROM t"),
+    ] {
+        assert al_test(sql, dialect, code).len() == 2
+    }
+    assert al_test("SELECT [@v], col FROM t", "mssql", code).is_empty()
+    assert al_test("SELECT @cnt = count(*), col FROM t", "mssql", code).is_empty()
+}
+test "AL03 visits SELECT bodies in ClickHouse projections and MODIFY QUERY" {
+    let code = "LINT_AL_003"
+    let sql = "CREATE TABLE t (id Int32, PROJECTION p (SELECT id, count(*) GROUP BY id), PROJECTION j (SELECT id, sum(id) GROUP BY id)) ENGINE=Log"
+    assert al_test(sql, "clickhouse", code).len() == 2
+    let altered = "ALTER TABLE mv ON CLUSTER '{cluster}' MODIFY QUERY SELECT id, count(*) FROM src GROUP BY id"
+    assert al_test(altered, "clickhouse", code).len() == 1
+    let indexes = "ALTER TABLE t ADD PROJECTION p INDEX id TYPE basic"
+    assert al_test(indexes, "clickhouse", code).is_empty()
+}
+
+test "AL02 never splits a digit-leading name or literal at a numeric token boundary" {
+    let code = "LINT_AL_002"
+    for d in ["ansi", "db2", "athena", "flink", "redshift", "teradata"] {
+        for spelling in ["10foo", "0XFF", "2e2f"] {
+            let sql = "SELECT $spelling, 10 label_name FROM src"
+            let issues = al_test(sql, d, code)
+            assert issues.len() == 1
+            assert al_test_fix(sql, issues[0]) == "SELECT $spelling, 10 AS label_name FROM src"
+        }
+    }
+    let sizes = al_test("SELECT 1K, 1M FROM src", "oracle", code)
+    assert sizes.len() == 2
+    for d in ["mysql", "mariadb"] {
+        assert al_test(r"SELECT 1.5$x, 1e5$ FROM src", d, code).len() == 2
+    }
+}
+
+test "AL02 keeps typed constants distinct from genuine column aliases" {
+    let code = "LINT_AL_002"
+    for (dialect, expr) in [("mysql", "DATETIME"), ("mariadb", "JSON"), ("mysql", "INTEGER"),
+                            ("teradata", "t.amount"), ("ansi", "amount::TEXT")] {
+        let sql = "SELECT $expr 'label' FROM tab AS t"
+        let issues = al_test(sql, dialect, code)
+        assert issues.len() == 1
+        assert al_test_fix(sql, issues[0]) == "SELECT $expr AS 'label' FROM tab AS t"
+    }
+    // A Trino type constructor can resolve through the catalog.
+    let trino = "SELECT BOOL 'label', t.id FROM tab AS t"
+    let refs = al_test(trino, "trino", code)
+    assert refs.len() == 1 && refs[0].autofix.is_none()
+    let cfg = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    assert rf_test_fix(trino, rf_test(trino, "trino", cfg)?, "LINT_RF_003") == trino
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"AL02":{"aliasing":"implicit"}}}"#)?
+    for item in ["amount AS 'label'", "amount AS TRUE", "s.amount AS FALSE", "money(8,2) AS 'label'"] {
+        let sql = "SELECT $item FROM tab"
+        let issues = al_test_config(sql, "ansi", config)
+        assert rf_test_count(issues, code) == 1
+        assert rf_test_fix(sql, issues, code) == sql
+    }
+    let sql = "SELECT amount AS label FROM tab"
+    assert rf_test_fix(sql, al_test_config(sql, "ansi", config), code) == "SELECT amount label FROM tab"
+}
+
+test "AL05 and AL07 avoid edits when a type schema looks like a table alias" {
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"AL07":{"force_enable":true}}}"#)?
+    for expr in ["t.money '42'", "t.money(8,2) 123", "t.flag TRUE"] {
+        let sql = "SELECT $expr FROM tab AS t"
+        let issues = al_test_config(sql, "ansi", config)
+        for code in ["LINT_AL_005", "LINT_AL_007"] {
+            assert rf_test_count(issues, code) == 1
+            assert rf_test_fix(sql, issues, code) == sql
+        }
+    }
+    assert al_test("SELECT t.money AS flag FROM tab AS t", "ansi", "LINT_AL_005").is_empty()
+}

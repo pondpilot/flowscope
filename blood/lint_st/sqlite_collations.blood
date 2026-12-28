@@ -1,0 +1,187 @@
+namespace flowscope
+
+priv struct StJoinOrder {
+    priv later: bool
+    // SQLite comparisons prefer the left column's collation. An empty
+    // set means a view can inherit a collation under any output name.
+    priv columns: Map<str, Set<str>> = []
+    priv views: Map<str, Vec<str>> = []
+}
+
+// A SQLite view can be created before any of its inputs. Remember its
+// dependencies until a declaration supplies collation evidence, including
+// for a view of another view. Removing consumed edges bounds cycles.
+priv fn st_sqlite_declaration(
+    doc: LintInput, object: u64, end: u64, mut order: StJoinOrder, mut boolean_tables: Set<str>
+) {
+    let t = doc.tokens
+    if !(t[object].upper is "TABLE" | "VIEW") { return }
+    let p = ValParser { t: t.view_of()[..end], i: object + 1, dialect: doc.dialect, sql: doc.sql }
+    if (try val_sqlite_create_name(mut p)).is_err() { return }
+    let name = st_key(t[p.i - 1])
+    if t[object].word("VIEW") {
+        let guard = st_sqlite_collate(t, p.i, end)
+        let queries = st_scopes(t, p.i, end, doc.dialect)
+        for query in queries.selects {
+            for source in query.sources {
+                if source.table.is_empty() { continue }
+                let table = upper(source.table)
+                if order.columns.contains(table) { guard = true }
+                else { order.views.push_entry(move table, name.clone()) }
+            }
+        }
+        if !guard { return }
+        order.columns.insert(name.clone(), [])
+    } else if val_take(mut p, "RENAME") {
+        if val_take(mut p, "TO") && p.i < end {
+            if boolean_tables.contains(name) { let _ = boolean_tables.insert(st_key(t[p.i])) }
+            let .Some(keys) = order.columns.remove(name) else { return }
+            order.columns.insert(name, keys.clone())
+            name = st_key(t[p.i])
+            // A temporary table can share its name with a different
+            // relation in the main or an attached database.
+            if order.columns.contains(name) { keys.clear() }
+            order.columns.insert(name.clone(), move keys)
+        } else {
+            let _ = val_take(mut p, "COLUMN")
+            if p.i + 2 < end && (st_key(t[p.i + 2]) is "TRUE" | "FALSE") { let _ = boolean_tables.insert(name.clone()) }
+            let .Some(keys) = order.columns.remove(name) else { return }
+            if p.i + 2 < end && keys.contains(st_key(t[p.i])) { let _ = keys.insert(st_key(t[p.i + 2])) }
+            order.columns.insert(name.clone(), move keys)
+        }
+    } else {
+        if val_take(mut p, "ADD") { let _ = val_take(mut p, "COLUMN") }
+        else if !val_take(mut p, "(") { return }
+        if p.i >= end { return }
+        let column = p.i
+        let unknown = order.columns.get_view(name) is .Some(known) && known.is_empty()
+        let keys = order.columns.remove(name) ?? []
+        for i in p.i..end {
+            if t[i].depth != t[p.i].depth { continue }
+            if t[i].text == "," { column = i + 1 }
+            if i == column && (st_key(t[i]) is "TRUE" | "FALSE") { let _ = boolean_tables.insert(name.clone()) }
+            if !unknown && t[i].word("COLLATE") && column < i { let _ = keys.insert(st_key(t[column])) }
+        }
+        if keys.is_empty() && !unknown { return }
+        order.columns.insert(name.clone(), move keys)
+    }
+    let pending: Vec<str> = [move name]
+    while pending.try_pop() is .Some(input) {
+        let .Some(views) = order.views.remove(input) else { continue }
+        for view in views {
+            order.columns.insert(view.clone(), [])
+            pending.push(view.clone())
+        }
+    }
+}
+
+priv fn st_sqlite_collate(t: Vec<Token>, start: u64, end: u64) -> bool {
+    for i in start..end { if t[i].word("COLLATE") { return true } }
+    false
+}
+
+priv struct StSqliteInputs {
+    priv visible: bool = false
+    priv ctes: Map<str, Vec<StCte>> = []
+    priv inherited: Set<u64> = []
+    priv labels: Map<u64, Vec<str>> = []
+    priv shadows: Map<str, Vec<Span>> = []
+}
+
+// In an UPDATE FROM, a bracketed relation need not belong to any
+// SELECT. Its alias can still expose columns from an enclosed table.
+priv fn st_sqlite_group_input(t: Vec<Token>, source: StSource, order: StJoinOrder, inputs: StSqliteInputs) -> bool {
+    if !inputs.visible || t[source.start].text != "(" || source.close >= source.constraint { return false }
+    let first = source.start + 1
+    let group = !source.derived
+    let values = false
+    for at in first..source.close {
+        if t[at].depth == t[first].depth && t[at].word("VALUES") { values = true }
+        if (group || values) && t[at].word("COLLATE") { return true }
+        if group && (t[at].ident() || fmt_plain_string(t[at])) {
+            let name = st_key(t[at])
+            if order.columns.contains(name) || inputs.ctes.contains(name) { return true }
+        }
+    }
+    false
+}
+
+priv fn st_sqlite_input(t: Vec<Token>, at: u64, inputs: StSqliteInputs) -> Option<u64> {
+    if t[at].text == "(" { return .Some(at) }
+    let .Some(cte) = st_cte_reference(t, at, inputs.ctes, fmt_plain_string(t[at])) else { return .None }
+    .Some(cte.open)
+}
+
+// Track projected collations through subqueries and CTEs. A collation in
+// an independent ORDER BY, filter or sibling query cannot affect a key.
+// Preserve labels on a direct output. Forwarding through another SELECT
+// can rename the column or expand it through a wildcard.
+priv fn st_sqlite_join_inputs(
+    doc: LintInput, start: u64, end: u64, scopes: StScopes, order: StJoinOrder, mut inputs: StSqliteInputs
+) {
+    let t = doc.tokens
+    if order.columns.is_empty() && !st_sqlite_collate(t, start, end) { return }
+    inputs.visible = true
+    inputs.ctes = st_cte_declarations(t, scopes.ctes)
+    let pending: Vec<u64> = []
+    let edges: Map<u64, Vec<u64>> = []
+    let renamed: Set<u64> = []
+    for cte in scopes.ctes {
+        if t[cte.name + 1].text == "(" { let _ = renamed.insert(cte.open) }
+        if t[cte.open + 1].word("VALUES") && st_sqlite_collate(t, cte.open, cte.close) { pending.push(cte.open) }
+    }
+    for query in scopes.selects {
+        for item in query.items {
+            if !st_sqlite_collate(t, item.start, item.end) { continue }
+            if item.expr_end < item.end && !query.in_set && !renamed.contains(query.scope) {
+                inputs.labels.push_entry(query.scope, st_key(t[item.end - 1]))
+            } else { pending.push(query.scope) }
+        }
+        for source in query.sources {
+            if st_sqlite_input(t, source.start, inputs) is .Some(input) {
+                edges.push_entry(input, query.scope)
+                if st_sqlite_group_input(t, source, order, inputs) { pending.push(input) }
+            } else if order.columns.contains(upper(source.table)) { pending.push(query.scope) }
+        }
+    }
+    for input in inputs.labels.keys_view() {
+        if edges.get_view(input) is .Some(consumers) {
+            for scope in consumers.view_of() { pending.push(scope) }
+        }
+    }
+    inputs.inherited = st_dependency_closure(move pending, edges)
+    // An ON expression can contain a subquery with a local alias of the
+    // same name as an outer table. Its column supplies the collation even
+    // when the ordering check was triggered by the outer alias.
+    for query in scopes.selects {
+        if query.scope == start { continue }
+        for source in query.sources {
+            if source.name.is_empty() { continue }
+            let guarded = if st_sqlite_input(t, source.start, inputs) is .Some(input) {
+                inputs.inherited.contains(input) || inputs.labels.contains(input)
+            } else { order.columns.contains(upper(source.table)) }
+            if guarded { inputs.shadows.push_entry(upper(source.name), Span { start: query.at, end: query.end }) }
+        }
+    }
+}
+
+priv fn st_sqlite_collated(
+    t: Vec<Token>, at: u64, qualifier: u64, column: u64, order: StJoinOrder, inputs: StSqliteInputs
+) -> bool {
+    if !inputs.visible { return false }
+    if inputs.shadows.get_view(st_key(t[qualifier])) is .Some(ranges) {
+        for range in ranges.view_of() {
+            if (at < range.start || at >= range.end) && range.start < qualifier && qualifier < range.end { return true }
+        }
+    }
+    if st_sqlite_input(t, at, inputs) is .Some(input) {
+        if inputs.inherited.contains(input) { return true }
+        let .Some(keys) = inputs.labels.get_view(input) else { return false }
+        let name = st_key(t[column])
+        // SQLite disambiguates repeated result labels as name:1, name:2, ...
+        return name.contains(":") || keys.view_of().any { label => label == name }
+    }
+    let (_, table) = st_table_name(t, at, t.len(), "sqlite")
+    let .Some(keys) = order.columns.get_view(upper(table)) else { return false }
+    keys.is_empty() || keys.contains(st_key(t[column]))
+}

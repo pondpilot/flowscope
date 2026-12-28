@@ -1,64 +1,278 @@
 namespace flowscope
 
+priv fn val_mysql_utility_tables(mut p: ValParser) fails { ValError } {
+    if !(p.dialect is "mysql" | "mariadb") { val_ddl_name_list(mut p)?; return }
+    val_mysql_table_name(mut p)?
+    while val_take(mut p, ",") { val_mysql_table_name(mut p)? }
+}
+
 priv fn val_flush(mut p: ValParser) fails { ValError } {
     p.i += 1
-    if p.dialect != "generic" && p.dialect != "mysql" { fail val_error(p, "Unsupported statement FLUSH") }
+    if p.dialect == "exasol" { val_need(mut p, "STATISTICS")?; return }
+    if !(dialect_family(p.dialect) is "generic" | "mysql") { fail val_error(p, "Unsupported statement FLUSH") }
     if !val_take(mut p, "NO_WRITE_TO_BINLOG") { let _ = val_take(mut p, "LOCAL") }
+    if val_take(mut p, "TABLES") || (val_in_family(p, "mysql") && val_take(mut p, "TABLE")) {
+        let named = (val_ident_at(p) || p.dialect == "mariadb" && val_matches(p, ".")) && !(val_key(p) is "WITH" | "FOR")
+        if named { val_mysql_utility_tables(mut p)? }
+        if val_take(mut p, "WITH") {
+            val_need(mut p, "READ")?
+            val_need(mut p, "LOCK")?
+            if p.dialect == "mariadb" && val_take(mut p, "AND") {
+                val_need(mut p, "DISABLE")?
+                val_need(mut p, "CHECKPOINT")?
+            }
+        } else if named && val_take(mut p, "FOR") { val_need(mut p, "EXPORT")? }
+        return
+    }
+    val_flush_target(mut p)?
+    while val_in_family(p, "mysql") && val_take(mut p, ",") { val_flush_target(mut p)? }
+}
+
+priv fn val_flush_target(mut p: ValParser) fails { ValError } {
     match val_key(p) {
-        "BINARY" | "ENGINE" | "ERROR" | "GENERAL" | "SLOW" if val_next(p) == "LOGS" => p.i += 2,
-        "RELAY" if val_next(p) == "LOGS" => {
+        "BINARY" if p.dialect == "mariadb" && val_next_is(p, "LOGS") => {
+            p.i += 2
+            if val_take(mut p, "DELETE_DOMAIN_ID") {
+                val_need(mut p, "=")?
+                val_mysql_id_list(mut p)?
+            }
+        },
+        "BINARY" | "ENGINE" | "ERROR" | "GENERAL" | "SLOW" if val_next_is(p, "LOGS") => p.i += 2,
+        "RELAY" if val_next_is(p, "LOGS") => {
             p.i += 2
             if val_pair(mut p, "FOR", "CHANNEL") { val_name(mut p)? }
+            else if p.dialect == "mariadb" && val_ident_at(p) { val_ident(mut p)? }
         },
-        "HOSTS" | "PRIVILEGES" | "OPTIMIZER_COSTS" | "STATUS" | "USER_RESOURCES" | "LOGS" => p.i += 1,
-        "TABLES" => val_flush_tables(mut p)?,
+        "QUERY" if p.dialect == "mariadb" => { p.i += 1; val_need(mut p, "CACHE")? },
+        "SLAVE" | "REPLICA" if p.dialect == "mariadb" => {
+            p.i += 1
+            if val_plain_literal(p) { p.i += 1 }
+        },
+        "TABLE_STATISTICS" | "INDEX_STATISTICS" | "USER_STATISTICS" | "CLIENT_STATISTICS" |
+        "SSL" | "THREADS" | "THREAD_POOL_STATS" | "THREAD_POOL_WAITS" | "DES_KEY_FILE" | "MASTER"
+            if p.dialect == "mariadb" => p.i += 1,
+        "OPTIMIZER_COSTS" if p.dialect != "mariadb" => p.i += 1,
+        "HOSTS" | "PRIVILEGES" | "STATUS" | "USER_RESOURCES" | "LOGS" => p.i += 1,
         _ => fail val_expected(p, "BINARY LOGS, ENGINE LOGS, ERROR LOGS, GENERAL LOGS, HOSTS, LOGS, PRIVILEGES, OPTIMIZER_COSTS,RELAY LOGS [FOR CHANNEL channel], SLOW LOGS, STATUS, USER_RESOURCES"),
     }
 }
 
-// The TABLES branch in sqlparser 0.61 reads words until it consumes
-// the first non-word token. Only a non-keyword can start the name list.
-priv fn val_flush_tables(mut p: ValParser) fails { ValError } {
+priv fn val_mysql_maintenance(mut p: ValParser) fails { ValError } {
+    let start = p.i
     p.i += 1
-    while p.i < p.t.len() {
-        if !p.t[p.i].ident() {
-            p.i += 1
-            break
+    if val_at(p.t, start) is "REPAIR" | "OPTIMIZE" {
+        if !val_take(mut p, "LOCAL") { let _ = val_take(mut p, "NO_WRITE_TO_BINLOG") }
+    }
+    if p.dialect == "mariadb" && (val_at(p.t, start) is "CHECK" | "REPAIR") && val_take(mut p, "VIEW") {
+        val_mysql_utility_tables(mut p)?
+        if val_take(mut p, "FOR") { val_need(mut p, "UPGRADE")? }
+        else if p.t[start].word("REPAIR") && val_take(mut p, "FROM") { val_need(mut p, "MYSQL")? }
+        return
+    }
+    let mysql = p.dialect is "mysql" | "mariadb"
+    if !mysql || !val_take(mut p, "TABLES") { val_need(mut p, "TABLE")? }
+    val_mysql_utility_tables(mut p)?
+    match val_at(p.t, start) {
+        "CHECK" | "REPAIR" => val_mysql_maintenance_options(mut p, p.t[start].word("REPAIR"))?,
+        "OPTIMIZE" => val_mariadb_lock_wait(mut p)?,
+        "CHECKSUM" => { if !val_take(mut p, "QUICK") { let _ = val_take(mut p, "EXTENDED") } },
+        _ => (),
+    }
+}
+
+// CHECK and REPAIR take the same trailing options on tables and partitions.
+priv fn val_mysql_maintenance_options(mut p: ValParser, repair: bool) fails { ValError } {
+    if repair {
+        while val_key(p) is "QUICK" | "EXTENDED" | "USE_FRM" { p.i += 1 }
+        return
+    }
+    loop {
+        if val_take(mut p, "FOR") { val_need(mut p, "UPGRADE")? }
+        else if val_key(p) is "QUICK" | "FAST" | "MEDIUM" | "EXTENDED" | "CHANGED" { p.i += 1 }
+        else { break }
+    }
+}
+
+priv fn val_mysql_install(mut p: ValParser) fails { ValError } {
+    let install = val_matches(p, "INSTALL")
+    p.i += 1
+    if p.dialect == "mariadb" && val_take(mut p, "SONAME") {
+        if !install { let _ = val_pair(mut p, "IF", "EXISTS") }
+        val_ddl_quoted(mut p)?
+        return
+    }
+    if val_take(mut p, "PLUGIN") {
+        if p.dialect == "mariadb" {
+            if install { val_if_not_exists(mut p) }
+            else { let _ = val_pair(mut p, "IF", "EXISTS") }
         }
-        if val_take(mut p, "WITH") { let _ = val_pair(mut p, "READ", "LOCK") }
-        else if val_take(mut p, "FOR") { let _ = val_take(mut p, "EXPORT") }
-        else if val_kind(p, "word") && completion_keyword(val_key(p)) { p.i += 1 }
-        else {
-            val_name(mut p)?
-            while val_take(mut p, ",") { val_name(mut p)? }
+        if p.dialect is "mysql" | "mariadb" { val_mysql_identifier(mut p)? }
+        else { val_ident(mut p)? }
+        if install { val_need(mut p, "SONAME")?; val_ddl_quoted(mut p)? }
+        return
+    }
+    if p.dialect == "mariadb" { fail val_expected(p, "PLUGIN or SONAME") }
+    val_need(mut p, "COMPONENT")?
+    val_ddl_quoted(mut p)?
+    while val_take(mut p, ",") { val_ddl_quoted(mut p)? }
+    if install && val_take(mut p, "SET") {
+        loop {
+            if !val_take(mut p, "GLOBAL") { let _ = val_take(mut p, "PERSIST") }
+            if p.dialect == "mysql" { val_mysql_object_name(mut p)? }
+            else { val_name(mut p)? }
+            val_need(mut p, "=")?
+            let start = p.i
+            if !val_take(mut p, "ON") { val_expr(mut p)? }
+            if p.dialect == "mysql" { val_mysql_no_subquery(mut p, start)? }
+            if !val_take(mut p, ",") { break }
         }
+    }
+}
+
+priv fn val_mysql_purge(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    if !val_take(mut p, "BINARY") { val_need(mut p, "MASTER")? }
+    val_need(mut p, "LOGS")?
+    if val_take(mut p, "TO") { val_ddl_quoted(mut p)? }
+    else {
+        val_need(mut p, "BEFORE")?
+        let _ = val_take(mut p, "TIMESTAMP")
+        let start = p.i
+        val_expr(mut p)?
+        if p.dialect is "mysql" | "mariadb" { val_mysql_no_subquery(mut p, start)? }
     }
 }
 
 priv fn val_lock_tables(mut p: ValParser) fails { ValError } {
     p.i += 2
+    let mysql = p.dialect is "mysql" | "mariadb"
     loop {
-        val_ident(mut p)?
+        if mysql { val_mysql_table_name(mut p)? }
+        else { val_name(mut p)? }
         if val_take(mut p, "AS") {
-            if !val_ident_at(p) { fail val_expected(p, "an identifier after AS") }
+            if !val_ident_at(p) || mysql && !val_mysql_identifier_at(p) { fail val_expected(p, "an identifier after AS") }
             p.i += 1
-        } else if val_ident_at(p) && !(val_key(p) is "READ" | "WRITE" | "LOW_PRIORITY") {
+        } else if val_ident_at(p) && (!mysql || val_mysql_identifier_at(p)) && !(val_key(p) is "READ" | "WRITE" | "LOW_PRIORITY") {
             p.i += 1
         }
         if val_take(mut p, "READ") { let _ = val_take(mut p, "LOCAL") }
-        else if !val_take(mut p, "WRITE") && !val_pair(mut p, "LOW_PRIORITY", "WRITE") {
+        else if val_take(mut p, "WRITE") {
+            if p.dialect == "mariadb" { let _ = val_take(mut p, "CONCURRENT") }
+        } else if !val_pair(mut p, "LOW_PRIORITY", "WRITE") {
             fail val_expected(p, "an lock type in LOCK TABLES")
         }
-        if !val_take(mut p, ",") { return }
+        if !val_take(mut p, ",") { break }
     }
+    val_mariadb_lock_wait(mut p)?
 }
 
 priv fn val_kill(mut p: ValParser) fails { ValError } {
     p.i += 1
+    if p.dialect == "clickhouse" { val_click_kill(mut p)?; return }
+    if p.dialect == "exasol" { val_exasol_kill(mut p)?; return }
+    if p.dialect == "mariadb" && !val_take(mut p, "HARD") { let _ = val_take(mut p, "SOFT") }
     let mutation = val_take(mut p, "MUTATION")
-    if !mutation && !val_take(mut p, "QUERY") { let _ = val_take(mut p, "CONNECTION") }
-    val_uint(mut p)?
-    if mutation && p.dialect != "generic" && p.dialect != "clickhouse" {
+    let query = !mutation && val_take(mut p, "QUERY")
+    if !mutation && !query { let _ = val_take(mut p, "CONNECTION") }
+    if !mutation && val_in_family(p, "mysql") {
+        if p.dialect == "mariadb" {
+            if val_take(mut p, "USER") { val_mysql_principal(mut p)?; return }
+            if query { let _ = val_take(mut p, "ID") }
+        }
+        // Preserve the integer diagnostic for a bare MySQL connection
+        // number and for MariaDB's QUERY ID prefix used in MySQL.
+        if p.dialect == "mysql" && ((val_kind(p, "number") && (val_next(p) is ";" | "") &&
+            !val_mysql_hex_literal(p)) || query && val_matches(p, "ID") && p.i + 1 < p.t.len() &&
+            p.t[p.i + 1].kind == "number") {
+            val_uint(mut p)?
+            return
+        }
+        if (p.dialect is "mysql" | "mariadb") || val_matches(p, "(") ||
+            val_key(p).starts_with("@") || val_matches(p, "CONNECTION_ID") {
+            val_expr(mut p)?
+            return
+        }
+    }
+    if p.dialect == "generic" && !mutation && val_plain_literal(p) {
+        let number = unquote(p.t[p.i].text)
+        let parsed: Option<u64> = try std.num.parse_u64(number)
+        if parsed.is_none() { fail val_expected(p, "literal int") }
+        p.i += 1
+    } else { val_uint(mut p)? }
+    if mutation && p.dialect != "generic" {
         fail val_expected(p, "Unsupported type for KILL, allowed: CONNECTION | QUERY")
     }
+}
+
+priv fn val_mysql_load(mut p: ValParser) fails { ValError } {
+    let xml = val_matches(p, "XML")
+    let mysql = p.dialect is "mysql" | "mariadb"
+    p.i += 1
+    if !val_take(mut p, "LOW_PRIORITY") { let _ = val_take(mut p, "CONCURRENT") }
+    let _ = val_take(mut p, "LOCAL")
+    val_need(mut p, "INFILE")?
+    val_ddl_quoted(mut p)?
+    if !val_take(mut p, "REPLACE") { let _ = val_take(mut p, "IGNORE") }
+    val_need(mut p, "INTO")?
+    val_need(mut p, "TABLE")?
+    if mysql {
+        val_mysql_table_name(mut p)?
+        let _ = val_mysql_partition(mut p)?
+        val_mysql_file_charset(mut p)?
+    } else {
+        val_name(mut p)?
+        if val_take(mut p, "PARTITION") { val_names(mut p)? }
+        if val_pair(mut p, "CHARACTER", "SET") { val_ident(mut p)? }
+    }
+    if (xml || mysql) && val_take(mut p, "ROWS") { val_need(mut p, "IDENTIFIED")?; val_mysql_by_literal(mut p)? }
+    if !xml || mysql { val_mysql_separators(mut p)? }
+    if val_take(mut p, "IGNORE") {
+        val_uint(mut p)?
+        if !val_take(mut p, "LINES") { val_need(mut p, "ROWS")? }
+    }
+    if mysql && val_take(mut p, "(") {
+        if !val_take(mut p, ")") {
+            loop {
+                if val_key(p).starts_with("@") { val_mysql_user_variable(mut p, true)? }
+                else { val_mysql_dml_column(mut p)? }
+                if !val_take(mut p, ",") { break }
+            }
+            val_need(mut p, ")")?
+        }
+    } else if val_matches(p, "(") { val_names(mut p)? }
+    if val_take(mut p, "SET") { val_assignments(mut p)? }
+}
+
+// LOAD DATA, LOAD XML and SELECT ... INTO OUTFILE use the same
+// optional charset, field separators and line separators.
+priv fn val_mysql_file_charset(mut p: ValParser) fails { ValError } {
+    if val_mysql_charset(mut p) && !val_take(mut p, "BINARY") &&
+        !(p.dialect == "mariadb" && val_take(mut p, "DEFAULT")) { val_mysql_ident_or_text(mut p)? }
+}
+
+priv fn val_mysql_separators(mut p: ValParser) fails { ValError } {
+    // Within each clause the options can repeat in any order.
+    if val_take(mut p, "FIELDS") || val_take(mut p, "COLUMNS") {
+        let start = p.i
+        while val_key(p) is "TERMINATED" | "OPTIONALLY" | "ENCLOSED" | "ESCAPED" {
+            if val_take(mut p, "OPTIONALLY") { val_need(mut p, "ENCLOSED")? }
+            else { p.i += 1 }
+            val_mysql_by_literal(mut p)?
+        }
+        if p.i == start { fail val_expected(p, "field separator or enclosure") }
+    }
+    if val_take(mut p, "LINES") {
+        let start = p.i
+        while val_key(p) is "STARTING" | "TERMINATED" { p.i += 1; val_mysql_by_literal(mut p)? }
+        if p.i == start { fail val_expected(p, "line prefix or terminator") }
+    }
+}
+
+priv fn val_mysql_by_literal(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "BY")?
+    if !(p.dialect is "mysql" | "mariadb") { val_ddl_quoted(mut p)?; return }
+    if !val_plain_literal(p) && !val_mysql_hex_literal(p) && !val_mysql_bit_literal(p) {
+        fail val_expected(p, "a string, bit or hex literal")
+    }
+    p.i += 1
 }

@@ -1,0 +1,163 @@
+namespace flowscope
+
+// A Spark multi-alias declares the output of a generator. The names
+// never participate in the expression that supplies those fields.
+priv struct SparkField {
+    priv name: str
+    priv sources: Vec<ColumnRef> = []
+    priv data_type: Option<str> = .None
+    priv approximate: bool = false
+}
+
+// Expressions are stored on each output node and incoming edge. Bound
+// the repeated text of a large script or generator independently of the
+// number of graph edges, retaining its operation when the SQL is too long.
+priv fn projection_spark_expression(t: Vec<Token>, start: u64, end: u64, copies: u64) -> Option<str> {
+    if copies == 0 { return .None }
+    let expression = format_sql(t, start, end, "sparksql")
+    if expression.len() <= MAX_SOURCE_BYTES / copies { return .Some(move expression) }
+    if t[start].kind == "word" && t[start].text.len() <= 128 { return .Some(t[start].text.clone()) }
+    .None
+}
+
+priv fn projection_spark_display(t: Vec<Token>, item: ProjectionItem, fields: Vec<SparkField>) -> Option<str> {
+    let copies: u64 = 0
+    for field in fields { copies += 2 + field.sources.len() }
+    projection_spark_expression(t, item.start, item.end, copies)
+}
+
+// An opaque literal retains its position without creating a field
+// named "identifier" or shifting later columns to the left.
+priv fn projection_spark_label(t: Vec<Token>, at: u64) -> str {
+    if t[at].word("IDENTIFIER") && val_at(t.view_of(), at + 1) == "(" {
+        if rel_spark_alias(t, at, "sparksql") is .Some(raw) { return unquote(raw) }
+        return ""
+    }
+    projection_alias_name(t[at], "sparksql")
+}
+
+priv fn projection_spark_labels(t: Vec<Token>, list: Span) -> Vec<str> {
+    let labels: Vec<str> = []
+    for (first, _) in dml_list(t, list.start, list.end) {
+        labels.push(projection_spark_label(t, first))
+    }
+    labels
+}
+
+// STACK fills its rows from left to right, padding the final row with
+// NULLs. INLINE reads the same field position in every struct. Validate
+// the entire layout before visiting subqueries inside individual fields.
+priv fn projection_spark_rows(t: Vec<Token>, first: u64, end: u64, width: u64) -> Vec<Span> {
+    let spans: Vec<Span> = []
+    let args = dml_list(t, first + 2, end - 1)
+    if t[first].word("STACK") {
+        if args.len() < 2 || args[0].0 + 1 != args[0].1 { return [] }
+        let rows = std.num.parse_u64(t[args[0].0].text) ?? 0
+        if rows == 0 || (args.len() - 2) / rows + 1 != width { return [] }
+        for i in 1..args.len() { spans.push(Span { start: args[i].0, end: args[i].1 }) }
+        return spans
+    }
+    if args.len() != 1 { return [] }
+    let (a, b) = args[0]
+    if a + 2 >= b || !t[a].word("ARRAY") || t[a + 1].text != "(" || matching_paren(t, a + 1) != b - 1 { return [] }
+    for (start, stop) in dml_list(t, a + 2, b - 1) {
+        let named = t[start].word("NAMED_STRUCT")
+        if !named && !t[start].word("STRUCT") || start + 2 >= stop || t[start + 1].text != "(" ||
+            matching_paren(t, start + 1) != stop - 1 { return [] }
+        let row = dml_list(t, start + 2, stop - 1)
+        if row.len() != (if named { width * 2 } else { width }) { return [] }
+        for i in 0..width {
+            let (x, y) = if named { row[i * 2 + 1] } else { row[i] }
+            let field = projection_item(t, x, y, "sparksql")
+            if field.wildcard || field.aliases.is_some() { return [] }
+            spans.push(Span { start: field.start, end: field.end })
+        }
+    }
+    spans
+}
+
+priv fn projection_spark_fields(mut ctx: Context, t: Vec<Token>, item: ProjectionItem, list: Span) -> Vec<SparkField> {
+    let fields: Vec<SparkField> = []
+    for name in move projection_spark_labels(t, list) { fields.push(SparkField { name }) }
+    let width = fields.len()
+    if width == 0 { return [] }
+    let body = query_unwrap(t, item.start, item.end)
+    let first = body.start
+    let end = body.end
+    let call = first + 2 < end && t[first + 1].text == "(" && matching_paren(t, first + 1) == end - 1
+    let function = if call { t[first].upper } else { "" }
+    let position = function is "POSEXPLODE" | "POSEXPLODE_OUTER"
+    let explode = position || function is "EXPLODE" | "EXPLODE_OUTER"
+    let offset: u64 = if position { 1 } else { 0 }
+    if position { fields[0].data_type = .Some("INTEGER") }
+    if explode && width == offset + 2 {
+        let map = rel_map_columns(mut ctx, t, first + 2, end - 1, false)
+        if map.len() == 2 {
+            let i = offset
+            for sources in move map {
+                fields[i].data_type = projection_type(mut ctx, sources, false, .None)
+                fields[i].sources = move sources
+                i += 1
+            }
+            return fields
+        }
+    }
+    if function is "STACK" | "INLINE" | "INLINE_OUTER" {
+        let values = projection_spark_rows(t, first, end, width)
+        if !values.is_empty() {
+            for i in 0..values.len() {
+                let value = values[i]
+                let refs = rel_expansion_sources(mut ctx, t, value.start, value.end, false)
+                let inferred = infer_expr_type(t, value.start, value.end, "sparksql")
+                let kind = projection_type(mut ctx, refs, false, move inferred)
+                let column = i % width
+                if i < width { fields[column].data_type = move kind }
+                else if fields[column].data_type != kind { fields[column].data_type = .None }
+                fields[column].sources.append_move(move refs)
+            }
+            return fields
+        }
+    }
+    if function == "JSON_TUPLE" {
+        let args = dml_list(t, first + 2, end - 1)
+        if args.len() == width + 1 {
+            let json = rel_expansion_sources(mut ctx, t, args[0].0, args[0].1, false)
+            if width > 65536 / (1 + json.len()) { rel_best_effort_issue(mut ctx, "Generator"); return [] }
+            for i in 0..width {
+                let (a, b) = args[i + 1]
+                let key = rel_expansion_sources(mut ctx, t, a, b, false)
+                fields[i].data_type = .Some("TEXT")
+                fields[i].sources = json.clone()
+                fields[i].sources.append_move(move key)
+            }
+            return fields
+        }
+    }
+    // A collection column can feed several fields. An opaque generator
+    // may reorder or discard arguments, so keep its edges approximate.
+    let refs = rel_expansion_sources(mut ctx, t, item.start, item.end, false)
+    if width > 65536 / (1 + refs.len()) { rel_best_effort_issue(mut ctx, "Generator"); return [] }
+    if explode && width == offset + 1 && first + 5 < end && t[first + 2].word("ARRAY") &&
+        t[first + 3].text == "(" && matching_paren(t, first + 3) == end - 2 {
+        let inferred = infer_expr_type(t, first + 4, end - 2, "sparksql")
+        fields[offset].data_type = projection_type(mut ctx, refs, false, move inferred)
+    }
+    for i in offset..width {
+        fields[i].sources = refs.clone()
+        fields[i].approximate = !explode && !(function is "INLINE" | "INLINE_OUTER")
+    }
+    fields
+}
+
+priv fn projection_spark_output(mut ctx: Context, move field: SparkField, target: Option<str>,
+                               expression: Option<str>, index: u64, positions: Vec<str>,
+                               selected: Set<str>, mut aliases: Map<str, Vec<ColumnRef>>) -> Option<OutputColumn> {
+    if field.name.is_empty() { return .None }
+    let key = normalize_identifier(ctx.reg, field.name)
+    let name = if index < positions.len() { positions[index].clone() } else { move field.name }
+    let output = if selected.is_empty() || selected.contains(key) {
+        add_output(mut ctx, target, name, field.sources, expression, field.data_type, .None, field.approximate)
+    } else { .None }
+    aliases.insert(move key, move field.sources)
+    output
+}

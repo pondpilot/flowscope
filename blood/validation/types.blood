@@ -18,27 +18,105 @@ priv fn val_literal_type(key: str) -> bool {
 }
 
 priv fn val_type_brackets(dialect: str) -> bool {
-    dialect is "generic" | "postgres" | "redshift" | "duckdb"
+    dialect_family(dialect) is "generic" | "postgres" | "redshift" | "duckdb"
+}
+
+// These types can contain commas at the enclosing expression's depth.
+// The dialect and surrounding syntax decide if '<' actually starts a type.
+priv fn val_angle_type(word: str) -> bool {
+    word is "ARRAY" | "LIST" | "STRUCT" | "STRUCTURED" | "MAP" | "ROW" | "RANGE" | "UNIONTYPE"
+}
+
+priv fn val_long_type(next: str, dialect: str) -> bool {
+    (dialect == "exasol" && next == "VARCHAR") ||
+        (dialect == "vertica" && (next is "VARCHAR" | "VARBINARY"))
+}
+
+priv fn val_duck_timestamp(key: str, dialect: str) -> bool {
+    dialect == "duckdb" && (key is "TIMESTAMP_S" | "TIMESTAMP_MS" | "TIMESTAMP_US" | "TIMESTAMP_NS" | "TIMESTAMPTZ_NS")
+}
+
+priv fn val_pg_range_type(key: str, dialect: str) -> bool {
+    dialect == "postgres" && (key is "DATERANGE" | "INT4RANGE" | "INT8RANGE" | "NUMRANGE" | "TSRANGE" | "TSTZRANGE" |
+        "DATEMULTIRANGE" | "INT4MULTIRANGE" | "INT8MULTIRANGE" | "NUMMULTIRANGE" | "TSMULTIRANGE" | "TSTZMULTIRANGE")
+}
+
+priv fn val_ref_type(dialect: str) -> bool {
+    dialect is "generic" | "postgres" | "snowflake" | "bigquery" | "mssql" | "duckdb" | "trino"
 }
 
 priv fn val_builtin_type(t: [Token], i: u64, dialect: str) -> bool {
     let key = t[i].upper
+    let family = dialect_family(dialect)
     match key {
         "ARRAY" | "INTERVAL" | "TABLE" => true,
-        "STRUCT" => dialect is "generic" | "bigquery" | "duckdb",
+        "LIST" => dialect == "dremio" && val_at(t, i + 1) == "<",
+        "STRUCT" => (family is "generic" | "bigquery" | "duckdb" | "databricks" | "hive") ||
+            (dialect is "athena" | "doris" | "starrocks" | "risingwave" | "dremio"),
+        "MAP" => (family is "generic" | "clickhouse" | "duckdb" | "databricks" | "hive" | "trino" |
+            "snowflake" | "flink") || (dialect is "doris" | "starrocks" | "materialize" | "risingwave") ||
+            (dialect == "dremio" && val_at(t, i + 1) == "<"),
+        "RECORD" => dialect == "singlestore",
+        "IPADDRESS" => dialect == "snowflake",
+        "NCHAR" => dialect == "postgres" || (family is "snowflake" | "mssql" | "clickhouse" | "duckdb"),
+        "NATIONAL" => dialect == "postgres" || (family is "mssql" | "duckdb" | "clickhouse"),
+        "SIGNED" | "UNSIGNED" if dialect is "postgres" | "duckdb" => false,
+        "DATETIME32" | "INT1" | "INT512" | "UINT512" => dialect == "clickhouse",
+        "XML" => family == "mssql" || dialect == "postgres",
+        "VARYING" => dialect == "sqlite" && val_at(t, i + 1) == "CHARACTER",
+        "LONG" => val_long_type(val_at(t, i + 1), dialect),
+        "RANGE" => dialect == "bigquery" && val_at(t, i + 1) == "<",
+        "ROW" => family is "trino" | "hive" | "flink" | "dremio" | "duckdb",
+        "STRUCTURED" => dialect == "flink",
+        "UNIONTYPE" => family == "hive" || dialect == "athena",
+        "OBJECT" => dialect == "snowflake",
+        "TUPLE" | "VARIANT" if dialect == "duckdb" => true,
+        "AGGREGATEFUNCTION" | "SIMPLEAGGREGATEFUNCTION" | "VARIANT" | "DYNAMIC" => dialect == "clickhouse",
+        "REF" => val_at(t, i + 1) == "(" && val_ref_type(dialect),
         "UNION" => dialect == "duckdb" || dialect == "generic",
-        "MAP" | "LOWCARDINALITY" | "NULLABLE" | "NESTED" | "TUPLE" =>
+        "LOWCARDINALITY" | "NULLABLE" | "NESTED" | "TUPLE" =>
             dialect == "clickhouse" || dialect == "generic",
         "ANY" => val_at(t, i + 1) == "TYPE",
-        "TSQUERY" | "TSVECTOR" => dialect == "generic" || dialect == "postgres",
-        _ => val_literal_type(key),
+        "TSQUERY" | "TSVECTOR" => family == "generic" || family == "postgres",
+        "TIME_NS" | "BITSTRING" | "GEOMETRY" => dialect == "duckdb",
+        "TIMESTAMP_LTZ" => family == "databricks",
+        "INET" | "CIDR" | "MACADDR" | "MACADDR8" | "NAME" => family == "postgres",
+        _ => val_literal_type(key) || val_duck_timestamp(key, dialect) || val_pg_range_type(key, dialect),
     }
 }
 
+// PostgreSQL resolves custom types in the catalog. A quoted string
+// after a name or a call with positional arguments makes it a typed
+// literal. Reuse the modifier expressions already parsed as arguments.
+priv fn val_pg_literal_type(t: [Token], start: u64, value: u64) -> bool {
+    if start >= value || value >= t.len() || t[value].kind != "string" { return false }
+    let literal = t[value]
+    let dollar = literal.text.len() > 1 && literal.text.starts_with("$") &&
+        (literal.text.ends_with("$") || std.text.is_ascii_digit(literal.text.byte(1)))
+    if !literal.text.starts_with("'") && !literal.upper.starts_with("E'") &&
+        !literal.upper.starts_with("U&'") && !dollar { return false }
+    let name = ValParser { t: t[..value], i: start, dialect: "postgres", sql: "" }
+    if val_pg_column_word(name) && val_next(name) != "." { return false }
+    if (try val_pg_name(mut name)).is_err() { return false }
+    if name.i == value { return true }
+    if name.i + 2 >= value || t[name.i].text != "(" || t[value - 1].text != ")" ||
+        (t[name.i + 1].upper is "DISTINCT" | "ALL" | "*") { return false }
+    let depth = t[name.i].depth + 1
+    for i in name.i + 1..value - 1 {
+        if t[i].depth < depth { return false }
+        if t[i].depth == depth && ((t[i].upper is "=>" | ":=" | "VARIADIC") ||
+            (t[i].word("ORDER") && t[i + 1].word("BY"))) { return false }
+    }
+    true
+}
+
 priv fn val_type_candidate(p: ValParser, start: u64) -> bool {
+    if p.dialect == "duckdb" && (p.t[start].word("BIT") || val_matches(p, ".")) {
+        return val_duck_prefix_candidate(p, start)
+    }
     if val_builtin_type(p.t, start, p.dialect) { return true }
-    // An ordinary custom type cannot introduce a value. Adding [] to one
-    // makes it an array, which can. Avoid scanning a dotted name twice.
+    // A custom element type can introduce an array value. PostgreSQL's
+    // scalar form is handled after parsing its name and modifiers.
     if !val_type_brackets(p.dialect) { return false }
     let i = p.i
     if start == 0 || p.t[start - 1].text != "." {
@@ -51,19 +129,63 @@ priv fn val_type_candidate(p: ValParser, start: u64) -> bool {
         if val_at(p.t, i) != ")" { return false }
         i += 1
     }
-    val_at(p.t, i) == "["
+    val_at(p.t, i) == "[" || ((dialect_family(p.dialect) is "postgres" | "duckdb") && val_at(p.t, i) == "ARRAY")
+}
+
+// These dialects don't resolve arbitrary user-defined types in casts.
+// Keep this restriction out of column declarations and typed literals.
+priv fn val_cast_target(mut p: ValParser) fails { ValError } {
+    if p.dialect == "bigquery" && val_bigquery_cast_alias(mut p)? { return }
+    if p.dialect == "postgres" && val_pg_reserved(p) && !val_builtin_type(p.t, p.i, p.dialect) {
+        fail val_expected(p, "a data type name")
+    }
+    if (p.dialect is "bigquery" | "dremio" | "redshift") && p.i < p.t.len() &&
+        p.t[p.i].ident() && !val_builtin_type(p.t, p.i, p.dialect) {
+        let key = upper(unquote(p.t[p.i].text))
+        let known = match key {
+            "NULL" | "STRUCT" | "ARRAY" | "INTERVAL" | "NCHAR" | "NUMBER" => true,
+            "GEOGRAPHY" => p.dialect is "bigquery" | "redshift",
+            "BYTEINT" | "RECORD" | "RANGE" | "GRAPH_ELEMENT" | "GRAPH_NODE" | "GRAPH_EDGE" |
+            "GRAPH_PATH" | "MEASURE" => p.dialect == "bigquery",
+            "LIST" | "MAP" | "ROW" | "VARIANT" | "TIMESTAMPNTZ" => p.dialect == "dremio",
+            "PG_CATALOG" | "INFORMATION_SCHEMA" => p.dialect == "redshift" && val_next_is(p, "."),
+            "BPCHAR" | "GEOMETRY" | "HLLSKETCH" | "SUPER" | "VARBYTE" | "NAME" | "OID" |
+            "REGTYPE" | "REGPROC" | "REGPROCEDURE" | "REGOPER" | "REGOPERATOR" |
+            "REGNAMESPACE" | "REGROLE" | "REGCONFIG" | "REGDICTIONARY" | "REGCOLLATION" =>
+                p.dialect == "redshift",
+            _ => val_literal_type(key),
+        }
+        if !known { fail val_expected(p, "a built-in cast type") }
+    }
+    let start = p.i
+    val_type(mut p)?
+    // ClickHouse consumes a comma before ')' after a type name, including
+    // integer display widths, but before parsing other type arguments.
+    if p.dialect == "clickhouse" && val_has_pair(p, ",", ")") &&
+        (p.i == val_click_type_words(p.t, start) || val_click_integer_type(val_at(p.t, start))) { p.i += 1 }
 }
 
 priv fn val_type(mut p: ValParser) fails { ValError } {
+    // SQL Server declarations and casts use scalarDataType. A typed
+    // placeholder such as TIMESTAMP(3) WITH TIME ZONE ?17 is still
+    // recognized by the expression parser's val_checked_type probe.
+    if val_in_family(p, "mssql") &&
+        !(val_ref_type(p.dialect) && val_has_pair(p, "REF", "(")) {
+        val_enter(mut p)?
+        let parsed = try val_mssql_scalar_type(mut p)
+        p.level -= 1
+        if parsed is .Err(error) { fail error }
+        return
+    }
     let _ = val_checked_type(mut p)?
 }
 
 // A successful parse reports whether this type can introduce a typed
 // literal. Callers in casts and column definitions only need the boundary.
-priv fn val_checked_type(mut p: ValParser) -> bool fails { ValError } {
+priv fn val_checked_type(mut p: ValParser, column_schema: bool = false) -> bool fails { ValError } {
     let start = p.i
     let level = p.level
-    let result = try val_type_inner(mut p)
+    let result = try val_type_inner(mut p, column_schema)
     p.level = level
     match result {
         .Err(error) => fail error,
@@ -80,48 +202,185 @@ priv fn val_checked_type(mut p: ValParser) -> bool fails { ValError } {
 // Return one pending closing angle bracket when a single >> token closes
 // this type and its parent. Other operators, including PostgreSQL's >>>,
 // must remain available to the surrounding expression.
-priv fn val_type_inner(mut p: ValParser) -> (bool, bool) fails { ValError } {
+priv fn val_type_inner(mut p: ValParser, column_schema: bool = false) -> (bool, bool) fails { ValError } {
     val_enter(mut p)?
     if !val_kind(p, "word") && !val_kind(p, "quoted") { fail val_read_expected(mut p, "a data type name") }
+    // SQLFluff also accepts a quoted composite type as one identifier.
+    if p.dialect == "clickhouse" && !val_click_type_ident(p.t[p.i]) &&
+        !(p.lint_extensions && val_kind(p, "quoted") && p.t[p.i].text.len() > 2) {
+        fail val_expected(p, "a ClickHouse type name")
+    }
+    let qualified = p.dialect == "duckdb" && val_duck_type_head(mut p)?
     let start = p.i
     let pending = false
-    let named = val_builtin_type(p.t, start, p.dialect)
-    if !named {
-        val_name(mut p)?
+    let named = !qualified && val_builtin_type(p.t, start, p.dialect)
+    if p.dialect == "bigquery" {
+        pending = val_bigquery_type(mut p, column_schema)?
+    } else if p.dialect == "sparksql" && !(val_key(p) is "ARRAY" | "MAP" | "STRUCT") {
+        val_spark_primitive(mut p)?
+    } else if p.dialect == "trino" && !((val_key(p) is "ARRAY" | "MAP") && val_next_is(p, "<")) {
+        val_trino_type(mut p)?
+    } else if !named {
+        if qualified { val_duck_qualified(mut p, .Identifier)? }
+        else if p.dialect == "clickhouse" { p.i += 1 }
+        else { val_name(mut p)? }
         val_type_modifiers(mut p)?
     } else {
         p.i += 1
         match p.t[start].upper {
-            "ARRAY" if p.dialect == "snowflake" => (),
-            "ARRAY" | "NULLABLE" | "LOWCARDINALITY" if p.dialect == "clickhouse" ||
-                !p.t[start].word("ARRAY") => {
-                val_need(mut p, "(")?
+            "VARIANT" if p.dialect == "duckdb" => (),
+            "STRUCT" | "ROW" | "ENUM" | "MAP" if p.dialect == "duckdb" && !val_matches(p, "(") => (),
+            "ARRAY" | "OBJECT" if p.dialect == "snowflake" && !val_matches(p, "(") => (),
+            "ARRAY" if p.dialect == "dremio" && !(val_key(p) is "<" | "(") => (),
+            "ARRAY" if p.dialect == "starrocks" && !val_matches(p, "<") => (),
+            "ARRAY" if p.dialect == "vertica" && val_matches(p, "[") => {
+                p.i += 1
                 val_type(mut p)?
+                if val_take(mut p, ",") { val_uint(mut p)? }
+                val_need(mut p, "]")?
+            },
+            "ARRAY" if p.dialect == "snowflake" => {
+                val_need(mut p, "(")?
+                if p.i >= p.t.len() || (!val_builtin_type(p.t, p.i, p.dialect) &&
+                    !(val_key(p) is "NUMBER" | "VARIANT" | "TIMESTAMP_LTZ" | "TIMESTAMP_TZ" |
+                        "GEOGRAPHY" | "GEOMETRY" | "VECTOR")) {
+                    fail val_expected(p, "a Snowflake array element type")
+                }
+                val_type(mut p)?
+                let _ = val_pair(mut p, "NOT", "NULL")
                 val_need(mut p, ")")?
             },
-            "ARRAY" => {
+            "ARRAY" | "NULLABLE" | "LOWCARDINALITY" if p.dialect == "clickhouse" ||
+                !p.t[start].word("ARRAY") || ((dialect_family(p.dialect) is "trino" | "dremio") && val_matches(p, "(")) => {
+                val_need(mut p, "(")?
+                if p.dialect == "clickhouse" {
+                    val_click_type_argument(mut p)?
+                    val_click_type_close(mut p)?
+                } else {
+                    val_type(mut p)?
+                    val_need(mut p, ")")?
+                }
+            },
+            "ARRAY" | "LIST" => {
                 val_need(mut p, "<")?
-                let (extra, _) = val_type_inner(mut p)?
+                let extra = val_nested_type(mut p, false, column_schema)?
                 pending = val_close_angle(mut p, extra)?
             },
-            "STRUCT" if p.dialect != "duckdb" => pending = val_struct_fields(mut p)?,
-            "STRUCT" | "UNION" | "TABLE" | "NESTED" | "TUPLE" => val_type_fields(mut p, start)?,
+            "STRUCT" if p.dialect == "sparksql" => pending = val_spark_struct(mut p)?,
+            "STRUCT" if p.dialect != "duckdb" && !(p.dialect == "generic" && val_matches(p, "(")) =>
+                pending = val_struct_fields(mut p, false, column_schema)?,
+            "STRUCTURED" => pending = val_struct_fields(mut p, true)?,
+            "ROW" if p.dialect == "flink" && val_matches(p, "<") => pending = val_struct_fields(mut p)?,
+            "STRUCT" | "UNION" | "TABLE" | "NESTED" | "TUPLE" | "ROW" | "OBJECT" | "RECORD" => val_type_fields(mut p, start)?,
+            "MAP" if p.dialect == "materialize" => {
+                val_need(mut p, "[")?
+                val_type(mut p)?
+                val_need(mut p, "=>")?
+                val_type(mut p)?
+                val_need(mut p, "]")?
+            },
+            "MAP" | "UNIONTYPE" if val_matches(p, "<") &&
+                ((dialect_family(p.dialect) is "hive" | "databricks" | "trino" | "flink" | "generic") ||
+                (p.dialect is "doris" | "starrocks" | "risingwave" | "dremio")) => {
+                p.i += 1
+                let extra = val_nested_type(mut p)?
+                if p.t[start].word("MAP") {
+                    if extra { fail val_expected(p, ",") }
+                    val_need(mut p, ",")?
+                    let end = val_nested_type(mut p)?
+                    pending = val_close_angle(mut p, end)?
+                } else {
+                    let close = extra
+                    while !close && val_take(mut p, ",") {
+                        let (end, _) = val_type_inner(mut p)?
+                        close = end
+                    }
+                    pending = val_close_angle(mut p, close)?
+                }
+            },
+            "UNIONTYPE" => fail val_expected(p, "<"),
             "MAP" => {
+                if (dialect_family(p.dialect) is "hive" | "databricks" | "flink") ||
+                    (p.dialect is "doris" | "starrocks") { fail val_expected(p, "<") }
                 val_need(mut p, "(")?
                 val_type(mut p)?
                 val_need(mut p, ",")?
                 val_type(mut p)?
+                if p.dialect == "snowflake" { let _ = val_pair(mut p, "NOT", "NULL") }
+                if p.dialect == "clickhouse" { val_click_type_close(mut p)? }
+                else { val_need(mut p, ")")? }
+            },
+            "AGGREGATEFUNCTION" | "SIMPLEAGGREGATEFUNCTION" =>
+                val_click_aggregate_type(mut p, p.t[start].word("AGGREGATEFUNCTION"))?,
+            "VARIANT" => {
+                val_need(mut p, "(")?
+                if p.dialect != "clickhouse" || !val_matches(p, ")") {
+                    val_type(mut p)?
+                    while val_take(mut p, ",") {
+                        if p.dialect == "clickhouse" && val_matches(p, ")") { break }
+                        val_type(mut p)?
+                    }
+                }
                 val_need(mut p, ")")?
             },
+            "JSON" if p.dialect == "clickhouse" && val_matches(p, "(") => val_json_type(mut p)?,
+            "DYNAMIC" if val_has_pair(p, "(", ")") => p.i += 2,
+            "DYNAMIC" if val_matches(p, "(") => {
+                p.i += 1
+                val_need(mut p, "MAX_TYPES")?
+                val_need(mut p, "=")?
+                val_uint(mut p)?
+                val_click_type_close(mut p)?
+            },
+            "REF" => {
+                val_need(mut p, "(")?
+                loop {
+                    if !val_kind(p, "word") && !val_kind(p, "quoted") { fail val_expected(p, "identifier") }
+                    val_ident(mut p)?
+                    if !val_take(mut p, ".") { break }
+                }
+                val_need(mut p, ")")?
+            },
+            "ENUM" | "ENUM8" | "ENUM16" | "SET" if p.dialect == "duckdb" => val_duck_modifiers(mut p)?,
             "SET" => val_set_values(mut p)?,
             "ENUM" | "ENUM8" | "ENUM16" => val_enum_values(mut p)?,
             "ANY" => val_need(mut p, "TYPE")?,
+            "LONG" => {
+                p.i += 1
+                if p.dialect == "vertica" { val_precision(mut p)? }
+            },
+            "UNSIGNED" if p.dialect == "sqlite" && val_matches(p, "BIG") => {
+                p.i += 1
+                val_need(mut p, "INT")?
+            },
+            "VARYING" => {
+                val_need(mut p, "CHARACTER")?
+                val_type_length(mut p, false)?
+            },
             "SIGNED" | "UNSIGNED" => { let _ = val_take(mut p, "INTEGER") },
             "INTERVAL" => val_interval_options(mut p)?,
             _ => val_type_parameters(mut p, start)?,
         }
     }
-    if val_type_brackets(p.dialect) {
+    if p.dialect == "materialize" {
+        while val_take(mut p, "LIST") { named = true }
+    }
+    if p.dialect == "flink" {
+        loop {
+            if val_has_pair(p, "NOT", "NULL") && (val_at(p.t, p.i + 2) is "ARRAY" | "MULTISET") {
+                p.i += 2
+            }
+            if !val_take(mut p, "ARRAY") && !val_take(mut p, "MULTISET") { break }
+            named = true
+        }
+    }
+    if val_in_family(p, "postgres") && val_take(mut p, "ARRAY") { named = true }
+    if p.dialect == "trino" && !pending {
+        while val_take(mut p, "ARRAY") { named = true }
+    }
+    if p.dialect == "duckdb" {
+        if val_duck_dimensions(mut p)? { named = true }
+    } else if val_type_brackets(p.dialect) {
         while val_take(mut p, "[") {
             // A malformed dimension is left where the closing bracket
             // is expected, as for an omitted size followed by any token.

@@ -1,0 +1,66 @@
+namespace flowscope
+
+// Teradata permits a conversion after any expression. A separated
+// amount (INTEGER) is a cast, while amount(INTEGER) is a function call.
+// Attribute keywords can also be the names of nested functions.
+priv fn val_teradata_postfix(t: [Token], open: u64) -> bool {
+    if open == 0 || open + 1 >= t.len() || t[open].text != "(" { return false }
+    let word = t[open + 1].upper
+    if word is "FORMAT" | "TITLE" | "NAMED" { return val_at(t, open + 2) != "(" }
+    if t[open - 1].ident() && t[open - 1].end == t[open].start { return false }
+    if word == "NOT" { return val_at(t, open + 2) is "CASESPECIFIC" | "CS" | "UPPERCASE" | "UC" }
+    if word is "CASESPECIFIC" | "CS" | "UPPERCASE" | "UC" { return true }
+    if !val_teradata_type(word) { return false }
+    let next = val_at(t, open + 2)
+    if next == "(" { return open + 3 < t.len() && t[open + 3].kind == "number" }
+    next is ")" | "," | "FORMAT" | "TITLE" | "CHARACTER" | "VARYING" | "PRECISION" | "WITH" | "WITHOUT"
+}
+
+priv fn val_teradata_type(word: str) -> bool {
+    word is "BYTEINT" | "SMALLINT" | "INT" | "INTEGER" | "BIGINT" | "DEC" | "DECIMAL" | "NUMERIC" |
+        "FLOAT" | "REAL" | "DOUBLE" | "CHAR" | "CHARACTER" | "VARCHAR" | "DATE" | "TIME" | "TIMESTAMP" | "INTERVAL"
+}
+
+// A character attribute can also follow the target of an ordinary CAST.
+priv fn val_teradata_character(mut p: ValParser) fails { ValError } {
+    if val_pair(mut p, "CHARACTER", "SET") { val_ident(mut p)? }
+    let negated = val_take(mut p, "NOT")
+    if val_key(p) is "CASESPECIFIC" | "CS" | "UPPERCASE" | "UC" { p.i += 1 }
+    else if negated { fail val_expected(p, "a character attribute") }
+}
+
+priv fn val_teradata_conversion(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    let typed = false
+    let named = false
+    let title = false
+    let format = false
+    loop {
+        if !named && val_take(mut p, "NAMED") {
+            val_ident(mut p)?
+            named = true
+        } else if !title && val_take(mut p, "TITLE") {
+            if !val_kind(p, "string") { fail val_expected(p, "a title string") }
+            p.i += 1
+            title = true
+        } else if !format && val_take(mut p, "FORMAT") {
+            if !val_kind(p, "string") { fail val_expected(p, "a format string") }
+            p.i += 1
+            format = true
+        } else if !typed && val_teradata_type(val_key(p)) {
+            val_type(mut p)?
+            val_teradata_character(mut p)?
+            typed = true
+            if !format && val_matches(p, "FORMAT") { continue }
+        } else if val_key(p) is "NOT" | "CASESPECIFIC" | "CS" | "UPPERCASE" | "UC" {
+            val_teradata_character(mut p)?
+        } else { fail val_expected(p, "a conversion type or attribute") }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_teradata_hex(t: [Token], i: u64) -> bool {
+    i > 0 && i < t.len() && (t[i].upper is "XC" | "XCV") && t[i - 1].end == t[i].start &&
+        t[i - 1].kind == "string" && t[i - 1].text.starts_with("'")
+}

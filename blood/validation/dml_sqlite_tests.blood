@@ -1,0 +1,74 @@
+namespace flowscope
+
+test "SQLite INSERT and REPLACE require INTO and accept ordinary target names" {
+    let sql = "INSERT INTO directory VALUES(1); REPLACE INTO local VALUES(2); INSERT INTO indexed VALUES(3)"
+    let rows = parse_sql_with_dialect(sql, "sqlite")?
+    assert rows.len() == 3
+    for row in rows { assert row.kind == "INSERT" }
+    check_utility("INSERT OR IGNORE INTO main.t AS dst (a,b) SELECT 1,2; REPLACE INTO t DEFAULT VALUES", "sqlite")?
+    check_utility("INSERT INTO 'table' AS 'out' ('on', [returning]) VALUES (2, 3)", "sqlite")?
+    check_val_error("INSERT t VALUES(1)", "sqlite", "INTO, found: t")
+    check_val_error("INSERT OR ABORT t VALUES(1)", "sqlite", "INTO, found: t")
+    check_val_error("REPLACE t VALUES(1)", "sqlite", "INTO, found: t")
+    check_val_error("INSERT OVERWRITE INTO t VALUES(1)", "sqlite", "INTO, found: OVERWRITE")
+    check_val_error("INSERT INTO TABLE t VALUES(1)", "sqlite", "identifier, found: TABLE")
+    check_val_error("INSERT INTO t(a, ON) VALUES(1,2)", "sqlite", "identifier, found: ON")
+    check_val_error("INSERT INTO t (s.a) VALUES(1)", "sqlite", "), found: .")
+    check_val_error("INSERT INTO t (SELECT 1)", "sqlite", "identifier, found: SELECT")
+    check_val_error("INSERT INTO t PARTITION (k) SELECT 1", "sqlite", "SELECT, VALUES or WITH, found: PARTITION")
+    check_utility("INSERT t VALUES(1); REPLACE t VALUES(2)", "mysql")?
+}
+
+test "SQLite conflict targets are ordered and the catch-all is final" {
+    check_utility("INSERT INTO t AS dst(a, b) SELECT x, y FROM s WHERE true ON CONFLICT(a) WHERE a>0 DO UPDATE SET b=excluded.b WHERE b<10 ON CONFLICT DO NOTHING RETURNING *", "sqlite")?
+    check_utility("INSERT INTO t VALUES(1,2) ON CONFLICT(lower(b) COLLATE nocase DESC) DO NOTHING ON CONFLICT(a) DO NOTHING ON CONFLICT DO UPDATE SET (a,b)=(2,3)", "sqlite")?
+    check_utility("INSERT INTO t (a,b) DEFAULT VALUES RETURNING *, b AS label", "sqlite")?
+    check_val_error("INSERT INTO t DEFAULT VALUES ON CONFLICT DO NOTHING", "sqlite", "end of statement, found: ON")
+    check_val_error("INSERT INTO t VALUES(1) ON CONFLICT DO NOTHING ON CONFLICT(a) DO NOTHING", "sqlite", "end of statement, found: ON")
+    check_val_error("INSERT INTO t VALUES(1) ON CONFLICT ON CONSTRAINT c DO NOTHING", "sqlite", "DO, found: ON")
+    check_val_error("INSERT INTO t VALUES(1) ON DUPLICATE KEY UPDATE a=1", "sqlite", "CONFLICT, found: DUPLICATE")
+    check_val_error("INSERT INTO t VALUES(1) ON CONFLICT(a opclass) DO NOTHING", "sqlite", "), found: opclass")
+    check_val_error("INSERT INTO t VALUES(1) ON CONFLICT DO UPDATE SET t.a=1", "sqlite", "=, found: .")
+    check_utility("INSERT INTO t VALUES(1) ON CONFLICT ON CONSTRAINT c DO NOTHING", "postgres")?
+}
+
+test "SQLite INSERT respects SELECT boundaries and WITH allows REPLACE" {
+    check_utility("WITH q AS (SELECT 1) REPLACE INTO t VALUES(1,2)", "sqlite")?
+    check_utility("INSERT INTO t SELECT 1,2 FROM s WHERE true ON CONFLICT DO NOTHING", "sqlite")?
+    check_utility("INSERT INTO t SELECT 1,2 FROM s JOIN u ON s.x=u.x ON CONFLICT DO NOTHING", "sqlite")?
+    check_val_error("INSERT INTO t SELECT 1,2 FROM s ON CONFLICT DO NOTHING", "sqlite", "WHERE before ON CONFLICT")
+    check_val_error("WITH x AS (INSERT INTO t VALUES(1) RETURNING a) SELECT * FROM x", "sqlite", "a SELECT query")
+    check_val_error("INSERT INTO t VALUES (1,2) LIMIT 1", "sqlite", "a SELECT before ORDER BY or LIMIT")
+    check_val_error("INSERT INTO t VALUES (1,2) ORDER BY 1", "sqlite", "a SELECT before ORDER BY or LIMIT")
+}
+
+test "SQLite UPDATE and DELETE have one AS-aliased and optionally indexed target" {
+    check_utility("UPDATE OR REPLACE main.t AS dst INDEXED BY idx SET (a,b)=(s.x,s.y) FROM s WHERE dst.a=s.x RETURNING *", "sqlite")?
+    check_utility("UPDATE replace SET a==1; DELETE FROM main.t AS target NOT INDEXED WHERE target.b=2", "sqlite")?
+    check_utility("DELETE FROM [on] INDEXED BY 'index'; UPDATE 'update' AS [set] SET [on]=1", "sqlite")?
+    check_val_error("DELETE FROM ON", "sqlite", "identifier, found: ON")
+    check_val_error("DELETE FROM t x", "sqlite", "end of statement, found: x")
+    check_val_error("DELETE FROM t, s", "sqlite", "end of statement, found: ,")
+    check_val_error("DELETE FROM t USING s", "sqlite", "end of statement, found: USING")
+    check_val_error("DELETE FROM t INDEXED BY WHERE", "sqlite", "identifier, found: WHERE")
+    check_val_error("UPDATE t x SET a=1", "sqlite", "SET, found: x")
+    check_val_error("UPDATE db.main.t SET a=1", "sqlite", "SET, found: .")
+    check_val_error("UPDATE t FROM s SET a=1", "sqlite", "SET, found: FROM")
+    check_val_error("UPDATE t JOIN s ON t.a=s.x SET a=1", "sqlite", "SET, found: JOIN")
+    check_val_error("UPDATE t SET t.a=1", "sqlite", "=, found: .")
+    check_val_error("UPDATE t SET (a, b.c)=(1,2)", "sqlite", "), found: .")
+    check_val_error("MERGE INTO t USING s ON t.a=s.x WHEN MATCHED THEN DELETE", "sqlite", "an SQL statement, found: MERGE")
+}
+
+test "SQLite limited UPDATE and DELETE require LIMIT after ORDER BY" {
+    check_utility("UPDATE t SET a=1 FROM s WHERE a=x RETURNING a ORDER BY b NULLS FIRST LIMIT 5 OFFSET 2", "sqlite")?
+    check_utility("DELETE FROM t WHERE a>1 ORDER BY a DESC LIMIT 1, 2; DELETE FROM t LIMIT -1", "sqlite")?
+    check_utility("WITH q AS (SELECT id FROM t) DELETE FROM s WHERE id IN (SELECT id FROM q) RETURNING id LIMIT ?", "sqlite")?
+    check_val_error("UPDATE x1 SET b=b||b ORDER BY b", "sqlite", "LIMIT, found: EOF")
+    check_val_error("UPDATE x1 SET b=b||y FROM data1 WHERE a=x ORDER BY b", "sqlite", "LIMIT, found: EOF")
+    check_val_error("DELETE FROM t WHERE 1 ORDER BY x", "sqlite", "LIMIT, found: EOF")
+    check_val_error("DELETE FROM t LIMIT ALL", "sqlite", "row count, found: ALL")
+    check_val_error("DELETE FROM t LIMIT 1 OFFSET", "sqlite", "an expression, found: EOF")
+    check_val_error("UPDATE t SET b=1 LIMIT 1, 2 OFFSET 3", "sqlite", "end of statement, found: OFFSET")
+    check_utility("DELETE FROM t ORDER BY a", "mysql")?
+}

@@ -1,0 +1,183 @@
+namespace flowscope
+
+// Doris and StarRocks place their key model and physical layout after the
+// column list. Keep the boundary before AS so CTAS analysis sees the query.
+priv fn val_olap_table(mut p: ValParser) -> bool fails { ValError } {
+    if val_take(mut p, "LIKE") {
+        val_table_name(mut p)?
+        return false
+    }
+    let definition = val_matches(p, "(") && !val_ctas_columns(p)
+    if definition { val_columns(mut p)? }
+    else if val_matches(p, "(") { val_names(mut p)? }
+    if val_take(mut p, "ENGINE") {
+        let _ = val_take(mut p, "=")
+        val_ident(mut p)?
+    }
+    if val_key(p) is "DUPLICATE" | "AGGREGATE" | "UNIQUE" | "PRIMARY" {
+        p.i += 1
+        val_need(mut p, "KEY")?
+        val_names(mut p)?
+    }
+    if val_take(mut p, "COMMENT") { val_ddl_quoted(mut p)? }
+    val_olap_layout(mut p)?
+    if val_take(mut p, "AS") || val_matches(p, "SELECT") { return true }
+    if !definition { fail val_expected(p, "a table definition or AS query") }
+    false
+}
+
+priv fn val_olap_layout(mut p: ValParser, allow_refresh: bool = false) fails { ValError } {
+    let auto = p.dialect == "doris" && val_take(mut p, "AUTO")
+    if auto || val_matches(p, "PARTITION") {
+        val_need(mut p, "PARTITION")?
+        val_need(mut p, "BY")?
+        let range = val_take(mut p, "RANGE")
+        if range || val_take(mut p, "LIST") {
+            val_ddl_exprs(mut p)?
+            if val_take(mut p, "(") && !val_take(mut p, ")") {
+                loop {
+                    val_olap_partition(mut p, range)?
+                    if !val_take(mut p, ",") { break }
+                }
+                val_need(mut p, ")")?
+            }
+        } else if val_matches(p, "(") { val_ddl_exprs(mut p)? }
+        else {
+            if val_key(p) is "DISTRIBUTED" | "PROPERTIES" | "AS" | "REFRESH" { fail val_expected(p, "a partition expression") }
+            val_expr_list(mut p)?
+        }
+    }
+    if val_take(mut p, "DISTRIBUTED") {
+        val_need(mut p, "BY")?
+        if val_take(mut p, "HASH") { val_names(mut p)? }
+        else { val_need(mut p, "RANDOM")? }
+        if val_take(mut p, "BUCKETS") && !val_take(mut p, "AUTO") { val_uint(mut p)? }
+    }
+    if val_pair(mut p, "ORDER", "BY") { val_names(mut p)? }
+    if allow_refresh && val_take(mut p, "REFRESH") { val_starrocks_schedule(mut p)? }
+    if val_take(mut p, "ROLLUP") {
+        val_need(mut p, "(")?
+        loop {
+            val_ident(mut p)?
+            val_names(mut p)?
+            if val_take(mut p, "FROM") { val_ident(mut p)? }
+            if val_take(mut p, "PROPERTIES") { val_sql_options(mut p, false)? }
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+    }
+    if val_take(mut p, "PROPERTIES") { val_sql_options(mut p, false)? }
+    if val_pair(mut p, "BROKER", "PROPERTIES") { val_sql_options(mut p, false)? }
+}
+
+priv fn val_olap_partition(mut p: ValParser, range: bool) fails { ValError } {
+    if range && p.dialect == "doris" && val_take(mut p, "FROM") {
+        val_ddl_exprs(mut p)?
+        val_need(mut p, "TO")?
+        val_ddl_exprs(mut p)?
+        val_need(mut p, "INTERVAL")?
+        val_olap_period(mut p)?
+    } else if range && p.dialect == "starrocks" && val_take(mut p, "START") {
+        val_ddl_exprs(mut p)?
+        val_need(mut p, "END")?
+        val_ddl_exprs(mut p)?
+        val_need(mut p, "EVERY")?
+        val_need(mut p, "(")?
+        if val_take(mut p, "INTERVAL") { val_olap_period(mut p)? }
+        else { val_uint(mut p)? }
+        val_need(mut p, ")")?
+    } else {
+        val_need(mut p, "PARTITION")?
+        val_ident(mut p)?
+        val_need(mut p, "VALUES")?
+        if !range {
+            val_need(mut p, "IN")?
+            val_ddl_exprs(mut p)?
+        } else if val_take(mut p, "LESS") {
+            val_need(mut p, "THAN")?
+            if !val_take(mut p, "MAXVALUE") { val_ddl_exprs(mut p)? }
+        } else {
+            // An explicit range can use a half-open [(lo), (hi)) or a
+            // pair of row constructors ((lo), (hi)).
+            if !val_take(mut p, "[") { val_need(mut p, "(")? }
+            val_ddl_exprs(mut p)?
+            val_need(mut p, ",")?
+            val_ddl_exprs(mut p)?
+            val_need(mut p, ")")?
+        }
+        if val_matches(p, "(") { val_sql_options(mut p, false)? }
+    }
+}
+
+priv fn val_olap_period(mut p: ValParser) fails { ValError } {
+    val_uint(mut p)?
+    if !(val_key(p) is "YEAR" | "MONTH" | "WEEK" | "DAY" | "HOUR" | "MINUTE" | "SECOND") {
+        fail val_expected(p, "a time unit")
+    }
+    p.i += 1
+}
+
+priv fn val_starrocks_schedule(mut p: ValParser) fails { ValError } {
+    let timing = val_take(mut p, "IMMEDIATE") || val_take(mut p, "DEFERRED")
+    if val_take(mut p, "MANUAL") || val_take(mut p, "SYNC") { return }
+    if !val_take(mut p, "ASYNC") && !timing {
+        fail val_expected(p, "a refresh mode")
+    }
+    if val_take(mut p, "START") {
+        val_need(mut p, "(")?
+        val_ddl_quoted(mut p)?
+        val_need(mut p, ")")?
+    }
+    if val_take(mut p, "EVERY") {
+        val_need(mut p, "(")?
+        val_need(mut p, "INTERVAL")?
+        val_olap_period(mut p)?
+        val_need(mut p, ")")?
+    }
+}
+
+priv fn val_olap_view(mut p: ValParser) fails { ValError } {
+    let typed = val_matches(p, "(") && !val_ctas_columns(p)
+    if typed { val_columns(mut p)? }
+    else if val_matches(p, "(") { val_names(mut p)? }
+    if p.dialect == "doris" && val_take(mut p, "BUILD") && !val_take(mut p, "IMMEDIATE") {
+        val_need(mut p, "DEFERRED")?
+    }
+    let refresh = val_take(mut p, "REFRESH")
+    if refresh {
+        if p.dialect == "doris" {
+            if !val_take(mut p, "AUTO") { let _ = val_take(mut p, "COMPLETE") }
+            val_need(mut p, "ON")?
+            if val_take(mut p, "SCHEDULE") {
+                val_need(mut p, "EVERY")?
+                val_olap_period(mut p)?
+                if val_take(mut p, "STARTS") { val_ddl_quoted(mut p)? }
+            } else if !val_take(mut p, "COMMIT") { val_need(mut p, "MANUAL")? }
+        } else { val_starrocks_schedule(mut p)? }
+    }
+    let key = val_take(mut p, "KEY")
+    if key { val_names(mut p)? }
+    if val_take(mut p, "COMMENT") { val_ddl_quoted(mut p)? }
+    val_olap_layout(mut p, !refresh && p.dialect == "starrocks")?
+    if typed && key && p.dialect == "doris" && (p.i == p.t.len() || val_matches(p, ";")) { return }
+    val_need(mut p, "AS")?
+    val_query(mut p)?
+}
+
+priv fn val_olap_alter(mut p: ValParser) -> bool fails { ValError } {
+    if val_has_pair(p, "PARTITION", "BY") || val_matches(p, "DISTRIBUTED") {
+        val_olap_layout(mut p)?
+    } else if val_pair(mut p, "MODIFY", "COMMENT") {
+        val_ddl_quoted(mut p)?
+    } else if val_has_pair(p, "MODIFY", "COLUMN") && val_at(p.t, p.i + 3) == "COMMENT" {
+        p.i += 2
+        val_ident(mut p)?
+        val_need(mut p, "COMMENT")?
+        val_ddl_quoted(mut p)?
+    } else if val_matches(p, "RENAME") &&
+        !(val_next(p) is "COLUMN" | "TO" | "PARTITION" | "INDEX") {
+        p.i += 1
+        val_ident(mut p)?
+    } else { return false }
+    true
+}

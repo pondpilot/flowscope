@@ -1,0 +1,98 @@
+namespace flowscope
+
+// A reference declaration uses its own query, not the main FROM list.
+// Do not expose the outer input again while completing the SELECT inside it.
+priv fn completion_model_reference(t: Vec<Token>, start: u64, end: u64, cursor: u64, reg: Registry,
+                                   mut tables: Vec<CompletionTable>, mut rows: CompletionOracleFields) -> bool {
+    let level = t[start].depth
+    for i in start + 1..end {
+        if t[i].depth != level { continue }
+        if t[i].word("MAIN") || t[i].word("PARTITION") || t[i].word("RULES") { break }
+        if !t[i].word("REFERENCE") || i + 3 >= end || !t[i + 2].word("ON") || t[i + 3].text != "(" { continue }
+        let close = matching_paren(t, i + 3)
+        if cursor < t[i + 3].end { continue }
+        if close >= end || cursor <= t[close].start {
+            tables.clear()
+            rows = CompletionOracleFields {}
+            return true
+        }
+        let stop = close + 1
+        while stop < end && t[stop].depth == level && !(t[stop].upper is "REFERENCE" | "MAIN" | "PARTITION") {
+            if t[stop].word("MEASURES") && stop + 1 < end && t[stop + 1].text == "(" {
+                stop = matching_paren(t, stop + 1)
+                break
+            }
+            stop = infer_step(t, stop, end)
+        }
+        if stop < end && cursor > t[stop].end { continue }
+        tables.clear()
+        rows = CompletionOracleFields {}
+        let request = CompletionRequest { sql: "", dialect: "oracle", cursor_offset: cursor }
+        let defs = CompletionDefinitions { reg: reg.clone() }
+        let fields = completion_query_columns(t, i + 4, close, request, .Some(""), false, 0, mut defs)
+        for field in mut fields { field.table = .None; field.canonical_table = .None }
+        rows.generated.insert(0, move fields)
+        tables.push(CompletionTable { name: "", canonical: "" })
+        return true
+    }
+    false
+}
+
+// The result exposes only the main array. Rule expressions can also
+// qualify reference-array fields. Preserve completed declarations when
+// the cursor is inside an unfinished cell assignment.
+priv fn completion_oracle_model(t: Vec<Token>, first: u64, start: u64, end: u64, cursor: Option<u64>,
+                                reg: Registry, mut tables: Vec<CompletionTable>, mut rows: CompletionOracleFields) {
+    if cursor is .Some(pos) && pos < t[start].start {
+        for i in first..start {
+            if t[i].depth == t[start].depth && t[i].word("FROM") && pos >= t[i].start { return }
+        }
+    }
+    if cursor is .Some(pos) && pos >= t[start].start &&
+        completion_model_reference(t, start, end, pos, reg, mut tables, mut rows) { return }
+    let p = ValParser { t: t.view_of()[..end], i: start, sql: "", dialect: "oracle", editing: true }
+    let inputs: Vec<Span> = []
+    let fields: Vec<(Span, Span, bool)> = []
+    let parsed = try val_oracle_model(mut p,
+        { name, _ => inputs.push(name) },
+        { value, alias, reference => fields.push((value, alias, reference)) },
+        { _ => () }, { _, _ => () })
+    let at: u64 = 0
+    while at < fields.len() && fields[at].2 { at += 1 }
+    let rules = false
+    if cursor is .Some(pos) && pos >= t[start].start {
+        if !(fields.any { f => !f.2 && f.0.start >= 2 && t[f.0.start - 2].word("MEASURES") }) { return }
+        let last = fields[fields.len() - 1].1.end
+        if last >= end || t[last].text != ")" || pos < t[last].end { return }
+        rules = parsed.is_err() || pos <= t[p.i - 1].end
+    }
+    tables.clear()
+    rows = CompletionOracleFields {}
+    if at >= fields.len() { return }
+    let column = fields[at].0.start
+    let main: Option<str> = if column >= start + 5 && t[column - 5].word("MAIN") {
+        completion_alias_at(t, column - 4, "oracle")
+    } else { .None }
+    tables.push(CompletionTable { name: "", canonical: "", alias: main })
+    if rules {
+        for input in inputs {
+            let alias = completion_alias_at(t, input.start, "oracle")
+            tables.push(CompletionTable { name: "", canonical: "", alias })
+        }
+    }
+    let array: u64 = 0
+    for (value, alias, reference) in fields {
+        if reference && !rules { continue }
+        if reference {
+            while array < inputs.len() && inputs[array].start < value.start { array += 1 }
+        }
+        let index = if reference { array } else { 0 }
+        let name = if alias.start < alias.end { completion_binding_name(t[alias.start], "oracle") }
+            else if projection_simple(t, value.start, value.end, "oracle") {
+                completion_binding_name(t[value.end - 1], "oracle")
+            } else { continue }
+        rows.generated.push_entry(index, CompletionColumn {
+            name, table: tables[index].alias.clone(), data_type: infer_expr_type(t, value.start, value.end, "oracle")
+        })
+    }
+}

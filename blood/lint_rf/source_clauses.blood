@@ -1,0 +1,48 @@
+namespace flowscope
+
+// Direct fields in a Snowflake semantic view have their own namespace.
+// Expressions and predicates may also contain column references, but the
+// result alias does not exist until the semantic view has been evaluated.
+priv fn rf_semantic_view(
+    doc: LintInput, first: u64, end: u64, rules: RfOptions, mut block: RfBlock, mut out: RfFindings
+) {
+    let t = doc.tokens
+    let p = ValParser { t: t.view_of()[..end], i: first, sql: doc.sql, dialect: rules.dialect }
+    if (try val_table_name(mut p)).is_err() { return }
+    rf_relation_parts(t, first, p.i, rules, mut out)
+    while p.i < end {
+        let predicate = val_take(mut p, "WHERE")
+        if !predicate {
+            if !(val_key(p) is "DIMENSIONS" | "METRICS" | "FACTS") { return }
+            p.i += 1
+        }
+        loop {
+            let item = p.i
+            if (try val_argument_expr(mut p)).is_err() || p.i <= item { return }
+            let field = !predicate && qualified_end(t, item) == p.i
+            rf_add(mut block, item, p.i, if field { .Expressions } else { .SearchColumn })
+            if predicate { break }
+            if val_take(mut p, "AS") ||
+                val_ident_at(p) && !(val_key(p) is "DIMENSIONS" | "METRICS" | "FACTS" | "WHERE") {
+                if p.i >= end { return }
+                rf_candidate(t[p.i], .ColumnAlias, rules, mut out)
+                p.i += 1
+            }
+            if !val_take(mut p, ",") { break }
+        }
+    }
+}
+
+// Only the first ORDER BY clause supplies ordering references. Later
+// Hive or Spark distribution clauses still carry identifier checks.
+priv fn rf_distribution_order(t: Vec<Token>, start: u64, end: u64, mut orders: Vec<RfRange>) {
+    let role = RfRole.Order
+    let first = start
+    for i in start..=end {
+        if i != end && (t[i].depth != t[start].depth || i + 1 >= end || !t[i + 1].word("BY") ||
+            !(t[i].upper is "CLUSTER" | "DISTRIBUTE" | "SORT")) { continue }
+        if first < i { orders.push(RfRange { start: first, end: i, role }) }
+        first = i + 2
+        role = .Expressions
+    }
+}

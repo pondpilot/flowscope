@@ -13,6 +13,43 @@ test "query registers forward and recursive CTE references before visiting bodie
     assert ctx.next_scope_id == 4 && ctx.scopes.is_empty()
 }
 
+test "keyed recursion resolves accumulated rows only inside the recursive term" {
+    for (dialect, accumulated) in [("clickhouse", "reach_settled"), ("duckdb", "recurring.reach")] {
+        let sql = "WITH RECURSIVE reach USING KEY (node) AS (SELECT node FROM seed UNION ALL SELECT e.v AS node FROM reach r JOIN edges e ON e.u=r.node LEFT JOIN $accumulated seen ON e.v=seen.node) SELECT node FROM reach"
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["reach"]
+        let ctx = query_test_context(dialect)
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.tracker.consumed.map { c => c.canonical.clone() } == ["seed", "edges"]
+        assert !ctx.ctes.contains(accumulated) && !ctx.table_node_ids.contains(accumulated)
+        let id = scoped_id("cte", 3, "reach")
+        assert ctx.node_index.lookup(id) is .Some(index) && ctx.nodes[index].body_span.is_some()
+        let outside = query_test_context(dialect)
+        let query = "WITH RECURSIVE reach USING KEY (node) AS (SELECT node FROM $accumulated UNION ALL SELECT node FROM reach) SELECT node FROM $accumulated"
+        let _ = query_test_sql(mut outside, query)
+        assert outside.tracker.consumed.map { c => c.canonical.clone() } == [accumulated.clone(), accumulated.clone()]
+    }
+}
+
+test "DuckDB recurring names are local to the recursive UNION term without USING KEY" {
+    let sql = "WITH RECURSIVE t(i) AS (SELECT i FROM seed UNION ALL SELECT n.i+1 FROM t n JOIN recurring.t r ON n.i=r.i WHERE n.i<3) SELECT i FROM t"
+    assert extract_tables(parse_sql_with_dialect(sql, "duckdb")?) == ["t"]
+    let ctx = query_test_context("duckdb")
+    let _ = query_test_sql(mut ctx, sql)
+    assert ctx.tracker.consumed.map { c => c.canonical.clone() } == ["seed"]
+    assert !ctx.ctes.contains("recurring.t") && !ctx.node_index.contains(node_id("table", "recurring.t"))
+    for input in ["RECURRING.T", "\"recurring\".\"T\"", "recurring.\"t\""] {
+        let other = query_test_context("duckdb")
+        let _ = query_test_sql(mut other, sql.replace("recurring.t", input))
+        assert other.tracker.consumed.map { c => c.canonical.clone() } == ["seed"]
+    }
+    let quoted = query_test_context("duckdb")
+    let _ = query_test_sql(mut quoted, sql.replace("recurring.t", "\"recurring.t\""))
+    assert quoted.tracker.consumed.map { c => c.canonical.clone() } == ["seed", "recurring.t"]
+    let ordinary = query_test_context("duckdb")
+    let _ = query_test_sql(mut ordinary, "WITH t AS (SELECT i FROM src UNION ALL SELECT i FROM recurring.t) TABLE t")
+    assert ordinary.tracker.consumed.map { c => c.canonical.clone() } == ["src", "recurring.t"]
+}
+
 test "query set operations follow precedence and retain every branch projection" {
     let ctx = query_test_context("generic")
     let sql = "WITH combined AS (SELECT a FROM t UNION SELECT b FROM u INTERSECT SELECT c FROM v EXCEPT SELECT d FROM w) SELECT * FROM combined"
@@ -25,6 +62,22 @@ test "query set operations follow precedence and retain every branch projection"
     assert inputs[0].operation.is_none() && inputs[1].operation.is_none() && inputs[2].operation.is_none()
     assert inputs[3].source == node_id("table", "w") && inputs[3].operation == .Some("UNION")
     assert ctx.next_scope_id == 5
+}
+
+test "SQLite compound queries apply INTERSECT to the accumulated left input" {
+    let sql = "WITH q AS (SELECT x FROM a UNION SELECT x FROM b INTERSECT SELECT x FROM c) SELECT * FROM q"
+    for dialect in ["sqlite", "postgres"] {
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["q"]
+        let ctx = query_test_context(dialect)
+        let _ = query_test_sql(mut ctx, sql)
+        assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["a", "b", "c"]
+        let owner = scoped_id("cte", 3, "q")
+        let inputs = ctx.edges.filter { e => e.target == owner }
+        assert inputs.len() == 3 && inputs[2].source == node_id("table", "c")
+        if dialect == "sqlite" {
+            assert inputs[2].operation == .Some("UNION") && ctx.operation == .Some("INTERSECT")
+        } else { assert inputs[2].operation.is_none() && ctx.operation == .Some("UNION") }
+    }
 }
 
 test "query wildcard exclusions and identifiers are not set operators" {
@@ -82,6 +135,18 @@ test "query FETCH without FIRST or NEXT terminates a filter" {
     }
 }
 
+test "ORDER BY subqueries survive SELECT trailing commas where allowed" {
+    for dialect in ["ansi", "clickhouse", "redshift"] {
+        let comma = if dialect == "clickhouse" { "" } else { "," }
+        let sql = "SELECT 1 AS x$comma ORDER BY (SELECT n FROM ordering)"
+        let _ = parse_sql_with_dialect(sql, dialect)?
+        let ctx = query_test_context(dialect)
+        let cols = query_test_sql(mut ctx, sql)
+        assert cols.map { c => lower(c.name) } == ["x", "n"]
+        assert ctx.tracker.consumed.map { c => lower(c.canonical) } == ["ordering"]
+    }
+}
+
 test "query flat UNION chains do not consume the nested query budget" {
     let sql = "SELECT 0 AS n"
     for i in 1..112 { sql.push(" UNION ALL SELECT $i AS n") }
@@ -102,13 +167,22 @@ test "query VALUES visits nested expressions and WITH INSERT records only its ta
     assert !ctx.node_index.contains(node_id("table", "ignored"))
 }
 
-test "query TABLE operands register the table component of sqlparser's three-token range" {
-    for body in ["TABLE schema_name.src", "TABLE src other words"] {
+test "query TABLE operands retain qualified names and stop at the next operator" {
+    for name in ["schema_name.src", "src", "db.schema_name.src"] {
         let ctx = query_test_context("generic")
-        let _ = query_test_sql(mut ctx, "SELECT x FROM ($body) d")
-        assert ctx.tracker.consumed.len() == 1 && ctx.tracker.consumed[0].canonical == "src"
+        let sql = "SELECT x FROM (TABLE $name) d"
+        let _ = query_test_sql(mut ctx, sql)
+        assert extract_tables(parse_sql(sql)?) == [name.clone()]
+        assert ctx.tracker.consumed.len() == 1 && ctx.tracker.consumed[0].canonical == name
         assert ctx.node_index.contains(scoped_id("derived", 3, "d"))
     }
+    let bad = "SELECT x FROM (TABLE src other words) d"
+    assert (try parse_sql(bad)).is_err()
+    let set = "SELECT x FROM (TABLE s.a UNION ALL TABLE b INTERSECT TABLE c) q"
+    let ctx = query_test_context("generic")
+    let _ = query_test_sql(mut ctx, set)
+    assert ctx.tracker.consumed.map { src => src.canonical.clone() } == ["s.a", "b", "c"]
+    assert extract_tables(parse_sql(set)?) == ["s.a", "b", "c"]
 }
 
 test "query WITH INSERT distinguishes modifiers from target names and directory exports" {

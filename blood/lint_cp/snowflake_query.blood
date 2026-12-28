@@ -1,0 +1,95 @@
+namespace flowscope
+
+// An ASOF join owns exactly one MATCH_CONDITION at its own depth.
+// Later calls in the ON or WHERE expression are still functions.
+priv fn cp_snow_asof(t: [Token], at: u64, mut words: Map<u64, CpWord>) {
+    for i in at + 2..t.len() {
+        if t[i].depth < t[at].depth { return }
+        if t[i].depth != t[at].depth { continue }
+        if t[i].upper is "JOIN" | "ON" | "USING" | "WHERE" | "," | ";" { return }
+        if t[i].word("MATCH_CONDITION") && val_at(t, i + 1) == "(" {
+            words.insert(t[i].start, .Keyword)
+            let _ = cp_constraint_group(t, i + 1, "snowflake", mut words)
+            return
+        }
+    }
+}
+
+// EXISTS with a scalar argument is a regular function. A subquery
+// follows the shared projection / predicate distinction.
+priv fn cp_snow_exists(t: [Token], i: u64) -> bool {
+    let p = ValParser { t, i: i + 2, dialect: "snowflake", sql: "" }
+    // An alert may test the result of a SHOW or CALL statement.
+    if val_key(p) is "SHOW" | "CALL" { return false }
+    !val_query_start(p)
+}
+
+priv fn cp_snow_query_word(t: [Token], i: u64, mut words: Map<u64, CpWord>) -> bool {
+    let key = t[i].upper
+    let prev = if i > 0 { t[i - 1].upper } else { "" }
+    let next = val_at(t, i + 1)
+    if next == "(" && key.starts_with("SYSTEM$$") {
+        words.insert(t[i].start, .Protected)
+    } else if cp_snow_prefix_call(t, i) && !((key is "TABLE" | "LATERAL") &&
+        words.lookup(t[i].start) == .Some(CpWord.Keyword)) {
+        words.insert(t[i].start, .Function)
+    } else if key == "END" && next != "." && (prev is "WHERE" | "ON" | "AND" | "OR" | "SELECT" | "," | "(") &&
+        !(next is "IF" | "LOOP" | "WHILE" | "FOR" | "CASE") {
+        words.insert(t[i].start, .Identifier)
+    } else if key == "EXISTS" && next == "(" && cp_snow_exists(t, i) {
+        words.insert(t[i].start, .Function)
+        let end = cp_group_end(t, i + 1)
+        if end > i + 1 && !(val_at(t, i + 2) is "SELECT" | "WITH") {
+            cp_expression_names(t, i + 2, end - 1, "snowflake", mut words)
+        }
+    } else if key == "IDENTIFIER" && next == "(" && !(prev is "TABLE" | "INTO" | "VIEW" | "EXISTS") &&
+        val_at(t, cp_group_end(t, i + 1)) == "(" {
+        // A dynamically resolved function has no editable name. A table
+        // target, by contrast, may be followed by a list of columns.
+        words.insert(t[i].start, .Protected)
+    } else if key == "IDENTIFIER" && next == "(" && !(prev is "TABLE" | "INTO" | "VIEW" | "EXISTS" | "UPDATE") &&
+        cp_snow_generated_end(t, i, true) == i {
+        words.insert(t[i].start, .Function)
+    } else if key == "IPADDRESS" && i + 1 < t.len() && t[i + 1].kind == "string" {
+        words.insert(t[i].start, .Type)
+    } else if key == "TABLE" && next == "(" && (prev is "SELECT" | "LATERAL" | "FROM" | "JOIN") {
+        words.insert(t[i].start, .Function)
+    } else if key == "ANY" && (prev is "LIKE" | "ILIKE") && next == "(" {
+        words.insert(t[i].start, .Keyword)
+    } else if key == "ASOF" && next == "JOIN" {
+        cp_snow_asof(t, i, mut words)
+    } else if (key is "SAMPLE" | "TABLESAMPLE") && i > 0 && !cp_expression_boundary(prev) {
+        let end = cp_table_modifier_end(t, i)
+        if end > i && val_at(t, end) == "SEED" && val_at(t, end + 1) == "(" {
+            words.insert(t[end].start, .Keyword)
+        }
+    } else if key == "NULL" && (prev is "LIMIT" | "OFFSET") {
+        words.insert(t[i].start, .Keyword)
+    } else if key == "NAME" && prev == "BY" && i >= 2 && (t[i - 2].word("UNION") ||
+        (i >= 3 && (t[i - 2].upper is "ALL" | "DISTINCT") && (t[i - 3].upper is "UNION" | "UPDATE" | "INSERT"))) {
+        words.insert(t[i].start, .Keyword)
+    } else if (key is "EXCLUDE" | "RENAME") && next != "TO" && (prev == "*" || prev == ")" ||
+        (i >= 2 && t[i - 2].word("EXCLUDE"))) {
+        if (words.lookup(t[i].start) ?? CpWord.Ordinary) is .Function | .Identifier { return true }
+        let end = cp_modifier_end(t, i, .Projection)
+        if end <= i + 1 { return false }
+        words.insert(t[i].start, .Keyword)
+        for j in i + 1..end {
+            if t[j].kind == "word" {
+                words.insert(t[j].start, if t[j].word("AS") { .Keyword } else { .Identifier })
+            }
+        }
+    } else if (key is "AT" | "BEFORE" | "CHANGES" | "END") && next == "(" && i > 0 &&
+        (t[i - 1].ident() || prev == ")") && (!cp_expression_boundary(prev) || prev == "END") {
+        if key == "CHANGES" && val_at(t, i + 2) == ")" {
+            words.insert(t[i].start, .Keyword)
+        } else if (val_at(t, i + 2) is "TIMESTAMP" | "OFFSET" | "STATEMENT" | "STREAM" | "INFORMATION" | "VERSION_TAG") &&
+            val_at(t, i + 3) == "=>" {
+            cp_mark_words(t[i..i + 3], .Keyword, mut words)
+            if key == "CHANGES" && (val_at(t, i + 4) is "DEFAULT" | "APPEND_ONLY") {
+                words.insert(t[i + 4].start, .Keyword)
+            }
+        } else { return false }
+    } else { return false }
+    true
+}

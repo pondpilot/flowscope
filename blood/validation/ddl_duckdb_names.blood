@@ -1,0 +1,41 @@
+namespace flowscope
+
+// DuckDB 2.0.1 uses distinct keyword classes for a type, a column
+// name and a routine. Standard types have their own grammar and cannot
+// serve as the first part of a qualified type name.
+priv fn val_duck_standard_type(key: view str) -> bool {
+    key is "BIGINT" | "BIT" | "BOOLEAN" | "CHAR" | "CHARACTER" | "DEC" | "DECIMAL" |
+        "FLOAT" | "INT" | "INTEGER" | "INTERVAL" | "NCHAR" | "NUMERIC" | "REAL" |
+        "ROW" | "SMALLINT" | "TIME" | "TIMESTAMP" | "VARCHAR"
+}
+
+priv fn val_duck_column_word(key: view str) -> bool {
+    key is "BETWEEN" | "COALESCE" | "EXISTS" | "EXTRACT" | "GROUPING" | "GROUPING_ID" |
+        "INOUT" | "NATIONAL" | "NONE" | "NULLIF" | "OUT" | "OVERLAY" | "POSITION" |
+        "PRECISION" | "SETOF" | "SUBSTRING" | "TREAT" | "TRIM" | "VALUES" |
+        "XMLATTRIBUTES" | "XMLCONCAT" | "XMLELEMENT" | "XMLEXISTS" | "XMLFOREST" |
+        "XMLNAMESPACES" | "XMLPARSE" | "XMLPI" | "XMLROOT" | "XMLSERIALIZE" | "XMLTABLE"
+}
+
+// Return whether the type is qualified. In s.int, the suffix names
+// a user type and takes the ordinary user-defined type modifiers.
+priv fn val_duck_type_head(mut p: ValParser) -> bool fails { ValError } {
+    while val_matches(p, "SETOF") && !val_next_is(p, ".") { p.i += 1 }
+    if !val_kind(p, "word") && !val_kind(p, "quoted") { fail val_expected(p, "a data type name") }
+    let key = val_key(p)
+    if val_next_is(p, ".") {
+        if val_duck_standard_type(key) || (key is "GEOMETRY" | "MAP" | "STRUCT" | "VARIANT") {
+            // In a postfix cast the dot accesses the result. It cannot
+            // qualify a standard type in CAST(... AS t) or a declaration.
+            if p.i > 0 && p.t[p.i - 1].text == "::" { return false }
+            fail val_expected(p, "a type qualifier")
+        }
+        return true
+    }
+    // Token-only projection analysis also recognizes cross-dialect
+    // ARRAY<type>[] literals. Native declarations use type[].
+    if p.sql.is_empty() && key == "ARRAY" && val_next_is(p, "<") { return false }
+    if key == "GENERATED" || key != "NATIONAL" && val_duck_column_word(key) ||
+        key != "UNION" && val_duck_reserved(p) { fail val_expected(p, "a data type name") }
+    false
+}

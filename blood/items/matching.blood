@@ -4,9 +4,17 @@ namespace flowscope
 // after whitespace or punctuation, even without a token under the cursor.
 priv fn items_trigger_text(sql: str, cursor: u64, token: Option<CompletionToken>) -> Option<str> {
     if token is .Some(t) {
-        if (t.kind is "literal" | "comment" | "quotedIdentifier") &&
-            t.span.start < cursor && cursor < t.span.end { return .None }
-        let end = items_trim_end(t.value, t.value.len())
+        // Dialect-specific literals such as PostgreSQL dollar quotes and
+        // Oracle q-strings have an "unknown" public token kind.
+        let replaceable = t.kind is "identifier" | "keyword"
+        if !replaceable && t.span.start < cursor && cursor < t.span.end { return .None }
+        // Replace the complete token, but match only the prefix left of the
+        // caret. The suffix often belongs to a different function name.
+        let size = if replaceable && cursor >= t.span.start &&
+            cursor < t.span.end && t.value.is_char_boundary(cursor - t.span.start) {
+            cursor - t.span.start
+        } else { t.value.len() }
+        let end = items_trim_end(t.value, size)
         let start: u64 = 0
         while start < end {
             let ch = t.value.decode_char(start)
@@ -35,77 +43,108 @@ priv fn items_trim_end(sql: str, end: u64) -> u64 {
     i
 }
 
-// Only the last identifier before the dot participates in resolution. Quoted
-// names can contain spaces and Unicode, bare names use the SQL ASCII subset.
-priv fn items_qualifier(sql: str, cursor: u64) -> Option<str> {
-    if !sql.is_char_boundary(cursor) { return .None }
-    let i = items_trim_end(sql, cursor)
-    while i > 0 && sql.byte(i - 1) != '.' {
-        i = sql.floor_char_boundary(i - 1)
-        if std.text.is_whitespace(sql.decode_char(i).c) { return .None }
-    }
-    if i == 0 { return .None }
-    let end = items_trim_end(sql, i - 1)
-    if end > 0 && sql.byte(end - 1) == '"' {
-        let start = sql[0..end - 1].rfind("\"") ?? end
-        if start < end { return .Some(sql[start + 1..end - 1].clone()) }
-        return .None
+// Walk the active token stream to preserve quoted names, escaped delimiters,
+// Unicode and the whole catalog.schema.table path. A dot inside a string,
+// decimal or comment is never a qualifier.
+priv fn items_qualifier(tokens: Vec<Token>, cursor: u64, preserve_quotes: bool = false) -> Vec<str> {
+    let end = tokens.len()
+    while end > 0 && tokens[end - 1].start >= cursor { end -= 1 }
+    if end > 0 && tokens[end - 1].ident() {
+        if cursor > tokens[end - 1].end || end < 2 { return [] }
+        end -= 1
     }
     let start = end
-    while start > 0 {
-        let b = sql.byte(start - 1)
-        if !std.text.is_ascii_alnum(b) && b != '_' && b != '$' { break }
-        start -= 1
+    while start >= 2 && tokens[start - 1].text == "." && tokens[start - 2].ident() {
+        start -= 2
     }
-    if start < end { .Some(sql[start..end].clone()) } else { .None }
+    let parts: Vec<str> = []
+    while start < end {
+        parts.push(if preserve_quotes { tokens[start].text.clone() } else { unquote(tokens[start].text) })
+        start += 2
+    }
+    parts
 }
 
 priv enum ItemQualifier {
     Unqualified
+    Ambiguous
     ColumnLabel(str)
-    SchemaTable { name: str, schema: Option<str> }
-    Namespace(str)
+    SchemaTable(str)
+    Namespace { key: str, catalog: Option<str> }
+}
+
+priv fn items_label_key(reg: Registry, name: str) -> str {
+    if reg.dialect == "oracle" && name.contains("@") { return normalize_table(reg, name) }
+    normalize_identifier(reg, name)
 }
 
 priv fn items_matches(reg: Registry, value: Option<str>, normalized: str) -> bool {
-    value is .Some(name) && normalize_identifier(reg, name) == normalized
+    value is .Some(name) && items_label_key(reg, name) == normalized
 }
 
 priv fn items_resolve_qualifier(
-    value: str, tables: Vec<CompletionTable>, schema: Option<SchemaMetadata>, reg: Registry,
+    parts: Vec<str>, tables: Vec<CompletionTable>, schema: Option<SchemaMetadata>, reg: Registry,
+    bound: bool,
 ) -> ItemQualifier {
-    let key = normalize_identifier(reg, value)
-    for table in tables {
-        if items_matches(reg, table.alias, key) { return .ColumnLabel(key) }
+    if parts.is_empty() { return .Unqualified }
+    let key = normalize_identifier(reg, parts[parts.len() - 1])
+    let path = normalize_table(reg, std.text.join(parts, "."))
+    if reg.dialect == "oracle" && bound && (tables.any { t => t.name.contains("@") }) {
+        let label: Option<str> = .None
+        for table in tables {
+            if table.alias is .Some(alias) {
+                if parts.len() != 1 || alias != key && normalize_identifier(reg, alias) != key { continue }
+            } else {
+                let base = schema_oracle_object(table.name)
+                if normalize_table(reg, base) != path && !(parts.len() == 1 && completion_binding(table, reg) == key) {
+                    continue
+                }
+            }
+            if label.is_some() { return .Ambiguous }
+            label = .Some(items_label_key(reg, table.alias ?? table.name.clone()))
+        }
+        if label is .Some(name) { return .ColumnLabel(name) }
     }
-    let .Some(metadata) = schema else { return .Unqualified }
+    // The nearest alias shadows every other interpretation. For a qualified
+    // FROM name, both its full path and the short table name are searchable.
+    if parts.len() == 1 {
+        for table in tables {
+            if items_matches(reg, table.alias, key) { return .ColumnLabel(key) }
+        }
+    }
+    for table in tables {
+        if table.name.is_empty() || (bound && table.alias.is_some()) { continue }
+        if normalize_table(reg, table.name) == path || (parts.len() == 1 &&
+            normalize_table(reg, table.name).ends_with(".$key")) {
+            return .ColumnLabel(normalize_identifier(reg, table.alias ?? table.name.clone()))
+        }
+    }
+    // Once a query has sources, a missing binding cannot be rescued by
+    // an unrelated catalog table. Keep the path for nested STRUCT fields.
+    if bound { return .ColumnLabel(path) }
+    let .Some(metadata) = schema else { return .ColumnLabel(key) }
+    let resolved = resolve_table(reg, std.text.join(parts, "."))
+    if resolved.matched { return .SchemaTable(resolved.canonical) }
 
-    // An alias wins over all other names. A schema or catalog only wins when
-    // there is no table of that name in the supplied metadata.
-    let namespace_match = false
-    let found = metadata.tables.len()
-    for i in 0..metadata.tables.len() {
-        let table = metadata.tables[i]
-        if normalize_identifier(reg, table.name) == key {
-            found = i
-            break
+    let catalog: Option<str> = if parts.len() == 2 {
+        .Some(normalize_identifier(reg, parts[0]))
+    } else { .None }
+    let is_namespace = false
+    let candidate: Option<str> = .None
+    for table in metadata.tables {
+        if parts.len() == 1 && normalize_identifier(reg, table.name) == key {
+            if candidate.is_some() { return .ColumnLabel(key) }
+            candidate = .Some(schema_table_key(reg, table))
         }
-        if items_matches(reg, table.schema, key) || items_matches(reg, table.catalog, key) {
-            namespace_match = true
-        }
-    }
-    if found == metadata.tables.len() && namespace_match { return .Namespace(key) }
-    for table in tables {
-        if normalize_identifier(reg, table.name) == key {
-            if table.alias is .Some(alias) { return .ColumnLabel(normalize_identifier(reg, alias)) }
-            return .ColumnLabel(key)
+        if catalog is .Some(parent) && !items_matches(reg, table.catalog, parent) { continue }
+        if items_matches(reg, table.schema, key) || (parts.len() == 1 && items_matches(reg, table.catalog, key)) {
+            is_namespace = true
         }
     }
-    if found < metadata.tables.len() {
-        let table = metadata.tables[found]
-        return .SchemaTable { name: key, schema: table.schema.clone() }
-    }
-    .Unqualified
+    if candidate is .Some(name) { return .SchemaTable(name) }
+    if is_namespace && parts.len() <= 2 { return .Namespace { key, catalog } }
+    // Never replace an unresolved qualifier with unrelated global suggestions.
+    .ColumnLabel(path)
 }
 
 // Before a FROM clause is available, SELECT falls back to columns from all
@@ -117,11 +156,7 @@ priv fn items_schema_columns(
     let counts: Map<str, u64> = []
     let restrict = qualifier is .SchemaTable
     for table in schema.tables {
-        if qualifier is .SchemaTable { name, schema: target } {
-            if normalize_identifier(reg, table.name) != name { continue }
-            if target is .Some(namespace_name) &&
-                !items_matches(reg, table.schema, normalize_identifier(reg, namespace_name)) { continue }
-        }
+        if qualifier is .SchemaTable(name) && schema_table_key(reg, table) != name { continue }
         for column in table.columns {
             if !restrict {
                 let key = normalize_identifier(reg, column.name)

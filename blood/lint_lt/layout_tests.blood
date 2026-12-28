@@ -1,7 +1,10 @@
 namespace flowscope
 
 priv fn lt_test_rule(sql: str, dialect: str, config: std.json.Value, code: str) -> Vec<Issue> {
-    let tokens = lex_primary(sql, dialect)
+    lt_test_tokens(sql, dialect, config, code, lint_source_tokens(sql, dialect))
+}
+
+priv fn lt_test_tokens(sql: str, dialect: str, config: std.json.Value, code: str, move tokens: Vec<Token>) -> Vec<Issue> {
     let tokenizer_fallback = lex_failed(tokens, dialect)
     tokens.retain { token => token.kind != "comment" }
     let doc = LintInput {
@@ -64,16 +67,30 @@ test "LT01 respects SQL dialect constructs" {
 }
 
 test "LT01 preserves contiguous Snowflake stage paths and the separator after a trailing slash" {
-    for pair in [
-        ("COPY INTO @%t FROM t", "COPY INTO @%t FROM t"),
-        ("COPY INTO t FROM @db.schema.%t/sub-folder/file-1.csv", "COPY INTO t FROM @db.schema.%t/sub-folder/file-1.csv"),
-        ("LIST @stage/sub-dir/ PATTERN='a'", "LIST @stage/sub-dir/ PATTERN = 'a'"),
-        ("COPY INTO t FROM @stage/sub/\n FILE_FORMAT=(TYPE=JSON)", "COPY INTO t FROM @stage/sub/\n FILE_FORMAT =(TYPE = JSON)")
+    for sql in [
+        "COPY INTO @%t FROM t",
+        "COPY INTO t FROM @db.schema.%t/sub-folder/file-1.csv",
+        "COPY INTO @s/ FROM src",
+        "COPY INTO @~/out//data FROM t",
+        "COPY INTO @my_stage/export/\nFROM analytics.orders\nFILE_FORMAT = (TYPE = 'PARQUET');",
+        "SELECT $1 FROM @%stage/path WHERE a / 2 = 3"
     ] {
-        let issues = lt_test_rule(pair.0, "snowflake", .Null, "LINT_LT_001")
-        assert !issues.is_empty()
-        assert issues[0].autofix.is_none()
-        assert lt_fixed(pair.0, issues) == pair.1
+        assert lt_test_rule(sql, "snowflake", .Null, "LINT_LT_001").is_empty()
+    }
+    for (input, fixed, count) in [
+        ("LIST @stage/sub-dir/ PATTERN='a'", "LIST @stage/sub-dir/ PATTERN = 'a'", 2u64),
+        ("COPY INTO t FROM @s/log/* PATTERN='.*'", "COPY INTO t FROM @s/log/* PATTERN = '.*'", 2u64),
+        ("COPY INTO t FROM @s/a--b/x.csv FILE_FORMAT=(TYPE='CSV' FIELD_DELIMITER=';')",
+            "COPY INTO t FROM @s/a--b/x.csv FILE_FORMAT = (TYPE = 'CSV' FIELD_DELIMITER = ';')", 6u64),
+        ("COPY INTO t FROM @stage/sub/\n FILE_FORMAT=(TYPE=JSON)",
+            "COPY INTO t FROM @stage/sub/\n FILE_FORMAT = (TYPE = JSON)", 4u64),
+        ("SELECT $1 FROM @%stage/path WHERE a/2=3", "SELECT $1 FROM @%stage/path WHERE a / 2 = 3", 4u64)
+    ] {
+        let issues = lt_test_rule(input, "snowflake", .Null, "LINT_LT_001")
+        assert issues.len() == count
+        for issue in issues { assert issue.autofix.is_some() }
+        assert lt_fixed(input, issues) == fixed
+        assert lt_test_rule(fixed, "snowflake", .Null, "LINT_LT_001").is_empty()
     }
     let sql = "SELECT a/b, a%b, x-y FROM t"
     assert lt_fixed(sql, lt_test_rule(sql, "snowflake", .Null, "LINT_LT_001")) == "SELECT a / b, a % b, x - y FROM t"
@@ -82,17 +99,47 @@ test "LT01 preserves contiguous Snowflake stage paths and the separator after a 
 test "LT01 keeps hyphens in BigQuery table paths but spaces arithmetic" {
     let sql = "SELECT a-b, x-y FROM project-a.dataset-b.table-c JOIN dataset-c.table-d USING (a)"
     let issues = lt_test_rule(sql, "bigquery", .Null, "LINT_LT_001")
+    assert issues.len() == 4
     assert lt_fixed(sql, issues) ==
         "SELECT a - b, x - y FROM project-a.dataset-b.table-c JOIN dataset-c.table-d USING (a)"
-    for input in ["SELECT * FROM a-1.b.c", "SELECT * FROM t, a-b", "SELECT * FROM (SELECT * FROM a-b) q"] {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01","LT03"],"ruleConfigs":{"layout":{"type":{
+        "binary_operator":{"line_position":"leading:strict"}
+    }}}}"#)?
+    for input in ["SELECT * FROM a-1.b.c", "SELECT * FROM t, a-b", "SELECT * FROM (SELECT * FROM a-b) q",
+        "SELECT * FROM my-9a.ds1-x.tbl-12c", "SELECT * FROM app.t-1 JOIN db-1.t-2 USING (id)"] {
         let path = lt_test_rule(input, "bigquery", .Null, "LINT_LT_001")
-        assert !path.is_empty()
-        assert path[0].autofix.is_none()
+        assert path.is_empty()
+        assert lt_test_rule(input, "bigquery", config, "LINT_LT_003").is_empty()
         assert lt_fixed(input, path) == input
+        for unsafe in [false, true] {
+            let result = fix_sql(input, "bigquery", config, FixOptions { include_unsafe: unsafe })
+            assert !result.changed && result.sql == input
+        }
     }
     let expr = "SELECT EXTRACT(DAY FROM a-b), x IS DISTINCT FROM y-z FROM t"
     assert lt_fixed(expr, lt_test_rule(expr, "bigquery", .Null, "LINT_LT_001")) ==
         "SELECT EXTRACT(DAY FROM a - b), x IS DISTINCT FROM y - z FROM t"
+    let joined = "SELECT * FROM p-1.t JOIN q-2.t ON a.x-1=b.id"
+    lt_check_reflow(joined, "SELECT * FROM p-1.t JOIN q-2.t ON a.x - 1 = b.id", "bigquery", .Null, "LINT_LT_001")
+}
+
+test "LT01 recognizes the whole BigQuery target before a column list without masking arithmetic calls" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01","LT06"]}"#)?
+    for sql in ["CREATE TABLE IF NOT EXISTS app-new.ds-1.t-12b(a INT64)",
+        "CREATE TABLE foo.my-table(x INT64)", "INSERT INTO p-12.ds.t(x) SELECT y FROM src",
+        "INSERT app.t-1(x) SELECT y FROM foo-bar"] {
+        let issues = lt_test_rule(sql, "bigquery", config, "LINT_LT_001")
+        assert issues.len() == 1
+        assert issues[0].message == "Expected single whitespace between naked identifier and start bracket '('."
+        let fixed = sql.replace("(", " (")
+        assert lt_fixed(sql, issues) == fixed
+        assert lt_test_rule(fixed, "bigquery", config, "LINT_LT_006").is_empty()
+        assert fix_sql(sql, "bigquery", config, FixOptions {}).sql == fixed
+        assert !fix_sql(fixed, "bigquery", config, FixOptions {}).changed
+    }
+    lt_check_reflow("SELECT a.x-f(x), a.v-table(x) FROM t-1",
+        "SELECT a.x - f(x), a.v - table(x) FROM t-1", "bigquery", config, "LINT_LT_001")
+    lt_check_reflow("DELETE app.t-1 WHERE x-y=2", "DELETE app.t-1 WHERE x - y = 2", "bigquery", config, "LINT_LT_001")
 }
 
 test "LT01 reports configured alignment and template findings without editing generated SQL" {
@@ -127,24 +174,58 @@ test "LT01 trims trailing whitespace only outside multiline tokens" {
     assert lt_default(quoted, "LINT_LT_001").is_empty()
 }
 
-test "LT01 trims line comment padding but preserves delimiters and block comment text" {
+test "LT01 and LT15 preserve escaped delimiters and whitespace inside quoted names" {
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT01","LT06","LT15"]}"#)?
+    for dialect in ["bigquery", "clickhouse"] {
+        for name in ["`α\\` = NULL --`", "`x\\` -- noqa: LT01\n x`", "`col\\`  \r\n\r\n\r\n   a+z`"] {
+            let sql = "SELECT  $name, a+b  \nFROM t"
+            let expected = "SELECT $name, a + b\nFROM t"
+            let issues = lt_test_rule(sql, dialect, cfg, "LINT_LT_001")
+            assert issues.len() == 4 && lt_fixed(sql, issues) == expected
+            assert lt_test_rule(sql, dialect, cfg, "LINT_LT_015").is_empty()
+            for unsafe in [false, true] {
+                let options = FixOptions { include_unsafe: unsafe }
+                assert fix_sql(sql, dialect, cfg, options).sql == expected
+                assert !fix_sql(expected, dialect, cfg, options).changed
+            }
+        }
+    }
+}
+
+test "LT01 preserves inline comment padding in named dialects and generic comment behavior" {
     let sql = "  -- a \n/* b  \nc */"
     assert lt_fixed(sql, lt_default(sql, "LINT_LT_001")) == "  -- a\n/* b  \nc */"
     let mixed = "SELECT 1 -- α\t\nFROM t # β  \n"
-    assert lt_fixed(mixed, lt_test_rule(mixed, "mysql", .Null, "LINT_LT_001")) ==
-        "SELECT 1 -- α\nFROM t # β\n"
-    assert lt_test_rule("SELECT 1 --    ", "mysql", .Null, "LINT_LT_001").is_empty()
+    for dialect in ["mysql", "mariadb"] {
+        let issues = lt_test_rule(mixed, dialect, .Null, "LINT_LT_001")
+        assert issues.is_empty() && lt_fixed(mixed, issues) == mixed
+        let padded = "SELECT 1  \n-- α\t\nFROM t  \n# β  \n"
+        assert lt_fixed(padded, lt_test_rule(padded, dialect, .Null, "LINT_LT_001")) ==
+            "SELECT 1\n-- α\t\nFROM t\n# β  \n"
+        assert lt_test_rule("SELECT 1 --    ", dialect, .Null, "LINT_LT_001").is_empty()
+        assert lt_test_rule("SELECT 1--\t", dialect, .Null, "LINT_LT_001").is_empty()
+    }
 }
 
-test "LT01 skips nested Snowflake pattern tokens without swallowing later groups" {
+test "LT01 separates Snowflake stage options from row patterns and scalar calls" {
     let sql = "select x from @s (pattern=>'a') t; select x from @s (pattern=>'b') t; select x from @s (pattern=>'c') t;"
     let doc = LintInput { sql: sql.clone(), tokens: lex(sql, "snowflake"), dialect: "snowflake", spans: [] }
     let issues: Vec<Issue> = []
     lint_lt(doc, mut issues)
     issues.retain { issue => issue.code == "LINT_LT_001" }
-    assert issues.len() == 2
-    assert issues[0].span == .Some(Span { start: 16, end: 17 })
-    assert issues[1].span == .Some(Span { start: 86, end: 87 })
+    assert issues.len() == 6
+    for i in 0..3 {
+        let start = 25 + 35 * i
+        assert issues[2 * i].span == .Some(Span { start, end: start + 2 })
+        assert issues[2 * i + 1].span == .Some(Span { start: start + 2, end: start + 5 })
+        assert issues[2 * i].autofix is .Some(patch) && patch.edits[0].span == Span { start, end: start }
+        assert issues[2 * i + 1].autofix is .Some(patch) && patch.edits[0].span == Span { start: start + 2, end: start + 2 }
+    }
+    assert lt_fixed(sql, issues) == sql.replace("=>", " => ")
+    assert lt_test_rule(sql.replace("=>", " => "), "snowflake", .Null, "LINT_LT_001").is_empty()
+    let pattern = "SELECT * FROM t MATCH_RECOGNIZE (PARTITION BY a ORDER BY b PATTERN(A B+) DEFINE A AS c > 0, B AS c < 0)"
+    lt_check_reflow(pattern, pattern.replace("PATTERN(", "PATTERN ("), "snowflake", .Null, "LINT_LT_001")
+    lt_check_reflow("SELECT pattern (x), f (y) FROM t", "SELECT pattern(x), f(y) FROM t", "snowflake", .Null, "LINT_LT_001")
 }
 
 test "LT06 distinguishes function names from table names and predicate EXISTS" {
@@ -156,7 +237,7 @@ test "LT06 distinguishes function names from table names and predicate EXISTS" {
     assert lt_default("SELECT 1 WHERE NOT EXISTS (SELECT 1)", "LINT_LT_006").is_empty()
 }
 
-test "LT06 visits scalar operands but not operator names or tuple elements" {
+test "LT06 visits scalar and tuple operands without rewriting PostgreSQL operators" {
     for pair in [
         ("SELECT a OPERATOR (pg_catalog.+) f (b) FROM t", "SELECT a OPERATOR (pg_catalog.+) f(b) FROM t"),
         ("SELECT a OPERATOR (p.+) OVERLAPS (b)", "SELECT a OPERATOR (p.+) OVERLAPS(b)"),
@@ -167,7 +248,14 @@ test "LT06 visits scalar operands but not operator names or tuple elements" {
         assert lt_fixed(pair.0, lt_test_rule(pair.0, "postgres", .Null, "LINT_LT_006")) == pair.1
     }
     let sql = "SELECT * FROM t WHERE (a, b) OVERLAPS (f (x), y) AND (g (x), y) OVERLAPS (a, b)"
-    assert lt_test_rule(sql, "postgres", .Null, "LINT_LT_006").is_empty()
+    let issues = lt_test_rule(sql, "postgres", .Null, "LINT_LT_006")
+    assert issues.len() == 2
+    assert issues[0].span == .Some(Span { start: 40, end: 41 })
+    assert issues[1].span == .Some(Span { start: 55, end: 56 })
+    let fixed = "SELECT * FROM t WHERE (a, b) OVERLAPS (f(x), y) AND (g(x), y) OVERLAPS (a, b)"
+    assert lt_fixed(sql, issues) == fixed
+    assert lt_test_rule(fixed, "postgres", .Null, "LINT_LT_006").is_empty()
+    assert lt_default(sql, "LINT_LT_006").is_empty()
     assert lt_default("SELECT x OPERATOR (p.+) (f (x), y)", "LINT_LT_006").is_empty()
 }
 
@@ -179,19 +267,37 @@ test "LT06 distinguishes VALUES sources, row constructors and expression calls" 
     for pair in [
         ("VALUES ROW (1), ROW (f (2))", "VALUES ROW (1), ROW (f(2))"),
         ("SELECT ROW (1, 2)", "SELECT ROW(1, 2)"),
-        ("SELECT f(VALUES (a))", "SELECT f(VALUES(a))"),
         ("SELECT MINUS (a)", "SELECT MINUS(a)"),
-        ("SELECT x IN (VALUES (1), g (x))", "SELECT x IN (VALUES(1), g (x))"),
-        ("INSERT INTO t (a) VALUES (1) ON DUPLICATE KEY UPDATE a = VALUES(a)",
-         "INSERT INTO t (a) VALUES(1) ON DUPLICATE KEY UPDATE a = VALUES(a)")
+        ("SELECT x IN (VALUES (1), g (x))", "SELECT x IN (VALUES (1), g(x))"),
+        ("SELECT f (VALUES (a))", "SELECT f(VALUES (a))")
     ] {
         assert lt_fixed(pair.0, lt_test_rule(pair.0, "mysql", .Null, "LINT_LT_006")) == pair.1
     }
 }
 
+test "LT06 keeps MySQL VALUES syntax separate from nested function and ROW calls" {
+    for dialect in ["mysql", "mariadb"] {
+        let row = "INSERT INTO t (a) VALUES (1) ON DUPLICATE KEY UPDATE a = VALUES(a)"
+        let spaced = "INSERT INTO t (a) VALUES (1) ON DUPLICATE KEY UPDATE a = VALUES (a)"
+        for sql in [row.clone(), spaced.clone(), "SELECT f(VALUES (a))", "SELECT x IN (VALUES ROW (1), ROW (2))"] {
+            assert lt_test_rule(sql, dialect, .Null, "LINT_LT_006").is_empty()
+        }
+        lt_check_reflow(row, spaced, dialect, .Null, "LINT_LT_001")
+        lt_check_reflow("INSERT INTO t (a) VALUES (f (1)) ON DUPLICATE KEY UPDATE a = COALESCE (VALUES (a), 3)",
+            "INSERT INTO t (a) VALUES (f(1)) ON DUPLICATE KEY UPDATE a = COALESCE(VALUES (a), 3)",
+            dialect, .Null, "LINT_LT_006")
+        lt_check_reflow("SELECT ROW (x), f (x), g (x) FROM t",
+            "SELECT ROW(x), f(x), g(x) FROM t", dialect, .Null, "LINT_LT_006")
+    }
+}
+
 test "LT06 skips wildcard options and output clauses without hiding calls with the same names" {
+    let wildcard = "SELECT * EXCLUDE x REPLACE (f (y) AS y) FROM t"
+    let nested = lt_test_rule(wildcard, "duckdb", .Null, "LINT_LT_006")
+    assert nested.len() == 1 && nested[0].span == .Some(Span { start: 29, end: 30 })
+    assert lt_fixed(wildcard, nested) == "SELECT * EXCLUDE x REPLACE (f(y) AS y) FROM t"
     for pair in [
-        ("duckdb", "SELECT * EXCLUDE x REPLACE (f (y) AS y) FROM t"),
+        ("duckdb", "SELECT * EXCLUDE x REPLACE (f(y) AS y) FROM t"),
         ("snowflake", "SELECT * EXCLUDE (a, b) RENAME (c AS d) FROM t"),
         ("mssql", "SELECT 1 AS a FOR JSON PATH, ROOT ('root')"),
         ("mssql", "SELECT a FROM t WHERE x = 1 FOR XML PATH ('node')")
@@ -213,12 +319,21 @@ test "LT01 and LT06 use source offsets inside executable comments" {
     let sql = "SELECT /*!50000 SUM (x) */ FROM t; SELECT /*! α (1) */"
     let fixed = "SELECT /*!50000 SUM(x) */ FROM t; SELECT /*! α(1) */"
     assert lt_fixed(sql, lt_test_rule(sql, "mysql", .Null, "LINT_LT_006")) == fixed
-    // LT01 checks the entire source again for the first statement. The
-    // local and document checks must propose the same second edit.
+    // Without recorded executable spans, LT01 checks the whole source
+    // again for the first statement. Both checks must agree on the edit.
     let spaces = lt_test_rule(sql, "mysql", .Null, "LINT_LT_001")
     assert spaces.len() == 3
     assert spaces[1].autofix == spaces[2].autofix
     assert lt_fixed(sql, spaces.slice(0, 2)) == fixed
+    let cfg = std.json.Value.parse(r#"{"enabledRules":["LT01","LT06"]}"#)?
+    for dialect in ["mysql", "mariadb", "generic"] {
+        let dispatched = lint_source(sql, dialect, cfg, .None)
+        dispatched.retain { item => item.code == "LINT_LT_001" }
+        assert dispatched.len() == 2 && lt_fixed(sql, dispatched) == fixed
+        assert dispatched[0].statement_index == .Some(0) && dispatched[1].statement_index == .Some(1)
+        assert fix_sql(sql, dialect, cfg, FixOptions {}).sql == fixed
+        assert !fix_sql(fixed, dialect, cfg, FixOptions {}).changed
+    }
     for input in ["SELECT f /*+ hint */ (x)", "SELECT /*!50000 f */ (x)", "SELECT f /*!50000 (x) */"] {
         let issues = lt_test_rule(input, "mysql", .Null, "LINT_LT_006")
         assert issues.len() == 1
@@ -226,11 +341,16 @@ test "LT01 and LT06 use source offsets inside executable comments" {
     }
 }
 
-test "LT06 only visits the query of CREATE TABLE and CREATE VIEW" {
+test "LT06 visits query expressions in table, view and trigger bodies" {
     let partition = "CREATE TABLE p PARTITION OF t FOR VALUES IN (1) PARTITION BY RANGE (id)"
     assert lt_test_rule(partition, "postgres", .Null, "LINT_LT_006").is_empty()
     let trigger = "CREATE TRIGGER x BEFORE UPDATE ON t BEGIN SELECT f (x); END;"
-    assert lt_test_rule(trigger, "sqlite", .Null, "LINT_LT_006").is_empty()
+    let issues = lt_test_rule(trigger, "sqlite", .Null, "LINT_LT_006")
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: 50, end: 51 })
+    let fixed = "CREATE TRIGGER x BEFORE UPDATE ON t BEGIN SELECT f(x); END;"
+    assert lt_fixed(trigger, issues) == fixed
+    assert lt_test_rule(fixed, "sqlite", .Null, "LINT_LT_006").is_empty()
+    assert lt_default(trigger, "LINT_LT_006").is_empty()
     for sql in ["CREATE TABLE t AS SELECT f (1)", "CREATE VIEW v AS WITH q AS (SELECT f (1)) SELECT * FROM q"] {
         assert lt_default(sql, "LINT_LT_006").len() == 1
     }
@@ -272,9 +392,10 @@ test "LT03 moves operators around comments and joins interval arithmetic" {
 
 test "LT03 leaves a trailing stage slash in place and still moves division" {
     let sql = "COPY INTO t FROM @stage/sub/\n    FILE_FORMAT = (TYPE = JSON)"
-    let issues = lt_test_rule(sql, "snowflake", .Null, "LINT_LT_003")
-    assert issues.len() == 1
-    assert issues[0].autofix.is_none()
+    assert lt_test_rule(sql, "snowflake", .Null, "LINT_LT_003").is_empty()
+    let staged = "SELECT $1 /\n    2 AS x FROM @s/orders/"
+    assert lt_fixed(staged, lt_test_rule(staged, "snowflake", .Null, "LINT_LT_003")) ==
+        "SELECT $1\n    / 2 AS x FROM @s/orders/"
     let expr = "SELECT a /\n    b FROM t"
     assert lt_fixed(expr, lt_test_rule(expr, "snowflake", .Null, "LINT_LT_003")) == "SELECT a\n    / b FROM t"
 }
@@ -318,13 +439,29 @@ test "LT07 checks one multiline CTE closing bracket and preserves inline comment
     assert lt_default("WITH a AS (SELECT 1) SELECT * FROM a", "LINT_LT_007").is_empty()
 }
 
-test "LT07 scans AS groups preceding WITH and LT08 requires whole document tokenization" {
+test "LT07 distinguishes WITH OFFSET from a nested CTE and LT08 requires whole document tokenization" {
     let sql = "CREATE TEMP FUNCTION foo() RETURNS INT64 AS ((\n SELECT x FROM UNNEST([1]) AS x WITH OFFSET AS i\n))"
-    assert lt_fixed(sql, lt_test_rule(sql, "bigquery", .Null, "LINT_LT_007")) == sql.replace("\n))", "\n)\n)")
-    let recovered = "WITH q AS (\n SELECT 1) SELECT * FROM q;\n# end's"
-    assert lt_test_rule(recovered, "ansi", .Null, "LINT_LT_007").len() == 1
-    assert lt_test_rule(recovered, "ansi", .Null, "LINT_LT_008").is_empty()
-    assert lt_test_rule(recovered, "mysql", .Null, "LINT_LT_008").len() == 1
+    let findings = lt_test_rule(sql, "bigquery", .Null, "LINT_LT_007")
+    assert findings.is_empty() && lt_fixed(sql, findings) == sql
+    let nested = "CREATE TEMP FUNCTION foo() RETURNS INT64 AS ((\n WITH vals AS (\n SELECT 1 AS x) SELECT x FROM vals\n))"
+    lt_check_reflow(nested, nested.replace("x) SELECT", "x\n) SELECT"), "bigquery", .Null, "LINT_LT_007")
+    // SQLite treats the backslash as literal. The final quote then
+    // opens an unterminated string, activating tokenizer recovery.
+    let recovered = "WITH q AS (\n SELECT 1) SELECT * FROM q;\nSELECT 'end\\'s'"
+    assert lex_failed(lex_primary(recovered, "sqlite"), "sqlite")
+    assert lt_test_rule(recovered, "sqlite", .Null, "LINT_LT_007").len() == 1
+    assert lt_test_rule(recovered, "sqlite", .Null, "LINT_LT_008").is_empty()
+    for dialect in ["ansi", "mysql"] {
+        assert !lex_failed(lex_primary(recovered, dialect), dialect)
+        assert lt_test_rule(recovered, dialect, .Null, "LINT_LT_007").len() == 1
+        assert lt_test_rule(recovered, dialect, .Null, "LINT_LT_008").len() == 1
+    }
+    let hash = "WITH q AS (\n SELECT 1) SELECT * FROM q;\n# end's"
+    for dialect in ["ansi", "mysql"] {
+        assert lt_test_rule(hash, dialect, .Null, "LINT_LT_007").len() == 1
+        assert lt_test_rule(hash, dialect, .Null, "LINT_LT_008").len() == 1
+    }
+    assert lt_test_rule(hash, "generic", .Null, "LINT_LT_008").is_empty()
 }
 
 test "LT08 handles both CTE comma styles and comments between CTEs" {
@@ -428,7 +565,11 @@ test "LT01 applies keyword and dialect checks to spacing exceptions" {
     let sql = "CREATE TABLE user (id INT REFERENCES accounts(id))"
     assert lt_fixed(sql, lt_default(sql, "LINT_LT_001")) == "CREATE TABLE user(id INT REFERENCES accounts (id))"
     assert lt_default("INSERT INTO user (id) VALUES (1)", "LINT_LT_001").is_empty()
-    assert lt_test_rule("SELECT a?b, c-=d FROM t", "postgres", .Null, "LINT_LT_001").is_empty()
+    let pg = "SELECT a?b, c-=d FROM t"
+    let issues = lt_test_rule(pg, "postgres", .Null, "LINT_LT_001")
+    assert issues.len() == 2
+    assert lt_fixed(pg, issues) == "SELECT a ? b, c-=d FROM t"
+    assert lt_test_rule("SELECT a ? b, c-=d FROM t", "postgres", .Null, "LINT_LT_001").is_empty()
     let nbsp = "SELECT  col AS name FROM t"
     assert lt_fixed(nbsp, lt_default(nbsp, "LINT_LT_001")) == "SELECT col AS name FROM t"
 }
@@ -470,18 +611,25 @@ test "LT15 respects complete and truncated trailing comment tokens" {
     }
 }
 
-test "LT01 uses lexical identifier boundaries before parser escape recovery" {
+test "LT01 respects supplied lexical boundaries and dispatch uses recovered escaped identifiers" {
     for pair in [
         ("bigquery", r#"SELECT `\`a`.col1
 FROM tab1 as `\`A`"#),
         ("clickhouse", r#"SELECT "\"`a`""".col1,
 FROM tab1 as `"\`a``"`"#)
     ] {
-        let issues = lt_test_rule(pair.1, pair.0, .Null, "LINT_LT_001")
+        let issues = lt_test_tokens(pair.1, pair.0, .Null, "LINT_LT_001", lex_primary(pair.1, pair.0))
         assert issues.len() == 2
-        assert issues[0].span == .Some(Span { start: 10, end: 10 })
         let second: u64 = if pair.0 == "bigquery" { 11 } else { 13 }
-        assert issues[1].span == .Some(Span { start: second, end: second })
+        let end: u64 = if pair.0 == "bigquery" { 32 } else { 38 }
+        assert issues[0].span == .Some(Span { start: 10, end: second })
+        assert issues[1].span == .Some(Span { start: second, end })
+        assert issues[0].autofix is .Some(patch) && patch.edits[0].span == Span { start: 10, end: 10 }
+        assert issues[1].autofix is .Some(patch) && patch.edits[0].span == Span { start: second, end: second }
+        let config = std.json.Value.parse(r#"{"enabledRules":["LT01"]}"#)?
+        assert lt_test_rule(pair.1, pair.0, config, "LINT_LT_001").is_empty()
+        assert lint_source(pair.1, pair.0, config, .None).is_empty()
+        assert !fix_sql(pair.1, pair.0, config, FixOptions {}).changed
     }
 }
 

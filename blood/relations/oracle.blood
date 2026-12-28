@@ -1,0 +1,92 @@
+namespace flowscope
+
+// A period in an Oracle database link is part of the table, including
+// when that table is the owner of a column in the flattened graph.
+priv fn rel_oracle_canonical(name: str, column: Option<str> = .None) -> CanonicalName {
+    let base = schema_oracle_object(name)
+    let table = parse_canonical_name(base.to_owned())
+    table.name.push(name[base.len()..])
+    if column is .Some(field) {
+        if table.catalog.is_some() { return CanonicalName { name: "$name.$field" } }
+        return CanonicalName { catalog: table.schema.clone(), schema: .Some(table.name.clone()), name: field.clone() }
+    }
+    move table
+}
+
+// An adjacent @link can be part of the final identifier token. Whitespace
+// or a quoted object puts the database link in a separate token instead.
+priv fn rel_oracle_link_end(t: Vec<Token>, start: u64, end: u64) -> u64 {
+    if start >= end { return start }
+    let p = ValParser { t: t.view_of()[..end], i: start, sql: "", dialect: "oracle" }
+    if (try val_oracle_source_link(mut p)).is_ok() { p.i } else { start }
+}
+
+// The link identifies the remote object, but the unaliased range variable
+// and the source highlight refer to the table before the @ sign.
+priv fn rel_oracle_link(t: Vec<Token>, start: u64, end: u64) -> Option<RelOccurrence> {
+    for i in start..end {
+        if t[i].kind == "quoted" { continue }
+        let .Ok(at) = try t[i].text.find("@") else { continue }
+        if at == 0 && i == start { return .None }
+        let tail = if at == 0 { rel_path_occurrence(t, start, i).tail }
+            else { Span { start: t[i].start, end: t[i].start + at } }
+        let full = Span { start: t[start].start, end: t[end - 1].end }
+        return .Some(RelOccurrence { full, tail })
+    }
+    .None
+}
+
+// A local and a remote table can share a short name. A qualifier that
+// names both is ambiguous even though their physical graph IDs differ.
+priv fn rel_oracle_qualified(ctx: Context, depth: u64, qualifier: str) -> Option<ColumnMatch> {
+    let key = normalize_table(ctx.reg, qualifier)
+    let alias_key = normalize_identifier(ctx.reg, qualifier)
+    let found: Option<u64> = .None
+    let relations = ctx.scopes[depth].relations
+    for i in 0..relations.len() {
+        let relation = relations[i]
+        if relation.alias is .Some(alias) {
+            if normalize_identifier(ctx.reg, alias) != alias_key { continue }
+        } else {
+            let base = schema_oracle_object(relation.canonical)
+            if relation.canonical != key && base != key && simple_name(base) != key { continue }
+        }
+        if found.is_some() {
+            return .Some(.Unresolved { message: "Qualifier '$qualifier' is ambiguous across tables in scope", definite: true })
+        }
+        found = .Some(i)
+    }
+    let .Some(i) = found else { return .None }
+    .Some(.Bound(ColumnBinding { canonical: relations[i].canonical.clone(), position: .Some((depth, i)) }))
+}
+
+// Scalar inputs to a version or partition expression determine the rows
+// read. They do not participate in the enclosing join's ON or USING.
+priv fn rel_oracle_queries(mut ctx: Context, t: Vec<Token>, value: Span, target: Option<str>) {
+    if value.start + 2 >= value.end { return }
+    let join = std.mem.take(mut ctx.current_join)
+    let condition = std.mem.take(mut ctx.current_condition)
+    let operation = std.mem.take(mut ctx.operation)
+    query_clause_queries(mut ctx, t, QueryRange { start: value.start, end: value.end }, target)
+    ctx.current_join = move join
+    ctx.current_condition = move condition
+    ctx.operation = move operation
+}
+
+// Oracle's omitted specification means LEFT OUTER. A missing ON is
+// resolved by the database from foreign keys, so leave it unspecified.
+priv fn rel_oracle_to_one(mut p: ValParser, tokens: Vec<Token>) -> Vec<RelFromItem> fails { ValError } {
+    let spans: Vec<(Span, Span, Span)> = []
+    val_oracle_join_to_one(mut p, { spec, factor, condition => spans.push((spec, factor, condition)) })?
+    let inputs: Vec<RelFromItem> = []
+    for (spec, factor, condition) in spans {
+        let inner = spec.start < spec.end && tokens[spec.start].word("INNER")
+        inputs.push(RelFromItem {
+            start: factor.start, end: factor.end
+            kind: if inner { "INNER" } else { "LEFT" }
+            clause: if condition.start == condition.end { 0 } else { condition.start }
+            clause_end: condition.end
+        })
+    }
+    move inputs
+}

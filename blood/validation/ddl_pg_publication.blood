@@ -1,0 +1,52 @@
+namespace flowscope
+
+// Commas can continue the current object list or switch to a new one.
+// TABLE and TABLES IN SCHEMA must be explicit for the first object.
+priv fn val_pg_publication_objects(mut p: ValParser) fails { ValError } {
+    let first = p.i
+    let schemas = false
+    loop {
+        if val_take(mut p, "TABLE") { schemas = false }
+        else if val_take(mut p, "TABLES") {
+            val_need(mut p, "IN")?
+            val_need(mut p, "SCHEMA")?
+            schemas = true
+        } else if p.i == first { fail val_expected(p, "TABLE or TABLES IN SCHEMA") }
+        if schemas {
+            if !val_take(mut p, "CURRENT_SCHEMA") { val_pg_object(mut p, false)? }
+        }
+        else {
+            let only = val_take(mut p, "ONLY")
+            let grouped = only && val_take(mut p, "(")
+            if val_matches(p, "CURRENT_SCHEMA") { fail val_expected(p, "a publication table name") }
+            val_pg_object(mut p)?
+            if grouped { val_need(mut p, ")")? }
+            if !only { let _ = val_take(mut p, "*") }
+            if val_take(mut p, "(") {
+                val_pg_names(mut p, false)?
+                val_need(mut p, ")")?
+            }
+            if val_take(mut p, "WHERE") { val_check_expr(mut p)? }
+        }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_pg_publication(mut p: ValParser, alter: bool) fails { ValError } {
+    val_pg_object(mut p, false)?
+    if alter {
+        if val_has_pair(p, "SET", "(") {
+            p.i += 1
+            val_pg_definition_options(mut p)?
+        } else if val_key(p) is "SET" | "ADD" | "DROP" {
+            p.i += 1
+            val_pg_publication_objects(mut p)?
+        } else if !val_pg_rename_owner(mut p)? { fail val_expected(p, "an ALTER PUBLICATION action") }
+        return
+    }
+    if val_take(mut p, "FOR") {
+        if val_take(mut p, "ALL") { val_need(mut p, "TABLES")? }
+        else { val_pg_publication_objects(mut p)? }
+    }
+    if val_take(mut p, "WITH") { val_pg_definition_options(mut p)? }
+}

@@ -1,0 +1,238 @@
+namespace flowscope
+
+priv fn val_oracle_routine(mut p: ValParser, function: bool) fails { ValError } {
+    val_if_not_exists(mut p)
+    if val_oracle_signature(mut p, function)? { return }
+    val_oracle_routine_body(mut p)?
+}
+
+priv fn val_oracle_routine_body(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "AS") { val_need(mut p, "IS")? }
+    if val_pair(mut p, "LANGUAGE", "JAVA") {
+        val_need(mut p, "NAME")?
+        val_comment_value(mut p)?
+    } else { val_body(mut p)? }
+}
+
+priv fn val_oracle_package(mut p: ValParser, object_type: bool) fails { ValError } {
+    let body = val_take(mut p, "BODY")
+    if object_type && !body { fail val_expected(p, "BODY") }
+    val_if_not_exists(mut p)
+    val_name(mut p)?
+    val_oracle_sharing(mut p)?
+    if !object_type {
+        if val_pair(mut p, "DEFAULT", "COLLATION") { val_ident(mut p)? }
+        while val_oracle_rights(mut p)? {}
+    }
+    if !val_take(mut p, "AS") { val_need(mut p, "IS")? }
+    if object_type {
+        loop {
+            val_oracle_type_method(mut p)?
+            val_oracle_routine_body(mut p)?
+            if val_kind(p, "batch") { fail val_expected(p, ";") }
+            val_need(mut p, ";")?
+            if val_matches(p, "END") { break }
+        }
+    } else {
+        if !body && val_matches(p, "END") { fail val_expected(p, "package declaration") }
+        while p.i < p.t.len() && !(val_key(p) is "BEGIN" | "END") { val_oracle_declaration(mut p)? }
+    }
+    if body && val_take(mut p, "BEGIN") { val_begin_block(mut p)? }
+    else { val_need(mut p, "END")? }
+    if val_ident_at(p) && (val_next(p) is ";" | "") { val_ident(mut p)? }
+}
+
+// USING INDEX can refer to an existing index, describe its physical
+// attributes, or enclose an entire CREATE INDEX statement.
+priv fn val_oracle_using_index(mut p: ValParser) fails { ValError } {
+    if !val_pair(mut p, "USING", "INDEX") { return }
+    if val_take(mut p, "(") {
+        val_need(mut p, "CREATE")?
+        if !val_take(mut p, "UNIQUE") { let _ = val_take(mut p, "BITMAP") }
+        val_need(mut p, "INDEX")?
+        val_index(mut p)?
+        val_need(mut p, ")")?
+    } else if !val_oracle_physical(mut p, true)? && val_ident_at(p) &&
+        !(val_key(p) is "ENABLE" | "DISABLE" | "VALIDATE" | "NOVALIDATE" | "NOT" | "DEFERRABLE") {
+        val_name(mut p)?
+    }
+}
+
+priv fn val_oracle_storage(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    loop {
+        if val_take(mut p, "INITIAL") || val_take(mut p, "NEXT") || val_take(mut p, "MAXSIZE") {
+            if !p.t[p.i - 1].word("MAXSIZE") || !val_take(mut p, "UNLIMITED") {
+                val_uint(mut p)?
+                if val_key(p) is "K" | "M" | "G" | "T" | "P" | "E" { p.i += 1 }
+            }
+        } else if val_take(mut p, "MAXEXTENTS") {
+            if !val_take(mut p, "UNLIMITED") { val_uint(mut p)? }
+        } else if val_take(mut p, "MINEXTENTS") || val_take(mut p, "PCTINCREASE") ||
+            val_take(mut p, "FREELISTS") || val_pair(mut p, "FREELIST", "GROUPS") {
+            val_uint(mut p)?
+        } else if val_take(mut p, "BUFFER_POOL") {
+            if !val_take(mut p, "KEEP") && !val_take(mut p, "RECYCLE") { val_need(mut p, "DEFAULT")? }
+        } else if val_take(mut p, "FLASH_CACHE") || val_take(mut p, "CELL_FLASH_CACHE") {
+            if !val_take(mut p, "KEEP") && !val_take(mut p, "NONE") { val_need(mut p, "DEFAULT")? }
+        } else { fail val_expected(p, "storage parameter") }
+        if val_take(mut p, ")") { break }
+    }
+}
+
+priv fn val_oracle_compression(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "FOR") {
+        if val_take(mut p, "OLTP") || val_take(mut p, "CAPACITY") || val_take(mut p, "DML") { return }
+        if !val_take(mut p, "QUERY") { val_need(mut p, "ARCHIVE")? }
+        if !val_take(mut p, "LOW") { let _ = val_take(mut p, "HIGH") }
+    }
+}
+
+priv fn val_oracle_inmemory(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "MEMCOMPRESS") { val_oracle_compression(mut p)? }
+    else { let _ = val_pair(mut p, "NO", "MEMCOMPRESS") }
+    if val_take(mut p, "PRIORITY") {
+        if !(val_key(p) is "LOW" | "MEDIUM" | "HIGH" | "CRITICAL" | "NONE") {
+            fail val_expected(p, "in-memory priority")
+        }
+        p.i += 1
+    }
+    if val_take(mut p, "DISTRIBUTE") {
+        let start = p.i
+        if val_take(mut p, "BY") {
+            if val_take(mut p, "ROWID") { val_need(mut p, "RANGE")? }
+            else if !val_take(mut p, "PARTITION") { val_need(mut p, "SUBPARTITION")? }
+        } else { let _ = val_take(mut p, "AUTO") }
+        if val_pair(mut p, "FOR", "SERVICE") { val_ident(mut p)? }
+        if p.i == start { fail val_expected(p, "in-memory distribution") }
+    }
+    if val_take(mut p, "DUPLICATE") { let _ = val_take(mut p, "ALL") }
+    else { let _ = val_pair(mut p, "NO", "DUPLICATE") }
+}
+
+priv fn val_oracle_physical(mut p: ValParser, index: bool) -> bool fails { ValError } {
+    let start = p.i
+    loop {
+        match val_key(p) {
+            "TABLESPACE" => {
+                p.i += 1
+                val_ident(mut p)?
+            },
+            "PCTFREE" | "PCTUSED" | "INITRANS" | "MAXTRANS" => {
+                p.i += 1
+                val_uint(mut p)?
+            },
+            "STORAGE" => {
+                p.i += 1
+                val_oracle_storage(mut p)?
+            },
+            "PARALLEL" | "COMPRESS" if index || val_matches(p, "PARALLEL") => {
+                p.i += 1
+                if val_kind(p, "number") { val_uint(mut p)? }
+            },
+            "LOGGING" | "NOLOGGING" | "NOPARALLEL" | "NOCOMPRESS" => p.i += 1,
+            "ONLINE" | "VISIBLE" | "INVISIBLE" | "REVERSE" | "SORT" | "NOSORT" | "UNUSABLE" if index => p.i += 1,
+            _ if index => break,
+            "CACHE" | "NOCACHE" | "MONITORING" | "NOMONITORING" | "ROWDEPENDENCIES" | "NOROWDEPENDENCIES" => p.i += 1,
+            "RESULT_CACHE" => {
+                p.i += 1
+                val_need(mut p, "(")?
+                val_need(mut p, "MODE")?
+                if !val_take(mut p, "DEFAULT") { val_need(mut p, "FORCE")? }
+                val_need(mut p, ")")?
+            },
+            "INMEMORY" => {
+                p.i += 1
+                val_oracle_inmemory(mut p)?
+            },
+            "COMPRESS" => {
+                p.i += 1
+                val_oracle_compression(mut p)?
+            },
+            "FLASHBACK" => {
+                p.i += 1
+                val_need(mut p, "ARCHIVE")?
+                if val_ident_at(p) && !(val_key(p) is "AS" | "ROWDEPENDENCIES" | "NOROWDEPENDENCIES") {
+                    val_ident(mut p)?
+                }
+            },
+            _ => {
+                if val_triple(mut p, "ROW", "STORE", "COMPRESS") {
+                    if !val_take(mut p, "BASIC") { let _ = val_take(mut p, "ADVANCED") }
+                } else if val_triple(mut p, "COLUMN", "STORE", "COMPRESS") {
+                    val_oracle_compression(mut p)?
+                    if val_take(mut p, "NO") || val_matches(p, "ROW") {
+                        val_need(mut p, "ROW")?
+                        val_need(mut p, "LEVEL")?
+                        val_need(mut p, "LOCKING")?
+                    }
+                } else if val_pair(mut p, "SEGMENT", "CREATION") {
+                    if !val_take(mut p, "IMMEDIATE") { val_need(mut p, "DEFERRED")? }
+                } else if !val_triple(mut p, "ENABLE", "ROW", "MOVEMENT") &&
+                    !val_triple(mut p, "DISABLE", "ROW", "MOVEMENT") &&
+                    !val_pair(mut p, "NO", "INMEMORY") &&
+                    !val_triple(mut p, "NO", "FLASHBACK", "ARCHIVE") { break }
+            },
+        }
+    }
+    start < p.i
+}
+
+priv fn val_oracle_session(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "SET") {
+        loop {
+            if val_triple(mut p, "ROW", "ARCHIVAL", "VISIBILITY") {
+                val_need(mut p, "=")?
+                if !val_take(mut p, "ACTIVE") { val_need(mut p, "ALL")? }
+            } else if val_take(mut p, "ISOLATION_LEVEL") {
+                val_need(mut p, "=")?
+                if !val_pair(mut p, "READ", "COMMITTED") { val_need(mut p, "SERIALIZABLE")? }
+            } else {
+                val_ident(mut p)?
+                val_need(mut p, "=")?
+                val_expr(mut p)?
+            }
+            if !val_ident_at(p) || (!val_next_is(p, "=") && !val_matches(p, "ROW")) { break }
+        }
+    } else if val_take(mut p, "ADVISE") {
+        if !val_take(mut p, "COMMIT") && !val_take(mut p, "ROLLBACK") { val_need(mut p, "NOTHING")? }
+    } else if val_triple(mut p, "CLOSE", "DATABASE", "LINK") { val_name(mut p)? }
+    else if val_triple(mut p, "SYNC", "WITH", "PRIMARY") { return }
+    else {
+        let enable = val_take(mut p, "ENABLE")
+        let force = !enable && val_take(mut p, "FORCE")
+        if !enable && !force { val_need(mut p, "DISABLE")? }
+        if val_take(mut p, "PARALLEL") {
+            if !val_take(mut p, "DML") && !val_take(mut p, "DDL") { val_need(mut p, "QUERY")? }
+            if (enable || force) && val_take(mut p, "PARALLEL") { val_uint(mut p)? }
+        } else if !force && val_take(mut p, "RESUMABLE") {
+            if enable && val_take(mut p, "TIMEOUT") { val_uint(mut p)? }
+            if enable && val_take(mut p, "NAME") { val_comment_value(mut p)? }
+        } else if force || (!val_triple(mut p, "COMMIT", "IN", "PROCEDURE") &&
+            !val_pair(mut p, "SHARD", "DDL") && !val_take(mut p, "GUARD")) {
+            fail val_expected(p, "session option")
+        }
+    }
+}
+
+priv fn val_oracle_alter_columns(mut p: ValParser) fails { ValError } {
+    let add = val_matches(p, "ADD")
+    let drop = val_matches(p, "DROP")
+    p.i += 1
+    if drop { val_names(mut p)? }
+    else if add { val_columns(mut p)? }
+    else {
+        val_need(mut p, "(")?
+        loop {
+            val_ident(mut p)?
+            let start = p.i
+            if !(val_key(p) is "DEFAULT" | "NOT" | "NULL" | "UNIQUE" | "PRIMARY" | "CONSTRAINT" | "CHECK") {
+                val_type(mut p)?
+            }
+            val_column_options(mut p)?
+            if p.i == start { fail val_expected(p, "column modification") }
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+    }
+}

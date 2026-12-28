@@ -14,9 +14,9 @@ test "best effort parsing resolves local alias coordinates in the original docum
     issues.clear()
     lint_al(retry, mut issues)
     assert issues.len() == 1 && issues[0].code == "LINT_AL_009"
-    assert issues[0].span.is_none() && issues[0].autofix.is_none()
+    assert issues[0].span == .Some(Span { start: 12, end: 13 }) && issues[0].autofix.is_none()
     let comment = al_test("-- hi\nSELECT a As a, b FROM mytab;", "mysql", "LINT_AL_009")
-    assert comment.len() == 1 && comment[0].span == .Some(Span { start: 18, end: 19 })
+    assert comment.len() == 1 && comment[0].span == .Some(Span { start: 13, end: 14 })
 }
 
 test "repeated source ranges restart the alias token cursor" {
@@ -36,7 +36,7 @@ test "repeated source ranges restart the alias token cursor" {
 }
 
 test "recovered statements sharing a range visit each projection once per file" {
-    let sql = r#"SELECT E'it\'s;'; SELECT x + 1; SELECT y label FROM tab;"#
+    let sql = r#"SELECT E'it\'s;'; SELECT x + 1, id; SELECT y label FROM tab;"#
     let span = Span { start: 0, end: sql.len() }
     let doc = LintInput {
         sql: sql.clone(), dialect: "postgres", tokens: lex(sql, "postgres"),
@@ -49,7 +49,9 @@ test "recovered statements sharing a range visit each projection once per file" 
         let expression = issues[file * 2]
         let alias = issues[file * 2 + 1]
         assert expression.statement_index == .Some(file * 3 + 1)
-        assert expression.code == "LINT_AL_003" && expression.message.contains("'x + 1'")
+        assert expression.code == "LINT_AL_003"
+        let .Some(expr) = expression.span else { assert false }
+        assert sql[expr.start..expr.end] == "x + 1"
         assert alias.statement_index == .Some(file * 3 + 2)
         assert alias.code == "LINT_AL_002"
         assert al_test_fix(sql, alias) == sql.replace("y label", "y AS label")
@@ -64,7 +66,10 @@ test "a trailing separator in a recovered range is outside the final expression"
     }
     let issues: Vec<Issue> = []
     lint_al(doc, mut issues)
-    assert issues.is_empty()
+    assert issues.len() == 2
+    for issue in issues { assert issue.code == "LINT_AL_003" }
+    let .Some(last) = issues[1].span else { assert false }
+    assert sql[last.start..last.end] == "E'first'\n'second'"
 }
 
 test "AL01 and AL02 edit offsets remain statement relative but findings are absolute" {
@@ -85,10 +90,10 @@ test "table alias style visits source relations and excludes the UPDATE target" 
     let code = "LINT_AL_001"
     let sql = "UPDATE users u SET x = (SELECT v FROM a x) FROM other o WHERE EXISTS (SELECT 1 FROM data d)"
     let issues = al_test(sql, "postgres", code)
-    assert issues.len() == 2
+    assert issues.len() == 3
     for issue in issues {
         let .Some(span) = issue.span else { assert false }
-        assert sql[span.start..span.end] == "o" || sql[span.start..span.end] == "d"
+        assert sql[span.start..span.end] is "x" | "o" | "d"
     }
     let merge = "MERGE dataset.tbl t USING dataset.source s ON t.id = s.id WHEN MATCHED THEN DELETE"
     assert al_test(merge, "bigquery", code).len() == 2
@@ -98,12 +103,14 @@ test "table alias style visits source relations and excludes the UPDATE target" 
 test "MERGE OUTPUT as a derived table checks its target and source aliases" {
     let sql = "INSERT INTO dst (id) SELECT d.id FROM (MERGE dbo.tab tgt USING (SELECT id FROM src AS s) incoming ON tgt.id = incoming.id WHEN MATCHED THEN DELETE OUTPUT deleted.id) AS d"
     let issues = al_test_config(sql, "mssql", .Null)
-    assert issues.len() == 2
+    assert issues.len() == 3
     assert issues[0].code == "LINT_AL_001" && issues[1].code == "LINT_AL_001"
+    assert issues[2].code == "LINT_AL_005"
+    assert al_test_fix(sql, issues[2]) == sql.replace("src AS s", "src")
     assert al_test_fix(sql, issues[0]) == sql.replace("tab tgt", "tab AS tgt")
     assert al_test_fix(sql, issues[1]) == sql.replace(") incoming", ") AS incoming")
     let into = sql.replace("MERGE dbo", "MERGE INTO dbo")
-    assert al_test_config(into, "mssql", .Null).len() == 2
+    assert al_test_config(into, "mssql", .Null).len() == 3
     assert al_test("SELECT * FROM (merge m)", "generic", "LINT_AL_005").len() == 1
 }
 
@@ -183,7 +190,9 @@ test "reference collection keeps separate query scopes and expression variants" 
     assert al_test("SELECT SUM(a) OVER (ORDER BY x.b) FROM tab x", "generic", code).is_empty()
     assert al_test("SELECT STRING_AGG(a ORDER BY x.b) FROM tab x", "generic", code).len() == 1
     let asof = "SELECT * FROM trades t ASOF JOIN quotes q MATCH_CONDITION(t.ts >= q.ts)"
-    assert al_test(asof, "snowflake", code).len() == 2
+    let matches = al_test(asof, "snowflake", code)
+    assert matches.len() == 2
+    for issue in matches { assert issue.autofix.is_none() }
 }
 
 test "shared expression visitor and table style have distinct subquery paths" {

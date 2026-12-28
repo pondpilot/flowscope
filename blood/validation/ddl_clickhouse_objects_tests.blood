@@ -1,0 +1,50 @@
+namespace flowscope
+
+test "ClickHouse engines parse join modes and independent TimeSeries targets" {
+    check_val_accept("CREATE DATABASE d ENGINE=Overlay(db1,db2)", "clickhouse")
+    check_val_error("CREATE DATABASE d ENGINE=Overlay()", "clickhouse", "an expression, found: )")
+    check_val_accept("CREATE TABLE lookups (k UInt8) ENGINE=Join(ALL, INNER, k)", "clickhouse")
+    check_val_accept("CREATE TABLE ts ENGINE=TimeSeries SAMPLES INNER COLUMNS (id UInt64) SAMPLES INNER ENGINE=MergeTree ORDER BY id TAGS ext.tags", "clickhouse")
+    check_val_accept("CREATE TABLE ts ENGINE=TimeSeries DATA samples_table TAGS tag_table TIME RANGES tr METRICS metric_table", "clickhouse")
+    check_val_accept("CREATE TABLE ts ENGINE=TimeSeries SETTINGS version=9 RECENT SAMPLES INNER ENGINE=Memory METRIC FAMILIES m", "clickhouse")
+    check_val_error("CREATE TABLE t ENGINE=Join(ALL, INNER,)", "clickhouse", "an expression, found: )")
+    check_val_error("CREATE TABLE t ENGINE=Memory SAMPLES target", "clickhouse", "end of statement, found: SAMPLES")
+    check_val_error("CREATE TABLE t ENGINE=TimeSeries RECENT SAMPLES {t:Identifier}", "clickhouse", "identifier, found: {")
+    check_val_error("CREATE TABLE ts ENGINE=TimeSeries SAMPLES a DATA b", "clickhouse", "a distinct TimeSeries target")
+    check_val_error("CREATE TABLE ts ENGINE=TimeSeries SAMPLES INNER COLUMNS ()", "clickhouse", "non-empty inner columns")
+    check_val_error("CREATE TABLE ts ENGINE=TimeSeries SAMPLES INNER ENGINE=", "clickhouse", "function name, found: EOF")
+    check_val_error("CREATE TABLE ts ENGINE=TimeSeries TAGS INNER ENGINE=MergeTree TAGS INNER ENGINE=Log", "clickhouse", "one ENGINE per target")
+}
+
+test "ClickHouse object identities include parameterized names, UUIDs and optional clusters" {
+    check_val_accept("CREATE TABLE {db:Identifier}.{name:Identifier} UUID '28f1c61c-2970-457a-bffe-454156ddcfef' ON CLUSTER prod (v UInt8) ENGINE Memory", "clickhouse")
+    check_val_accept("CREATE DATABASE {db:Identifier} UUID '00000000000000000000000000000001' ENGINE=Atomic", "clickhouse")
+    check_val_accept("CREATE MATERIALIZED VIEW mv UUID 'be0d15f2-44a7-4dc4-8064-3d64848455e4' TO INNER UUID '3bd68e3c-2693-4352-ad66-a66eba9e345e' (a UInt8, INDEX ix a TYPE minmax) ENGINE MergeTree ORDER BY a AS SELECT a FROM src", "clickhouse")
+    check_val_accept("CREATE MATERIALIZED VIEW mv REFRESH EVERY 1 DAY APPEND INCREMENTAL TO dest EMPTY AS SELECT id FROM src", "clickhouse")
+    check_val_accept("ALTER TABLE {db:Identifier}.events MODIFY COLUMN a UInt64", "clickhouse")
+    check_val_error("CREATE TABLE t UUID 'invalid' (n UInt64)", "clickhouse", "a UUID string")
+    check_val_error("CREATE DATABASE d UUID '00000000-0000-0000-0000-00000000000z'", "clickhouse", "a UUID string")
+    check_val_error("CREATE MATERIALIZED VIEW mv TO INNER UUID '00000000-0000-0000-0000-000000000000' AS SELECT 1", "clickhouse", "a non-zero UUID")
+    check_val_error("CREATE MATERIALIZED VIEW mv REFRESH EVERY 1 DAY INCREMENTAL TO dest AS SELECT 1", "clickhouse", "AS, found: INCREMENTAL")
+    check_val_error("CREATE MATERIALIZED VIEW mv REFRESH EVERY 1 DAY TO dest POPULATE AS SELECT 1", "clickhouse", "AS, found: POPULATE")
+}
+
+test "ClickHouse ATTACH shares object definitions while retaining its metadata forms" {
+    check_utility("ATTACH TABLE IF NOT EXISTS db.t ON CLUSTER prod", "clickhouse")?
+    check_utility("ATTACH TEMPORARY TABLE t", "clickhouse")?
+    check_utility("ATTACH TABLE t FROM 'detached/t' (n UInt8) ENGINE=File(TSV)", "clickhouse")?
+    check_utility("ATTACH TABLE t AS NOT REPLICATED ON CLUSTER c", "clickhouse")?
+    check_utility("ATTACH TABLE t ON CLUSTER c AS REPLICATED", "clickhouse")?
+    check_utility("ATTACH DATABASE {db:Identifier} ENGINE=Atomic", "clickhouse")?
+    check_utility("ATTACH DICTIONARY db.dict", "clickhouse")?
+    check_utility("ATTACH VIEW v (x UInt8) AS SELECT 1", "clickhouse")?
+    check_utility("ATTACH MATERIALIZED VIEW mv TO dst AS SELECT * FROM src", "clickhouse")?
+    check_val_error("ATTACH TABLE t FROM 42", "clickhouse", "string literal, found: 42")
+    check_val_error("ATTACH TABLE t AS NOT", "clickhouse", "REPLICATED, found: EOF")
+    check_val_error("ATTACH TABLE t AS SELECT 1", "clickhouse", "REPLICATED, found: SELECT")
+    check_val_error("ATTACH TABLE t TO INNER UUID '00000000-0000-0000-0000-000000000001'", "clickhouse", "end of statement, found: TO")
+    check_val_error("ATTACH DICTIONARY d UUID '00000000-0000-0000-0000-000000000000'", "clickhouse", "a non-zero UUID")
+    check_val_error("ATTACH VIEW v", "clickhouse", "AS, found: EOF")
+    check_val_error("ATTACH MATERIALIZED VIEW mv TO dst AS", "clickhouse", "found: EOF")
+    check_val_error("ATTACH MASKING POLICY p ON db.t UPDATE x=1 TO ALL", "clickhouse", "TABLE, found: MASKING")
+}

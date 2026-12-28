@@ -1,0 +1,172 @@
+namespace flowscope
+
+@derive(Copy, Eq)
+priv enum ValDuckInteger { Sequence, Increment, AlterSequence, Dimension, Timestamp }
+
+// Sequence values, dimensions and timestamp precision require integer
+// constants. Only grouping and unary minus may wrap the digits.
+priv fn val_duck_integer_constant(mut p: ValParser, kind: ValDuckInteger, signs: u64 = 0) -> i64 fails { ValError } {
+    if val_key(p) is "(" | "-" {
+        val_enter(mut p)?
+        let group = val_take(mut p, "(")
+        if !group { p.i += 1 }
+        let value = val_duck_integer_constant(mut p, kind, if group { signs } else { signs + 1 })?
+        if group { val_need(mut p, ")")? }
+        p.level -= 1
+        return value
+    }
+    // ALTER SEQUENCE only changes ownership. DuckDB checks that the
+    // ignored options are integer literals or NULL without converting them.
+    if kind == .AlterSequence && signs == 0 && val_take(mut p, "NULL") { return 0 }
+    if !val_kind(p, "number") { fail val_expected(p, "an integer constant") }
+    let raw = p.t[p.i].text
+    if kind == .AlterSequence {
+        if lex_digits(raw, 0, 10, true) != raw.len() { fail val_expected(p, "an integer constant") }
+        p.i += 1
+        return 0
+    }
+    let digits = raw.replace("_", "")
+    let parsed: Option<i64> = try std.num.parse_i64(if signs % 2 == 0 { digits } else { "-$digits" })
+    let .Some(value) = parsed else { fail val_expected(p, "an integer constant") }
+    if kind == .Dimension && value < 0 { fail val_expected(p, "a nonnegative array length") }
+    if kind == .Timestamp && (value > 10 || value < 0) {
+        fail val_expected(p, "a timestamp precision from 0 to 10")
+    }
+    if kind == .Increment && value == 0 { fail val_expected(p, "a nonzero increment") }
+    p.i += 1
+    value
+}
+
+// [] and ARRAY are list suffixes. A size declares a fixed-size array.
+// Either can follow another dimension, including on an enum definition.
+priv fn val_duck_dimensions(mut p: ValParser) -> bool fails { ValError } {
+    let start = p.i
+    while val_key(p) is "[" | "ARRAY" {
+        if val_take(mut p, "ARRAY") { continue }
+        p.i += 1
+        if !val_matches(p, "]") { let _ = val_duck_integer_constant(mut p, .Dimension)? }
+        val_need(mut p, "]")?
+    }
+    p.i != start
+}
+
+@derive(Copy, Eq)
+priv enum ValDuckModifier { Constant, Length, Label, Number }
+
+// DuckDB 2.0.1 resolves most type parameters later. The parser still
+// requires each modifier to be constant. Minus only applies to numbers.
+priv fn val_duck_modifier(mut p: ValParser, kind: ValDuckModifier) fails { ValError } {
+    if val_key(p) is "(" | "-" {
+        val_enter(mut p)?
+        let group = val_take(mut p, "(")
+        if !group { p.i += 1 }
+        val_duck_modifier(mut p, if group { kind } else { .Number })?
+        if group { val_need(mut p, ")")? }
+        p.level -= 1
+    } else if val_kind(p, "number") { p.i += 1 }
+    else if kind == .Number { fail val_expected(p, "a number") }
+    else if val_key(p) is "TRUE" | "FALSE" | "NULL" { p.i += 1 }
+    else if val_kind(p, "string") && (kind == .Label || !val_key(p).starts_with("N'")) {
+        let first = p.i
+        val_duck_string(mut p)?
+        if kind != .Label { val_duck_bits(p, first)? }
+    } else if kind == .Length { fail val_read_expected(mut p, "literal int") }
+    else if kind == .Label { fail val_expected(p, "an enum label or query") }
+    else { fail val_expected(p, "a constant type modifier") }
+}
+
+priv fn val_duck_modifiers(mut p: ValParser, kind: ValDuckModifier = .Constant) fails { ValError } {
+    if !val_take(mut p, "(") { return }
+    while !val_matches(p, ")") {
+        val_duck_modifier(mut p, kind)?
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_duck_time_precision(mut p: ValParser, timestamp: bool) fails { ValError } {
+    let precision = false
+    if val_take(mut p, "(") {
+        if timestamp && !val_matches(p, ")") {
+            let _ = val_duck_integer_constant(mut p, .Timestamp)?
+            precision = true
+            let _ = val_take(mut p, ",")
+        }
+        val_need(mut p, ")")?
+    }
+    if val_take(mut p, "WITHOUT") || !precision && val_take(mut p, "WITH") {
+        val_need(mut p, "TIME")?
+        val_need(mut p, "ZONE")?
+    }
+}
+
+// The grammar has dedicated productions for a few standard type
+// spellings. Catalog aliases such as INT8 and DOUBLE use modifiers.
+priv fn val_duck_type_parameters(mut p: ValParser, start: u64) fails { ValError } {
+    let key = p.t[start].upper
+    // These aliases already encode the precision. DuckDB accepts
+    // empty parentheses, but binding fails for any extra modifier.
+    if val_duck_timestamp(key, p.dialect) {
+        let _ = val_pair(mut p, "(", ")")
+        return
+    }
+    match key {
+        "INT" | "INTEGER" | "BIGINT" | "SMALLINT" | "BOOLEAN" | "REAL" => (),
+        "DOUBLE" if val_matches(p, "PRECISION") => p.i += 1,
+        "TIME" | "TIMESTAMP" => val_duck_time_precision(mut p, key == "TIMESTAMP")?,
+        "BIT" => {
+            let _ = val_take(mut p, "VARYING")
+            if val_take(mut p, "(") { val_expr_list(mut p)?; val_need(mut p, ")")? }
+        },
+        "FLOAT" => {
+            if val_take(mut p, "(") {
+                if !val_kind(p, "number") { fail val_expected(p, "a numeric precision") }
+                p.i += 1
+                val_need(mut p, ")")?
+            }
+        },
+        "GEOMETRY" => {
+            if val_take(mut p, "(") {
+                val_duck_modifier(mut p, .Constant)?
+                val_need(mut p, ")")?
+            }
+        },
+        "NATIONAL" | "NCHAR" | "CHAR" | "CHARACTER" | "VARCHAR" => {
+            if key == "NATIONAL" && !val_take(mut p, "CHAR") { val_need(mut p, "CHARACTER")? }
+            if !p.t[start].word("VARCHAR") { let _ = val_take(mut p, "VARYING") }
+            val_duck_modifiers(mut p, .Length)?
+        },
+        "NUMERIC" => {
+            if !val_pair(mut p, "(", ")") { val_numeric_precision(mut p)? }
+        },
+        _ => val_duck_modifiers(mut p)?,
+    }
+}
+
+// A BIT length can itself contain calls. Check that a literal follows
+// before parsing any arguments, or nested calls would each be visited
+// twice. The actual type parser validates every modifier and dimension.
+priv fn val_duck_prefix_candidate(p: ValParser, start: u64) -> bool {
+    let i = p.i
+    if p.t[start].word("BIT") && val_matches(p, "VARYING") { i += 1 }
+    else if val_matches(p, ".") {
+        if start > 0 && p.t[start - 1].text == "." { return false }
+        while i + 1 < p.t.len() && p.t[i].text == "." && p.t[i + 1].ident() { i += 2 }
+    }
+    if val_at(p.t, i) == "(" {
+        let depth = p.t[i].depth
+        i += 1
+        while i < p.t.len() && p.t[i].depth > depth { i += 1 }
+        if val_at(p.t, i) != ")" { return false }
+        i += 1
+    }
+    while val_at(p.t, i) is "[" | "ARRAY" {
+        if p.t[i].text == "[" {
+            i += 1
+            while i < p.t.len() && (p.t[i].kind == "number" || (p.t[i].text is "(" | ")" | "-")) { i += 1 }
+            if val_at(p.t, i) != "]" { return false }
+        }
+        i += 1
+    }
+    val_duck_string_at(p.t, i)
+}

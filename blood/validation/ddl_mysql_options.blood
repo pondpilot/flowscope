@@ -1,0 +1,117 @@
+namespace flowscope
+
+// The server restricts ternary options to 0, 1 and DEFAULT. MariaDB's
+// PAGE_CHECKSUM, TRANSACTIONAL and SEQUENCE instead treat any nonzero
+// number as true. Row sizes use the decimal-only ulonglong_num grammar.
+priv fn val_mysql_table_number(mut p: ValParser, key: str) fails { ValError } {
+    val_mysql_equal(mut p)
+    let mysql = p.dialect == "mysql"
+    let ternary = key is "PACK_KEYS" | "STATS_AUTO_RECALC" | "STATS_PERSISTENT"
+    if (ternary || (key is "STATS_SAMPLE_PAGES" | "PAGE_CHECKSUM" | "TRANSACTIONAL" | "SEQUENCE")) &&
+        val_take(mut p, "DEFAULT") { return }
+    // The public grammar also accepts bound AUTO_INCREMENT seeds.
+    if key == "AUTO_INCREMENT" && val_matches(p, ":") { val_ddl_number(mut p, false)?; return }
+    if ((key is "MAX_ROWS" | "MIN_ROWS" | "AUTO_INCREMENT") ||
+        mysql && (key is "AVG_ROW_LENGTH" | "KEY_BLOCK_SIZE")) && val_mysql_hex_literal(p) {
+        fail val_expected(p, "literal number")
+    }
+    let n = val_mysql_ulong(mut p)?
+    if ternary && n > 1 || (key == "STATS_SAMPLE_PAGES" && (n == 0 || n > 65535)) ||
+        (mysql && (key == "KEY_BLOCK_SIZE" && n > 65535 || key == "AVG_ROW_LENGTH" && n > 4294967295)) {
+        p.i -= 1
+        fail val_expected(p, "number within the table option's range")
+    }
+}
+
+priv fn val_mysql_table_option(mut p: ValParser) -> bool fails { ValError } {
+    let mysql = p.dialect == "mysql"
+    let maria = p.dialect == "mariadb"
+    let key = val_key(p).to_owned()
+    if val_take(mut p, "ROW_FORMAT") {
+        val_mysql_equal(mut p)
+        if !(val_key(p) is "DEFAULT" | "DYNAMIC" | "FIXED" | "COMPRESSED" | "REDUNDANT" | "COMPACT") &&
+            (mysql || !val_matches(p, "PAGE")) { fail val_expected(p, "row format") }
+        p.i += 1
+    } else if val_take(mut p, "ENGINE") || (mysql && val_take(mut p, "SECONDARY_ENGINE")) {
+        val_mysql_equal(mut p)
+        if key == "SECONDARY_ENGINE" && val_take(mut p, "NULL") { return true }
+        if !val_ident_at(p) && !val_plain_literal(p) { fail val_expected(p, "Token::Word") }
+        if mysql || maria { val_mysql_ident_or_text(mut p)? }
+        else { p.i += 1 }
+    } else if val_take(mut p, "COMMENT") {
+        val_mysql_equal(mut p)
+        if mysql || maria { let _ = val_mysql_string_value(mut p)? }
+        else { val_ddl_quoted(mut p)? }
+    } else if !mysql && !maria {
+        if !(key is "AUTO_INCREMENT" | "MAX_ROWS" | "MIN_ROWS" | "AVG_ROW_LENGTH" |
+            "KEY_BLOCK_SIZE" | "STATS_SAMPLE_PAGES") { return val_plain_table_option(mut p)? }
+        p.i += 1
+        val_mysql_equal(mut p)
+        if key == "STATS_SAMPLE_PAGES" && val_take(mut p, "DEFAULT") { return true }
+        val_ddl_number(mut p, false)?
+    } else if (key is "AUTO_INCREMENT" | "MAX_ROWS" | "MIN_ROWS" | "AVG_ROW_LENGTH" | "KEY_BLOCK_SIZE" |
+        "STATS_SAMPLE_PAGES" | "PACK_KEYS" | "STATS_AUTO_RECALC" | "STATS_PERSISTENT" | "CHECKSUM" |
+        "TABLE_CHECKSUM" | "DELAY_KEY_WRITE") || (maria && (key is "PAGE_CHECKSUM" | "TRANSACTIONAL" | "SEQUENCE")) {
+        p.i += 1
+        val_mysql_table_number(mut p, key)?
+    } else if val_pair(mut p, "DATA", "DIRECTORY") || val_pair(mut p, "INDEX", "DIRECTORY") ||
+        val_take(mut p, "PASSWORD") || val_take(mut p, "CONNECTION") ||
+        (mysql && (val_take(mut p, "COMPRESSION") || val_take(mut p, "ENCRYPTION"))) {
+        val_mysql_equal(mut p)
+        let _ = val_mysql_string_value(mut p)?
+    } else if mysql && (val_take(mut p, "ENGINE_ATTRIBUTE") || val_take(mut p, "SECONDARY_ENGINE_ATTRIBUTE")) {
+        val_mysql_engine_attribute(mut p, p.lint_extensions)?
+    } else if mysql && val_take(mut p, "AUTOEXTEND_SIZE") {
+        val_mysql_equal(mut p)
+        val_mysql_size(mut p)?
+    } else if mysql && val_pair(mut p, "START", "TRANSACTION") { return true }
+    else if maria && val_triple(mut p, "WITH", "SYSTEM", "VERSIONING") { return true }
+    else if maria && p.lint_extensions && !(val_next(p) is "=" | ":=") &&
+        (key is "ENCRYPTED" | "IETF_QUOTES" | "ENCRYPTION_KEY_ID" | "PAGE_COMPRESSED" | "PAGE_COMPRESSION_LEVEL") {
+        // SQLFluff permits these engine-specific options without '='.
+        p.i += 1
+        if key is "ENCRYPTED" | "IETF_QUOTES" {
+            if !val_take(mut p, "YES") { val_need(mut p, "NO")? }
+        } else if key == "PAGE_COMPRESSED" { val_mysql_bounded_uint(mut p, 1)? }
+        else if key == "PAGE_COMPRESSION_LEVEL" { val_mysql_bounded_uint(mut p, 9)? }
+        else { val_mysql_bounded_uint(mut p, std.u64.MAX)? }
+    }
+    else if key == "UNION" { return val_plain_table_option(mut p)? }
+    else if val_take(mut p, "INSERT_METHOD") {
+        val_mysql_equal(mut p)
+        if !val_take(mut p, "FIRST") && !val_take(mut p, "LAST") { val_need(mut p, "NO")? }
+    } else if val_take(mut p, "TABLESPACE") {
+        if mysql { val_mysql_equal(mut p) }
+        val_mysql_identifier(mut p)?
+    } else if val_take(mut p, "STORAGE") {
+        if val_take(mut p, "=") || val_take(mut p, ":=") {
+            if val_kind(p, "string") { fail val_expected(p, "Token::Word") }
+            fail val_error(p, "STORAGE requires DISK or MEMORY without an assignment operator")
+        }
+        if !val_take(mut p, "DISK") { val_need(mut p, "MEMORY")? }
+    } else {
+        let marked = val_take(mut p, "DEFAULT")
+        if !val_mysql_charset(mut p) && !val_take(mut p, "COLLATE") {
+            if marked { p.i -= 1 }
+            return val_mariadb_engine_option(mut p)?
+        }
+        val_mysql_equal(mut p)
+        val_mysql_charset_value(mut p, maria || p.lint_extensions)?
+    }
+    true
+}
+
+priv fn val_mysql_table_options(mut p: ValParser, alter: bool) fails { ValError } {
+    let required = false
+    while val_mysql_table_option(mut p)? {
+        required = !alter && val_take(mut p, ",")
+    }
+    if required { fail val_expected(p, "table option") }
+}
+
+priv fn val_mysql_layout(mut p: ValParser, alter: bool) -> bool fails { ValError } {
+    let start = p.i
+    val_mysql_table_options(mut p, alter)?
+    if val_pair(mut p, "PARTITION", "BY") { val_mysql_partition_layout(mut p)? }
+    p.i > start
+}

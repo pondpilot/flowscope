@@ -1,5 +1,77 @@
 namespace flowscope
 
+test "SQL/XML predicates, XPath arrays and serialized outputs have dialect-specific types" {
+    for dialect in ["postgres", "oracle"] {
+        assert infer_test_type("XMLEXISTS('/r' PASSING t.doc)", dialect) == .Some("BOOLEAN")
+        assert infer_test_type("app.xmlserialize(t.x)", dialect).is_none()
+    }
+    assert infer_test_type("XMLSERIALIZE(CONTENT x AS TEXT NO INDENT)", "postgres") == .Some("TEXT")
+    assert infer_test_type("XMLSERIALIZE(DOCUMENT x INDENT SIZE = 2)", "oracle") == .Some("TEXT")
+    assert infer_test_type("XMLSERIALIZE(CONTENT x AS BLOB ENCODING 'UTF-8')", "oracle") == .Some("BINARY")
+    assert infer_test_type("XPATH('/r', x)", "postgres") == .Some("ARRAY")
+    assert infer_test_type("XPATH_EXISTS('/r', x)", "postgres") == .Some("BOOLEAN")
+    assert infer_test_type("XML_IS_WELL_FORMED_DOCUMENT(raw)", "postgres") == .Some("BOOLEAN")
+    assert infer_test_type("XPATH_EXISTS('/r', x)", "oracle").is_none()
+}
+
+test "two comparison symbols still infer a boolean result" {
+    assert infer_test_issues("x BETWEEN SYMMETRIC (a = NULL) AND b", "dremio").len() == 1
+    assert infer_test_type("1 + 2 ! < 3", "mssql") == .Some("BOOLEAN")
+    assert infer_test_type("a < > b", "fabric") == .Some("BOOLEAN")
+    assert infer_test_type("a ^ = b", "oracle") == .Some("BOOLEAN")
+    assert infer_test_type("IF a ^= b THEN 'x' ELSE 'y' ENDIF", "exasol") == .Some("TEXT")
+    assert infer_test_type("x NOT REGEXP_LIKE 'pat'", "exasol") == .Some("BOOLEAN")
+    let issues = infer_test_issues("a ! = NULL", "mssql")
+    assert issues.len() == 1 && issues[0].message.contains("IS NOT NULL")
+}
+
+test "SingleStore extraction and casts and Vertica null casts infer result types" {
+    assert infer_test_type("doc::payload", "singlestore") == .Some("JSON")
+    assert infer_test_type(r"doc::payload::$label", "singlestore") == .Some("TEXT")
+    assert infer_test_type("doc::%cost", "singlestore") == .Some("FLOAT")
+    assert infer_test_type("doc::?items", "singlestore") == .Some("BOOLEAN")
+    assert infer_test_type("x !:> INTEGER", "singlestore") == .Some("INTEGER")
+    assert infer_test_type("x::!FLOAT", "vertica") == .Some("FLOAT")
+}
+
+test "DuckDB continued strings, nanosecond types and aggregate states" {
+    assert infer_test_type("TIME_NS '01:00:00.000000001'", "duckdb") == .Some("TIME")
+    assert infer_test_type("x::TIMESTAMPTZ_NS", "duckdb") == .Some("TIMESTAMP")
+    assert infer_test_type("'x'\n'y'", "duckdb") == .Some("TEXT")
+    assert infer_test_type("sum(i) EXPORT_STATE", "duckdb").is_none()
+}
+
+test "qualified array and long types retain their category" {
+    assert infer_test_type("TIMESTAMP_MS '2024-01-31'", "duckdb") == .Some("TIMESTAMP")
+    assert infer_test_type("ts::TIMESTAMP_NS", "duckdb") == .Some("TIMESTAMP")
+    assert infer_test_type("CAST(t AS TIMESTAMP_US)", "duckdb") == .Some("TIMESTAMP")
+    assert infer_test_type("CAST(t AS TIMESTAMP_US)", "postgres").is_none()
+    assert infer_test_type("CAST(x AS money ARRAY)", "postgres") == .Some("ARRAY")
+    assert infer_test_type("CAST(x AS ARRAY[INT, 3])", "vertica") == .Some("ARRAY")
+    assert infer_test_type("CAST(x AS LONG VARCHAR(10000))", "vertica") == .Some("TEXT")
+    assert infer_test_type("CAST(x AS LONG VARBINARY)", "vertica") == .Some("BINARY")
+}
+
+test "Spark local and unzoned timestamp literals infer timestamps" {
+    for dialect in ["sparksql", "databricks"] {
+        assert infer_test_type("TIMESTAMP_LTZ '1970-01-01'", dialect) == .Some("TIMESTAMP")
+        assert infer_test_type("TIMESTAMP_NTZ '2020-03-01'", dialect) == .Some("TIMESTAMP")
+    }
+}
+
+test "BigQuery chunked literals retain their value types" {
+    assert infer_test_type(r#"'foo'/* gap */r"bar""#, "bigquery") == .Some("TEXT")
+    assert infer_test_type("b'1' b'2'", "bigquery") == .Some("BINARY")
+    assert infer_test_type("DATE '2020' '-10-01'", "bigquery") == .Some("DATE")
+}
+
+test "typed BigQuery array values infer ARRAY without swallowing a trailing operation" {
+    assert infer_test_type("ARRAY<INT64>[]", "bigquery") == .Some("ARRAY")
+    assert infer_test_type("ARRAY<STRUCT<id INT64, value STRING>>[STRUCT(t.id, t.value)]", "bigquery") == .Some("ARRAY")
+    assert infer_test_type("ARRAY<INT64>[1][OFFSET(0)]", "bigquery").is_none()
+    assert infer_test_type("ARRAY<INT64>[1] = ARRAY<INT64>[]", "bigquery") == .Some("BOOLEAN")
+}
+
 priv fn infer_test_type(sql: str, dialect: str) -> Option<str> {
     let tokens = lex(sql, dialect)
     infer_expr_type(tokens, 0, tokens.len(), dialect)
@@ -22,6 +94,11 @@ test "half-open inference ranges include only the requested expression" {
 }
 
 test "literal types follow sqlparser value variants" {
+    assert infer_test_type("CURRENT DATE", "db2") == .Some("DATE")
+    assert infer_test_type("CURRENT TIME", "db2") == .Some("TIME")
+    assert infer_test_type("CURRENT TIMESTAMP", "db2") == .Some("TIMESTAMP")
+    assert infer_test_type("CURRENT MEMBER = 1", "db2") == .Some("BOOLEAN")
+    assert infer_test_type("'a'\n'b'", "postgres") == .Some("TEXT")
     assert infer_test_type("123", "generic") == .Some("FLOAT")
     assert infer_test_type("1.0e-7", "generic") == .Some("FLOAT")
     assert infer_test_type("'it''s SQL'", "generic") == .Some("TEXT")
@@ -31,6 +108,11 @@ test "literal types follow sqlparser value variants" {
     assert infer_test_type("null", "postgres").is_none()
     assert infer_test_type(r"$1", "postgres").is_none()
     assert infer_test_type("0xFF", "generic").is_none()
+    assert infer_test_type("0x_FF", "postgres") == .Some("FLOAT")
+    assert infer_test_type("0X1p-4", "clickhouse") == .Some("FLOAT")
+    assert infer_test_type("0XFF", "mssql").is_none()
+    assert infer_test_type("CAST(x AS NATIONAL CHAR(12))", "mssql") == .Some("TEXT")
+    assert infer_test_type("CAST(x AS BINARY VARYING(10))", "redshift") == .Some("BINARY")
     assert infer_test_type("a.b", "generic").is_none()
     assert infer_test_type("'x'\n'foo'\n'bar'", "redshift") == .Some("TEXT")
     assert infer_test_type("DATE '2020'\n'-01-02'", "redshift") == .Some("DATE")
@@ -49,6 +131,7 @@ test "operator inference follows precedence, nesting and numeric promotion" {
 }
 
 test "nested CASE and coalesce choose the first known result" {
+    assert infer_test_type("CASE ELSE 'zero' END", "ansi") == .Some("TEXT")
     let sql = "CASE x WHEN 1 THEN NULL WHEN 2 THEN CASE WHEN y > 0 THEN 'yes' END ELSE 9 END"
     assert infer_test_type(sql, "generic") == .Some("TEXT")
     assert infer_test_type("CASE WHEN true THEN NULL ELSE NULL END", "generic").is_none()
@@ -68,8 +151,27 @@ test "keywords used as identifiers keep their operators and function arguments" 
     assert infer_test_type("CASE WHEN when.ok THEN then.x ELSE 1 END", "generic") == .Some("FLOAT")
 }
 
+test "DuckDB interval identifiers leave the predicate or arithmetic operator visible" {
+    assert infer_test_type("interval + 1", "duckdb") == .Some("FLOAT")
+    assert infer_test_type("interval < 0", "duckdb") == .Some("BOOLEAN")
+    let predicate = lex("interval IS NULL", "duckdb")
+    assert infer_root(predicate, 0, predicate.len(), "duckdb") == 1
+}
+
+test "lint-only casts and Trino static method names do not imply a type" {
+    for dialect in ["sqlite", "trino"] {
+        assert infer_test_type("x::INT", dialect).is_none()
+        assert infer_test_type("CAST(x AS INT)", dialect) == .Some("INTEGER")
+    }
+    check_val_accept("SELECT app.custom::decimal(5)", "trino")
+    assert infer_test_type("app.custom::decimal(5)", "trino").is_none()
+}
+
 test "interval prefixes stop binding at the qualifier" {
-    for dialect in ["generic", "postgres", "sqlite", "duckdb"] {
+    // SQLite has neither typed intervals nor postfix casts.
+    assert infer_test_type("INTERVAL -1 DAY::INT", "sqlite").is_none()
+    assert infer_test_type("CAST(-1 AS INT)", "sqlite") == .Some("INTEGER")
+    for dialect in ["generic", "postgres", "duckdb"] {
         assert infer_test_type("INTERVAL -s.n::INT DAY", dialect).is_none()
         assert infer_test_type("INTERVAL -1 DAY::INT", dialect) == .Some("INTEGER")
         assert infer_test_type("INTERVAL ~n DAY * 2", dialect) == .Some("FLOAT")
@@ -79,6 +181,7 @@ test "interval prefixes stop binding at the qualifier" {
 }
 
 test "MySQL BINARY distinguishes a cast operand from a function call or alias" {
+    assert infer_test_type("WEIGHT_STRING(v AS CHAR(4))", "mysql") == .Some("BINARY")
     assert infer_test_type("BINARY(16) x + 1", "mysql") == .Some("BINARY")
     assert infer_test_type("BINARY(16) +x", "mysql") == .Some("BINARY")
     assert infer_test_type("BINARY(x) + 1", "mysql") == .Some("FLOAT")
@@ -201,6 +304,8 @@ test "function inference respects argument rules, modifiers, and window clauses"
     }
     assert infer_test_type("MAX(1)('str')", "clickhouse") == .Some("TEXT")
     assert infer_test_issues("COUNT(1 = NULL)(x)", "clickhouse").is_empty()
+    assert infer_test_issues("s.IDENTIFIER(:fn)(x = NULL)", "databricks").len() == 1
+    assert infer_test_issues("IDENTIFIER(:db).IDENTIFIER(:fn)(x = NULL)", "databricks").len() == 1
 }
 
 test "argument ranges distinguish names from qualified references and binary operators" {
@@ -263,6 +368,12 @@ test "a binary operator can span multiple tokens before the right operand" {
         assert infer_root(tokens, 0, tokens.len(), "generic") == 1
         assert infer_rhs_start(tokens, 1, tokens.len(), "generic") == tokens.len() - 1
     }
+    let explicit = lex("OPERATOR(ext.|@|) t.a + t.b", "postgres")
+    assert infer_root(explicit, 0, explicit.len(), "postgres") == 0
+    assert infer_rhs_start(explicit, 0, explicit.len(), "postgres") == 6
+    assert infer_test_issues("OPERATOR(ext.|@|) (x = NULL)", "postgres").len() == 1
+    let prefix = lex("|@| t.a + t.b", "postgres")
+    assert infer_root(prefix, 0, prefix.len(), "postgres") == 0
     assert infer_test_type("x <-> y * 2", "generic").is_none()
     assert infer_test_type("x COLLATE c::TEXT", "postgres") == .Some("TEXT")
     assert infer_test_issues("(x = NULL) &> (y = NULL)", "postgres").len() == 2
@@ -278,4 +389,31 @@ test "quantified comparisons and time zone operands respect their expression bou
     assert infer_test_type("flag = ANY(SELECT 1) + 1", "generic").is_none()
     assert infer_test_type("1 AT TIME ZONE -COUNT(t.val)", "postgres").is_none()
     assert infer_test_issues("1 AT TIME ZONE -COUNT(x = NULL)", "postgres").is_empty()
+}
+
+test "coalescing uses the first known type and adjacency returns a boolean" {
+    assert infer_test_type("a ?? b ?? 'unknown'", "generic") == .Some("TEXT")
+    assert infer_test_type("a ?? 1 + 2", "generic") == .Some("FLOAT")
+    assert infer_test_type("a -|- b", "generic") == .Some("BOOLEAN")
+    assert infer_test_type("a GLOB b", "duckdb") == .Some("BOOLEAN")
+}
+
+test "Spark string chunks and timestamp types keep their scalar types" {
+    assert infer_test_type(r#"'a' "b" R'c'"#, "sparksql") == .Some("TEXT")
+    assert infer_test_type("R'raw'", "sparksql") == .Some("TEXT")
+    assert infer_test_type("CAST(x AS TIMESTAMP_LTZ(6))", "sparksql") == .Some("TIMESTAMP")
+    assert infer_test_type("CAST(x AS TIME(9))", "sparksql") == .Some("TIME")
+    let shift = lex("n >>> bits", "sparksql")
+    assert infer_rhs_start(shift, 1, shift.len(), "sparksql") == 3
+}
+
+test "Spark binary strings and comparisons with ordinary calls" {
+    assert infer_test_type("X'00'", "sparksql") == .Some("BINARY")
+    assert infer_test_type("X '00'", "sparksql") == .Some("BINARY")
+    assert infer_test_type("x = any(y)", "sparksql") == .Some("BOOLEAN")
+}
+
+test "ClickHouse nonfinite literals and typographic string literals" {
+    for literal in ["nan", "-INF", "Infinity"] { assert infer_test_type(literal, "clickhouse") == .Some("FLOAT") }
+    assert infer_test_type("‘á’", "clickhouse") == .Some("TEXT")
 }

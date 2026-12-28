@@ -1,0 +1,243 @@
+namespace flowscope
+
+// FEDERATION can itself be the database name. Only a following
+// federation identifier opens the distribution-key form of USE.
+priv fn val_mssql_use(mut p: ValParser) fails { ValError } {
+    let start = p.i - 1
+    let federation = val_matches(p, "FEDERATION")
+    if p.lint_extensions && !federation { val_name(mut p)?; return }
+    val_mssql_source_ident(mut p)?
+    if !federation || !val_kind(p, "word") || val_mssql_source_reserved(val_key(p)) { return }
+    if !val_pair(mut p, "ROOT", "WITH") {
+        if !val_next_is(p, "(") { return }
+        val_mssql_source_ident(mut p)?
+        val_need(mut p, "(")?
+        val_mssql_source_ident(mut p)?
+        val_need(mut p, "=")?
+        val_mssql_command_value(mut p)?
+        val_need(mut p, ")")?
+        val_need(mut p, "WITH")?
+        val_need(mut p, "FILTERING")?
+        val_need(mut p, "=")?
+        val_mssql_ddl_switch(mut p)?
+        val_need(mut p, ",")?
+    }
+    val_need(mut p, "RESET")?
+    // USE FEDERATION must occupy its own batch. Extra semicolons are
+    // harmless, but only GO can separate it from another statement.
+    while start > 0 && p.t[start - 1].text == ";" { start -= 1 }
+    let end = p.i
+    while end < p.t.len() && p.t[end].text == ";" { end += 1 }
+    if start > 0 && p.t[start - 1].kind != "batch" || end < p.t.len() && p.t[end].kind != "batch" {
+        fail val_error(p, "USE FEDERATION must be the only statement in its batch")
+    }
+}
+
+priv fn val_mssql_key_command(mut p: ValParser) fails { ValError } {
+    let open = val_matches(p, "OPEN")
+    p.i += 1
+    if !open && val_take(mut p, "ALL") {
+        val_need(mut p, "SYMMETRIC")?
+        val_need(mut p, "KEYS")?
+        return
+    }
+    let master = val_take(mut p, "MASTER")
+    if !master { val_need(mut p, "SYMMETRIC")? }
+    val_need(mut p, "KEY")?
+    if !master { val_ident(mut p)? }
+    if !open { return }
+    val_need(mut p, "DECRYPTION")?
+    val_need(mut p, "BY")?
+    if !master && !val_matches(p, "PASSWORD") {
+        if val_take(mut p, "SYMMETRIC") { val_need(mut p, "KEY")?; val_ident(mut p)?; return }
+        if !val_take(mut p, "CERTIFICATE") {
+            val_need(mut p, "ASYMMETRIC")?
+            val_need(mut p, "KEY")?
+        }
+        val_ident(mut p)?
+        if !val_take(mut p, "WITH") { return }
+    }
+    val_need(mut p, "PASSWORD")?
+    val_need(mut p, "=")?
+    val_mssql_string_arg(mut p)?
+}
+
+// An ordinary UPDATE can target a table named statistics, including with
+// an alias. Its SET clause takes precedence over the utility spelling.
+priv fn val_mssql_update_statistics(t: [Token], i: u64, dialect: str) -> bool {
+    if dialect_family(dialect) != "mssql" || val_at(t, i + 1) != "STATISTICS" ||
+        (val_at(t, i + 2) is "SET" | "AS") || val_at(t, i + 3) == "SET" { return false }
+    if val_at(t, i + 2) != "." { return true }
+    // An omitted schema in UPDATE STATISTICS .t starts with the
+    // same tokens as the qualified DML target in UPDATE statistics.t.
+    let p = ValParser { t, i: i + 2, dialect, sql: "" }
+    if (try val_mssql_object_name(mut p)).is_err() { return false }
+    !(val_key(p) is "." | "SET" | "AS") && !val_next_is(p, "SET") && !(val_has_pair(p, "WITH", "("))
+}
+
+priv fn val_mssql_statistics(mut p: ValParser) fails { ValError } {
+    p.i += 2
+    if val_matches(p, "WITH") { fail val_expected(p, "table name") }
+    val_mssql_object_name(mut p)?
+    if val_matches(p, "(") { val_mssql_name_list(mut p)? }
+    else if val_ident_at(p) && !(val_key(p) is "WITH" | "ELSE" | "END") && !val_mssql_statement_start(p) {
+        val_mssql_source_ident(mut p)?
+    }
+    val_mssql_statistics_options(mut p, true)?
+}
+
+// UPDATE adds subset selection, partition resampling and cardinality
+// estimates. CREATE and UPDATE share sampling, streams and switches.
+priv fn val_mssql_statistics_options(mut p: ValParser, update: bool) fails { ValError } {
+    if !val_take(mut p, "WITH") { return }
+    let method = false
+    loop {
+        if (val_key(p) is "FULLSCAN" | "SAMPLE") || update && val_matches(p, "RESAMPLE") {
+            if method { fail val_expected(p, "one sampling method") }
+            method = true
+            if val_take(mut p, "SAMPLE") {
+                val_mssql_integer(mut p)?
+                if !val_take(mut p, "ROWS") { val_need(mut p, "PERCENT")? }
+            } else if val_take(mut p, "RESAMPLE") { val_mssql_partition_ranges(mut p, true)? }
+            else { p.i += 1 }
+        } else if update && (val_key(p) is "ALL" | "COLUMNS" | "INDEX") {
+            p.i += 1
+        } else if (val_key(p) is "INCREMENTAL" | "AUTO_DROP") ||
+            (update || p.dialect == "mssql") && val_matches(p, "PERSIST_SAMPLE_PERCENT") {
+            p.i += 1
+            val_need(mut p, "=")?
+            val_mssql_ddl_switch(mut p)?
+        } else if val_take(mut p, "STATS_STREAM") {
+            val_need(mut p, "=")?
+            val_mssql_binary(mut p, true)?
+        } else if update && val_take(mut p, "MAXDOP") {
+            val_need(mut p, "=")?
+            val_mssql_integer(mut p)?
+        } else if update && (val_key(p) is "ROWCOUNT" | "PAGECOUNT") {
+            p.i += 1
+            val_need(mut p, "=")?
+            val_mssql_numeric(mut p, true)?
+        } else if !val_take(mut p, "NORECOMPUTE") { fail val_expected(p, "statistics option") }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_mssql_maintenance(mut p: ValParser) fails { ValError } {
+    let start = p.i
+    p.i += 1
+    match p.t[start].upper {
+        "DBCC" => val_mssql_dbcc(mut p)?,
+        "LINENO" => val_mssql_integer(mut p)?,
+        "CHECKPOINT" => { if val_kind(p, "number") { val_mssql_integer(mut p)? } },
+        "RECONFIGURE" => { let _ = val_pair(mut p, "WITH", "OVERRIDE") },
+        _ => {
+            val_need(mut p, "TRIGGER")?
+            if !val_take(mut p, "ALL") { val_ddl_name_list(mut p)? }
+            val_need(mut p, "ON")?
+            if !val_take(mut p, "DATABASE") && !val_pair(mut p, "ALL", "SERVER") { val_name(mut p)? }
+        },
+    }
+}
+
+priv fn val_mssql_dbcc(mut p: ValParser) fails { ValError } {
+    let command = p.i
+    let (min, max): (u64, u64) = match val_key(p) {
+        "PROCCACHE" | "USEROPTIONS" | "DROPCLEANBUFFERS" | "FLUSHAUTHCACHE" | "FREESESSIONCACHE" => (0, 0),
+        "OPENTRAN" | "CHECKCATALOG" | "CHECKCONSTRAINTS" | "FREEPROCCACHE" | "HELP" => (0, 1),
+        "SHOWCONTIG" | "CHECKALLOC" | "CHECKDB" | "CHECKFILEGROUP" => (0, 2),
+        "INPUTBUFFER" | "OUTPUTBUFFER" | "SQLPERF" | "CHECKTABLE" | "FREESYSTEMCACHE" => (1, 2),
+        "SHOW_STATISTICS" | "CLONEDATABASE" => (2, 2),
+        "CHECKIDENT" | "DBREINDEX" | "SHRINKDATABASE" | "SHRINKFILE" | "UPDATEUSAGE" => (1, 3),
+        "CLEANTABLE" => (2, 3),
+        "INDEXDEFRAG" => (2, 4),
+        "TRACEON" | "TRACEOFF" => (1, std.u64.MAX),
+        "TRACESTATUS" => (0, std.u64.MAX),
+        _ => fail val_expected(p, "DBCC command"),
+    }
+    p.i += 1
+    if min == 0 && val_mssql_grouped_select(p) { return }
+    if val_take(mut p, "(") {
+        let count: u64 = 0
+        if !val_matches(p, ")") {
+            loop {
+                if count == max { fail val_expected(p, ")") }
+                if p.lint_extensions && p.t[command].word("HELP") && val_matches(p, "?") { p.i += 1 }
+                else { val_mssql_dbcc_argument(mut p)? }
+                count += 1
+                if !val_take(mut p, ",") { break }
+            }
+        }
+        if count < min { fail val_expected(p, "another DBCC argument") }
+        val_need(mut p, ")")?
+    } else if min > 0 { fail val_expected(p, "(") }
+    if !val_take(mut p, "WITH") { return }
+    // JOIN is a separate list form for the header and density rowsets.
+    if p.t[command].word("SHOW_STATISTICS") && val_next_is(p, "JOIN") {
+        loop {
+            if !val_take(mut p, "STAT_HEADER") { val_need(mut p, "DENSITY_VECTOR")? }
+            if !val_take(mut p, "JOIN") { return }
+        }
+    }
+    loop {
+        if val_take(mut p, "MAXDOP") {
+            val_need(mut p, "=")?
+            val_mssql_integer(mut p)?
+        } else if (val_key(p) is "NO_INFOMSGS" | "TABLERESULTS") ||
+            val_mssql_dbcc_option(p.t[command].upper, val_key(p)) { p.i += 1 }
+        else { fail val_expected(p, "DBCC option") }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_mssql_dbcc_argument(mut p: ValParser) fails { ValError } {
+    if val_kind(p, "word") && val_next_is(p, "=") {
+        val_mssql_source_ident(mut p)?
+        p.i += 1
+    }
+    if !val_matches(p, "NULL") && (val_kind(p, "word") || val_kind(p, "quoted")) {
+        val_mssql_ident_or_variable(mut p)?
+    } else { val_mssql_constant(mut p)? }
+}
+
+priv fn val_mssql_dbcc_option(command: view str, key: view str) -> bool {
+    match command {
+        "SHOWCONTIG" => key is "FAST" | "ALL_INDEXES" | "ALL_LEVELS" | "NO_INFOMSGS" | "COUNT_PAGES",
+        "SHOW_STATISTICS" => key is "STAT_HEADER" | "DENSITY_VECTOR" | "HISTOGRAM" | "HISTOGRAM_STEPS" | "STATS_STREAM",
+        "CHECKCONSTRAINTS" => key is "ALL_CONSTRAINTS" | "ALL_ERRORMSGS",
+        "CHECKDB" | "CHECKTABLE" | "CHECKFILEGROUP" | "CHECKALLOC" => key is "ALL_ERRORMSGS" |
+            "EXTENDED_LOGICAL_CHECKS" | "PHYSICAL_ONLY" | "TABLOCK" | "ESTIMATEONLY" | "DATA_PURITY",
+        "UPDATEUSAGE" => key == "COUNT_ROWS",
+        "FREESYSTEMCACHE" => key == "MARK_IN_USE_FOR_REMOVAL",
+        "CLONEDATABASE" => key is "NO_STATISTICS" | "NO_QUERYSTORE" | "VERIFY_CLONEDB" | "BACKUP_CLONEDB",
+        _ => false,
+    }
+}
+
+priv fn val_mssql_sensitivity(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    val_need(mut p, "SENSITIVITY")?
+    val_need(mut p, "CLASSIFICATION")?
+    val_need(mut p, "TO")?
+    val_ddl_name_list(mut p)?
+    val_need(mut p, "WITH")?
+    val_need(mut p, "(")?
+    loop {
+        if val_take(mut p, "RANK") {
+            val_need(mut p, "=")?
+            if !(val_key(p) is "NONE" | "LOW" | "MEDIUM" | "HIGH" | "CRITICAL") {
+                fail val_expected(p, "sensitivity rank")
+            }
+            p.i += 1
+        } else {
+            if !(val_key(p) is "LABEL" | "LABEL_ID" | "INFORMATION_TYPE" | "INFORMATION_TYPE_ID") {
+                fail val_expected(p, "sensitivity property")
+            }
+            p.i += 1
+            val_need(mut p, "=")?
+            if !val_kind(p, "string") { fail val_expected(p, "string literal") }
+            p.i += 1
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}

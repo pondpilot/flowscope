@@ -1,0 +1,146 @@
+namespace flowscope
+
+// In a joined UPDATE any factor can own an assignment. In both forms of
+// multi-table DELETE the target list names factors in the following join.
+// Only the current scope can provide a destination. In particular neither
+// a derived table nor an unresolved alias declares another physical table.
+priv fn dml_mysql_owner(ctx: Context, qualifier: Option<str>, column: str) -> Option<u64> {
+    let scope = ctx.scopes[ctx.scopes.len() - 1]
+    let owner: Option<u64> = .None
+    let key = if qualifier is .Some(raw) { normalize_table(ctx.reg, raw) } else { "" }
+    if qualifier.is_none() && scope.has_table_function { return .None }
+    for i in 0..scope.relations.len() {
+        let input = scope.relations[i]
+        if qualifier.is_some() {
+            if input.alias is .Some(alias) {
+                if normalize_identifier(ctx.reg, alias) != key { continue }
+            } else if input.canonical != key && simple_name(input.canonical) != key { continue }
+        } else if scope.relations.len() > 1 {
+            // An implied schema can be incomplete. A missing column in
+            // such a source cannot disambiguate an unqualified write.
+            if input.kind != "cte" && !schema_is_imported(ctx.reg, input.canonical) &&
+                !schema_is_ddl_seeded(ctx.reg, input.canonical) { return .None }
+            if !column_candidate(ctx, input, column, true) { continue }
+        }
+        if owner.is_some() || input.kind == "cte" { return .None }
+        owner = .Some(i)
+    }
+    owner
+}
+
+// Relations have already been read in source order. Promote just the
+// selected instance to a writer without registering a second read alias.
+priv fn dml_mysql_write(mut ctx: Context, owner: u64, delete: bool) -> str {
+    let depth = ctx.scopes.len() - 1
+    let target = ctx.scopes[depth].relations[owner].id.clone()
+    let canonical = ctx.scopes[depth].relations[owner].canonical.clone()
+    let kind = ctx.scopes[depth].relations[owner].kind.clone()
+    for i in 0..ctx.scopes[depth].relations.len() {
+        if !delete && i == owner { continue }
+        let source = ctx.scopes[depth].relations[i].id.clone()
+        let join: Option<str> = if delete { ctx.joins.lookup(source) } else { .None }
+        let operation: Option<str> = if join is .Some(name) { .Some("${name}_JOIN") }
+            else if delete { .None } else { .Some("JOIN") }
+        let condition: Option<str> = if delete { ctx.join_conditions.lookup(source) } else { .None }
+        add_edge(mut ctx, Edge {
+            source, target: target.clone(), edge_type: "data_flow", operation
+            join_type: join, join_condition: condition
+        })
+    }
+    dml_record_target(mut ctx, canonical, kind, .Some(target.clone()))
+    target
+}
+
+// Incoming row aliases on INSERT are values, never additional source
+// tables. A scalar query, whether in SET or ON DUPLICATE KEY UPDATE, owns
+// a separate projection and may supply a field to the destination.
+priv fn dml_mysql_value(mut ctx: Context, t: Vec<Token>, range: Span, target: Option<str>, name: str, insert: bool) {
+    let a = range.start
+    let b = range.end
+    let .Some(id) = target else { analyze_expression(mut ctx, t, a, b, ""); return }
+    let output = column_id(target, name)
+    dml_column(mut ctx, target, name, .None)
+    if a + 1 == b && (t[a].word("DEFAULT") || ctx.reg.dialect == "mariadb" && t[a].word("IGNORE")) { return }
+    for query in rel_expression_queries(t, a, b, ctx.reg.dialect) {
+        let input = rel_derived_query(mut ctx, t, query.start, query.end, .None)
+        column_flow(mut ctx, input.id, id, .None, false)
+        if ctx.column_lineage && query.start == a + 1 && query.end + 1 == b && input.columns.len() == 1 {
+            column_flow(mut ctx, input.columns[0].node_id, output, .None, false)
+        }
+    }
+    if insert || !ctx.column_lineage {
+        expr_validate(mut ctx, t, a, b, "")
+        return
+    }
+    let expression: Option<str> = if projection_simple(t, a, b, ctx.reg.dialect) { .None }
+        else { .Some(format_sql(t, a, b, ctx.reg.dialect)) }
+    for reference in column_refs_with_warning(mut ctx, t, a, b) {
+        let resolved = column_match(ctx, reference, false)
+        column_report(mut ctx, reference, resolved)
+        let .Bound(owner) = resolved else { continue }
+        if owner.position.is_none() { continue }
+        let (source, approximate) = column_bound_source(mut ctx, owner, reference)
+        column_flow(mut ctx, source, output, expression, approximate)
+    }
+    check_expr_types(t, a, b, ctx.reg.dialect, ctx.index, mut ctx.issues, ctx.requested_dialect)
+}
+
+priv fn dml_mysql_assignments(mut ctx: Context, t: Vec<Token>, list: Span, insert: Option<str>) -> Map<u64, str> {
+    let writes: Map<u64, str> = []
+    for (a, b) in dml_list(t, list.start, list.end) {
+        let p = ValParser { t: t.view_of()[..b], i: a, sql: "", dialect: ctx.reg.dialect }
+        if (try val_mysql_dml_column(mut p)).is_err() || p.i + 1 >= b { continue }
+        let name = normalize_identifier(ctx.reg, unquote(t[p.i - 1].text))
+        let target = insert.clone()
+        if t[0].word("UPDATE") {
+            let qualifier: Option<str> = if p.i == a + 1 { .None }
+                else { .Some(rel_table_name(t, a, p.i - 2, ctx.reg.dialect)) }
+            if dml_mysql_owner(ctx, qualifier, name) is .Some(index) {
+                if !writes.contains(index) { writes.insert(index, dml_mysql_write(mut ctx, index, false)) }
+                target = writes.lookup(index)
+            }
+        }
+        let value = Span { start: p.i + 1, end: b }
+        dml_mysql_value(mut ctx, t, value, target, name, insert.is_some())
+    }
+    writes
+}
+
+// Conditions constrain every written table. Their scalar queries are
+// independent reads and never supply a value to an assignment column.
+priv fn dml_mysql_condition(mut ctx: Context, t: Vec<Token>, a: u64, b: u64, writes: Map<u64, str>) {
+    if a >= b { return }
+    for query in rel_expression_queries(t, a, b, ctx.reg.dialect) {
+        let input = rel_derived_query(mut ctx, t, query.start, query.end, .None)
+        for id in writes.values_view() { column_flow(mut ctx, input.id, id, .None, false) }
+    }
+    expr_validate(mut ctx, t, a, b, "")
+}
+
+priv fn dml_mysql_mutation(mut ctx: Context, t: Vec<Token>, ranges: DmlMutation) {
+    push_scope(mut ctx)
+    defer { pop_scope(mut ctx) }
+    let source = if ranges.explicit { ranges.source } else { ranges.target }
+    let items = rel_from_items(t, source.start, source.end, ctx.reg.dialect)
+    let writes: Map<u64, str> = []
+    if ranges.explicit {
+        dml_sources(mut ctx, t, items, .None, 0)
+        for (a, b) in dml_list(t, ranges.target.start, ranges.target.end) {
+            let end = if t[b - 1].text == "*" { b - 2 } else { b }
+            let name = rel_table_name(t, a, end, ctx.reg.dialect)
+            if dml_mysql_owner(ctx, .Some(name), "") is .Some(index) {
+                writes.insert(index, dml_mysql_write(mut ctx, index, true))
+            }
+        }
+    } else {
+        for item in items { dml_factor(mut ctx, t, item.start, item.end, .None, 0) }
+        writes = dml_mysql_assignments(mut ctx, t, ranges.values, .None)
+        for item in items {
+            if item.clause != 0 && t[item.clause].word("ON") {
+                dml_mysql_condition(mut ctx, t, item.clause + 1, item.clause_end, writes)
+            }
+        }
+    }
+    let selection = ranges.selection
+    dml_mysql_condition(mut ctx, t, selection.start, selection.end, writes)
+}

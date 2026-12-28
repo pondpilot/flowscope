@@ -1,0 +1,132 @@
+namespace flowscope
+
+test "LT01 anchors Unicode prefix diagnostics without splitting the token" {
+    let code = "LINT_LT_001"
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01"]}"#)?
+    for (dialect, value, role) in [
+        ("trino", "U&'α'", "quoted literal"), ("trino", "u&\"α\"", "quoted identifier"),
+        ("athena", "U&'α'", "quoted literal"), ("athena", "U&\"α\"", "quoted literal"),
+    ] {
+        let sql = "SELECT $value,1 FROM t"
+        let issues = lt_test_rule(sql, dialect, .Null, code)
+        assert issues.len() == 3
+        assert issues[0].span == .Some(Span { start: 8, end: 9 })
+        assert issues[1].span == .Some(Span { start: 9, end: 7 + value.len() })
+        assert issues[0].message == "Expected single whitespace between naked identifier and ampersand '&'."
+        assert issues[1].message == "Expected single whitespace between ampersand '&' and $role."
+        assert issues[0].autofix.is_none() && issues[1].autofix.is_none()
+        assert fix_sql(sql, dialect, config, FixOptions {}).sql == "SELECT $value, 1 FROM t"
+    }
+    assert lt_test_rule("SELECT U&'abc', U&\"name\"", "postgres", .Null, code).is_empty()
+    assert lt_test_rule("SELECT &column, &&another, t.&name FROM &table_name", "oracle", .Null, code).is_empty()
+    let expr = "SELECT name&'abc' FROM t"
+    assert lt_fixed(expr, lt_test_rule(expr, "oracle", .Null, code)) == "SELECT name & 'abc' FROM t"
+}
+
+test "LT01 preserves native prefixed strings while fixing separate SQL gaps" {
+    let code = "LINT_LT_001"
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01"]}"#)?
+    for (dialect, value, role) in [
+        ("ansi", "X'AB'", "data type identifier and quoted literal"),
+        ("db2", "x'01'", "data type identifier and quoted literal"),
+        ("postgres", "N'λ'", "data type identifier and quoted literal"),
+        ("clickhouse", "B'010'", "data type identifier and quoted literal"),
+        ("snowflake", "N'name'", "naked identifier and quoted identifier"),
+        ("sparksql", "x'AB'", "naked identifier and quoted identifier"),
+    ] {
+        let sql = "SELECT $value,1 FROM t"
+        let issues = lt_test_rule(sql, dialect, .Null, code)
+        assert issues.len() == 2 && issues[0].autofix.is_none()
+        assert issues[0].message == "Expected single whitespace between $role."
+        assert issues[0].span == .Some(Span { start: 8, end: 7 + value.len() })
+        assert lt_fixed(sql, issues) == "SELECT $value, 1 FROM t"
+        for unsafe in [false, true] {
+            let fixed = fix_sql(sql, dialect, config, FixOptions { include_unsafe: unsafe })
+            assert fixed.sql == "SELECT $value, 1 FROM t"
+        }
+    }
+    for (dialect, expression) in [
+        ("mysql", "N'alpha', B'01', x'FE'"), ("mssql", "N'beta', x'FA'"),
+        ("doris", "N'gamma'"), ("postgres", "B'01', X'FA'"), ("sparksql", "X'FF'"),
+        ("sqlite", "X'01'"), ("duckdb", "U&'text'"), ("redshift", "B'01', U&'text'"),
+    ] {
+        assert lt_test_rule("SELECT $expression", dialect, .Null, code).is_empty()
+    }
+    let binary = "SELECT u&mask, x&'a' FROM t"
+    assert lt_fixed(binary, lt_test_rule(binary, "duckdb", .Null, code)) == "SELECT u & mask, x & 'a' FROM t"
+}
+
+test "LT01 keeps tuple fields attached and reports their precise numeric segments" {
+    let sql = "SELECT col.1.2.3, f(k).12.3, arr[1].2, (a, b).1 FROM t"
+    let issues = lt_test_rule(sql, "clickhouse", .Null, "LINT_LT_001")
+    assert issues.len() == 4
+    let first = sql.find(".12.3")?
+    let index = sql.find("].2")? + 1
+    let last = sql.find(").1 FROM")? + 1
+    assert issues[0].span == .Some(Span { start: first, end: first + 3 })
+    assert issues[1].span == .Some(Span { start: first + 3, end: first + 5 })
+    assert issues[2].span == .Some(Span { start: index, end: index + 2 })
+    assert issues[3].span == .Some(Span { start: last, end: last + 2 })
+    assert issues[0].message == "Expected single whitespace between end bracket ')' and numeric literal."
+    assert issues[1].message == "Expected single whitespace between numeric literal and numeric literal."
+    assert issues[2].message == "Expected single whitespace between end square bracket ']' and numeric literal."
+    for issue in issues { assert issue.autofix.is_none() }
+    assert lt_test_rule("SELECT t.1, t.1.2.3, .3, 1.25, 'f(x).2' FROM t", "clickhouse", .Null, "LINT_LT_001").is_empty()
+}
+
+test "LT01 reports DB2 literal prefixes and SOQL counts without changing literal contents" {
+    let code = "LINT_LT_001"
+    for (dialect, sql, segment, expected) in [
+        ("db2", "SELECT x'BA01' FROM t", "'BA01'", "data type identifier and quoted literal"),
+        ("db2", "SELECT B'0110' FROM t", "'0110'", "data type identifier and quoted literal"),
+        ("soql", "SELECT Id FROM Account WHERE CreatedDate = LAST_N_MONTHS:23", "23", "colon ':' and numeric literal"),
+        ("soql", "SELECT Id FROM Account WHERE CreatedDate = next_n_days:7", "7", "colon ':' and numeric literal"),
+    ] {
+        let issues = lt_test_rule(sql, dialect, .Null, code)
+        let start = sql.find(segment)?
+        assert issues.len() == 1 && issues[0].autofix.is_none()
+        assert issues[0].span == .Some(Span { start, end: start + segment.len() })
+        assert issues[0].message == "Expected single whitespace between $expected."
+    }
+    for sql in ["SELECT Id FROM Account WHERE CreatedDate = LAST_WEEK",
+        "SELECT Id FROM Account WHERE CreatedDate >= 2026-01-02T20:56:34Z",
+        "SELECT Id FROM Account WHERE Name = 'LAST_N_MONTHS:7'"] {
+        assert lt_test_rule(sql, "soql", .Null, code).is_empty()
+    }
+    assert lt_test_rule("SELECT 'X', 'B' FROM t", "db2", .Null, code).is_empty()
+}
+
+test "LT01 keeps Delta time travel attached while fixing adjacent SQL" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01"]}"#)?
+    for dialect in ["sparksql", "databricks"] {
+        for version in ["v40", "V8", "20251201000000000"] {
+            let sql = "SELECT x FROM db.tbl@$version"
+            let issues = lt_test_rule(sql, dialect, .Null, "LINT_LT_001")
+            let start = sql.find("@")?
+            assert issues.len() == 1 && issues[0].autofix.is_none()
+            assert issues[0].span == .Some(Span { start, end: start + 1 })
+            assert issues[0].message == "Expected single whitespace between naked identifier and at sign literal."
+            let actual = fix_sql("$sql WHERE x=1", dialect, config, FixOptions {})
+            assert actual.sql == "$sql WHERE x = 1"
+            assert !fix_sql(actual.sql, dialect, config, FixOptions {}).changed
+        }
+        assert lt_test_rule("SELECT '@v3' FROM delta.`/a@v4`", dialect, .Null, "LINT_LT_001").is_empty()
+    }
+}
+
+test "LT01 keeps client arguments separate from SQL expression layout" {
+    let code = "LINT_LT_001"
+    let input = "\\copy t(x,y) FROM STDIN CSV;\nSELECT a+b FROM t;"
+    lt_check_reflow(input, input.replace("a+b", "a + b"), "postgres", .Null, code)
+    lt_check_reflow("COPY t(x,y) TO STDOUT", "COPY t (x, y) TO STDOUT", "postgres", .Null, code)
+    for dialect in ["mysql", "mariadb"] {
+        lt_check_reflow("GRANT SELECT ON s.* TO 'u' @'host'", "GRANT SELECT ON s.* TO 'u'@'host'", dialect, .Null, code)
+        lt_check_reflow("SELECT !1, !x, a!=b", "SELECT ! 1, ! x, a != b", dialect, .Null, code)
+        assert lt_test_rule("SELECT @n, @@version, CURRENT_USER()", dialect, .Null, code).is_empty()
+    }
+    for sql in ["SET tez.final-merge.enabled = true", "SET path = s3a://MyBucket/a-b", "SET tags = red,green"] {
+        let issues = lt_test_rule(sql, "hive", .Null, code)
+        assert !issues.is_empty()
+        for issue in issues { assert issue.autofix.is_none() }
+    }
+}

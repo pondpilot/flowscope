@@ -1,0 +1,475 @@
+namespace flowscope
+
+// A new JOIN after the closing line of a wrapped ON argument
+// continues the previous join list at its existing margin.
+priv fn indent_join_chain(plan: IndentLayout, parts: [IndentPart], j: u64) -> bool {
+    if j == 0 || parts[j - 1].kind != .On || indent_broken(plan, parts[j].first) { return false }
+    let on = parts[j - 1]
+    let limit = parts[j].first
+    on.body < limit && plan.points[on.body].row != plan.points[limit].row &&
+        !indent_multiline(plan, on.body, limit)
+}
+
+// The following clause may carry both ON levels, only the
+// predicate's implicit margin, or just the first-pass opening.
+@derive(Copy, Eq)
+priv enum IndentOnContinuation { None, SourceOnly, Predicate, Shared }
+
+// An alias in an inline JOIN is another opening on the query's
+// first line. When the outer brackets break, that opening remains
+// visible until the condition is closed.
+priv fn indent_query_alias(plan: IndentLayout, parts: [IndentPart], j: u64) -> bool {
+    let first = parts[0].first
+    if j == 0 || parts[j - 1].kind != .Join || parts[j].kind != .On || !plan.opts.indented_using_on ||
+        !plan.opts.indented_on_contents || plan.points[first].mode != .Split ||
+        plan.points[first].row != plan.points[parts[j].first].row { return false }
+    indent_relation_alias(plan, parts[j - 1].body, parts[j].first) < parts[j].first
+}
+
+// A relation alias already on its own line can carry the
+// continuation of ON directly into a new predicate operand.
+priv fn indent_on_alias(plan: IndentLayout, parts: [IndentPart], j: u64) -> bool {
+    let on = parts[j]
+    if j == 0 || parts[j - 1].kind != .Join || on.body >= parts[j + 1].first ||
+        indent_broken(plan, on.first) || indent_broken(plan, on.body) ||
+        plan.points[on.first].row == plan.points[parts[j + 1].first].row { return false }
+    let start = if j > 1 && parts[j - 2].kind == .From { j - 2 } else { j - 1 }
+    for k in start..j {
+        let stop = parts[k + 1].first
+        let body = parts[k].body
+        let alias = indent_relation_alias(plan, body, stop)
+        if alias < stop && indent_broken(plan, alias) && plan.points[alias].row == plan.points[on.first].row {
+            // A hanging derived table can already use this alias to
+            // close its query. Only a closed table can lend it to ON.
+            if plan.t[body].text != "(" { return true }
+            let close = plan.points[body].close
+            if close <= body + 1 || close >= alias { return false }
+            if plan.points[body].row == plan.points[close - 1].row { return !indent_broken(plan, close) }
+            return indent_broken(plan, close) || indent_broken(plan, body + 1)
+        }
+    }
+    false
+}
+
+// The next clause can share an inline condition's margin when
+// it opens as many indents as the condition closes. A break inside
+// a call or query opens the operand and the bracket on that line.
+priv fn indent_on_continuation(plan: IndentLayout, parts: [IndentPart], j: u64, end: u64) -> IndentOnContinuation {
+    let part = parts[j + 1]
+    if !(part.kind == .Predicate || (part.kind == .Body && (plan.t[part.first].upper is "ORDER" | "GROUP"))) ||
+        indent_broken(plan, part.first) { return .None }
+    let stop = if j + 2 < parts.len() { parts[j + 2].first } else { end }
+    let at = part.body
+    while at < stop && plan.points[at].row == plan.points[part.first].row { at += 1 }
+    if at >= stop { return .None }
+    let scopes: u64 = 0
+    if plan.opts.indented_joins { scopes += 1 }
+    if plan.opts.indented_using_on_newline { scopes += 1 }
+    if plan.opts.indented_using_on { scopes += 1 }
+    if plan.opts.indented_on_contents { scopes += 1 }
+    if at == part.body && scopes == 2 && plan.opts.implicit is .Forbid && plan.opts.indented_using_on &&
+        plan.opts.indented_on_contents && indent_on_alias(plan, parts, j) { return .Shared }
+    if plan.t[at].depth + 1 < plan.t[part.first].depth + scopes { return .None }
+    // A new clause forces the operand to open. A query bracket
+    // can share the margin until a JOIN or its alias must move.
+    if scopes > 1 && stop < end && indent_broken(plan, stop) && plan.t[part.body].text != "(" {
+        if plan.opts.implicit is .Forbid { return .SourceOnly }
+        return .Predicate
+    }
+    if stop == end && plan.opts.implicit is .Forbid && plan.t[part.body].text != "(" &&
+        indent_broken(plan, parts[j].body) && indent_query_alias(plan, parts, j) { return .SourceOnly }
+    if scopes > 1 && stop == end && !(plan.opts.implicit is .Forbid) &&
+        plan.points[parts[0].first].mode == .Split && j > 0 &&
+        plan.points[parts[j - 1].first].row == plan.points[parts[0].first].row { return .Predicate }
+    .Shared
+}
+
+// A query can hang between its brackets when the first wrapped
+// condition and a child of the next clause share their openings.
+// Otherwise the JOIN must close, exposing the query's own indent.
+priv fn indent_join_query_break(plan: IndentLayout, first: u64, at: u64, boundary: u64,
+                               close: u64) -> Option<IndentQueryBreak> {
+    if boundary >= close || at >= boundary || indent_broken(plan, boundary) ||
+        !(plan.t[boundary].upper is "WHERE" | "GROUP" | "ORDER" | "HAVING" | "QUALIFY") { return .None }
+    let parts = indent_parts(plan, first, close)
+    let j: u64 = 0
+    while j + 1 < parts.len() && parts[j + 1].first < boundary { j += 1 }
+    if j + 1 >= parts.len() || parts[j + 1].first != boundary { return .None }
+    let on = parts[j]
+    if on.kind != .On || on.body > at { return .None }
+    let opts = plan.opts
+    let implicit = !(opts.implicit is .Forbid)
+    let continuation = indent_on_continuation(plan, parts, j, close)
+    if implicit && at != on.body && continuation == .Predicate { return .None }
+    if !implicit && !opts.indented_using_on && at == on.body { return .None }
+    let operand = parts[j + 1].body
+    if continuation == .Shared && opts.indented_using_on && opts.indented_on_contents &&
+        (!implicit || (operand < close && plan.t[operand].text == "(")) &&
+        j > 0 && parts[j - 1].kind == .Join &&
+        indent_relation_alias(plan, parts[j - 1].body, on.first) == on.first { return .Some(.Hanging) }
+    .Some(.Deferred)
+}
+
+// An inline ON that releases its levels at the next clause can
+// expose the outer bracket too. An intervening ORDER BY or GROUP BY
+// still belongs to that same query.
+priv fn indent_query_join_close(mut plan: IndentLayout, parts: [IndentPart], end: u64) -> bool {
+    let k = parts.len()
+    while k > 0 && (parts[k - 1].kind is .Predicate | .Body) { k -= 1 }
+    if k == 0 || k == parts.len() || parts[k - 1].kind != .On ||
+        plan.points[parts[k - 1].first].row != plan.points[parts[0].first].row { return false }
+    let on = parts[k - 1]
+    let next = parts[k]
+    if !indent_broken(plan, next.first) && plan.points[on.first].row != plan.points[next.first].row &&
+        indent_query_alias(plan, parts, k - 1) {
+        indent_source_margin(mut plan, on.body, end, end, true)
+        // The alias belongs to the condition. It stops contributing
+        // when the inner group closes, before the query's own bracket.
+        let last = end - 1
+        if next.body < end && plan.t[last].text == ")" {
+            let _ = plan.source.remove(end)
+            if plan.points[last].mode == .Split {
+                if plan.t[next.body].text == "(" {
+                    indent_source_margin(mut plan, last, end, end, true, true)
+                } else if plan.points[next.body].mode == .Split && plan.points[next.first].mode == .Keep {
+                    plan.source.insert(last, IndentSource { level: plan.points[last].level, trigger: last })
+                }
+            } else if indent_broken(plan, last) && plan.points[next.body].mode == .Split &&
+                plan.points[next.first].mode == .Keep { indent_source_margin(mut plan, last, end, end, false) }
+        }
+        return true
+    }
+    if !plan.opts.indented_using_on || !plan.opts.indented_on_contents || !(plan.opts.implicit is .Forbid) ||
+        plan.points[next.first].mode != .Split { return false }
+    plan.source.insert(end, IndentSource { level: 0, trigger: parts[k].first, visible: false })
+    true
+}
+
+// A condition opening on this pass still contributes to the
+// first margin inside the following clause. Once the condition is
+// open, its last line can pass that margin to a hanging argument.
+priv fn indent_condition_tail(mut plan: IndentLayout, parts: [IndentPart], j: u64, end: u64, query_end: u64) {
+    let on = parts[j - 1]
+    let part = parts[j]
+    if on.body >= part.first || part.body >= end ||
+        plan.points[on.first].row == plan.points[part.first].row { return }
+    let start = indent_operand_start(plan, on.body, part.first)
+    let trigger = if plan.points[on.body].mode == .Split { on.body }
+    else if plan.source.lookup(start) is .Some(source) && source.level > plan.points[start].level {
+        source.trigger
+    } else { end }
+    if plan.points[part.first].mode == .Split {
+        if plan.points[part.body].mode == .Split {
+            plan.source.insert(part.first, IndentSource { level: 0, trigger: part.body, visible: false })
+        } else { return }
+    }
+    if end == query_end && end < plan.t.len() && plan.points[end].mode == .Split &&
+        plan.points[part.body].mode == .Split && plan.opts.implicit is .Forbid &&
+        indent_query_alias(plan, parts, j - 1) {
+        let hidden = IndentSource { level: 0, trigger: end, visible: false }
+        plan.source.insert(part.body, hidden)
+        if plan.points[part.first].mode == .Split {
+            plan.source.insert(part.first, hidden)
+            indent_source_margin(mut plan, part.body + 1, end, end, false)
+        }
+        return
+    }
+    let single = !plan.opts.indented_using_on_newline && plan.opts.indented_using_on != plan.opts.indented_on_contents
+    if single && plan.points[part.first].mode != .Split {
+        if plan.points[part.body].mode == .Split {
+            // A newly split query closes the last shared operand.
+            // An explicit JOIN can already have released that margin.
+            let closing = query_end < plan.t.len() && plan.t[query_end].text == ")" &&
+                plan.points[query_end].mode == .Split
+            let target = parts[0].body
+            let opened = target < on.first && (plan.points[target].mode == .Split || indent_broken(plan, target))
+            if end < query_end && indent_broken(plan, end) {
+                if trigger < end { indent_source_margin(mut plan, part.body + 1, end, trigger, true) }
+                return
+            }
+            let bracket = end == query_end && closing && plan.points[parts[0].first].mode == .Split &&
+                (opened || plan.points[on.first].row == plan.points[parts[0].first].row)
+            let clause = end < query_end && plan.points[end].mode == .Split
+            if bracket || (clause && (trigger < end || (closing && opened && indent_broken(plan, on.body)))) {
+                plan.source.insert(part.body, IndentSource { level: 0, trigger: end, visible: false })
+                if trigger == end { indent_source_margin(mut plan, part.body + 1, end, end, false) }
+                return
+            }
+            if clause { plan.points[end].mode = .Keep }
+            indent_share_list(mut plan, part.body, end, if trigger < end { trigger } else { on.body })
+        } else if trigger < end { indent_source_margin(mut plan, part.body, end, trigger, true) }
+        return
+    }
+    let close = end - 1
+    if plan.t[close].text != ")" { return }
+    let open = lt_group_start(plan.t, close)
+    if open < part.body || open + 1 >= close || plan.points[open].row != plan.points[part.first].row { return }
+    let first = open + 1
+    if plan.points[first].mode == .Split && plan.points[close].mode == .Split {
+        if plan.points[part.first].mode == .Split { return }
+        if trigger < end {
+            plan.source.insert(first, IndentSource { level: 0, trigger, visible: false })
+        } else if plan.points[on.body].mode == .Join && plan.points[on.body].row == plan.points[part.first].row {
+            let hidden = IndentSource { level: 0, trigger: on.body, visible: false }
+            plan.source.insert(first, hidden)
+            plan.source.insert(close, hidden)
+            indent_source_margin(mut plan, first + 1, close, on.body, false)
+        } else {
+            indent_share_list(mut plan, first, close, on.body)
+            plan.points[close].mode = .Keep
+        }
+    } else if trigger < end && indent_broken(plan, first) {
+        indent_source_margin(mut plan, first, close, trigger, true)
+        if (trigger < on.first || open == part.body) && plan.points[close].mode == .Split {
+            indent_source_margin(mut plan, close, close + 1, trigger, true, true)
+        }
+    }
+}
+
+// A wrapped JOIN can add a list margin, a table margin, or both.
+// The table margin also applies to an attached ON or USING.
+priv fn indent_join_breaks(mut plan: IndentLayout, parts: [IndentPart], j: u64, end: u64, base: u64) -> (u64, bool) {
+    let opts = plan.opts
+    if !opts.indented_joins && !opts.indented_using_on_newline { return (base, false) }
+    let part = parts[j]
+    let chain = opts.indented_joins && indent_join_chain(plan, parts, j)
+    let force = false
+    if j + 1 < parts.len() && (parts[j + 1].kind is .On | .Using) {
+        let limit = parts[j + 1].first
+        let after = if j + 2 < parts.len() { parts[j + 2].first } else { end }
+        let wrapped = part.body < after && plan.points[part.body].row != plan.points[after - 1].row
+        let bracket = part.body < limit && plan.t[part.body].text == "("
+        let child = bracket && plan.points[part.body].close < limit &&
+            plan.points[part.body].row != plan.points[plan.points[part.body].close].row
+        // An inline derived table has its own bracket margin.
+        // Only an explicit break before it opens another table level.
+        let derived = bracket && !indent_broken(plan, part.body) &&
+            (!opts.indented_using_on || (opts.indented_using_on_newline && child))
+        let closes = after < end && !derived && !(parts[j + 1].continuation is .Shared | .Predicate) &&
+            ((opts.indented_joins && child) || indent_multiline(plan, part.body, after) ||
+                (wrapped && indent_broken(plan, after)))
+        if closes && opts.indented_joins && !chain {
+            // A JOIN already separated from an explicitly indented
+            // FROM inherits that table margin on the source pass.
+            let opened = plan.points[part.first].mode == .Split && j > 0 && parts[j - 1].kind == .From &&
+                indent_broken(plan, parts[j - 1].body)
+            indent_line_break(mut plan, part.first, .Split)
+            if !opened && plan.points[part.first].mode == .Split {
+                plan.source.insert(part.first, IndentSource { level: base, trigger: part.first })
+            }
+        }
+        if opts.indented_using_on_newline {
+            force = closes || indent_broken(plan, part.body) || (!derived && !opts.indented_using_on &&
+                (indent_broken(plan, part.first) || plan.points[part.first].mode == .Split) &&
+                indent_broken(plan, limit))
+            if closes && opts.indented_using_on && !indent_broken(plan, part.body) {
+                indent_line_break(mut plan, limit, .Split)
+            }
+            if closes { indent_line_break(mut plan, after, .Split) }
+        }
+    }
+    let level = if opts.indented_joins && (chain || indent_broken(plan, part.first) ||
+        plan.points[part.first].mode == .Split) { base + 1 } else { base }
+    (level, force)
+}
+
+// Without a separate ON margin, a wrapped alias or table can
+// still require a break at the keyword. USING has its own brackets.
+priv fn indent_flat_on(mut plan: IndentLayout, parts: [IndentPart], j: u64, relation: u64, limit: u64) {
+    let part = parts[j]
+    if !plan.opts.indented_using_on_newline {
+        if j > 0 && parts[j - 1].kind == .Join && indent_broken(plan, parts[j - 1].body) &&
+            !indent_multiline(plan, part.body, limit) { indent_line_break(mut plan, part.first, .Split) }
+        return
+    }
+    if relation >= part.first || plan.points[part.first].row != plan.points[limit - 1].row { return }
+    let alias = indent_relation_alias(plan, relation, part.first)
+    if alias == part.first || (!indent_broken(plan, alias) && indent_alias_tail(plan, alias, part.first) == part.first) {
+        return
+    }
+    indent_line_break(mut plan, part.first, .Split)
+    if plan.points[part.first].mode != .Split || plan.points[alias].mode == .Split || indent_broken(plan, alias) { return }
+    indent_line_break(mut plan, alias, .Split)
+    if plan.points[alias].mode == .Split { indent_alias_margin(mut plan, alias, part.first, plan.points[relation].level) }
+}
+
+// A condition split from the clause that follows it can expose
+// an earlier alias on the same line. Its table and the next clause
+// then move with the alias. Only that first opening is reported.
+priv fn indent_closing_alias(mut plan: IndentLayout, parts: [IndentPart], j: u64, limit: u64) {
+    let on = parts[j]
+    let join = parts[j - 1]
+    let opts = plan.opts
+    if on.body >= limit || plan.points[on.first].mode != .Split || plan.points[limit].mode != .Split ||
+        !opts.indented_using_on || !opts.indented_on_contents || opts.indented_using_on_newline || opts.indented_joins ||
+        join.body >= on.first || indent_broken(plan, join.body) ||
+        plan.points[join.body].row != plan.points[on.first].row { return }
+    let implicit = !(opts.implicit is .Forbid)
+    if plan.points[on.body].mode == .Join && plan.points[on.body].row == plan.points[limit - 1].row {
+        if j + 2 == parts.len() && plan.points[join.body].mode == .Keep { plan.points[on.first].mode = .Keep }
+        return
+    }
+    if (!implicit && plan.points[on.body].mode != .Split) ||
+        (indent_broken(plan, on.body) && plan.points[on.body].mode != .Join) { return }
+    let first = if !implicit && j >= 2 && parts[j - 2].kind == .From { j - 2 } else { j - 1 }
+    for k in first..j {
+        let body = parts[k].body
+        let stop = parts[k + 1].first
+        if body >= stop || plan.t[body].text == "(" || plan.points[body].row != plan.points[on.first].row ||
+            indent_broken(plan, body) || plan.points[body].mode != .Keep { continue }
+        let alias = indent_relation_alias(plan, body, stop)
+        if alias == stop || indent_broken(plan, alias) || plan.points[alias].mode != .Keep { continue }
+        indent_line_break(mut plan, alias, .Split)
+        if plan.points[alias].mode != .Split { return }
+        let level = plan.points[body].level + 1
+        let trigger = if implicit { limit } else { alias }
+        let hidden = IndentSource { level: 0, trigger, visible: false }
+        indent_line_break(mut plan, body, .Split)
+        if plan.points[body].mode == .Split {
+            plan.points[body].level = level
+            plan.source.insert(body, hidden)
+        }
+        indent_alias_margin(mut plan, alias, stop, level)
+        plan.source.insert(alias, IndentSource { level, trigger, visible: !implicit })
+        if stop != on.first {
+            indent_line_break(mut plan, stop, .Split)
+            if plan.points[stop].mode == .Split { plan.source.insert(stop, hidden) }
+        }
+        if plan.points[on.body].mode == .Split { plan.source.insert(on.body, hidden) }
+        return
+    }
+}
+
+// The first reflow pass can see a trailing condition before the
+// configured JOIN and ON levels open. Keep those dependent breaks
+// together and show only the margin already active in the source.
+priv fn indent_join_source(mut plan: IndentLayout, parts: [IndentPart], j: u64, limit: u64, end: u64) {
+    let on = parts[j]
+    let join = parts[j - 1]
+    let opts = plan.opts
+    if on.body >= limit || join.body >= on.first { return }
+    if limit == end {
+        let first = if j >= 2 && parts[j - 2].kind == .From { j - 2 } else { j - 1 }
+        for k in first..j {
+            let stop = parts[k + 1].first
+            if parts[k].body >= stop || plan.points[stop - 1].row != plan.points[on.first].row { continue }
+            let alias = indent_relation_alias(plan, parts[k].body, stop)
+            if alias < stop && plan.points[alias].mode == .Split && plan.points[stop].mode != .Split &&
+                !indent_broken(plan, stop) {
+                indent_source_margin(mut plan, on.body, limit, alias, true)
+                break
+            }
+        }
+        return
+    }
+    if plan.points[limit].mode != .Split { return }
+    let hidden = IndentSource { level: 0, trigger: limit, visible: false }
+    if opts.indented_using_on_newline && opts.indented_using_on && plan.points[join.body].mode == .Split &&
+        indent_broken(plan, on.first) {
+        plan.source.insert(join.body, hidden)
+        indent_source_margin(mut plan, on.first, limit, limit, false, true)
+        return
+    }
+    if indent_broken(plan, on.first) || plan.points[join.body].row != plan.points[on.first].row { return }
+    if indent_broken(plan, on.body) && !opts.indented_using_on_newline {
+        if opts.indented_joins && plan.points[join.first].mode == .Split {
+            plan.source.insert(join.first, hidden)
+            if indent_relation_alias(plan, join.body, on.first) == on.first {
+                indent_source_margin(mut plan, on.body, limit, limit, false)
+            }
+        }
+        return
+    }
+    if opts.indented_joins && plan.points[join.first].mode == .Split {
+        plan.source.insert(join.first, hidden)
+        indent_source_margin(mut plan, on.body, limit, limit, false, true)
+    }
+    if opts.indented_using_on_newline && plan.points[join.body].mode == .Split {
+        plan.source.insert(join.body, hidden)
+        if plan.points[on.first].mode == .Split {
+            plan.source.insert(on.first, hidden)
+            indent_source_margin(mut plan, on.body, limit, limit, false, true)
+        }
+        indent_source_margin(mut plan, on.body, limit, limit, false, true)
+    }
+    if opts.indented_using_on == opts.indented_on_contents || opts.indented_using_on_newline ||
+        opts.indented_joins || j < 3 || parts[j - 2].kind != .From || parts[j - 3].kind != .Select { return }
+    let body = parts[j - 3].body
+    let close = parts[j - 2].first
+    if body >= close || plan.points[body].row != plan.points[on.first].row { return }
+    indent_expose_projection(mut plan, body, close, body)
+    let opening = if opts.indented_using_on { on.first } else { on.body }
+    if plan.points[opening].mode == .Split { plan.source.insert(opening, hidden) }
+}
+
+priv fn indent_on_source(mut plan: IndentLayout, body: u64, on: u64, limit: u64, join: u64, last: bool) {
+    let alias = indent_relation_alias(plan, body, on)
+    let separate = alias < on && (indent_broken(plan, alias) || indent_alias_tail(plan, alias, on) < on)
+    if last && body + 1 < on && on + 1 < limit && plan.t[body].text == "(" && !indent_broken(plan, body) &&
+        plan.points[body + 1].mode == .Split && plan.points[plan.points[body].close].mode == .Split &&
+        !plan.source.contains(body + 1) && indent_broken(plan, on + 1) && !indent_broken(plan, on) {
+        if alias == on { indent_source_margin(mut plan, on + 1, limit, body + 1, true) }
+        if indent_query_tail_open(plan, body + 1, plan.points[body].close) { return }
+        plan.source.insert(on, IndentSource { level: join, trigger: on })
+        return
+    }
+    if plan.points[on].mode == .Split {
+        if last && plan.opts.indented_using_on != plan.opts.indented_on_contents &&
+            (!plan.opts.indented_on_contents || (on + 1 < limit && !indent_broken(plan, on + 1))) &&
+            !plan.opts.indented_using_on_newline && (separate || (alias < on && !plan.opts.indented_on_contents)) {
+            if on + 1 < limit && plan.points[on + 1].mode == .Split {
+                plan.source.insert(on + 1, IndentSource { level: 0, trigger: on, visible: false })
+            }
+            indent_source_margin(mut plan, on + 1, limit, on, false)
+        }
+        if !last && plan.points[limit].mode == .Split && on + 1 < limit &&
+            (indent_broken(plan, on + 1) || !(plan.opts.implicit is .Forbid) ||
+                ((lint_set_operator(plan.t[limit]) || lt_target_boundary(plan.t[limit])) &&
+                plan.points[on + 1].mode == .Split)) {
+            // A newly opened derived table can still be using its
+            // alias. Closing the condition then exposes both ON and
+            // its operand together.
+            let derived = body + 1 < alias && alias < on && plan.t[body].text == "(" &&
+                indent_broken(plan, alias) && plan.points[body + 1].mode == .Split &&
+                plan.points[body].close == alias - 1 && !indent_broken(plan, alias - 1)
+            let split = plan.points[on + 1].mode == .Split
+            let trigger = if split && !derived { on + 1 } else { limit }
+            let hidden = IndentSource { level: 0, trigger, visible: false }
+            plan.source.insert(on, hidden)
+            if derived && split { plan.source.insert(on + 1, hidden) }
+            if plan.opts.indented_using_on {
+                if !derived || split { indent_source_margin(mut plan, on + 1, limit, trigger, false, trigger != limit) }
+                if join > 0 && !plan.opts.indented_joins && lt_target_boundary(plan.t[limit]) &&
+                    !plan.source.contains(limit) {
+                    plan.source.insert(limit, IndentSource { level: join - 1, trigger: limit })
+                }
+            }
+            return
+        }
+        if body < on && plan.t[body].text == "(" && plan.points[body].close < on &&
+            plan.points[plan.points[body].close].mode == .Split && indent_multiline(plan, on + 1, limit) {
+            if last && indent_broken(plan, body) {
+                // The released bracket and ON both report on the first
+                // pass. Its predicate still has the inline ON margin.
+                if plan.opts.indented_using_on { indent_source_margin(mut plan, on + 1, limit, on, false) }
+                if plan.points[on + 1].mode == .Split {
+                    plan.source.insert(on + 1, IndentSource { level: 0, trigger: on, visible: false })
+                    indent_source_margin(mut plan, on + 2, limit, on, false)
+                }
+            } else {
+                plan.source.insert(plan.points[body].close, IndentSource { level: 0, trigger: on, visible: false })
+                if plan.points[body + 1].mode == .Split { indent_source_margin(mut plan, on + 1, limit, on, true) }
+            }
+        }
+        if !separate || !indent_broken(plan, body) {
+            let inline_alias = alias < on && !separate && !indent_broken(plan, body)
+            let level = if inline_alias && join > 0 { join - 1 }
+            else if indent_broken(plan, body) && alias == on && plan.opts.indented_using_on &&
+                (!plan.opts.indented_on_contents || !(plan.opts.implicit is .Forbid)) { join + 1 }
+            else { join }
+            plan.source.insert(on, IndentSource { level, trigger: on })
+        }
+    } else if plan.points[body].mode == .Split {
+        indent_source_margin(mut plan, on, limit, body, true)
+    }
+}

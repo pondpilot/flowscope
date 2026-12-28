@@ -1,0 +1,29 @@
+namespace flowscope
+
+priv fn val_materialize_alter(mut p: ValParser) -> bool fails { ValError } {
+    let start = p.i
+    let object = val_key(p).to_owned()
+    if object == "MATERIALIZED" && val_next_is(p, "VIEW") { p.i += 2 }
+    else if val_take(mut p, "CLUSTER") { let _ = val_take(mut p, "REPLICA") }
+    else if object is "CONNECTION" | "INDEX" | "SECRET" | "SINK" | "SOURCE" { p.i += 1 }
+    else { return false }
+    let _ = val_pair(mut p, "IF", "EXISTS")
+    val_name(mut p)?
+    if object == "CONNECTION" && val_take(mut p, "ROTATE") { val_need(mut p, "KEYS")? }
+    else if object == "INDEX" && val_pair(mut p, "SET", "ENABLED") { return true }
+    else if object == "SECRET" && val_take(mut p, "AS") { val_expr(mut p)? }
+    else if object == "MATERIALIZED" && val_pair(mut p, "IN", "CLUSTER") { val_name(mut p)? }
+    else if (object is "SINK" | "SOURCE") && val_take(mut p, "SET") {
+        val_need(mut p, "(")?
+        val_need(mut p, "SIZE")?
+        val_materialize_size(mut p, true)?
+        val_need(mut p, ")")?
+    } else if val_pair(mut p, "RENAME", "TO") || val_pair(mut p, "OWNER", "TO") { val_name(mut p)? }
+    else if object is "MATERIALIZED" | "INDEX" {
+        // Another operation on an ordinary index or view belongs to the
+        // PostgreSQL grammar, including its own optional object modifiers.
+        p.i = start
+        return false
+    } else { fail val_expected(p, "Materialize object operation") }
+    true
+}

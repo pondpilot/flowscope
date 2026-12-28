@@ -1,15 +1,18 @@
 namespace flowscope
 
-priv fn val_dml(mut p: ValParser) fails { ValError } {
+priv fn val_dml(mut p: ValParser, with_clause: bool = false) fails { ValError } {
+    if p.dialect == "sqlite" { val_sqlite_dml(mut p)?; return }
+    if !p.lint_extensions && val_matches(p, "MERGE") && val_merge_lint_only(p.dialect) {
+        fail val_expected(p, "an SQL statement")
+    }
     let start = p.i
     p.i += 1
     match p.t[start].upper {
         "INSERT" | "REPLACE" => {
-            if p.t[start].word("REPLACE") && p.dialect != "mysql" &&
-                p.dialect != "generic" && p.dialect != "sqlite" {
+            if p.t[start].word("REPLACE") && !(dialect_family(p.dialect) is "mysql" | "generic") {
                 fail val_error(p, "Unsupported statement REPLACE")
             }
-            val_insert(mut p)?
+            val_insert(mut p, with_clause)?
         },
         "UPDATE" => val_update(mut p)?,
         "DELETE" => val_delete(mut p)?,
@@ -19,183 +22,325 @@ priv fn val_dml(mut p: ValParser) fails { ValError } {
 }
 
 priv fn val_conflict(mut p: ValParser) {
-    if val_key(p) == "OR" {
+    if val_matches(p, "OR") {
         match val_next(p) {
             "REPLACE" | "ROLLBACK" | "ABORT" | "FAIL" | "IGNORE" => p.i += 2,
             _ => (),
         }
-    } else { let _ = val_take(mut p, "REPLACE") }
+    } else if p.dialect != "sqlite" { let _ = val_take(mut p, "REPLACE") }
 }
 
-priv fn val_insert_prefix(mut p: ValParser) {
-    val_conflict(mut p)
-    if p.dialect == "mysql" || p.dialect == "generic" {
-        match val_key(p) {
-            "LOW_PRIORITY" | "HIGH_PRIORITY" | "DELAYED" => p.i += 1,
-            _ => (),
-        }
-        let _ = val_take(mut p, "IGNORE")
+// Completion also uses val_conflict on partial inputs. Only the strict
+// grammar requires an action when OR was left unconsumed by that probe.
+priv fn val_require_conflict_action(mut p: ValParser) fails { ValError } {
+    if (p.dialect is "sqlite" | "generic") && val_take(mut p, "OR") {
+        fail val_expected(p, "REPLACE, ROLLBACK, ABORT, FAIL or IGNORE")
     }
-    let _ = val_take(mut p, "OVERWRITE")
-    let _ = val_take(mut p, "INTO")
-    let _ = val_take(mut p, "LOCAL")
 }
 
-priv fn val_insert(mut p: ValParser) fails { ValError } {
-    val_insert_prefix(mut p)
-    if val_take(mut p, "DIRECTORY") {
-        if !val_kind(p, "string") { fail val_expected(p, "literal string") }
-        p.i += 1
-        if val_pair(mut p, "STORED", "AS") { val_file_format(mut p)? }
-        val_query(mut p)?
+// PostgreSQL assignment and INSERT targets can alternate field selections
+// and array subscripts. A slice may omit either bound and has no stride.
+priv fn val_dml_column(mut p: ValParser) fails { ValError } {
+    if p.dialect is "mysql" | "mariadb" { val_mysql_dml_column(mut p)?; return }
+    if p.dialect == "duckdb" { val_duck_ident(mut p)?; return }
+    if p.dialect == "sqlite" { val_sqlite_ident(mut p)?; return }
+    if p.dialect == "bigquery" {
+        val_bigquery_path(mut p)?
+        while val_take(mut p, "[") {
+            val_expr(mut p)?
+            val_need(mut p, "]")?
+            while val_take(mut p, ".") { val_bigquery_identifier(mut p, true)? }
+        }
         return
     }
-    let _ = val_take(mut p, "TABLE")
-    if p.dialect == "clickhouse" && val_take(mut p, "FUNCTION") {
-        val_name(mut p)?
-        val_arguments(mut p)?
-    } else { val_name(mut p)? }
-    if p.dialect == "postgres" && val_take(mut p, "AS") { val_ident(mut p)? }
-    if !val_pair(mut p, "DEFAULT", "VALUES") {
-        let columns = val_key(p) == "(" && val_next(p) != "SELECT"
-        if columns {
-            if p.dialect == "mysql" && val_next(p) == ")" { p.i += 2 } else { val_names(mut p)? }
-        }
-        let partition = val_take(mut p, "PARTITION")
-        if partition {
-            val_need(mut p, "(")?
-            val_expr_list(mut p)?
-            val_need(mut p, ")")?
-        }
-        if p.dialect == "hive" && (columns || partition) && val_key(p) == "(" { val_names(mut p)? }
-        if p.dialect == "mysql" && val_take(mut p, "SET") {
-            val_assignments(mut p)?
-        } else if p.dialect == "clickhouse" && (val_key(p) == "FORMAT" || val_key(p) == "SETTINGS") {
-            if val_take(mut p, "SETTINGS") { val_assignments(mut p)? }
-            if val_take(mut p, "FORMAT") {
-                val_ident(mut p)?
-                val_options(mut p)?
-            }
-        } else {
-            val_query(mut p)?
-        }
+    if p.dialect == "sparksql" { val_spark_static_name(mut p)?; return }
+    if p.dialect == "databricks" { val_spark_relation_name(mut p)?; return }
+    val_name(mut p)?
+    if !val_in_family(p, "postgres") { return }
+    while val_take(mut p, "[") {
+        if !val_matches(p, ":") { val_subexpr(mut p, val_slice_power(p))? }
+        if val_take(mut p, ":") && !val_matches(p, "]") { val_subexpr(mut p, val_slice_power(p))? }
+        val_need(mut p, "]")?
+        if val_take(mut p, ".") { val_name(mut p)? }
     }
-    if (p.dialect == "mysql" || p.dialect == "generic") && val_take(mut p, "AS") {
-        val_name(mut p)?
-        if val_key(p) == "(" { val_names(mut p)? }
+}
+
+priv fn val_dml_columns(mut p: ValParser) -> u64 fails { ValError } {
+    val_need(mut p, "(")?
+    let count: u64 = 0
+    loop {
+        val_dml_column(mut p)?
+        count += 1
+        if !val_take(mut p, ",") || p.dialect == "duckdb" && val_matches(p, ")") { break }
     }
-    if val_take(mut p, "ON") {
-        if val_take(mut p, "CONFLICT") {
-            if val_pair(mut p, "ON", "CONSTRAINT") {
-                val_name(mut p)?
-            } else if val_key(p) == "(" { val_names(mut p)? }
-            val_need(mut p, "DO")?
-            if !val_take(mut p, "NOTHING") {
-                val_need(mut p, "UPDATE")?
-                val_need(mut p, "SET")?
-                val_assignments(mut p)?
-                if val_take(mut p, "WHERE") { val_expr(mut p)? }
-            }
-        } else {
-            val_need(mut p, "DUPLICATE")?
-            val_need(mut p, "KEY")?
-            val_need(mut p, "UPDATE")?
-            val_assignments(mut p)?
-        }
-    }
-    if val_take(mut p, "RETURNING") { val_projection(mut p)? }
+    val_need(mut p, ")")?
+    count
 }
 
 priv fn val_assignments(mut p: ValParser) fails { ValError } {
+    if val_in_family(p, "mssql") {
+        val_mssql_assignment(mut p)?
+        while val_take(mut p, ",") { val_mssql_assignment(mut p)? }
+        return
+    }
     loop {
-        if val_take(mut p, "(") {
-            val_name(mut p)?
-            while val_take(mut p, ",") { val_name(mut p)? }
-            val_need(mut p, ")")?
-        } else { val_name(mut p)? }
-        val_need(mut p, "=")?
-        val_expr(mut p)?
+        let columns: u64 = 0
+        if p.dialect == "clickhouse" {
+            val_clickhouse_ident(mut p)?
+            while p.lint_extensions && val_take(mut p, ".") { val_clickhouse_ident(mut p)? }
+        } else if val_matches(p, "(") && !val_in_family(p, "databricks") &&
+            !(p.dialect is "mysql" | "mariadb") { columns = val_dml_columns(mut p)? }
+        else { val_dml_column(mut p)? }
+        if !((dialect_family(p.dialect) is "sqlite" | "databricks") && val_take(mut p, "==")) &&
+            !((p.dialect is "mysql" | "mariadb") && val_take(mut p, ":=")) { val_need(mut p, "=")? }
+        let start = p.i
+        if p.dialect == "clickhouse" && val_has_pair(p, "IN", "PARTITION") {
+            fail val_expected(p, "an expression")
+        }
+        if p.dialect is "mysql" | "mariadb" { val_mysql_expr_or_default(mut p)? }
+        else if p.dialect != "bigquery" || !val_take(mut p, "DEFAULT") { val_expr(mut p)? }
+        if p.dialect == "duckdb" && columns > 0 { val_duck_row_width(p, start, columns)? }
         if !val_take(mut p, ",") { break }
         if p.dialect == "duckdb" && val_list_end(p) { break }
     }
 }
 
+// A grouped assignment can take any expression, including a scalar
+// subquery or a struct. Only a literal tuple or ROW constructor exposes
+// its width to the parser. Ignore commas in lists, maps and nested calls.
+priv fn val_duck_row_width(p: ValParser, first: u64, columns: u64) fails { ValError } {
+    let row = p.t[first].word("ROW")
+    let open = if row { first + 1 } else { first }
+    if val_at(p.t, open) != "(" || val_at(p.t, p.i - 1) != ")" ||
+        (val_at(p.t, open + 1) is "SELECT" | "WITH" | "FROM" | "VALUES" | "TABLE") { return }
+    let nested: u64 = 0
+    let count: u64 = 0
+    let last = open + 1
+    for i in open + 1..p.i - 1 {
+        match p.t[i].text {
+            "(" | "[" | "{" => nested += 1,
+            ")" | "]" | "}" => {
+                if nested == 0 { return }
+                nested -= 1
+            },
+            "," if nested == 0 => { count += 1; last = i + 1 },
+            _ => (),
+        }
+    }
+    if !row && count == 0 && last < p.i - 1 { return }
+    if last < p.i - 1 { count += 1 }
+    if count != columns { fail val_error(p, "Assignment width mismatch: expected $columns, found $count") }
+}
+
+priv fn val_mariadb_portion(mut p: ValParser) fails { ValError } {
+    if p.dialect != "mariadb" || !val_pair(mut p, "FOR", "PORTION") { return }
+    val_need(mut p, "OF")?
+    if p.i < p.t.len() && std.text.eq_ignore_ascii_case(unquote(p.t[p.i].text), "SYSTEM_TIME") {
+        fail val_expected(p, "an application-time period")
+    }
+    val_mysql_identifier(mut p)?
+    val_need(mut p, "FROM")?
+    val_subexpr(mut p, 20)?
+    val_need(mut p, "TO")?
+    val_subexpr(mut p, 20)?
+}
+
+// Inline views used as Oracle DML targets can constrain modifications
+// independently of the SELECT query inside the parentheses.
+priv fn val_oracle_inline_target(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    val_query(mut p)?
+    if val_take(mut p, "WITH") {
+        if !val_pair(mut p, "READ", "ONLY") {
+            val_need(mut p, "CHECK")?
+            val_need(mut p, "OPTION")?
+            if val_take(mut p, "CONSTRAINT") { val_ident(mut p)? }
+        }
+    }
+    val_need(mut p, ")")?
+}
+
 priv fn val_update(mut p: ValParser) fails { ValError } {
+    if p.dialect == "bigquery" { val_bigquery_mutation(mut p, true)?; return }
+    if p.dialect is "mysql" | "mariadb" { val_mysql_mutation(mut p, false)?; return }
+    if val_in_family(p, "mssql") { val_mssql_mutation(mut p, false)?; return }
+    if val_in_family(p, "databricks") {
+        val_spark_mutation_target(mut p)?
+        val_need(mut p, "SET")?
+        val_assignments(mut p)?
+        if val_take(mut p, "WHERE") { val_expr(mut p)? }
+        return
+    }
+    if p.dialect == "clickhouse" {
+        let ansi = val_click_mutation_target(mut p)?
+        val_need(mut p, "SET")?
+        val_assignments(mut p)?
+        if ansi && val_take(mut p, "FROM") { val_tables(mut p)? }
+        let _ = val_click_mutation_where(mut p, ansi)?
+        return
+    }
     val_conflict(mut p)
-    let _ = val_joins(mut p)?
+    val_require_conflict_action(mut p)?
+    if dialect_family(p.dialect) is "mysql" | "generic" {
+        let _ = val_take(mut p, "LOW_PRIORITY")
+        let _ = val_take(mut p, "IGNORE")
+        val_tables(mut p)?
+    } else if p.dialect == "redshift" { val_redshift_target(mut p)? }
+    else if p.dialect == "oracle" && val_matches(p, "(") {
+        val_oracle_inline_target(mut p)?
+        val_alias(mut p, true)?
+    } else {
+        if val_in_family(p, "postgres") { let _ = val_take(mut p, "ONLY") }
+        let _ = val_joins(mut p)?
+        if val_in_family(p, "postgres") && val_take(mut p, "*") { val_alias(mut p, true)? }
+    }
     let early_from = val_take(mut p, "FROM")
     if early_from { val_tables(mut p)? }
     val_need(mut p, "SET")?
     val_assignments(mut p)?
     if !early_from && val_take(mut p, "FROM") { val_tables(mut p)? }
-    if val_take(mut p, "WHERE") { val_expr(mut p)? }
-    if val_take(mut p, "RETURNING") { val_projection(mut p)? }
-    if val_take(mut p, "LIMIT") { val_expr(mut p)? }
+    val_dml_tail(mut p, false)?
+}
+
+priv fn val_mysql_delete_targets(mut p: ValParser) fails { ValError } {
+    loop {
+        val_ident(mut p)?
+        while val_take(mut p, ".") {
+            if val_take(mut p, "*") { break }
+            val_ident(mut p)?
+        }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+// A generic DELETE may omit FROM entirely or name a target before
+// the joined source. Keep the cursor on that FROM for both visitors.
+priv fn val_generic_delete_target(mut p: ValParser) -> bool {
+    if p.dialect != "generic" || !val_ident_at(p) { return false }
+    let first = p.i
+    if (try val_name(mut p)).is_ok() && val_matches(p, "FROM") { return true }
+    p.i = first
+    false
 }
 
 priv fn val_delete(mut p: ValParser) fails { ValError } {
-    if !val_take(mut p, "FROM") && p.dialect != "generic" &&
-        p.dialect != "bigquery" && p.dialect != "oracle" {
+    if p.dialect == "bigquery" { val_bigquery_mutation(mut p, false)?; return }
+    if p.dialect is "mysql" | "mariadb" { val_mysql_mutation(mut p, true)?; return }
+    if val_in_family(p, "mssql") { val_mssql_mutation(mut p, true)?; return }
+    if val_in_family(p, "databricks") {
+        val_need(mut p, "FROM")?
+        val_spark_mutation_target(mut p)?
+        if val_take(mut p, "WHERE") { val_expr(mut p)? }
+        return
+    }
+    if p.dialect == "clickhouse" {
+        val_need(mut p, "FROM")?
+        let ansi = val_click_mutation_target(mut p)?
+        let _ = val_click_mutation_where(mut p, ansi)?
+        return
+    }
+    if p.dialect == "teradata" {
+        // ALL terminates a DELETE without a predicate. Elsewhere it
+        // remains an ordinary alias, including the quoted spelling here.
+        let from = val_take(mut p, "FROM")
+        if val_key(p) is "WHERE" | "ALL" | "FROM" { fail val_expected(p, "target table") }
         val_name(mut p)?
-        while val_take(mut p, ",") { val_name(mut p)? }
+        if !(val_key(p) is "ALL" | "FROM" | "WHERE") { val_alias(mut p, true)? }
+        if !from && val_take(mut p, "FROM") { val_tables(mut p)? }
+        if val_take(mut p, "WHERE") { val_expr(mut p)? }
+        else { let _ = val_take(mut p, "ALL") }
+        return
+    }
+    if val_in_family(p, "mysql") {
+        let _ = val_take(mut p, "LOW_PRIORITY")
+        let _ = val_take(mut p, "QUICK")
+        let _ = val_take(mut p, "IGNORE")
+    } else if p.dialect == "exasol" { let _ = val_take(mut p, "*") }
+    let from = val_take(mut p, "FROM")
+    if p.dialect == "redshift" {
+        val_redshift_target(mut p)?
+        // FROM is optional only for a single-table DELETE.
+        if from && val_take(mut p, "USING") { val_tables(mut p)? }
+        val_dml_tail(mut p, true)?
+        return
+    }
+    if !from && (p.dialect is "postgres" | "duckdb") { fail val_expected(p, "FROM") }
+    if p.dialect == "generic" && (val_key(p) is "FROM" | "WHERE" | "USING" | "RETURNING") {
+        fail val_expected(p, "target table")
+    }
+    if !from && val_generic_delete_target(mut p) {
+        p.i += 1
+        if val_key(p) is "FROM" | "WHERE" | "USING" | "RETURNING" { fail val_expected(p, "source table") }
+        val_tables(mut p)?
+        val_dml_tail(mut p, true)?
+        return
+    }
+    if !from && !(p.dialect is "generic" | "oracle") {
+        if val_in_family(p, "mysql") { val_mysql_delete_targets(mut p)? }
+        else {
+            val_name(mut p)?
+            while val_take(mut p, ",") { val_name(mut p)? }
+        }
         val_need(mut p, "FROM")?
     }
-    val_tables(mut p)?
-    if val_take(mut p, "USING") { val_tables(mut p)? }
-    if val_take(mut p, "WHERE") { val_expr(mut p)? }
-    if val_take(mut p, "RETURNING") { val_projection(mut p)? }
-    if val_pair(mut p, "ORDER", "BY") { val_order_list(mut p)? }
-    if val_take(mut p, "LIMIT") && !val_take(mut p, "ALL") { val_expr(mut p)? }
+    if p.dialect == "oracle" && val_matches(p, "(") {
+        val_oracle_inline_target(mut p)?
+        val_alias(mut p, true)?
+    } else if from && val_in_family(p, "mysql") && val_next_is(p, ".") && val_at(p.t, p.i + 2) == "*" {
+        val_mysql_delete_targets(mut p)?
+        val_need(mut p, "USING")?
+        val_tables(mut p)?
+    } else {
+        if val_in_family(p, "postgres") { let _ = val_take(mut p, "ONLY") }
+        val_tables(mut p)?
+        if val_in_family(p, "postgres") && val_take(mut p, "*") { val_alias(mut p, true)? }
+        if val_take(mut p, "USING") { val_tables(mut p)? }
+    }
+    val_dml_tail(mut p, true)?
 }
 
-priv fn val_merge(mut p: ValParser) fails { ValError } {
-    let _ = val_take(mut p, "INTO")
-    val_factor(mut p)?
-    val_need(mut p, "USING")?
-    val_factor(mut p)?
-    val_need(mut p, "ON")?
-    val_expr(mut p)?
-    while val_take(mut p, "WHEN") {
-        let negated = val_take(mut p, "NOT")
-        val_need(mut p, "MATCHED")?
-        let source = negated && val_pair(mut p, "BY", "SOURCE")
-        let target = negated && !source && val_pair(mut p, "BY", "TARGET")
-        if val_take(mut p, "AND") { val_expr(mut p)? }
-        val_need(mut p, "THEN")?
-        let insert = negated && !source
-        if (insert && (val_key(p) == "UPDATE" || val_key(p) == "DELETE")) ||
-            (!insert && val_key(p) == "INSERT") {
-            let clause = if source { "NOT MATCHED BY SOURCE" } else if target { "NOT MATCHED BY TARGET" }
-                else if negated { "NOT MATCHED" } else { "MATCHED" }
-            fail val_error(p, "${val_key(p)} is not allowed in a $clause merge clause")
-        }
-        if val_take(mut p, "INSERT") {
-            if val_take(mut p, "(") {
-                if p.dialect != "mysql" || val_key(p) != ")" {
-                    val_name(mut p)?
-                    while val_take(mut p, ",") { val_name(mut p)? }
-                }
-                val_need(mut p, ")")?
-            }
-            if (p.dialect != "generic" && p.dialect != "bigquery") || !val_take(mut p, "ROW") {
-                val_need(mut p, "VALUES")?
-                val_values(mut p)?
-            }
-            if val_take(mut p, "WHERE") { val_expr(mut p)? }
-        } else if val_take(mut p, "UPDATE") {
-            val_need(mut p, "SET")?
-            val_assignments(mut p)?
-            if val_take(mut p, "WHERE") { val_expr(mut p)? }
-            if val_take(mut p, "DELETE") {
-                val_need(mut p, "WHERE")?
-                val_expr(mut p)?
-            }
-        } else if !val_take(mut p, "DELETE") {
-            fail val_error(p, "expected UPDATE, DELETE or INSERT in merge clause")
-        }
+priv fn val_dml_tail(mut p: ValParser, delete: bool) fails { ValError } {
+    if val_take(mut p, "WHERE") {
+        if val_in_family(p, "postgres") && val_pair(mut p, "CURRENT", "OF") {
+            val_ident(mut p)?
+        } else { val_search_condition(mut p, true)? }
     }
-    if val_take(mut p, "OUTPUT") || val_take(mut p, "RETURNING") {
-        val_projection(mut p)?
+    if p.dialect == "exasol" && val_take(mut p, "PREFERRING") { val_preferring(mut p)? }
+    val_dml_returning(mut p)?
+    if (delete || val_in_family(p, "mysql")) &&
+        val_pair(mut p, "ORDER", "BY") { val_order_list(mut p)? }
+    if val_take(mut p, "LIMIT") && !(delete && val_take(mut p, "ALL")) { val_expr(mut p)? }
+}
+
+priv fn val_dml_returning(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "RETURNING") || p.dialect == "oracle" && val_take(mut p, "RETURN") {
+        if val_in_family(p, "postgres") && val_take(mut p, "WITH") {
+            val_need(mut p, "(")?
+            loop {
+                if !val_take(mut p, "OLD") { val_need(mut p, "NEW")? }
+                val_need(mut p, "AS")?
+                val_ident(mut p)?
+                if !val_take(mut p, ",") { break }
+            }
+            val_need(mut p, ")")?
+        }
+        if p.dialect == "oracle" {
+            loop {
+                // Oracle's OLD and NEW qualifiers precede each expression.
+                // OLD.col and an unqualified column named OLD remain names.
+                if (val_key(p) is "OLD" | "NEW") && !(val_next(p) is "." | "," | "INTO" | "BULK" | ";" | "") {
+                    p.i += 1
+                }
+                if val_key(p) is "INTO" | "BULK" { fail val_expected(p, "RETURNING expression") }
+                val_expr(mut p)?
+                if !val_take(mut p, ",") { break }
+            }
+            val_oracle_into(mut p)?
+        } else { val_projection(mut p)? }
+    }
+    if p.dialect == "oracle" && val_pair(mut p, "LOG", "ERRORS") {
         if val_take(mut p, "INTO") { val_name(mut p)? }
+        if val_matches(p, "(") { val_expr(mut p)? }
+        if val_pair(mut p, "REJECT", "LIMIT") && !val_take(mut p, "UNLIMITED") { val_uint(mut p)? }
     }
 }

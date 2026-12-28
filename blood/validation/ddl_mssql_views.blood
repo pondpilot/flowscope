@@ -1,0 +1,44 @@
+namespace flowscope
+
+priv fn val_mssql_view(mut p: ValParser, materialized: bool) fails { ValError } {
+    if p.lint_extensions && !materialized { val_table_name(mut p)? }
+    else { val_mssql_object_name(mut p, 2)? }
+    if materialized {
+        val_need(mut p, "WITH")?
+        val_need(mut p, "(")?
+        let append = val_take(mut p, "FOR_APPEND")
+        if !append || val_take(mut p, ",") {
+            val_need(mut p, "DISTRIBUTION")?
+            val_need(mut p, "=")?
+            val_mssql_distribution(mut p)?
+        }
+        if !append && val_take(mut p, ",") { val_need(mut p, "FOR_APPEND")? }
+        val_need(mut p, ")")?
+    } else {
+        if val_matches(p, "(") { val_mssql_name_list(mut p)? }
+        if val_take(mut p, "WITH") {
+            let seen = Set.new<str>()
+            loop {
+                if !(val_key(p) is "SCHEMABINDING" | "ENCRYPTION" | "VIEW_METADATA") {
+                    fail val_expected(p, "SCHEMABINDING, ENCRYPTION or VIEW_METADATA")
+                }
+                if !seen.insert(val_key(p).to_owned()) { fail val_expected(p, "distinct view option") }
+                p.i += 1
+                if !val_take(mut p, ",") { break }
+            }
+        }
+    }
+    val_need(mut p, "AS")?
+    val_query(mut p)?
+    if !materialized && val_take(mut p, "WITH") {
+        val_need(mut p, "CHECK")?
+        val_need(mut p, "OPTION")?
+    }
+}
+
+// REPLICATE is specific to physical tables. HASH and ROUND_ROBIN
+// apply to both tables and materialized views.
+priv fn val_mssql_distribution(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "HASH") { val_mssql_name_list(mut p)? }
+    else { val_need(mut p, "ROUND_ROBIN")? }
+}

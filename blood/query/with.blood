@@ -11,35 +11,79 @@ priv struct CteRange {
 
 /// Lineage, completion and table extraction consume the same validated
 /// WITH declarations. The returned index points to the first body token.
-priv fn query_with_ranges(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> (u64, Vec<CteRange>) {
+priv fn query_with_ranges(tokens: Vec<Token>, start: u64, end: u64, dialect: str,
+                          lint_extensions: bool = false) -> (u64, Vec<CteRange>) {
+    let scalars: Vec<Span> = []
+    query_with_items(tokens, start, end, dialect, mut scalars, lint_extensions)
+}
+
+// PostgreSQL accepts (VALUES ...), (SELECT ...) and (WITH ...) after
+// the INSERT target. Let the INSERT parser distinguish these queries
+// from a target column list, including a column named values.
+priv fn query_pg_grouped_insert(t: Vec<Token>, body: u64, end: u64, dialect: str) -> bool {
+    if dialect != "postgres" || body + 1 >= end || !t[body].word("INSERT") { return false }
+    let p = ValParser { t: t.view_of()[..end], i: body + 1, dialect, sql: "" }
+    val_insert_prefix(mut p)
+    (try val_insert_target(mut p)).is_ok() && val_key(p) == "(" && val_query_start(p)
+}
+
+// A write following WITH owns the output. A keyword in a CTE or in
+// the SELECT list must not suppress an ordinary query's output.
+priv fn query_with_write(tokens: Vec<Token>, dialect: str) -> bool {
+    if tokens.is_empty() || !tokens[0].word("WITH") { return false }
+    if dialect_family(dialect) == "mssql" {
+        let (body, _) = query_with_ranges(tokens, 0, tokens.len(), dialect)
+        return body < tokens.len() && (tokens[body].upper is "INSERT" | "UPDATE" | "DELETE" | "MERGE") &&
+            !(dml_mssql_result(tokens, body, dialect) ?? false)
+    }
+    if !(dialect is "generic" | "clickhouse" | "postgres") { return false }
+    let keyword = if dialect == "generic" { "CREATE" } else { "INSERT" }
+    if !(tokens.any { t => t.depth == 0 && t.word(keyword) }) { return false }
+    let (body, _) = query_with_ranges(tokens, 0, tokens.len(), dialect)
+    if dialect == "postgres" {
+        return query_pg_grouped_insert(tokens, body, tokens.len(), dialect) &&
+            dml_returning_fields(tokens, body + 1).is_none()
+    }
+    body + 1 < tokens.len() && tokens[body].word(keyword) &&
+        (dialect == "clickhouse" || tokens[body + 1].word("TABLE"))
+}
+
+// A ClickHouse WITH expression may be unnamed or carry a runtime
+// Identifier parameter. Only an explicit static name can bind a column.
+priv fn query_scalar_alias(t: Vec<Token>, item: Span) -> Option<u64> {
+    if item.start + 2 < item.end && t[item.end - 2].word("AS") && t[item.end - 1].ident() {
+        return .Some(item.end - 1)
+    }
+    .None
+}
+
+// Scalar aliases are visible to expressions, but never declare relations.
+// Trino's inline functions can precede a second WITH containing actual CTEs.
+priv fn query_with_items(tokens: Vec<Token>, start: u64, end: u64, dialect: str,
+                        mut scalars: Vec<Span>, lint_extensions: bool = false) -> (u64, Vec<CteRange>) {
     let declarations: Vec<CteRange> = []
     if start >= end || !tokens[start].word("WITH") { return (start, declarations) }
-    let i = start + 1
-    if i < end && tokens[i].word("RECURSIVE") { i += 1 }
-    while i < end {
-        let name = i
-        i += 1
-        let columns = Span { start: i, end: i }
-        if i < end && tokens[i].text == "(" {
-            let close = matching_paren(tokens, i)
-            if close >= end { break }
-            columns = Span { start: i + 1, end: close }
-            i = close + 1
+    let p = ValParser { t: tokens.view_of()[..end], i: start + 1, sql: "", dialect, lint_extensions }
+    let recursive = val_with_recursive(mut p)
+    while p.i < end {
+        let name = p.i
+        let .Ok(item) = try val_cte_item(mut p, recursive, true) else { break }
+        if item is .Some(query) {
+            let after = expr_identifier_end(tokens, name, query.start, dialect, true)
+            let columns = Span { start: after, end: after }
+            if after + 1 < query.start && tokens[after].text == "(" {
+                columns = Span { start: after + 1, end: matching_paren(tokens, after) }
+            }
+            declarations.push(CteRange { name, columns, query })
+        } else if dialect == "clickhouse" {
+            scalars.push(Span { start: name, end: p.i })
+        } else if val_take(mut p, "WITH") {
+            recursive = val_with_recursive(mut p)
+            continue
         }
-        if i >= end || !tokens[i].word("AS") { break }
-        i += 1
-        if i < end && tokens[i].word("NOT") { i += 1 }
-        if i < end && tokens[i].word("MATERIALIZED") { i += 1 }
-        let close = matching_paren(tokens, i)
-        if close + 1 >= end { break }
-        declarations.push(CteRange { name, columns, query: Span { start: i + 1, end: close } })
-        i = close + 1
-        if i + 1 < end && tokens[i].word("FROM") { i += 2 }
-        if i >= end || tokens[i].text != "," { return (i, move declarations) }
-        i += 1
-        if dialect == "duckdb" {
-            let p = ValParser { t: tokens.view_of()[..end], i, sql: "", dialect }
-            if val_list_end(p) { return (i, move declarations) }
+        if !val_take(mut p, ",") || (dialect == "duckdb" && val_list_end(p)) ||
+            (dialect == "clickhouse" && val_key(p) is "SELECT" | "FROM") {
+            return (p.i, move declarations)
         }
     }
     (end, move declarations)

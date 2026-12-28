@@ -1,24 +1,18 @@
 namespace flowscope
 
-// A table's column names are alias candidates. Its name and the expressions
-// in clustering, row policy, and tag options are outside the identifier walk.
+// Find the schema independently of parenthesized options or source queries.
 priv fn rf_definition_open(tokens: Vec<Token>, name: u64, end: u64, dialect: str) -> u64 {
-    let i = qualified_end(tokens, name)
+    if name >= end { return end }
+    let i = al_rf_spark_name(tokens, name, rf_object_path_end(tokens, name, end, dialect), end, dialect)
     if i >= end { return end }
     if dialect == "snowflake" {
-        if tokens[name].word("IDENTIFIER") && tokens[i].text == "(" { i = rf_close(tokens, i, end) + 1 }
-        // Snowflake permits table options both before and after the schema.
-        let first = i
-        while i < end && !tokens[i].word("AS") {
-            if tokens[i].text == "(" {
-                if i == first || !(tokens[i - 1].upper is "BY" | "ON" | "TAG" | "AT" | "BEFORE") { return i }
-                i = rf_close(tokens, i, end)
-            }
-            i += 1
-        }
-        return end
+        // The layout parser distinguishes a schema after table options
+        // from grouped properties, policy inputs and REFRESH USING (...).
+        let p = ValParser { t: tokens.view_of()[..end], sql: "", dialect, i }
+        let iceberg = name >= 2 && tokens[name - 2].word("ICEBERG")
+        if (try val_snow_table_layout(mut p, iceberg)) is .Ok(layout) { return layout.open }
+        return if tokens[i].text == "(" { i } else { end }
     }
-    if dialect == "bigquery" && tokens[i].text == "-" { i = rf_bigquery_path(tokens, name, end).0 }
     if i + 2 < end && tokens[i].word("PARTITION") && tokens[i + 1].word("OF") {
         i = qualified_end(tokens, i + 2)
     }
@@ -32,34 +26,154 @@ priv fn rf_create(
 ) {
     let tokens = doc.tokens
     let depth = tokens[start].depth
-    let kind = start + 1
+    let kind = lint_create_kind(doc, start, end)
+    let named = rules.dialect != "generic"
+    if dialect_family(rules.dialect) == "mysql" {
+        let definer = rf_next_keyword(tokens, start + 1, kind, depth, "DEFINER")
+        if definer + 2 < kind && tokens[definer + 1].text == "=" {
+            rf_mysql_accounts(tokens, definer + 2, kind, rules, mut out)
+        }
+    }
+    if rules.dialect == "sqlite" && kind + 1 < end && tokens[kind].word("VIRTUAL") && tokens[kind + 1].word("TABLE") {
+        rf_sqlite_virtual(tokens, kind + 2, end, rules, mut out)
+        return
+    }
+    if rules.dialect == "snowflake" && rf_snow_object(tokens, kind, end, rules, mut out) {
+        if tokens[kind].word("CORTEX") && lint_embedded_query(doc, start, end) is .Some(query) {
+            out.pending.push(RfTask { start: query.start, end: query.end, scope: parent.clone() })
+        }
+        if tokens[kind].word("TASK") {
+            let body = rf_next_keyword(tokens, kind + 1, end, depth, "AS") + 1
+            if lint_snow_script(tokens, body, end) { rf_snow_assignments(doc, body, end, rules, mut out) }
+        }
+        return
+    }
+    if rules.dialect == "bigquery" { rf_bigquery_connection(tokens, kind, end, rules, mut out) }
+    if kind < end && tokens[kind].word("MODEL") && (rules.dialect is "ansi" | "bigquery" | "redshift") {
+        let after = rf_relation_path(tokens, rf_exists_name(tokens, kind + 1, end), end, rules, mut out)
+        if rules.dialect == "redshift" { rf_redshift_training(tokens, after, end, rules, mut out) }
+        if lint_embedded_query(doc, start, end) is .Some(query) {
+            out.pending.push(RfTask { start: query.start, end: query.end, scope: parent.clone() })
+        }
+        return
+    }
+    if rules.dialect == "duckdb" && kind < end {
+        if tokens[kind].word("SECRET") {
+            rf_duck_secret(tokens, kind, end, rules, mut out)
+            return
+        }
+        if tokens[kind].upper is "MACRO" | "FUNCTION" {
+            rf_duck_macro(doc, rf_exists_name(tokens, kind + 1, end), end, rules, mut out)
+            return
+        }
+    }
+    if rules.dialect == "flink" && rf_flink_object(doc, kind, end, rules, mut out) { return }
+    if rules.dialect == "clickhouse" {
+        for body in lint_clickhouse_queries(doc, start, end) {
+            out.pending.push(RfTask { start: body.start, end: body.end, scope: parent.clone() })
+        }
+        if rf_hypothetical_projection(doc, kind, end, rules, mut out) { return }
+        if kind < end && tokens[kind].word("DATABASE") && tokens[start].word("CREATE") {
+            rf_clickhouse_database(doc, kind, end, rules, mut out)
+            return
+        }
+        if kind < end && tokens[kind].word("DICTIONARY") {
+            rf_clickhouse_dictionary(tokens, kind, end, rules, mut out)
+            return
+        }
+    }
     while kind < end {
+        if rules.dialect == "materialize" && rf_materialize_object(tokens, start, kind, end, rules, mut out) { return }
+        if rules.dialect == "db2" {
+            if tokens[kind].word("PUBLIC") { kind += 1; continue }
+            if tokens[kind].upper is "ALIAS" | "SYNONYM" { rf_db2_alias(tokens, kind, end, rules, mut out); return }
+        }
+        if rules.dialect == "vertica" {
+            if tokens[kind].word("PROJECTION") { break }
+            if tokens[start].word("ALTER") && (tokens[kind].upper is "TABLE" | "SCHEMA" | "VIEW") {
+                rf_vertica_alter(doc, kind, end, rules, mut out)
+                return
+            }
+        }
+        if named && (tokens[kind].word("INDEX") || (dialect_family(rules.dialect) == "mssql" && tokens[kind].word("STATISTICS"))) {
+            rf_index_names(doc, kind, end, rules, mut out)
+            return
+        }
+        if named && (tokens[kind].upper is "ROLE" | "USER" | "DATABASE" | "SCHEMA" | "SEQUENCE" | "TYPE") {
+            rf_schema_object(tokens, kind, end, rules, mut out)
+            if rules.dialect == "mssql" && tokens[kind].word("TYPE") {
+                let table = rf_next_keyword(tokens, kind + 1, end, depth, "TABLE")
+                rf_mssql_schema(doc, table + 1, end, rules, mut out)
+            }
+            return
+        }
         if tokens[kind].word("POLICY") || tokens[kind].word("TRIGGER") {
             rf_policy_trigger(doc, rules, kind, end, parent, mut out)
+            return
+        }
+        if (tokens[kind].upper is "FUNCTION" | "PROCEDURE") || dialect_family(rules.dialect) == "mssql" && tokens[kind].word("PROC") {
+            let name = rf_exists_name(tokens, kind + 1, end)
+            if dialect_family(rules.dialect) == "mssql" {
+                let _ = rf_relation_path(tokens, name, end, rules, mut out, .Other)
+            } else { rf_function_or_type_path(tokens, name, end, false, rules, mut out, .Declaration) }
+            if rules.dialect == "snowflake" && tokens[kind].word("FUNCTION") &&
+                (tokens[start].word("ALTER") || tokens[kind - 1].word("EXTERNAL")) {
+                rf_snow_external_function(tokens, kind, end, rules, mut out)
+            }
+            if named && dialect_family(rules.dialect) == "postgres" {
+                let lang = rf_next_keyword(tokens, kind + 1, end, depth, "LANGUAGE")
+                if lang + 1 < end { rf_delimited_name(tokens[lang + 1], rules, mut out) }
+            }
             return
         }
         if tokens[kind].word("TABLE") || tokens[kind].word("VIEW") { break }
         match tokens[kind].upper {
             "OR" | "REPLACE" | "ALTER" | "TEMP" | "TEMPORARY" | "TRANSIENT" | "EXTERNAL" | "MATERIALIZED" |
             "UNLOGGED" | "GLOBAL" | "LOCAL" | "SECURE" | "DYNAMIC" | "ICEBERG" | "CONSTRAINT" |
-            "VOLATILE" => kind += 1,
+            "VOLATILE" | "UNIQUE" | "CLUSTERED" | "NONCLUSTERED" => kind += 1,
             _ => return,
         }
     }
-    if kind >= end || tokens[start].word("ALTER") { return }
-    let name = kind + 1
-    if name + 2 < end && tokens[name].word("IF") && tokens[name + 2].word("EXISTS") { name += 3 }
+    if kind >= end || (!named && tokens[start].word("ALTER")) { return }
+    let name = rf_exists_name(tokens, kind + 1, end)
+    if name < end && tokens[name].word("ONLY") && tokens[start].word("ALTER") { name += 1 }
+    let after = name
+    if named {
+        // Redshift's CTAS grammar declares an object name, while CREATE
+        // TABLE with a schema uses a table reference (which permits #).
+        if rules.dialect == "redshift" && tokens[kind].word("TABLE") && name < end &&
+            tokens[start].word("CREATE") && rf_next_keyword(tokens, name, end, depth, "AS") < end {
+            after = rf_relation_path(tokens, name, end, rules, mut out, .Other)
+        } else { after = rf_relation_path(tokens, name, end, rules, mut out) }
+        after = rf_on_cluster(tokens, after, end, rules, mut out)
+        if tokens[start].word("ALTER") && tokens[kind].word("TABLE") {
+            rf_alter_table(doc, after, end, rules, mut out)
+            if rules.dialect == "flink" && lint_embedded_query(doc, start, end) is .Some(query) {
+                out.pending.push(RfTask { start: query.start, end: query.end, scope: parent.clone() })
+            }
+            return
+        }
+    } else { rf_function_or_type_path(tokens, name, end, false, rules, mut out) }
     if tokens[kind].word("TABLE") {
         let open = rf_definition_open(tokens, name, end, rules.dialect)
-        if open < end { rf_column_aliases(tokens, open + 1, rf_close(tokens, open, end), true, rules, mut out) }
+        if named { rf_table_layout(doc, after, open, end, rules, mut out) }
+        else if open < end { rf_column_aliases(tokens, open + 1, rf_close(tokens, open, end), true, rules, mut out) }
+    } else if named { let _ = rf_name_list(tokens, after, end, rules, mut out) }
+    if lint_embedded_query(doc, start, end) is .Some(body) {
+        if body.start < body.end {
+            out.pending.push(RfTask { start: body.start, end: body.end, scope: parent.clone() })
+            let suffix = if body.end < end && tokens[body.end].text == ")" { body.end + 1 } else { body.end }
+            if suffix < end { rf_table_layout(doc, suffix, end, end, rules, mut out) }
+        }
+        return
     }
-    for i in kind + 1..end {
+    for i in after..end {
         if tokens[i].depth != depth { continue }
-        if (tokens[i].upper is "SELECT" | "VALUES") && !tokens[i - 1].word("FOR") {
+        if (lint_select_keyword(tokens[i], rules.dialect) || tokens[i].word("VALUES")) && !tokens[i - 1].word("FOR") {
             out.pending.push(RfTask { start: i, end, scope: parent.clone() })
             return
         }
-        if tokens[i].word("AS") && i + 1 < end && (rf_query_at(tokens, i + 1, end) || tokens[i + 1].text == "(") {
+        if tokens[i].word("AS") && i + 1 < end && (rf_query_at(tokens, i + 1, end, rules.dialect) || tokens[i + 1].text == "(") {
             out.pending.push(RfTask { start: i + 1, end, scope: parent.clone() })
             return
         }
@@ -73,14 +187,14 @@ priv fn rf_copy_name(tokens: Vec<Token>, first: u64, end: u64, rules: RfOptions,
         let stop = first + 1
         while stop < end && tokens[stop].start == tokens[stop - 1].end && tokens[stop].text != ")" {
             if tokens[stop].text == "." {
-                rf_identifier(stage, 0, .Other, rules, mut out)
+                rf_stage_name(stage, tokens[first], rules, mut out)
                 stage = ""
             } else {
                 stage.push(tokens[stop].text)
             }
             stop += 1
         }
-        if !stage.is_empty() { rf_identifier(stage, 0, .Other, rules, mut out) }
+        if !stage.is_empty() { rf_stage_name(stage, tokens[first], rules, mut out) }
     } else if tokens[first].kind == "string" {
         rf_candidate(tokens[first], .Other, rules, mut out)
     } else {
@@ -95,22 +209,46 @@ priv fn rf_copy(tokens: Vec<Token>, start: u64, end: u64, rules: RfOptions, mut 
     if start + 1 >= end { return }
     if !tokens[start + 1].word("INTO") {
         if tokens[start + 1].text == "(" {
-            rf_copy_query(tokens, start + 1, end, mut out)
+            rf_copy_query(tokens, start + 1, end, rules, mut out)
+        } else if rules.dialect == "redshift" {
+            rf_reference_name(tokens, start + 1, end, rules, mut out)
         } else {
             rf_copy_name(tokens, start + 1, end, rules, mut out)
+            if dialect_family(rules.dialect) == "postgres" {
+                let open = std.num.min(qualified_end(tokens, start + 1), end)
+                let _ = rf_name_list(tokens, open, end, rules, mut out)
+            }
         }
         return
     }
     let target = start + 2
     let depth = tokens[start].depth
     let from = rf_next_keyword(tokens, target, end, depth, "FROM")
+    if rules.dialect is "snowflake" | "databricks" | "mssql" {
+        // COPY destinations may be tables with a column list, stages or
+        // URLs. Visit SQL inside transformations, never the location or
+        // credentials in the following COPY options.
+        if target < from && tokens[target].ident() && !tokens[target].text.starts_with("@") {
+            let after = rf_relation_path(tokens, target, from, rules, mut out)
+            let _ = rf_name_list(tokens, after, from, rules, mut out)
+        }
+        if from + 1 < end {
+            if tokens[from + 1].text == "(" {
+                rf_copy_query(tokens, from + 1, end, rules, mut out)
+            } else if rules.dialect == "snowflake" &&
+                (tokens[target].kind == "string" || tokens[target].text.starts_with("@")) {
+                let _ = rf_relation_path(tokens, from + 1, end, rules, mut out)
+            }
+        }
+        return
+    }
     rf_copy_name(tokens, target, from, rules, mut out)
     if from + 1 >= end { return }
     // Snowflake loads may wrap stage references in a transformation SELECT.
     // When unloading into a location the SELECT is an ordinary source query.
     if tokens[from + 1].text == "(" {
         if tokens[target].text == "@" || tokens[target].text.contains("://") {
-            rf_copy_query(tokens, from + 1, end, mut out)
+            rf_copy_query(tokens, from + 1, end, rules, mut out)
             return
         }
         from = rf_next_keyword(tokens, from + 2, end, depth + 1, "FROM")
@@ -118,9 +256,9 @@ priv fn rf_copy(tokens: Vec<Token>, start: u64, end: u64, rules: RfOptions, mut 
     rf_copy_name(tokens, from + 1, end, rules, mut out)
 }
 
-priv fn rf_copy_query(tokens: Vec<Token>, open: u64, end: u64, mut out: RfFindings) {
+priv fn rf_copy_query(tokens: Vec<Token>, open: u64, end: u64, rules: RfOptions, mut out: RfFindings) {
     out.pending.push(RfTask {
-        start: open + 1, end: rf_close(tokens, open, end), scope: RfScope { names: .Ctes },
+        start: open + 1, end: rf_close(tokens, open, end), scope: RfScope { names: if rules.dialect == "generic" { .Ctes } else { .All } },
     })
 }
 
@@ -133,70 +271,198 @@ priv fn rf_task(doc: LintInput, rules: RfOptions, task: RfTask, mut out: RfFindi
         end -= 1
     }
     if start < end && tokens[start].word("WITH") {
-        start = rf_ctes(tokens, start, end, task.scope, rules, mut out)
+        start = rf_ctes(doc, start, end, task.scope, rules, mut out)
     }
     if start >= end || task.scope.names == .Ctes { return }
+    if dml_from_ranges(tokens, start, end, rules.dialect) is .Some(body) {
+        for branch in body.inserts {
+            out.pending.push(RfTask { start: branch.start - 1, end: branch.end, scope: task.scope.clone() })
+        }
+        end = body.laterals.end
+    }
+    if dialect_family(rules.dialect) == "mysql" && (tokens[start].upper is "SET" | "DO") &&
+        rf_mysql_inputs(doc, start, end, task.scope, rules, mut out) { return }
+    for body in lint_script_queries(doc, start, end, false) {
+        out.pending.push(RfTask { start: body.start, end: body.end, scope: task.scope.clone() })
+    }
+    if rules.dialect == "postgres" { rf_pg_names(doc, start, end, rules, mut out) }
+    if rules.dialect == "oracle" { rf_oracle_names(doc, start, end, rules, mut out) }
+    if rules.dialect == "snowflake" && lint_snow_script(tokens, start, end) {
+        rf_snow_assignments(doc, start, end, rules, mut out)
+    }
+    if rules.dialect == "redshift" && rf_redshift_object(doc, start, end, rules, mut out) { return }
+    if tokens[start].word("UPDATE") && val_mssql_update_statistics(tokens.view_of()[..end], start, rules.dialect) {
+        let at = rf_relation_path(tokens, start + 2, end, rules, mut out)
+        if at < end && !tokens[at].word("WITH") {
+            if tokens[at].text == "(" { let _ = rf_name_list(tokens, at, end, rules, mut out) }
+            else if tokens[at].ident() { rf_candidate(tokens[at], .Other, rules, mut out) }
+        }
+        return
+    }
+    if dialect_family(rules.dialect) == "mssql" && start + 1 < end && tokens[start].word("DECLARE") &&
+        tokens[start + 1].text.starts_with("@") { rf_mssql_variables(doc, start, end, rules, mut out) }
+    if rules.dialect == "mssql" && start + 1 < end {
+        if tokens[start].upper is "CREATE" | "ALTER" | "DROP" {
+            if tokens[start + 1].word("FULLTEXT") {
+                rf_mssql_fulltext(tokens, start + 2, end, rules, mut out)
+                return
+            }
+            if rf_mssql_objects(tokens, start, end, rules, mut out) { return }
+        }
+        if tokens[start].word("RENAME") && tokens[start + 1].word("OBJECT") {
+            let to = rf_relation_path(tokens, start + 2, end, rules, mut out)
+            if to < end && tokens[to].word("TO") { let _ = rf_relation_path(tokens, to + 1, end, rules, mut out) }
+            return
+        }
+    }
+    if rules.dialect == "exasol" && start + 2 < end && (tokens[start].upper is "CREATE" | "ALTER" | "DROP") &&
+        tokens[start + 1].word("CONSUMER") && tokens[start + 2].word("GROUP") {
+        let _ = rf_relation_path(tokens, rf_exists_name(tokens, start + 3, end), end, rules, mut out)
+        return
+    }
+    if rules.dialect == "exasol" && (tokens[start].upper is "IMPORT" | "EXPORT") {
+        rf_exasol_transfer(tokens, start, end, rules, mut out)
+    }
+    if rules.dialect == "bigquery" && tokens[start].word("EXPORT") {
+        rf_bigquery_connection(tokens, start, end, rules, mut out)
+    }
+    if dialect_family(rules.dialect) == "databricks" && tokens[start].word("CACHE") {
+        let table = if am_pair(tokens, start + 1, end, "LAZY", "TABLE") { start + 2 } else { start + 1 }
+        if table < end && tokens[table].word("TABLE") {
+            let _ = rf_relation_path(tokens, table + 1, end, rules, mut out)
+        }
+    }
+    if lint_utility_query(doc, start, end) is .Some(query) {
+        if dialect_family(rules.dialect) == "mssql" && tokens[start].word("EXPLAIN") {
+            // SQLFluff parses EXPLAIN as the name of an implicit EXEC.
+            rf_candidate(tokens[start], .Other, rules, mut out)
+        } else if tokens[start].upper is "DECLARE" | "PREPARE" {
+            let _ = rf_relation_path(tokens, start + 1, query.start, rules, mut out)
+        } else if rules.dialect == "teradata" && (tokens[start].upper is "LOCK" | "LOCKING") {
+            for i in start..query.start - 1 {
+                if (tokens[i].upper is "LOCK" | "LOCKING") && (tokens[i + 1].upper is "DATABASE" | "TABLE" | "VIEW") {
+                    let _ = rf_relation_path(tokens, i + 2, query.start, rules, mut out, .Other)
+                }
+            }
+        }
+        out.pending.push(RfTask { start: query.start, end: query.end, scope: task.scope.clone() })
+        return
+    }
     match tokens[start].upper {
-        "SELECT" | "VALUES" | "(" | "FROM" => rf_query(doc, rules, start, end, task.scope, task.orders, mut out),
-        "CREATE" | "ALTER" => rf_create(doc, rules, start, end, task.scope, mut out),
+        _ if lint_select_keyword(tokens[start], rules.dialect) || (tokens[start].upper is "(" | "FROM") ||
+            lint_values_keyword(tokens, start, end, rules.dialect) || al_table_operand(tokens, start, end, rules.dialect) =>
+            rf_query(doc, rules, start, end, task.scope, task.orders, mut out),
+        _ if tokens[start].word("ALTER") || lint_create_start(tokens, start, end, rules.dialect) =>
+            rf_create(doc, rules, start, end, task.scope, mut out),
+        "DEFINE" | "SHOW" | "DESCRIBE" | "DESC" | "EXECUTE" if rules.dialect == "snowflake" => {
+            rf_snow_utility(tokens, start, end, rules, mut out)
+            if tokens[start].word("DEFINE") && start + 1 < end && tokens[start + 1].word("VIEW") &&
+                lint_view_query(doc, start + 1, end) is .Some(query) {
+                out.pending.push(RfTask { start: query.start, end: query.end, scope: task.scope.clone() })
+            }
+        },
+        "DECLARE" if rules.dialect == "db2" && start + 1 < end && tokens[start + 1].word("GLOBAL") =>
+            rf_create(doc, rules, start, end, task.scope, mut out),
+        "SHOW" if dialect_family(rules.dialect) == "trino" => rf_trino_show(tokens, start, end, rules, mut out),
+        "DESCRIBE" | "DESC" if dialect_family(rules.dialect) == "databricks" =>
+            rf_spark_describe(tokens, start, end, rules, mut out),
+        "DESCRIBE" | "DESC" if rules.dialect == "flink" => {
+            let i = start + 1
+            if i < end && (tokens[i].upper is "CATALOG" | "DATABASE" | "FUNCTION" | "MODEL" | "TABLE" | "VIEW") {
+                i += 1
+            }
+            if i < end && tokens[i].word("EXTENDED") { i += 1 }
+            let _ = rf_relation_path(tokens, i, end, rules, mut out)
+        },
+        "COMMENT" if rules.dialect == "db2" => rf_db2_comment(tokens, start, end, rules, mut out),
+        "SYSTEM" if rules.dialect == "clickhouse" => rf_clickhouse_system(tokens, start, end, rules, mut out),
+        "LOAD" if rules.dialect == "bigquery" && start + 3 < end && tokens[start + 1].word("DATA") =>
+            rf_bigquery_load(doc, start + 3, end, rules, mut out),
+        "DROP" | "TRUNCATE" => {
+            if rules.dialect == "clickhouse" && rf_hypothetical_projection(doc, start + 1, end, rules, mut out) { return }
+            rf_drop_names(tokens, start, end, rules, mut out)
+        },
         "INSERT" | "REPLACE" => rf_insert(doc, rules, start, end, task.scope, mut out),
         "UPDATE" | "DELETE" => rf_update_delete(doc, rules, start, end, task.scope, mut out),
+        "DEL" if rules.dialect == "teradata" => rf_update_delete(doc, rules, start, end, task.scope, mut out),
         "MERGE" => rf_merge(doc, rules, start, end, task.scope, mut out),
+        "COPY" if rules.dialect == "duckdb" => rf_duck_copy(doc, start, end, rules, mut out),
         "COPY" => rf_copy(tokens, start, end, rules, mut out),
+        "PIVOT" | "UNPIVOT" | "PIVOT_LONGER" | "PIVOT_WIDER" if rules.dialect == "duckdb" =>
+            rf_duck_pivot(doc, start, end, rules, mut out),
+        "SHOW" | "DESCRIBE" | "DESC" | "SUMMARIZE" | "CHECKPOINT" | "FORCE" | "EXPORT" if rules.dialect == "duckdb" =>
+            rf_duck_utility(tokens, start, end, rules, mut out),
+        "SHOW" if rules.dialect == "databricks" && start + 2 < end &&
+            (tokens[start + 1].upper is "GRANT" | "GRANTS") => {
+            if !tokens[start + 2].word("ON") { let _ = rf_relation_path(tokens, start + 2, end, rules, mut out) }
+            let on = rf_next_keyword(tokens, start + 2, end, tokens[start].depth, "ON")
+            if on + 2 < end { let _ = rf_relation_path(tokens, on + 2, end, rules, mut out) }
+        },
+        "REFRESH" if dialect_family(rules.dialect) == "databricks" && start + 1 < end => {
+            if tokens[start + 1].kind == "string" && rules.dialect == "databricks" {
+                rf_candidate(tokens[start + 1], .Relation, rules, mut out)
+            }
+            else if tokens[start + 1].word("TABLE") { let _ = rf_relation_path(tokens, start + 2, end, rules, mut out) }
+        },
         "SHOW" if start + 1 < end && tokens[start + 1].word("TBLPROPERTIES") => {
             for i in start + 2..end {
                 if tokens[i].ident() { rf_candidate(tokens[i], .Other, rules, mut out) }
+                if dialect_family(rules.dialect) == "databricks" && tokens[i].kind == "string" {
+                    rf_candidate(tokens[i], .Property, rules, mut out)
+                }
             }
         },
+        "FETCH" if dialect_family(rules.dialect) == "mssql" => {
+            // The cursor immediately precedes INTO or the end of the
+            // statement, with an optional orientation and FROM prefix.
+            let into = rf_next_keyword(tokens, start + 1, end, tokens[start].depth, "INTO")
+            if into > start + 1 && tokens[into - 1].ident() && !al_rf_parameter(tokens[into - 1], rules.dialect) {
+                rf_candidate(tokens[into - 1], .Other, rules, mut out)
+            }
+        },
+        "EXEC" | "EXECUTE" if rules.dialect == "mssql" => rf_mssql_exec(doc, start, end, rules, mut out),
+        "DENY" if rules.dialect == "mssql" => rf_grant_names(tokens, start, end, rules, mut out),
+        "GRANT" | "REVOKE" => rf_grant_names(tokens, start, end, rules, mut out),
+        "SET" if dialect_family(rules.dialect) == "mssql" && start + 1 < end && tokens[start + 1].text.starts_with("@") => {
+            let block = RfBlock {}
+            rf_add(mut block, start + 2, end, .InputValue)
+            rf_visit_block(doc, rules, start, end, block, mut out)
+        },
+        "SET" if dialect_family(rules.dialect) == "mysql" => rf_mysql_roles(tokens, start, end, rules, mut out),
+        "LOCK" | "FLUSH" | "RENAME" | "OPEN" | "CLOSE" | "INSTALL" | "UNINSTALL"
+            if dialect_family(rules.dialect) == "mysql" => rf_mysql_utility(tokens, start, end, rules, mut out),
+        "SHOW" if rules.dialect == "databricks" => {
+            let from = rf_next_keyword(tokens, start + 1, end, tokens[start].depth, "FROM")
+            if from + 2 < end && tokens[from + 1].word("IDENTIFIER") && tokens[from + 2].text == "(" {
+                let _ = rf_relation_path(tokens, from + 1, end, rules, mut out)
+            }
+        },
+        "USE" => {
+            let i = start + 1
+            if i < end && (tokens[i].upper is "SCHEMA" | "DATABASE" | "WAREHOUSE" | "ROLE" | "CATALOG") { i += 1 }
+            if i < end && !(tokens[i].upper is "SECONDARY" | "DEFAULT") {
+                let _ = rf_relation_path(tokens, i, end, rules, mut out)
+            }
+        },
+        "CALL" => rf_function_or_type_path(tokens, start + 1, end, false, rules, mut out),
         _ => (),
     }
 }
 
-// BigQuery and ClickHouse parser recovery folds escaped delimiters and
-// punctuation to underscores. Keep the original source and byte offsets.
-priv fn rf_recover_names(mut tokens: Vec<Token>) {
-    for token in mut tokens {
-        if token.kind != "quoted" { continue }
-        let delimiter = token.text[..1]
-        let value = unquote(token.text)
-        if !value.contains(delimiter) { continue }
-        let normalized = std.bytes.Bytes.new()
-        let alnum = false
-        for ch in value.chars() {
-            if ch < 128 && std.text.is_ascii_alnum(ch.to_u8()) {
-                normalized.push_byte(std.text.ascii_lower(ch.to_u8()))
-                alnum = true
-            } else {
-                normalized.push_byte('_')
-            }
-        }
-        let name = if alnum { normalized.to_str() ?? "" } else { "escaped_identifier" }
-        token.text = "$delimiter$name$delimiter"
-        token.upper = upper(token.text)
-    }
-}
-
+// As in lint_names, supply a single token for each DuckDB parameter.
+// al_rf_duck_parameters preserves source spans on separated markers.
 pub fn lint_rf(doc: LintInput, mut issues: Vec<Issue>) {
-    if doc.tokens.is_empty() { return }
-    if (doc.dialect is "bigquery" | "clickhouse") && doc.sql.contains("\\") &&
-        (doc.tokens.any { t => t.kind == "quoted" && t.text.contains("\\${t.text[..1]}") }) {
-        let parsed = doc.clone()
-        rf_recover_names(mut parsed.tokens)
-        rf_statements(parsed, mut issues)
-    } else {
-        rf_statements(doc, mut issues)
-    }
+    if !doc.tokens.is_empty() { rf_statements(doc, mut issues) }
 }
 
 // Recovery may report one range for several parsed statements (e.g. a
 // T-SQL #temp batch). Repeated copies of the same source can also share
-// ranges. Detect using the individual statements, retaining the entire
-// reported range for RF04 and RF06 edits.
+// ranges. Detect identifiers and plan edits within each statement only.
 priv fn rf_batch_parts(tokens: [Token], start: u64, end: u64) -> Vec<Span> {
     let parts: Vec<Span> = []
     let first = start
     for i in start..=end {
-        if i != end && (tokens[i].depth != 0 || tokens[i].text != ";") { continue }
+        if i != end && (tokens[i].depth != 0 || tokens[i].upper != ";") { continue }
         if first < i { parts.push(Span { start: first, end: i }) }
         first = i + 1
     }
@@ -204,12 +470,11 @@ priv fn rf_batch_parts(tokens: [Token], start: u64, end: u64) -> Vec<Span> {
 }
 
 // A gap other than semicolons indicates recovery from individual statement
-// slices. BigQuery's variable lookup reparses the whole document, while the
-// T-SQL parser can consume a final GO as an alias only on a full parse.
+// slices. BigQuery's variable lookup reparses the whole document.
 priv fn rf_complete_source(doc: LintInput, end: u64) -> bool {
     let span: u64 = 0
     for i in 0..end {
-        if doc.tokens[i].text == ";" { continue }
+        if doc.tokens[i].upper == ";" { continue }
         let at = doc.tokens[i].start
         while span < doc.spans.len() && doc.spans[span].end <= at { span += 1 }
         if span == doc.spans.len() || doc.spans[span].start > at { return false }
@@ -221,15 +486,13 @@ priv fn rf_complete_source(doc: LintInput, end: u64) -> bool {
 priv fn rf_statements(doc: LintInput, mut issues: Vec<Issue>) {
     let rules = rf_options(doc)
     if doc.spans.is_empty() {
-        if rf_spark_options(doc.sql, rules) {
-            rf_finish(doc, rules, 0, Span { start: 0, end: doc.sql.len() },
-                0, doc.tokens.len(), RfFindings {}, mut issues)
-        }
+        let out = RfFindings {}
+        rf_spark_options(doc.tokens, 0, doc.tokens.len(), rules, mut out)
+        rf_finish(doc, rules, 0, 0, doc.tokens.len(), move out, mut issues)
         return
     }
     let tokens = doc.tokens
-    rules.trailing_go = rules.dialect == "mssql" && tokens[tokens.len() - 1].word("GO") &&
-        rf_complete_source(doc, tokens.len() - 1)
+    let hints = cp_spark_hint_references(doc)
     let declarations = rules.dialect == "bigquery" && (tokens.any { token => token.word("DECLARE") }) &&
         rf_complete_source(doc, tokens.len())
     let cursor: u64 = 0
@@ -245,9 +508,9 @@ priv fn rf_statements(doc: LintInput, mut issues: Vec<Issue>) {
             parts.clear()
             if index + 1 < doc.spans.len() && doc.spans[index + 1] == span {
                 parts = rf_batch_parts(tokens, batch_start, cursor)
-                // Recovery shares one raw range. A span merged from several
-                // raw ranges is a compound statement repeated across files.
-                if parts.len() > 1 && statement_spans(doc.sql[span.start..span.end], rules.dialect).len() > 1 {
+                // A repeated routine or trigger is one compound statement.
+                // Its body may contain several top-level semicolons.
+                if !parts.is_empty() && (tokens[parts[0].start].upper is "CREATE" | "ALTER" | "BEGIN") {
                     parts.clear()
                 }
             }
@@ -259,7 +522,7 @@ priv fn rf_statements(doc: LintInput, mut issues: Vec<Issue>) {
             start = part.start
             end = part.end
         }
-        while end > start && tokens[end - 1].text == ";" { end -= 1 }
+        while end > start && tokens[end - 1].upper == ";" { end -= 1 }
         if start >= end { continue }
         if declarations && tokens[start].word("DECLARE") {
             let name = start + 1
@@ -271,11 +534,21 @@ priv fn rf_statements(doc: LintInput, mut issues: Vec<Issue>) {
             continue
         }
         let out = RfFindings {}
+        if rules.dialect == "duckdb" && rules.style != .Disabled {
+            rules.duck_named_inputs = al_rf_duck_named_inputs(tokens, start, end)
+        }
+        // Hint arguments expose identifiers but do not introduce
+        // column references. Leave optimizer comments intact.
+        if !hints.is_empty() {
+            let range = al_rf_hint_range(hints.view_of(), tokens, start, end)
+            for i in range.start..range.end { rf_candidate(hints[i], .LiteralName, rules, mut out) }
+        }
+        rf_spark_options(tokens, start, end, rules, mut out)
         out.pending.push(RfTask { start, end, scope: RfScope {} })
         while !out.pending.is_empty() {
             let task = out.pending.pop() ?? break
             rf_task(doc, rules, task, mut out)
         }
-        rf_finish(doc, rules, index, span, batch_start, cursor, move out, mut issues)
+        rf_finish(doc, rules, index, start, end, move out, mut issues)
     }
 }

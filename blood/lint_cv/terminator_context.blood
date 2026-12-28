@@ -1,0 +1,161 @@
+namespace flowscope
+
+// The final statement can end at a client or script boundary. Keep the
+// diagnostic anchored there without adding SQL to text executed by a client.
+@derive(Copy)
+priv struct CvFinal {
+    priv anchor: Span
+    priv editable: bool = true
+}
+
+priv fn cv_final_site(doc: LintInput, stmt: CvStatement, block: bool) -> Option<CvFinal> {
+    let t = doc.tokens
+    let sql = doc.sql
+    let start = stmt.start
+    let end = stmt.end
+    let code = t[end - 1]
+    if t[start].text == "\\" || val_client_start(t, start, doc.dialect) { return .None }
+    let bound = if end < t.len() { t[end].start } else { sql.len() }
+    let anchor = if block || (doc.dialect is "mssql" | "oracle") { st_span(t, start, end) }
+        else { cv_separator_anchor(doc, code.end, cv_point(bound)) }
+    let site = CvFinal { anchor }
+    let i = end
+    while i < t.len() {
+        let token = t[i]
+        if token.kind == "batch" {
+            match doc.dialect {
+                "mssql" => {
+                    // GO terminates a batch. SQLCMD directives can load
+                    // more SQL into the same buffer, so keep them intact.
+                    if i == end { site.anchor = token.span() }
+                    if token.text.starts_with(":") {
+                        site.anchor = if i + 1 < t.len() && tq_go(t[i + 1]) { t[i + 1].span() } else { token.span() }
+                        site.editable = false
+                    }
+                },
+                "oracle" => {
+                    if i == end && token.text == "/" { site.anchor = token.span() }
+                    site.editable = false
+                },
+                "exasol" if token.text == "/" => {
+                    let limit = if i + 1 < t.len() { t[i + 1].start } else { sql.len() }
+                    site.anchor = cv_separator_anchor(doc, token.end, cv_point(limit))
+                    site.editable = false
+                },
+                "databricks" if token.text.starts_with(NOTEBOOK_SEPARATOR) => (),
+                _ => return .None,
+            }
+            i += 1
+            continue
+        }
+        // After a batch boundary, stray semicolons belong to the
+        // following batch. GO; itself stays a word in the lexical view.
+        if doc.dialect == "mssql" {
+            if token.word("GO") && t[i - 1].upper == ";" && i + 1 < t.len() && t[i + 1].text == ";" {
+                if i == end { site.anchor = token.span() }
+                site.editable = false
+                i += 1
+                continue
+            }
+            if i > end && token.text == ";" { i += 1; continue }
+        }
+        let p = ValParser { t, sql, dialect: doc.dialect, i }
+        if !val_psql_buffer(p) && !val_client_start(t, i, doc.dialect) { return .None }
+        let (stop, resume) = val_client_bounds(p)
+        if i == end && token.text == "\\" {
+            // \g and \gx submit the preceding SQL, whereas \gset,
+            // \gexec and \crosstabview are part of the statement in
+            // SQLFluff. Inserting a semicolon could run the query twice.
+            let limit = if stop < t.len() { t[stop].start } else { sql.len() }
+            let line = std.bytes.find_byte2(sql, token.start, limit, '\r', '\n')
+            if val_psql_buffer(p) && !(val_next(p) is "G" | "GX") {
+                site.anchor = cv_separator_anchor(doc, line, cv_point(limit))
+            } else if token.start == code.end {
+                site.anchor = Span { start: token.start, end: line }
+            }
+            site.editable = false
+        }
+        i = resume
+    }
+    // Without a slash the end of an Exasol script is foreign-language
+    // source. The SQL lint visitor must never edit or annotate that text.
+    if code.kind == "script" && end == t.len() { return .None }
+    .Some(site)
+}
+
+// T-SQL modules own the semicolons inside their bodies. When an IF or
+// WHILE is the final direct child, its semicolon belongs to the branch.
+// A procedure can have multiple statements with no enclosing BEGIN.
+@derive(Copy, Eq)
+priv enum CvMssqlBody { Ordinary, Module, Conditional }
+
+priv fn cv_mssql_body(doc: LintInput, stmt: CvStatement, inspect: bool) -> CvMssqlBody {
+    let t = doc.tokens
+    let p = ValParser { t: t.view_of()[..stmt.end], sql: doc.sql, dialect: doc.dialect, i: stmt.start, lint_extensions: true }
+    if val_key(p) is "IF" | "WHILE" { return .Conditional }
+    if !val_take(mut p, "CREATE") && !val_take(mut p, "ALTER") { return .Ordinary }
+    let _ = val_pair(mut p, "OR", "ALTER")
+    if val_key(p) is "TRIGGER" | "FUNCTION" { return .Module }
+    if !val_take(mut p, "PROC") && !val_take(mut p, "PROCEDURE") { return .Ordinary }
+    if (try val_mssql_procedure_header(mut p)).is_err() { return .Module }
+    if val_pair(mut p, "EXTERNAL", "NAME") { return .Ordinary }
+    // If a second outer separator follows, the branch already owns
+    // its terminator inside the parsed procedure span.
+    if !inspect || t[stmt.end - 1].text == ";" { return .Module }
+    val_mssql_separators(mut p)
+    let last = CvMssqlBody.Module
+    while p.i < stmt.end {
+        let start = p.i
+        last = if val_key(p) is "IF" | "WHILE" { .Conditional } else { .Module }
+        if (try val_statement(mut p)).is_err() || p.i <= start { return .Module }
+        val_mssql_separators(mut p)
+    }
+    last
+}
+
+// Oracle and Exasol functions include the closing semicolon in the body.
+// A package, type or compound trigger keeps its terminator at file level.
+priv fn cv_body_terminator(doc: LintInput, stmt: CvStatement) -> bool {
+    let t = doc.tokens
+    if t[stmt.start].text == "\\" { return true }
+    if !(doc.dialect is "oracle" | "exasol") { return false }
+    let kind = stmt.start
+    if t[kind].word("CREATE") { kind = lint_create_kind(doc, kind, stmt.end) }
+    if kind >= stmt.end { return false }
+    if t[kind].word("FUNCTION") { return true }
+    if doc.dialect != "oracle" { return false }
+    t[kind].word("PROCEDURE") || (t[kind].word("TRIGGER") && !cv_has_word(t, kind, stmt.end, "COMPOUND"))
+}
+
+// The psql grammar includes query-buffer commands in the statement for
+// multiline layout. Only look behind the current SQL as far as the end
+// of the preceding statement. Never reparse the payload as SQL.
+priv fn cv_psql_continuation(doc: LintInput, stmt: CvStatement) -> bool {
+    if stmt.index == 0 || dialect_family(doc.dialect) != "postgres" { return false }
+    let t = doc.tokens
+    let i = lint_seek(t, doc.spans[stmt.index - 1].end, stmt.start)
+    if i >= stmt.start || t[i].text != "\\" { return false }
+    let p = ValParser { t: t.view_of(), sql: doc.sql, dialect: doc.dialect, i }
+    val_psql_buffer(p) && !(val_next(p) is "G" | "GX") && val_client_bounds(p).1 == stmt.start &&
+        val_client_newline(doc.sql, t[i].end, t[stmt.start].start)
+}
+
+priv fn cv_bq_block(t: Vec<Token>, start: u64, end: u64) -> bool {
+    let i = start
+    if i + 1 < end && t[i + 1].text == ":" { i += 2 }
+    if i + 1 >= end { return false }
+    (t[i].upper is "IF" | "FOR" | "WHILE" | "LOOP" | "REPEAT") ||
+        (t[i].word("BEGIN") && !(t[i + 1].upper is "TRANSACTION" | "WORK" | ";"))
+}
+
+// The file's direct SQL statements take precedence over statements
+// nested in BigQuery control blocks. Recurse only in a script-only file.
+priv fn cv_bq_only_blocks(doc: LintInput, stmt: CvStatement) -> bool {
+    if stmt.index + 1 != doc.spans.len() { return false }
+    let cursor: u64 = 0
+    for i in 0..stmt.index {
+        let .Some(prior) = cv_statement(doc.tokens, doc.spans[i], i, mut cursor) else { continue }
+        if !cv_bq_block(doc.tokens, prior.start, prior.end) { return false }
+    }
+    true
+}

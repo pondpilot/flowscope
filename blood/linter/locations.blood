@@ -1,22 +1,30 @@
 namespace flowscope
 
 /// Position in the original template at the rendered line and character column.
-/// A column beyond the end of a short source line becomes valid again at LF.
+/// A column past a short source line becomes valid at the next line break.
 @derive(Copy)
 pub struct LintLocation {
     pub offset: u64 = 0
     pub valid: bool = true
+    priv after_cr: bool = false
 }
 
 /// Advance by the next contiguous slice of rendered text, including trivia.
 pub fn lint_advance_location(sql: str, rendered: str, mut pos: LintLocation) {
     for ch in rendered.chars() {
-        if ch == '\n' {
-            let lf = std.bytes.find_byte(sql, pos.offset, sql.len(), '\n')
-            pos.valid = lf < sql.len()
-            pos.offset = if pos.valid { lf + 1 } else { lf }
+        // A PostgreSQL line comment can consume CR and leave LF for the
+        // next token. Count that pair as one break across both calls.
+        if pos.after_cr {
+            pos.after_cr = false
+            if ch == '\n' { continue }
+        }
+        if ch == '\r' || ch == '\n' {
+            let eol = lex_line_end(sql, pos.offset)
+            pos.valid = eol < sql.len()
+            pos.offset = lex_after_newline(sql, eol)
+            pos.after_cr = ch == '\r'
         } else if pos.valid {
-            if pos.offset == sql.len() || sql.byte(pos.offset) == '\n' {
+            if lex_at_line_end(sql, pos.offset) {
                 pos.valid = false
             } else {
                 pos.offset += std.text.decode_char(sql, pos.offset).len
@@ -33,10 +41,9 @@ pub fn lint_read_token(sql: str, at: u64, dialect: str, prev: u8) -> (u64, str) 
         let crlf = b == '\r' && at + 1 < sql.len() && sql.byte(at + 1) == '\n'
         return (at + if crlf { 2 } else { 1 }, "space")
     }
-    let (end, kind) = lex_read(sql, at, dialect, prev, true)
+    let (end, kind) = lex_read(sql, at, dialect, prev, !(dialect is "bigquery" | "clickhouse"))
     if kind == "comment" && end < sql.len() && !sql[at..end].starts_with("/*") {
-        if dialect != "postgres" && sql.byte(end) == '\r' { end += 1 }
-        end += 1
+        end = if dialect == "postgres" { end + 1 } else { lex_after_newline(sql, end) }
     }
     // Dialects with # identifiers consume the following character even if
     // it is punctuation. This affects the token boundaries around Jinja tags.

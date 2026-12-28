@@ -93,8 +93,8 @@ test "MSSQL requires a valid token stream for GO and trims Unicode line padding"
     lex_assert_split("SELECT 1\n GO　\nSELECT 2", "mssql", ["SELECT 1", "SELECT 2"])
     lex_assert_split("SELECT 1 /* first /* nested */\nGO\n*/ SELECT 2;\nGO\nSELECT 3", "mssql",
         ["SELECT 1 /* first /* nested */\nGO\n*/ SELECT 2", "SELECT 3"])
-    lex_assert_split("SELECT 1\nGO 2\nSELECT 2;", "mssql", ["SELECT 1\nGO 2\nSELECT 2"])
-    lex_assert_split("SELECT 1\nGO -- comment\nSELECT 2;", "mssql", ["SELECT 1\nGO -- comment\nSELECT 2"])
+    lex_assert_split("SELECT 1\nGO 2\nSELECT 2;", "mssql", ["SELECT 1", "SELECT 2"])
+    lex_assert_split("SELECT 1\nGO -- comment\nSELECT 2;", "mssql", ["SELECT 1", "SELECT 2"])
 }
 
 test "line comments can force best-effort recovery without hiding a later statement" {

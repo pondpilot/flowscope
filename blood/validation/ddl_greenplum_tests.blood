@@ -1,0 +1,45 @@
+namespace flowscope
+
+test "Greenplum external tables distinguish literals, options and execution targets" {
+    let stmt = "CREATE WRITABLE EXTERNAL WEB TEMP TABLE stage.events (id INT, payload TEXT) EXECUTE 'emit' ON HOST 'etl1' FORMAT 'TEXT' (DELIMITER AS '|', HEADER) ENCODING 'UTF8' DISTRIBUTED BY (id)"
+    let result = parse_sql_with_dialect(stmt, "greenplum")?
+    assert result[0].kind == "CREATE_TABLE"
+    check_utility("CREATE READABLE EXTERNAL TEMPORARY TABLE stage.x LIKE src LOCATION ('file:a', 'file:b') FORMAT 'CUSTOM' (FORMATTER='csv_in') OPTIONS (mpp_execute 'all segments') LOG ERRORS PERSISTENTLY SEGMENT REJECT LIMIT 5 PERCENT", "greenplum")?
+    check_val_accept("CREATE EXTERNAL TABLE stage.x (LIKE src) LOCATION ('gpfdist://host:8080/*') FORMAT 'CSV' DISTRIBUTED RANDOMLY", "greenplum")
+    check_utility("CREATE EXTERNAL WEB TABLE x (id INT) EXECUTE 'generate' ON SEGMENT 3 FORMAT 'TEXT'", "greenplum")?
+    check_val_accept("DROP EXTERNAL WEB TABLE IF EXISTS stage.events RESTRICT", "greenplum")
+    let start = "CREATE EXTERNAL TABLE ext (id INT) "
+    check_val_error("${start}LOCATION () FORMAT 'TEXT'", "greenplum", "string literal")
+    check_val_error("${start}LOCATION ('a')", "greenplum", "FORMAT, found: EOF")
+    check_val_error("${start}EXECUTE 'generate' ON SEGMENT FORMAT 'TEXT'", "greenplum", "literal int")
+    check_val_error("${start}LOCATION ('a') FORMAT 'CUSTOM' (FORMATTER=)", "greenplum", "string literal")
+    check_val_error("${start}LOCATION ('a') FORMAT 'CSV' SEGMENT REJECT LIMIT", "greenplum", "literal int")
+    check_val_error("DROP EXTERNAL WEB TABLE IF EXISTS", "greenplum", "identifier, found: EOF")
+    check_val_error(stmt, "postgres", "object type after CREATE")
+}
+
+test "Greenplum uses a single DISTRIBUTED grammar after queries and between table options" {
+    let sql = "CREATE TABLE dst WITH (appendoptimized=true, orientation=column) AS SELECT * FROM src UNION ALL SELECT 1 WITH NO DATA DISTRIBUTED REPLICATED"
+    let result = parse_sql_with_dialect(sql, "greenplum")?
+    assert result[0].kind == "CREATE_TABLE_AS"
+    check_val_accept("CREATE TABLE dst AS SELECT a IS DISTINCT FROM b AS changed FROM src DISTRIBUTED BY (changed)", "greenplum")
+    check_val_accept("CREATE TEMP TABLE t (id INT) ON COMMIT DROP TABLESPACE data DISTRIBUTED RANDOMLY", "greenplum")
+    check_val_accept("CREATE TABLE dst AS SELECT 1 AS distributed", "greenplum")
+    check_val_error("CREATE TABLE t (id INT) DISTRIBUTED ALL", "greenplum", "BY, RANDOMLY or REPLICATED")
+    check_val_error("CREATE TABLE dst AS SELECT * FROM src DISTRIBUTED BY ()", "greenplum", "identifier, found: )")
+    check_val_error("CREATE TABLE t (id INT) DISTRIBUTED RANDOMLY DISTRIBUTED BY (id)", "greenplum", "distinct table option")
+    check_val_error("CREATE TABLE t (id INT) DISTRIBUTED BY (id)", "postgres", "end of statement, found: DISTRIBUTED")
+}
+
+test "Greenplum partitions bind inline and template entries to their declared methods" {
+    let prefix = "CREATE TABLE orders (dt DATE, region TEXT, id INT) DISTRIBUTED BY (id) PARTITION BY LIST (region) "
+    let ranges = "SUBPARTITION BY RANGE (id) "
+    check_val_accept("$prefix${ranges}(PARTITION eu VALUES ('fr', 'es') (SUBPARTITION low START (1) END (9) INCLUSIVE, DEFAULT SUBPARTITION other), DEFAULT PARTITION rest)", "greenplum")
+    check_val_accept("$prefix${ranges}SUBPARTITION TEMPLATE (START (1) END (9) EVERY (2), DEFAULT SUBPARTITION other) (PARTITION west VALUES ('ca') WITH (appendonly=true), DEFAULT PARTITION remainder)", "greenplum")
+    check_val_accept("CREATE TABLE metrics (d DATE) PARTITION BY RANGE (d) (START (DATE '2025-01-01') END (DATE '2026-01-01') EVERY (INTERVAL '1 month')) DISTRIBUTED RANDOMLY", "greenplum")
+    check_val_accept("CREATE TABLE p PARTITION OF orders FOR VALUES IN (1, 2) DISTRIBUTED REPLICATED", "greenplum")
+    check_val_error("$prefix(PARTITION eu VALUES ())", "greenplum", "at least one value")
+    check_val_error("$prefix${ranges}SUBPARTITION TEMPLATE (SUBPARTITION x VALUES (1)) (PARTITION eu VALUES ('fr'))", "greenplum", "START or END")
+    check_val_error("$prefix(DEFAULT PARTITION a, DEFAULT PARTITION b)", "greenplum", "only one default partition")
+    check_val_error("$prefix${ranges}(PARTITION eu VALUES ('fr') (SUBPARTITION low START (1) END ()))", "greenplum", "at least one value")
+}

@@ -1,0 +1,278 @@
+namespace flowscope
+
+// DEFAULT is a complete field of an INSERT row, never a scalar
+// expression. MERGE permits only one row for each INSERT action.
+priv fn val_mssql_insert_rows(mut p: ValParser, merge: bool = false) fails { ValError } {
+    loop {
+        val_need(mut p, "(")?
+        loop {
+            if !val_take(mut p, "DEFAULT") { val_mssql_scalar(mut p)? }
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+        if merge || !val_take(mut p, ",") { return }
+    }
+}
+
+priv fn val_mssql_graph_column(key: view str) -> bool {
+    key is r"$NODE_ID" | r"$EDGE_ID" | r"$FROM_ID" | r"$TO_ID"
+}
+
+priv fn val_mssql_pseudocolumn(key: view str) -> bool {
+    (key is r"$ACTION" | r"$IDENTITY" | r"$ROWGUID" | r"$CUID") || val_mssql_graph_column(key)
+}
+
+// Column paths have no four-part object limit. Include a final slot
+// after the last token so a trailing dot still requires a name.
+priv fn val_mssql_target_name(mut p: ValParser) fails { ValError } {
+    let slots = p.t.len() - p.i + 1
+    val_mssql_object_name(mut p, slots)?
+}
+
+// UPDATE can capture a column's new value in a variable. Consume just
+// the prefix in @v = col += expr, leaving @v = col + expr untouched.
+priv fn val_mssql_assignment_capture(mut p: ValParser) -> bool {
+    if !val_key(p).starts_with("@") || !val_next_is(p, "=") { return false }
+    let start = p.i
+    p.i += 2
+    let capture = (try val_mssql_target_name(mut p)).is_ok() &&
+        (val_matches(p, "=") || val_mssql_compound_assignment(mut p))
+    p.i = if capture { start + 2 } else { start }
+    capture
+}
+
+priv fn val_mssql_assignment(mut p: ValParser) fails { ValError } {
+    let variable = val_key(p).starts_with("@") && !val_mssql_assignment_capture(mut p)
+    if variable || val_mssql_pseudocolumn(val_key(p)) { p.i += 1 }
+    else {
+        val_mssql_target_name(mut p)?
+        // Mutator methods such as column.WRITE(...) are complete SET items.
+        if val_take(mut p, "(") { val_mssql_mutator_arguments(mut p)?; return }
+    }
+    if !val_mssql_compound_assignment(mut p) { val_need(mut p, "=")? }
+    if !variable && val_take(mut p, "DEFAULT") { return }
+    if val_matches(p, "DEFAULT") { fail val_expected(p, "an expression") }
+    val_mssql_scalar(mut p)?
+}
+
+// Method calls in a SET variable or UPDATE column assignment share
+// this list. A bare DEFAULT is a whole argument, not a scalar operand.
+priv fn val_mssql_mutator_arguments(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, ")") { return }
+    loop {
+        if !val_take(mut p, "DEFAULT") { val_mssql_scalar(mut p)? }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+// An OUTPUT list ends before the input source (VALUES, DEFAULT or EXEC).
+// OUTPUT itself can be an alias. A second OUTPUT clause requires INTO.
+priv fn val_mssql_output_list(mut p: ValParser) -> Span fails { ValError } {
+    let start = p.i
+    loop {
+        if val_key(p) is "INTO" | "FROM" | "WHERE" | "VALUES" | "EXEC" | "EXECUTE" | "SELECT" {
+            fail val_expected(p, "output expression")
+        }
+        if !val_wildcard_expr(mut p)? && !(val_key(p) is "VALUES" | "DEFAULT" | "EXEC" | "EXECUTE") {
+            val_alias(mut p, false)?
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    Span { start, end: p.i }
+}
+
+priv fn val_mssql_output_target(mut p: ValParser) fails { ValError } {
+    if val_key(p).starts_with("@") { p.i += 1 }
+    else { val_mssql_object_name(mut p, 4)? }
+}
+
+priv fn val_mssql_output(mut p: ValParser) fails { ValError } {
+    let _ = val_mssql_output_ranges(mut p)?
+}
+
+// Only an OUTPUT without INTO returns a rowset. Keep the destination
+// separate from the projected values so visitors can use the same parse.
+priv fn val_mssql_output_ranges(mut p: ValParser) -> (Option<Span>, Option<Span>) fails { ValError } {
+    if !val_take(mut p, "OUTPUT") { return (.None, .None) }
+    if p.mssql_output == .Required { p.mssql_output = .Present }
+    let first = val_mssql_output_list(mut p)?
+    if !val_take(mut p, "INTO") { return (.None, .Some(first)) }
+    let start = p.i
+    val_mssql_output_target(mut p)?
+    let target = Span { start, end: p.i }
+    if val_matches(p, "(") { val_names(mut p)? }
+    if !val_take(mut p, "OUTPUT") { return (.Some(target), .None) }
+    (.Some(target), .Some(val_mssql_output_list(mut p)?))
+}
+
+// The linked-server call, a remote multipart name and an OPENROWSET
+// schema all end before any alias and the INSERT column list.
+// Pass-through queries and BULK files are rowsets without a named
+// object. Only an explicit multipart path can identify a remote table.
+priv fn val_mssql_provider(mut p: ValParser) -> (bool, Option<Span>) fails { ValError } {
+    if !val_in_family(p, "mssql") { return (false, .None) }
+    match val_key(p) {
+        "OPENQUERY" => val_mssql_openquery(mut p)?,
+        "OPENROWSET" => {
+            p.i += 1
+            val_need(mut p, "(")?
+            return (true, val_open_rowset(mut p)?)
+        },
+        "OPENDATASOURCE" => return (true, val_mssql_data_source(mut p)?),
+        _ => return (false, .None),
+    }
+    (true, .None)
+}
+
+// Only MERGE permits index hints on the write target.
+priv fn val_mssql_dml_hints(mut p: ValParser, indexes: bool = false) fails { ValError } {
+    if !val_pair(mut p, "WITH", "(") { return }
+    loop {
+        if !indexes && !p.lint_extensions && (val_matches(p, "INDEX") || val_has_pair(p, "FORCESEEK", "(")) {
+            fail val_expected(p, "a non-index DML hint")
+        }
+        val_mssql_table_hint(mut p)?
+        if val_take(mut p, ")") { break }
+        let _ = val_take(mut p, ",")
+    }
+}
+
+// A name in the first position commits to an INSERT column list.
+// Literals and parameters start function arguments in a DML target,
+// including the targets embedded in PREDICT and VECTOR_SEARCH.
+priv fn val_mssql_function_target(p: ValParser) -> bool {
+    if !val_matches(p, "(") { return false }
+    if val_next(p) is ")" | "DEFAULT" { return true }
+    let arg = ValParser { t: p.t, sql: p.sql, dialect: p.dialect, i: p.i + 1 }
+    (try val_mssql_constant(mut arg)).is_ok()
+}
+
+priv fn val_mssql_insert_columns(mut p: ValParser, merge: bool = false) fails { ValError } {
+    if !val_matches(p, "(") || (val_next(p) is "SELECT" | "WITH" | "(") { return }
+    p.i += 1
+    loop {
+        if val_mssql_pseudocolumn(val_key(p)) { p.i += 1 }
+        else if merge && !p.lint_extensions { val_mssql_source_ident(mut p)? }
+        else { val_mssql_target_name(mut p)? }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_mssql_insert_target(mut p: ValParser) fails { ValError } {
+    let _ = val_mssql_insert_ranges(mut p)?
+}
+
+priv fn val_mssql_insert_ranges(mut p: ValParser) -> (Option<Span>, bool, Option<Span>, Option<Span>) fails { ValError } {
+    let (target, rowset) = val_mssql_dml_target(mut p, .Insert)?
+    // A lone (NOLOCK) can name a column. Only the SQLFluff extension
+    // interprets it as a hint before a second parenthesized list.
+    if p.lint_extensions && val_after_group(p) == "(" { let _ = val_mssql_table_hints(mut p)? }
+    val_mssql_insert_columns(mut p)?
+    let (into, projection) = val_mssql_output_ranges(mut p)?
+    (target, rowset, into, projection)
+}
+
+@derive(Copy, Eq)
+priv enum ValMssqlTarget { Insert, Mutation, Merge }
+
+// Each DML verb takes a single destination. Keep the physical name
+// separate from arguments, provider aliases, BULK columns and hints.
+priv fn val_mssql_dml_target(mut p: ValParser, context: ValMssqlTarget) -> (Option<Span>, bool) fails { ValError } {
+    let bulk = val_matches(p, "OPENROWSET") && val_at(p.t, p.i + 2) == "BULK"
+    let (rowset, target) = val_mssql_provider(mut p)?
+    if rowset {
+        if val_take(mut p, "AS") || (val_ident_at(p) && !val_mssql_source_reserved(val_key(p)) &&
+            !val_mssql_statement_start(p, .Table) && !(p.lint_extensions && val_matches(p, "OUTPUT"))) {
+            val_mssql_source_ident(mut p)?
+        }
+        if p.lint_extensions { val_mssql_dml_hints(mut p)? }
+        // A single list in INSERT is the destination column list.
+        if bulk && (context != .Insert || val_after_group(p) == "(") { val_mssql_alias_columns(mut p)? }
+        return (target, true)
+    }
+    let start = p.i
+    if val_key(p).starts_with("@") { p.i += 1; return (.Some(Span { start, end: p.i }), false) }
+    let source = context == .Mutation && (p.lint_extensions || val_matches(p, "STATISTICS"))
+    val_mssql_object_name(mut p, 4, source)?
+    if val_mssql_function_target(p) {
+        val_table_arguments(mut p, false)?
+        return (.None, false)
+    }
+    let name = Span { start, end: p.i }
+    val_mssql_dml_hints(mut p, context == .Merge)?
+    (.Some(name), false)
+}
+
+priv fn val_mssql_mutation_target(mut p: ValParser, delete: bool) -> (Option<Span>, bool) fails { ValError } {
+    let (target, rowset) = val_mssql_dml_target(mut p, .Mutation)?
+    if p.lint_extensions && !rowset && target is .Some(name) && p.i == name.end {
+        // SQLFluff permits an alias on UPDATE and hints without WITH.
+        // A native UPDATE names an alias introduced by the later FROM.
+        let before = p.i
+        if !delete {
+            if val_next_is(p, "SET") && (val_key(p) is "OUTPUT" | "USING") { p.i += 1 }
+            else {
+                let explicit = val_take(mut p, "AS")
+                val_alias_label(mut p, explicit, true)?
+            }
+        }
+        if !val_mssql_table_hints(mut p)? && p.i > before && val_matches(p, "(") { val_mssql_name_list(mut p)? }
+    }
+    (target, rowset)
+}
+
+// MERGE can name its destination after the hints or the provider's
+// own alias. A bare USING opens the source.
+priv fn val_mssql_merge_target(mut p: ValParser) -> (Option<Span>, bool) fails { ValError } {
+    let target = val_mssql_dml_target(mut p, .Merge)?
+    if val_take(mut p, "AS") || !val_matches(p, "USING") && val_ident_at(p) {
+        val_mssql_source_ident(mut p)?
+    }
+    target
+}
+
+// Unlike an INSERT SELECT, the FROM of UPDATE/DELETE and the USING of
+// MERGE cannot nest a statement returning its OUTPUT rows.
+priv fn val_mssql_mutation_source(mut p: ValParser, merge: bool) fails { ValError } {
+    let outer = p.mssql_output
+    defer { p.mssql_output = outer }
+    p.mssql_output = .Forbidden
+    if merge { let _ = val_joins(mut p)? }
+    else { val_tables(mut p)? }
+}
+
+// SQLFluff's Synapse form joins two table names directly after DELETE
+// FROM. The ON expression and optional WHERE belong to that one command.
+priv fn val_mssql_delete_join(mut p: ValParser) -> Option<Span> fails { ValError } {
+    if !p.lint_extensions || !val_take(mut p, "JOIN") { return .None }
+    let start = p.i
+    val_mssql_object_name(mut p, 4, true)?
+    let source = Span { start, end: p.i }
+    val_need(mut p, "ON")?
+    val_join_condition(mut p)?
+    .Some(source)
+}
+
+priv fn val_mssql_mutation(mut p: ValParser, delete: bool) fails { ValError } {
+    let direct = delete && val_matches(p, "FROM")
+    val_top(mut p)?
+    if delete { let _ = val_take(mut p, "FROM") }
+    let _ = val_mssql_mutation_target(mut p, delete)?
+    if direct && val_mssql_delete_join(mut p)?.is_some() {
+        if val_take(mut p, "WHERE") { val_search_condition(mut p, true)? }
+        return
+    }
+    if !delete {
+        val_need(mut p, "SET")?
+        val_assignments(mut p)?
+    }
+    val_mssql_output(mut p)?
+    if val_take(mut p, "FROM") { val_mssql_mutation_source(mut p, false)? }
+    if val_take(mut p, "WHERE") {
+        if val_pair(mut p, "CURRENT", "OF") { val_mssql_cursor_id(mut p)? }
+        else { val_search_condition(mut p, true)? }
+    }
+    val_mssql_query_options(mut p)?
+}

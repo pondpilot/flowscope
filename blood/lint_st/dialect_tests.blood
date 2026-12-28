@@ -1,0 +1,496 @@
+namespace flowscope
+
+test "ST diagnostics preserve source spelling, configuration and run lengths in named dialects" {
+    for (code, sql, expected) in [
+        ("LINT_ST_002", "SELECT CASE WHEN t.Foo[1] IS NOT NULL THEN t.foo[1] END FROM t",
+            "Unnecessary CASE statement. Just use column 't.Foo'."),
+        ("LINT_ST_002", "SELECT CASE WHEN ok THEN false ELSE true END FROM t",
+            "Unnecessary CASE statement. Use COALESCE function instead."),
+        ("LINT_ST_003", "WITH \"Unused\" AS (SELECT 1) SELECT 2",
+            "Query defines CTE \"\"Unused\"\" but does not use it."),
+        ("LINT_ST_011", "SELECT a.id FROM a LEFT JOIN db.b AS bb ON a.id=bb.id",
+            "Joined table 'db.b AS bb' not referenced elsewhere in query"),
+        ("LINT_ST_012", "SELECT 1;;;",
+            "Consecutive semicolons detected (count 3)."),
+    ] {
+        let issues = lint_test_findings(sql, "postgres", code)?
+        assert issues.len() == 1 && issues[0].message == expected
+    }
+    let sql = "SELECT a.id FROM a JOIN b ON a.id=b.id"
+    let later = lint_test_findings(sql, "ansi", "LINT_ST_009", r#"{"ST09":{"preferred_first_table_in_join_clause":"later"}}"#)?
+    assert later.len() == 1 && later[0].message == "Joins should list the table referenced later first."
+}
+
+test "ST03 distinguishes query operands from table function arguments and scalar aliases" {
+    for (dialect, sql) in [
+        ("postgres", "WITH t AS (SELECT 1) TABLE t"),
+        ("duckdb", "WITH t AS (SELECT 1 a, 2 b) PIVOT t ON a USING sum(b)"),
+        ("clickhouse", "WITH (SELECT (1,2)) AS one SELECT 2"),
+    ] { assert lint_test_findings(sql, dialect, "LINT_ST_003")?.is_empty() }
+    let fn_arg = "WITH t AS (SELECT 42 AS x) SELECT * FROM ML.DESCRIBE_DATA(TABLE t, STRUCT(2 AS num_quantiles))"
+    let arg = lint_test_findings(fn_arg, "bigquery", "LINT_ST_003")?
+    assert arg.len() == 1 && arg[0].span == .Some(Span { start: 5, end: 6 })
+    let scalar = lint_test_findings("WITH (SELECT 1) AS one SELECT 2", "clickhouse", "LINT_ST_003")?
+    assert scalar.len() == 1 && scalar[0].span == .Some(Span { start: 5, end: 15 })
+    assert scalar[0].message == "Query defines CTE \"(SELECT 1)\" but does not use it."
+}
+
+test "ST03 anchors ClickHouse scalar queries only for explicit static aliases" {
+    for expr in ["1 + (SELECT 1)", "(((SELECT 1)))", "(SELECT 1) + (SELECT 2)", "toInt32((SELECT 1))"] {
+        let sql = "WITH $expr AS result SELECT result"
+        let found = lint_test_findings(sql, "clickhouse", "LINT_ST_003")?
+        assert found.len() == 1 && found[0].span == .Some(Span { start: 5, end: 5 + expr.len() })
+        assert found[0].message == "Query defines CTE \"$expr\" but does not use it."
+    }
+    for expr in ["(SELECT 1) + 2", "(SELECT 1) AS {label:Identifier}", "(SELECT (1,2)) + 2 AS result", "1 + 2 AS result"] {
+        let sql = "WITH $expr SELECT 2"
+        check_utility(sql, "clickhouse")?
+        assert lint_test_findings(sql, "clickhouse", "LINT_ST_003")?.is_empty()
+    }
+}
+
+test "ST05 reports a grouped join while extracting only its independently joined SELECT" {
+    let sql = "SELECT * FROM a JOIN ((SELECT 1) b JOIN (SELECT 2) c ON TRUE) ON TRUE"
+    let issues = lint_test_findings(sql, "postgres", "LINT_ST_005")?
+    assert issues.len() == 2 && issues[0].span == .Some(Span { start: 21, end: 22 })
+    assert issues[1].span == .Some(Span { start: 40, end: 41 }) && issues[0].autofix.is_none()
+    let config = fix_config(["LINT_ST_005"])
+    let opts = FixOptions { include_unsafe: true }
+    let expected = "WITH c AS (SELECT 2)\nSELECT * FROM a JOIN ((SELECT 1) b JOIN c ON TRUE) ON TRUE"
+    assert !fix_sql(sql, "postgres", config, FixOptions {}).changed
+    assert fix_sql(sql, "postgres", config, opts).sql == expected
+    assert !fix_sql(expected, "postgres", config, opts).changed
+}
+
+test "ST06 preserves positional assignments, cursors, array access and dialect modifiers" {
+    let config = fix_config(["LINT_ST_006"])
+    for (dialect, sql) in [
+        ("postgres", "UPDATE t SET (x, y)=(SELECT count(y), b FROM y)"),
+        ("oracle", "SELECT sum(a), b INTO x, y FROM source"),
+        ("oracle", "SELECT sum(a), b BULK COLLECT INTO x, y FROM source"),
+        ("snowflake", "SELECT sum(a), b INTO :x, :y FROM source"),
+        ("mysql", "SELECT sum(a), b INTO @x, @y FROM source"),
+        ("sparksql", "SET VAR (x,y) = (SELECT max(c1), CAST(min(c1) AS STRING) FROM t)"),
+    ] {
+        let issues = lint_test_findings(sql, dialect, "LINT_ST_006")?
+        assert issues.len() == 1 && issues[0].autofix.is_none()
+        for unsafe in [false, true] {
+            assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: unsafe }).changed
+        }
+    }
+    for (dialect, sql, expected) in [
+        ("redshift", "SELECT a, *, b EXCLUDE(c) FROM t", "SELECT *, a, b EXCLUDE(c) FROM t"),
+        ("redshift", "DECLARE c CURSOR FOR SELECT sum(a), b FROM t", "DECLARE c CURSOR FOR SELECT b, sum(a) FROM t"),
+        ("bigquery", "SELECT arr[OFFSET(0)], b FROM t", "SELECT b, arr[OFFSET(0)] FROM t"),
+        ("postgres", "SELECT sum(a), b INTO dst FROM t", "SELECT b, sum(a) INTO dst FROM t"),
+        ("teradata", "SEL NORMALIZE sum(a), b FROM t", "SEL NORMALIZE b, sum(a) FROM t"),
+        ("clickhouse", "SELECT sum(a), t.2 FROM t", "SELECT t.2, sum(a) FROM t"),
+    ] {
+        assert fix_sql(sql, dialect, config, FixOptions {}).sql == expected
+        assert !fix_sql(expected, dialect, config, FixOptions {}).changed
+    }
+    let sql = "SELECT a, *, b EXCLUDE(c) FROM t"
+    let redshift = lint_test_findings(sql, "redshift", "LINT_ST_006")?
+    assert redshift.len() == 1 && redshift[0].span == .Some(Span { start: 0, end: sql.find(" FROM")? })
+    assert lint_test_findings("SELECT e'two '\n'line', x FROM t", "postgres", "LINT_ST_006")?.is_empty()
+    assert lint_test_findings("SELECT x.value('a','b'), y FROM t", "mssql", "LINT_ST_006")?.is_empty()
+}
+
+test "ST06 and ST10 treat a PostgreSQL Unicode escape marker as part of its operand" {
+    let config = fix_config(["LINT_ST_006"])
+    let value = "U&'x!0061' UESCAPE '!'"
+    let column = "U&\"x!0061\" UESCAPE '!'"
+    let sql = "SELECT sum(n), $value, $column FROM t"
+    let fixed = "SELECT $value, $column, sum(n) FROM t"
+    assert fix_sql(sql, "postgres", config, FixOptions {}).sql == fixed
+    assert lint_test_findings(fixed, "postgres", "LINT_ST_006")?.is_empty()
+    for literal in [value, "'a'\n'b'"] {
+        let compare = "SELECT $literal = 'other'"
+        let at = compare.find("=")?
+        let found = lint_test_findings(compare, "postgres", "LINT_ST_010")?
+        assert found.len() == 1 && found[0].span == .Some(Span { start: at, end: at + 1 })
+    }
+    assert lint_test_findings("SELECT $column = 'other'", "postgres", "LINT_ST_010")?.is_empty()
+    let continued = "U&'d!0061'\n'z' UESCAPE '!'"
+    let labels = "SELECT $continued, t.$column, value AS $column, k FROM t"
+    assert lint_test_findings(labels, "postgres", "LINT_ST_006")?.is_empty()
+    assert lint_test_findings("SELECT 'abc' = $continued", "postgres", "LINT_ST_010")?.len() == 1
+    assert lint_test_findings("SELECT $continued = 'abc'", "postgres", "LINT_ST_010")?.is_empty()
+}
+
+test "ST06 distinguishes contextual aliases and columns from query clauses and set operators" {
+    for (dialect, sql, expected) in [
+        ("clickhouse", "SELECT a AS offset, f(b), c FROM t", "SELECT a AS offset, c, f(b) FROM t"),
+        ("mssql", "SELECT SUM(x), Minus, k FROM t", "SELECT Minus, k, SUM(x) FROM t"),
+        ("mssql", "SELECT a + 1, col 'title' FROM t", "SELECT col 'title', a + 1 FROM t"),
+        ("mysql", "SELECT SUM(n), DATE '2024-05-31' AS d, 'a' 'b' FROM t", "SELECT DATE '2024-05-31' AS d, 'a' 'b', SUM(n) FROM t"),
+    ] {
+        let config = fix_config(["LINT_ST_006"])
+        assert fix_sql(sql, dialect, config, FixOptions {}).sql == expected
+        assert !fix_sql(expected, dialect, config, FixOptions {}).changed
+    }
+}
+
+test "ST09 leaves Snowflake MATCH_CONDITION intact when ordering the ASOF join predicate" {
+    let config = fix_config(["LINT_ST_009"])
+    for (table, alias) in [("u", "u"), ("db.u", "u"), ("db.u AS b", "b")] {
+        let head = "SELECT t.id FROM t ASOF JOIN $table MATCH_CONDITION (t.ts > $alias.ts)"
+        let sql = "$head ON $alias.id=t.id"
+        let expected = "$head ON t.id=$alias.id"
+        let issues = lint_test_findings(sql, "snowflake", "LINT_ST_009")?
+        let start = sql.find("$alias.id")?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + 4 })
+        assert fix_sql(sql, "snowflake", config, FixOptions {}).sql == expected
+        assert lint_test_findings(expected, "snowflake", "LINT_ST_009")?.is_empty()
+        assert lint_test_findings(head, "snowflake", "LINT_ST_009")?.is_empty()
+    }
+}
+
+test "Snowflake positional references differ from session variables and dollar strings" {
+    let config = fix_config(["LINT_ST_002"])
+    for expr in [r"$1", r"t.$1", r"s.t.$2", r"t.$1[0]", "@x"] {
+        let sql = "SELECT CASE WHEN $expr IS NOT NULL THEN $expr END FROM t"
+        let hits = lint_test_findings(sql, "snowflake", "LINT_ST_002")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: 17, end: sql.find(" THEN")? })
+        assert fix_sql(sql, "snowflake", config, FixOptions {}).sql == "SELECT $expr FROM t"
+    }
+    for expr in [r"$x", r"$$text$$"] {
+        let sql = "SELECT CASE WHEN $expr IS NOT NULL THEN $expr END FROM t"
+        assert lint_test_findings(sql, "snowflake", "LINT_ST_002")?.is_empty()
+    }
+    let join = r"SELECT t.x FROM t JOIN u ON u.$2=t.id"
+    let order = lint_test_findings(join, "snowflake", "LINT_ST_009")?
+    assert order.len() == 1 && order[0].span == .Some(Span { start: 28, end: 32 })
+    assert fix_sql(join, "snowflake", fix_config(["LINT_ST_009"]), FixOptions {}).sql ==
+        r"SELECT t.x FROM t JOIN u ON t.id=u.$2"
+    let tail = "FROM t LEFT JOIN u ON t.id=u.id"
+    for expr in [r"$1", r"u.$2", r"u.$1:x", "@x"] {
+        assert lint_test_findings("SELECT $expr AS v $tail", "snowflake", "LINT_ST_011")?.is_empty()
+    }
+    for expr in [r"$x", r"t.$1", r"$$text$$"] {
+        assert lint_test_findings("SELECT $expr AS v $tail", "snowflake", "LINT_ST_011")?.len() == 1
+    }
+    let simple = r"SELECT t.$2 AS v, c FROM t"
+    assert lint_test_findings(simple, "snowflake", "LINT_ST_006")?.is_empty()
+    let session = r"SELECT $x AS v, c FROM t"
+    assert fix_sql(session, "snowflake", fix_config(["LINT_ST_006"]), FixOptions {}).sql ==
+        r"SELECT c, $x AS v FROM t"
+    let expr = r"SELECT a+1, s.t.$2 AS v FROM t"
+    assert fix_sql(expr, "snowflake", fix_config(["LINT_ST_006"]), FixOptions {}).sql ==
+        r"SELECT s.t.$2 AS v, a+1 FROM t"
+}
+
+test "ClickHouse joins bind strictness before or after the join type" {
+    for prefix in ["ANY", "ALL", "GLOBAL ANY", "INNER ALL", "ANY INNER", "GLOBAL LEFT ANY", "ANY LEFT"] {
+        let sql = "SELECT a.id FROM a $prefix JOIN b ON b.id=a.id"
+        assert fix_sql(sql, "clickhouse", fix_config(["LINT_ST_009"]), FixOptions {}).sql == sql.replace("b.id=a.id", "a.id=b.id")
+    }
+    for prefix in ["LEFT ANTI OUTER", "GLOBAL LEFT SEMI OUTER", "ANTI LEFT"] {
+        let sql = "SELECT a.id FROM a $prefix JOIN b ON a.id=b.id"
+        assert lint_test_findings(sql, "clickhouse", "LINT_ST_011")?.is_empty()
+    }
+    let outer = "SELECT a.id FROM a GLOBAL LEFT ALL JOIN b ON a.id=b.id"
+    let unused = lint_test_findings(outer, "clickhouse", "LINT_ST_011")?
+    let at = outer.find("b ON")?
+    assert unused.len() == 1 && unused[0].span == .Some(Span { start: at, end: at + 1 })
+    let bare = "SELECT * FROM a GLOBAL JOIN b ON b.id=a.id"
+    assert lint_test_findings(bare, "clickhouse", "LINT_ST_009")?.is_empty()
+    assert lint_test_findings(bare.replace("=a.id", "=global.id"), "clickhouse", "LINT_ST_009")?.len() == 1
+}
+
+test "ST10 visits comparisons adjacent to dialect operators without swapping partial join conditions" {
+    for (dialect, sql) in [
+        ("mysql", "SELECT !2 = 1"), ("mysql", "SELECT ~x = x"),
+        ("mysql", "SELECT 1 = 2 REGEXP 'abc'"), ("sparksql", "SELECT 1 = 2 RLIKE '^false$'"),
+        ("databricks", "SELECT 1 = 2 RLIKE '^false$'"),
+    ] {
+        let found = lint_test_findings(sql, dialect, "LINT_ST_010")?
+        let at = sql.find("=")?
+        assert found.len() == 1 && found[0].span == .Some(Span { start: at, end: at + 1 })
+    }
+    for expr in ["!b.id=a.id", "b.id=a.id RLIKE 'x'"] {
+        let sql = "SELECT * FROM a JOIN b ON $expr"
+        assert !fix_sql(sql, "mysql", fix_config(["LINT_ST_009"]), FixOptions {}).changed
+    }
+}
+
+test "ST05 distinguishes lateral table prefixes from table functions and Spark lateral subqueries" {
+    let sql = "SELECT x FROM t CROSS JOIN LATERAL (SELECT x FROM u) AS y"
+    for dialect in ["databricks", "sparksql", "ansi", "athena", "bigquery", "clickhouse", "mysql", "mssql", "trino"] {
+        assert lint_test_findings(sql, dialect, "LINT_ST_005")?.is_empty()
+        assert lint_test_findings(sql.replace("LATERAL ", ""), dialect, "LINT_ST_005")?.len() == 1
+    }
+    let at = sql.find("LATERAL")?
+    for dialect in ["postgres", "greenplum", "db2", "duckdb", "flink", "oracle", "redshift", "snowflake"] {
+        let found = lint_test_findings(sql, dialect, "LINT_ST_005")?
+        assert found.len() == 1 && found[0].span == .Some(Span { start: at, end: at + 7 })
+        assert found[0].autofix.is_none()
+        assert !fix_sql(sql, dialect, fix_config(["LINT_ST_005"]), FixOptions { include_unsafe: true }).changed
+    }
+}
+
+test "ST06 distinguishes BigQuery table functions from positionally bound table creation" {
+    let query = "SELECT SUM(n) AS total, k FROM t GROUP BY k"
+    let sql = "CREATE TABLE FUNCTION f(x INT64) AS ($query)"
+    let config = fix_config(["LINT_ST_006"])
+    let issues = lint_test_findings(sql, "bigquery", "LINT_ST_006")?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: sql.find("SELECT")?, end: sql.find(" FROM")? })
+    let expected = sql.replace("SUM(n) AS total, k", "k, SUM(n) AS total")
+    assert fix_sql(sql, "bigquery", config, FixOptions {}).sql == expected
+    assert !fix_sql(expected, "bigquery", config, FixOptions {}).changed
+    assert lint_test_findings("CREATE TABLE dst AS $query", "bigquery", "LINT_ST_006")?.is_empty()
+}
+
+test "ST07 distinguishes join keys from T-SQL alias columns and avoids changing DML or pipe outputs" {
+    let config = fix_config(["LINT_ST_007"])
+    for (dialect, sql) in [
+        ("mysql", "UPDATE a JOIN b USING(id) SET b.x=a.x"),
+        ("postgres", "DELETE FROM target USING a JOIN b USING(id) WHERE a.id=target.id"),
+        ("bigquery", "FROM a |> JOIN b USING(id) |> SELECT a.id"),
+    ] {
+        let issues = lint_test_findings(sql, dialect, "LINT_ST_007")?
+        let at = sql.find("USING(id)")?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: at, end: at + 5 })
+        assert issues[0].autofix.is_none()
+        assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: true }).changed
+    }
+    let alias = "SELECT a.id FROM a JOIN b USING(id)"
+    assert lint_test_findings(alias, "mssql", "LINT_ST_007")?.is_empty()
+    let explicit = "SELECT a.id FROM a JOIN b AS c USING(id)"
+    assert lint_test_findings(explicit, "mssql", "LINT_ST_007")?.len() == 1
+}
+
+test "ST09 and ST11 resolve T-SQL join aliases and the right operand of a nested join" {
+    let sql = "SELECT a.x FROM a LEFT JOIN b USING (id)"
+    for tail in ["", " JOIN c ON c.id=b.id", " LEFT JOIN c ON c.id=a.id"] {
+        let found = lint_test_findings("$sql$tail", "mssql", "LINT_ST_011")?
+        assert found.len() == 1 && found[0].span == .Some(Span { start: sql.find("b USING")?, end: sql.len() })
+        assert found[0].message == "Joined table 'b USING (id)' not referenced elsewhere in query"
+    }
+    let join = "$sql JOIN c ON c.id=b.id"
+    assert lint_test_findings(join, "mssql", "LINT_ST_009")?.is_empty()
+    let config = fix_config(["LINT_ST_009"])
+    assert !fix_sql(join, "mssql", config, FixOptions {}).changed
+    let aliased = join.replace("b.id", "USING.id")
+    let expected = join.replace("c.id=b.id", "USING.id=c.id")
+    assert fix_sql(aliased, "mssql", config, FixOptions {}).sql == expected
+    assert !fix_sql(expected, "mssql", config, FixOptions {}).changed
+    let explicit = join.replace("b USING", "tbl AS b USING")
+    assert fix_sql(explicit, "mssql", config, FixOptions {}).sql == explicit.replace("c.id=b.id", "b.id=c.id")
+    let natural = "SELECT a.x FROM a NATURAL JOIN b ON b.id=a.id"
+    assert lint_test_findings(natural, "mssql", "LINT_ST_009")?.is_empty()
+}
+
+test "ST joins require aliases before qualifying table function output" {
+    let config = fix_config(["LINT_ST_007"])
+    for (dialect, sql) in [
+        ("postgres", "SELECT a.name FROM a JOIN app.f() USING(id)"),
+        ("postgres", "SELECT a.name FROM a JOIN user USING(id)"),
+        ("postgres", "SELECT a.name FROM a JOIN current_user USING(id)"),
+        ("ansi", "SELECT a.name FROM f() JOIN a USING(id)"),
+        ("duckdb", "SELECT a.name FROM a JOIN read_csv_auto('rows.csv') USING(id)"),
+        ("sparksql", "SELECT a.name FROM a JOIN range(10) USING(id)"),
+    ] {
+        let issues = lint_test_findings(sql, dialect, "LINT_ST_007")?
+        assert issues.len() == 1 && issues[0].autofix.is_none()
+        for unsafe in [false, true] {
+            assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: unsafe }).changed
+        }
+    }
+    let aliased = "SELECT a.name FROM a JOIN app.f() AS x USING(id)"
+    assert fix_sql(aliased, "postgres", config, FixOptions {}).sql == aliased.replace("USING(id)", "ON a.id = x.id")
+    let cte = "WITH \"user\" AS (SELECT 1) SELECT * FROM "
+    assert lint_test_findings("${cte}user", "postgres", "LINT_ST_003")?.len() == 1
+    assert lint_test_findings("${cte}\"user\"", "postgres", "LINT_ST_003")?.is_empty()
+    let join = "SELECT a.name FROM a JOIN f() ON f.id = a.id"
+    assert lint_test_findings(join, "postgres", "LINT_ST_009")?.is_empty()
+    let outer = "SELECT a.name FROM a LEFT JOIN user ON \"user\".id = a.id"
+    check_val_accept(outer, "postgres")
+    assert lint_test_findings(outer, "postgres", "LINT_ST_011")?.is_empty()
+    let qualified = outer.replace("JOIN user", "JOIN app.user")
+    check_val_accept(qualified, "postgres")
+    let unused = lint_test_findings(qualified, "postgres", "LINT_ST_011")?
+    let at = qualified.find("app.user")?
+    assert unused.len() == 1 && unused[0].span == .Some(Span { start: at, end: at + "app.user".len() })
+    assert lint_test_findings(qualified.replace("a.name", "\"user\".name"), "postgres", "LINT_ST_011")?.is_empty()
+}
+
+test "ST07 qualifies implicit BigQuery aliases and leaves ambiguous qualifiers alone" {
+    let config = fix_config(["LINT_ST_007"])
+    let sql = "SELECT a.name FROM `p.ds.a` JOIN `p.ds.b` USING(id)"
+    let fixed = fix_sql(sql, "bigquery", config, FixOptions {})
+    assert fixed.sql == sql.replace("USING(id)", "ON a.id = b.id")
+    for (dialect, query) in [
+        ("bigquery", sql.replace("ds.b", "ds.group")),
+        ("bigquery", sql.replace("ds.b", "ds.b-b")),
+        ("postgres", "SELECT 1 FROM foo.a JOIN bar.A USING(id)"),
+        ("postgres", "SELECT 1 FROM a JOIN \"Odd Name\" USING(id)"),
+    ] {
+        let issues = lint_test_findings(query, dialect, "LINT_ST_007")?
+        assert issues.len() == 1 && issues[0].autofix.is_none()
+        assert !fix_sql(query, dialect, config, FixOptions { include_unsafe: true }).changed
+    }
+}
+
+test "ST09 orders visible aliases through parentheses and follows DML FROM expressions" {
+    let config = fix_config(["LINT_ST_009"])
+    for (dialect, sql, expected) in [
+        ("ansi", "SELECT 1 FROM a JOIN (b JOIN c ON c.id=b.id) ON b.id=a.id",
+            "SELECT 1 FROM a JOIN (b JOIN c ON b.id=c.id) ON a.id=b.id"),
+        ("ansi", "SELECT 1 FROM (a JOIN b ON b.id=a.id) JOIN c ON c.id=a.id",
+            "SELECT 1 FROM (a JOIN b ON a.id=b.id) JOIN c ON a.id=c.id"),
+        ("mysql", "UPDATE a JOIN b ON b.id=a.id SET b.x=a.x", "UPDATE a JOIN b ON a.id=b.id SET b.x=a.x"),
+        ("ansi", "SELECT 1 FROM a JOIN b ON c.id=b.id JOIN c ON a.id=c.id",
+            "SELECT 1 FROM a JOIN b ON b.id=c.id JOIN c ON a.id=c.id"),
+    ] {
+        assert lint_test_findings(sql, dialect, "LINT_ST_009")?.len() == 1
+        assert fix_sql(sql, dialect, config, FixOptions {}).sql == expected
+        assert !fix_sql(expected, dialect, config, FixOptions {}).changed
+    }
+    let using = "DELETE FROM target USING a JOIN b ON b.id=a.id WHERE a.id=target.id"
+    assert lint_test_findings(using, "postgres", "LINT_ST_009")?.is_empty()
+}
+
+test "ST09 distinguishes nested FROM expressions without applying the same swap twice" {
+    let sql = "SELECT * FROM ((a JOIN b ON b.k=a.k) JOIN c ON c.k=a.k) JOIN d ON d.k=c.k"
+    let fixed = "SELECT * FROM ((a JOIN b ON a.k=b.k) JOIN c ON a.k=c.k) JOIN d ON c.k=d.k"
+    let config = fix_config(["LINT_ST_009"])
+    let start = sql.find("b.k")?
+    let cases: Vec<(str, u64)> = [("ansi", 2), ("postgres", 2), ("snowflake", 3), ("mssql", 1)]
+    for (dialect, count) in cases {
+        let issues = lint_test_findings(sql, dialect, "LINT_ST_009")?
+        assert issues.len() == count
+        for issue in issues { assert issue.span == .Some(Span { start, end: start + 3 }) }
+        assert fix_sql(sql, dialect, config, FixOptions {}).sql == fixed
+        assert !fix_sql(fixed, dialect, config, FixOptions {}).changed
+    }
+    // With an already ordered outer condition both walks find the same edits.
+    let duplicate = sql.replace("d.k=c.k", "c.k=d.k")
+    assert lint_test_findings(duplicate, "ansi", "LINT_ST_009")?.len() == 1
+    let forward = sql.replace("b.k=a.k", "d.k=a.k")
+    let issues = lint_test_findings(forward, "ansi", "LINT_ST_009")?
+    assert issues.len() == 2 && issues[1].span == .Some(Span { start: forward.find("c.k")?, end: forward.find("c.k")? + 3 })
+}
+
+test "ST10 normalizes function and column names independently" {
+    for dialect in ["postgres", "duckdb"] {
+        let sql = "SELECT k() = K(), k = K, Ä() = ä(), f(x) = F(X)"
+        let found = lint_test_findings(sql, dialect, "LINT_ST_010")?
+        assert found.len() == 3
+        let at = sql.find("= K,")?
+        assert found[0].span == .Some(Span { start: at, end: at + 1 })
+    }
+    for (dialect, sql) in [
+        ("mysql", "SELECT f()=F(), x=X"),
+        ("bigquery", "SELECT @x=@x, @x=2"),
+        ("sparksql", "SELECT :x=:x, :x=1"),
+        ("postgres", "SELECT a IS DISTINCT FROM b=b"),
+        ("snowflake", "SELECT * FROM t CONNECT BY PRIOR a.id=a.id"),
+        ("mysql", "SELECT BINARY 'a' = 'A'"),
+    ] {
+        let found = lint_test_findings(sql, dialect, "LINT_ST_010")?
+        let at = sql.find("=")?
+        assert found.len() == 1 && found[0].span == .Some(Span { start: at, end: at + 1 })
+    }
+    assert lint_test_findings("SELECT f()=F(), x=X", "clickhouse", "LINT_ST_010")?.is_empty()
+}
+
+test "ST rules visit procedural conditions and nested SELECTs without moving an INSERT projection" {
+    for (dialect, sql) in [
+        ("mssql", "IF (GETDATE() = GETDATE()) BEGIN SELECT 1; END"),
+        ("oracle", "BEGIN IF 1 = 1 THEN p; ELSIF 2 = 2 THEN q; END IF; END;"),
+        ("snowflake", "BEGIN IF (1=1) THEN SELECT 1; ELSEIF (2 = 2) THEN SELECT 3; END IF; END;"),
+    ] { assert lint_test_findings(sql, dialect, "LINT_ST_010")?.len() == 1 }
+    let sql = "BEGIN INSERT INTO t SELECT CASE WHEN b THEN TRUE ELSE FALSE END, c FROM a; END;"
+    assert lint_test_findings(sql, "bigquery", "LINT_ST_006")?.is_empty()
+    assert lint_test_findings(sql, "bigquery", "LINT_ST_002")?.len() == 1
+}
+
+test "ST11 resolves anonymous groups, delayed ON clauses and unqualified wildcards" {
+    for (dialect, sql, element) in [
+        ("ansi", "SELECT a.id FROM a LEFT JOIN ((b JOIN c ON b.id=c.id)) ON a.id=b.id", "((b JOIN c ON b.id=c.id))"),
+        ("mssql", "SELECT 1 FROM a LEFT JOIN b LEFT JOIN c ON b.id=c.id ON a.id=b.id", "b"),
+        ("mysql", "SELECT * FROM a LEFT JOIN b PARTITION(y) ON a.id=b.id", "b PARTITION(y)"),
+        ("postgres", "SELECT * FROM a LEFT JOIN db.b ON a.id=b.id", "db.b"),
+    ] {
+        let found = lint_test_findings(sql, dialect, "LINT_ST_011")?
+        let at = sql.find(element)?
+        assert found.len() == 1 && found[0].span == .Some(Span { start: at, end: at + element.len() })
+    }
+    for sql in [
+        "SELECT b.id FROM a LEFT JOIN (b JOIN c ON b.id=c.id) ON a.id=b.id",
+        "SELECT * FROM a LEFT JOIN db.b AS b ON a.id=b.id",
+        "SELECT a.id FROM a LEFT JOIN f(a.id) ON TRUE",
+    ] { assert lint_test_findings(sql, "postgres", "LINT_ST_011")?.is_empty() }
+}
+
+test "ST06 treats MySQL character set introducers as part of their target" {
+    let config = fix_config(["LINT_ST_006"])
+    for dialect in ["mysql", "mariadb"] {
+        let introduced = "_binary'x', _UTF8MB4 X'41', _latin1 0x41, _latin1 b'1000001', BINARY 'a'"
+        let sql = "SELECT $introduced, _label 'title', c FROM t"
+        let fixed = "SELECT _label 'title', c, $introduced FROM t"
+        assert fix_sql(sql, dialect, config, FixOptions {}).sql == fixed
+        assert lint_test_findings(fixed, dialect, "LINT_ST_006")?.is_empty()
+    }
+}
+
+test "ST06 keeps DISTINCT ON in place in dialects that treat ON as a function" {
+    let sql = "SELECT DISTINCT ON (k) k, n FROM t"
+    for dialect in ["ansi", "starrocks"] {
+        let issues = lint_test_findings(sql, dialect, "LINT_ST_006")?
+        assert issues.len() == 1 && issues[0].autofix.is_none()
+        assert issues[0].span == .Some(Span { start: 0, end: sql.find(" FROM")? })
+        assert !fix_sql(sql, dialect, fix_config(["LINT_ST_006"]), FixOptions { include_unsafe: true }).changed
+    }
+    for dialect in ["postgres", "duckdb", "clickhouse"] {
+        assert lint_test_findings(sql, dialect, "LINT_ST_006")?.is_empty()
+    }
+}
+
+test "ST06 and ST10 distinguish datetime constructors from composite typed literals" {
+    let config = fix_config(["LINT_ST_006"])
+    for (dialect, typed) in [
+        ("ansi", "DATE '2024-05-01'"), ("bigquery", "DATETIME '2024-05-01 00:00:00'"),
+        ("mysql", "TIMESTAMP '2024-05-01 00:00:00'"), ("sparksql", "TIME '12:15:00'"),
+    ] {
+        let sql = "SELECT min(x), $typed, k FROM t"
+        assert fix_sql(sql, dialect, config, FixOptions {}).sql == "SELECT $typed, k, min(x) FROM t"
+        let compare = "SELECT $typed = 2, 2 = $typed, $typed = $typed"
+        let found = lint_test_findings(compare, dialect, "LINT_ST_010")?
+        let at = compare.find("=")?
+        assert found.len() == 1 && found[0].span == .Some(Span { start: at, end: at + 1 })
+    }
+    let pg = "SELECT DATE '2024-01-01' = 2, DATE '2024-01-01' = DATE '2024-01-01'"
+    let op = pg.find("= DATE")?
+    let found = lint_test_findings(pg, "postgres", "LINT_ST_010")?
+    assert found.len() == 1 && found[0].span == .Some(Span { start: op, end: op + 1 })
+    assert lint_test_findings("SELECT INTERVAL '1' DAY = INTERVAL '1' DAY", "ansi", "LINT_ST_010")?.len() == 1
+    assert lint_test_findings("SELECT INTERVAL '1' DAY = INTERVAL '1' DAY FROM dual", "oracle", "LINT_ST_010")?.is_empty()
+    assert lint_test_findings("SELECT INTERVAL '1' YEAR = INTERVAL '1' YEAR, n=n FROM dual", "oracle", "LINT_ST_010")?.len() == 1
+}
+
+test "Snowflake MATCH_CONDITION stays on the ASOF join when ST05 extracts its right factor" {
+    let config = fix_config(["LINT_ST_005"])
+    let opts = FixOptions { include_unsafe: true }
+    let head = "SELECT t.id FROM t ASOF JOIN"
+    let match_sql = "MATCH_CONDITION (t.ts > x.ts)"
+    for suffix in [" ON x.id=t.id", " USING (id)", ""] {
+        let sql = "$head (SELECT id, ts FROM b) AS x $match_sql$suffix"
+        let expected = "WITH x AS (SELECT id, ts FROM b)\n$head x $match_sql$suffix"
+        let hits = lint_test_findings(sql, "snowflake", "LINT_ST_005")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: head.len() + 1, end: head.len() + 2 })
+        assert !fix_sql(sql, "snowflake", config, FixOptions {}).changed
+        assert fix_sql(sql, "snowflake", config, opts).sql == expected
+        assert !fix_sql(expected, "snowflake", config, opts).changed
+    }
+    let child = "SELECT a.id FROM a ASOF JOIN b MATCH_CONDITION (t.ts > b.ts) ON a.id=b.id"
+    let outer = "SELECT t.id FROM t JOIN ($child) AS x ON t.id=x.id"
+    let blocked = lint_test_findings(outer, "snowflake", "LINT_ST_005")?
+    assert blocked.len() == 1 && blocked[0].autofix.is_none()
+    assert !fix_sql(outer, "snowflake", config, opts).changed
+    let constant = "$head x MATCH_CONDITION (t.ts = t.ts) ON t.id=x.id"
+    let at = constant.find("=")?
+    let found = lint_test_findings(constant, "snowflake", "LINT_ST_010")?
+    assert found.len() == 1 && found[0].span == .Some(Span { start: at, end: at + 1 })
+}

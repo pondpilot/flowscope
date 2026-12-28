@@ -1,0 +1,94 @@
+namespace flowscope
+
+priv fn cp_snow_insert_target(t: [Token], start: u64, mut words: Map<u64, CpWord>) {
+    let end = cp_snow_name(t, start, mut words)
+    if val_at(t, end) == "(" && !(val_at(t, end + 1) is "SELECT" | "WITH") {
+        cp_mark_words(t[end..cp_group_end(t, end)], .Identifier, mut words)
+    }
+}
+
+// DML may be the body of a task or the inner REFRESH USING command
+// of a dynamic table. Its source and target keep their query roles.
+priv fn cp_snow_dml(t: [Token], start: u64, mut words: Map<u64, CpWord>) {
+    let merge = t[start].word("MERGE")
+    let end = start + 1
+    while end < t.len() && t[end].depth >= t[start].depth && t[end].upper != ";" {
+        let i = end
+        end += 1
+        if t[i].depth != t[start].depth { continue }
+        let key = t[i].upper
+        if merge && (key is "INTO" | "USING") {
+            cp_merge_target(t, i + 1, "snowflake", mut words)
+        } else if !merge && key == "INTO" {
+            cp_snow_insert_target(t, i + 1, mut words)
+        } else if !merge && key == "OVERWRITE" && i == start + 1 {
+            words.insert(t[i].start, .Keyword)
+        } else if merge && key == "INSERT" && val_at(t, i + 1) == "(" {
+            cp_snow_insert_target(t, i + 1, mut words)
+        } else if merge && (t[i - 1].upper is "SET" | ",") && t[i].ident() &&
+            val_at(t, cp_path_end(t, i)) == "=" {
+            let _ = cp_object_name(t, i, .Identifier, mut words)
+        }
+    }
+    if start > 0 { cp_query_names(t[start..end], "snowflake", mut words) }
+}
+
+priv fn cp_snow_command(t: [Token], mut words: Map<u64, CpWord>) {
+    if (t[0].upper is "DESC" | "DESCRIBE") && (val_at(t, 1) is "TABLE" | "VIEW") {
+        cp_mark_words(t[..2], .Keyword, mut words)
+        let _ = cp_snow_name(t, 2, mut words)
+        return
+    }
+    if (t[0].upper is "DESC" | "DESCRIBE") && (val_at(t, 1) is "FUNCTION" | "PROCEDURE") {
+        cp_mark_words(t[..2], .Keyword, mut words)
+        let open = cp_object_name(t, 2, .Function, mut words)
+        let _ = cp_signature(t, open, "snowflake", mut words)
+        return
+    }
+    if t[0].word("TRUNCATE") {
+        let i: u64 = if val_at(t, 1) == "TABLE" { 2 } else { 1 }
+        if val_at(t, i) == "IF" && val_at(t, i + 1) == "EXISTS" { i += 2 }
+        cp_mark_words(t[..i], .Keyword, mut words)
+        let _ = cp_snow_name(t, i, mut words)
+        return
+    }
+    let script = t[0].upper is "DECLARE" | "BEGIN" | "LET" | "FOR" | "EXCEPTION" | "RETURN"
+    let copying = false
+    for i in 0..t.len() {
+        if t[i].kind != "word" || (i > 0 && t[i - 1].text == ".") { continue }
+        let key = t[i].upper
+        let prev = if i > 0 { t[i - 1].upper } else { "" }
+        let next = val_at(t, i + 1)
+        if key == "BEGIN" && t[i].depth == 0 { script = true }
+        if script { cp_snow_script_word(t, i, mut words) }
+        if key == "COPY" && next == "INTO" { copying = true }
+        if (copying || (t[0].upper is "PUT" | "CREATE" | "ALTER" | "DEFINE")) && t[i].depth == 0 {
+            cp_snow_transfer_word(t, i, copying, mut words)
+        }
+        if (key is "SET" | "UNSET") && (i == 0 || (prev is ";" | "BEGIN")) {
+            words.insert(t[i].start, .Keyword)
+            if next == "(" { cp_mark_words(t[i + 1..cp_group_end(t, i + 1)], .Protected, mut words) }
+            else if i + 1 < t.len() { words.insert(t[i + 1].start, .Protected) }
+        } else if key == "EXECUTE" && next == "IMMEDIATE" && val_at(t, i + 2) != "FROM" {
+            for j in i + 2..t.len() {
+                if t[j].upper == ";" || t[j].depth < t[i].depth { break }
+                if t[j].depth == t[i].depth && t[j].word("USING") && val_at(t, j + 1) == "(" {
+                    cp_mark_words(t[j + 1..cp_group_end(t, j + 1)], .Protected, mut words)
+                    break
+                }
+            }
+        } else if key == "EXECUTE" && next == "NOTEBOOK" {
+            cp_mark_words(t[i..i + 2], .Keyword, mut words)
+            let _ = cp_object_name(t, i + 2, .Identifier, mut words)
+        } else if (key == "MERGE" && next == "INTO") ||
+            (key == "INSERT" && prev != "THEN" && (next is "OVERWRITE" | "INTO" | "ALL" | "FIRST")) {
+            cp_snow_dml(t, i, mut words)
+        } else if (key is "UPDATE" | "DELETE") && (prev is "AS" | "BEGIN" | ";") {
+            let end = i + 1
+            while end < t.len() && t[end].upper != ";" { end += 1 }
+            cp_query_names(t[i..end], "snowflake", mut words)
+        } else if key == "VALUES" && next == "(" && !(prev is "SELECT" | "AS" | "=") {
+            let _ = cp_values_rows(t, i + 1, mut words)
+        }
+    }
+}

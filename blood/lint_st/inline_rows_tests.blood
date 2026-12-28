@@ -1,0 +1,132 @@
+namespace flowscope
+
+test "ST07 never promotes a scalar row or a VALUES mapping label to a join qualifier" {
+    let code = "LINT_ST_007"
+    let config = fix_config([code.clone()])
+    for (dialect, rows) in [
+        ("databricks", "VALUES LEFT OUTER"), ("sparksql", "VALUES LEFT ASOF"),
+        ("exasol", "VALUES SEMI SEMI"), ("databricks", "VALUES (1) AS OUTER"),
+        ("materialize", "VALUES (1) AS OUTER"),
+    ] {
+        let sql = "SELECT 1 FROM $rows JOIN b USING(k)"
+        let hits = lint_test_findings(sql, dialect, code)?
+        assert hits.len() == 1 && hits[0].autofix.is_none()
+        assert !fix_sql(sql, dialect, config, FixOptions { include_unsafe: true }).changed
+    }
+    for dialect in ["oracle", "athena", "trino", "db2"] {
+        let sql = "SELECT t.k FROM VALUES SEMI ANTI JOIN b USING(k)"
+        let expected = sql.replace("USING(k)", "ON ANTI.k = b.k")
+        assert fix_sql(sql, dialect, config, FixOptions {}).sql == expected
+        assert !fix_sql(expected, dialect, config, FixOptions {}).changed
+    }
+}
+
+test "ST05 distinguishes a grouped VALUES join from a VALUES set operand" {
+    let config = fix_config(["LINT_ST_005"])
+    let opts = FixOptions { include_unsafe: true }
+    for (dialect, rows, outer) in [
+        ("ansi", "VALUES (1) z", false), ("mssql", "VALUES ROW(1)", true),
+        ("snowflake", "VALUES (1), (2) z", false), ("mysql", "VALUE (1) z", false),
+        ("sqlite", "VALUES (1) AS z(k)", false), ("oracle", "VALUES 1, 2 z", false),
+    ] {
+        let sql = "SELECT x.k FROM u JOIN (($rows JOIN (SELECT k FROM q) x ON x.k=z.k)) ON x.k=u.k"
+        let hits = lint_test_findings(sql, dialect, "LINT_ST_005")?
+        let start = sql.find("(SELECT")?
+        if outer {
+            assert hits.len() == 2 && hits[0].span == .Some(Span { start: 23, end: 24 })
+            assert hits[0].autofix.is_none()
+        } else { assert hits.len() == 1 }
+        assert hits[hits.len() - 1].span == .Some(Span { start, end: start + 1 })
+        let fixed = fix_sql(sql, dialect, config, opts)
+        let body = sql.replace("(SELECT k FROM q) x", "x")
+        assert fixed.sql == "WITH x AS (SELECT k FROM q)\n$body"
+        assert !fix_sql(fixed.sql, dialect, config, opts).changed
+    }
+}
+
+test "ST07 ST09 and ST11 distinguish labels within VALUES from table aliases" {
+    let config = fix_config(["LINT_ST_007", "LINT_ST_009", "LINT_ST_011"])
+    for dialect in ["duckdb", "sparksql", "databricks", "redshift"] {
+        let bare = "SELECT x.k FROM x LEFT JOIN VALUES (1) z ON z.k=x.k"
+        assert lint_source(bare, dialect, config, .None).is_empty()
+        let using_sql = "SELECT x.k FROM x JOIN VALUES (1) z USING(k)"
+        let hits = lint_test_findings(using_sql, dialect, "LINT_ST_007")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: 36, end: 41 })
+        assert hits[0].autofix.is_none()
+        assert !fix_sql(using_sql, dialect, config, FixOptions { include_unsafe: true }).changed
+    }
+    let wrapped = "SELECT x.k FROM x JOIN (VALUES (1)) z USING(k)"
+    let expected = wrapped.replace("USING(k)", "ON x.k = z.k")
+    assert fix_sql(wrapped, "duckdb", config, FixOptions {}).sql == expected
+    let swapped = expected.replace("x.k = z.k", "z.k = x.k")
+    assert fix_sql(swapped, "duckdb", config, FixOptions {}).sql == expected
+}
+
+test "ST07 and ST09 follow inline tuples and their explicit alias as one input" {
+    let config = fix_config(["LINT_ST_007", "LINT_ST_009"])
+    for dialect in ["snowflake", "mysql", "mariadb"] {
+        let sql = "SELECT x.k FROM x JOIN VALUES (1), (2) AS z(k) USING(k)"
+        let expected = sql.replace("USING(k)", "ON x.k = z.k")
+        assert fix_sql(sql, dialect, config, FixOptions {}).sql == expected
+        let swapped = expected.replace("x.k = z.k", "z.k = x.k")
+        assert fix_sql(swapped, dialect, config, FixOptions {}).sql == expected
+        assert !fix_sql(expected, dialect, config, FixOptions {}).changed
+    }
+    let grouped = "SELECT * FROM ((VALUES (1) z JOIN (SELECT k FROM q) x ON x.k=z.k))"
+    assert fix_sql(grouped, "ansi", config, FixOptions {}).sql == grouped.replace("x.k=z.k", "z.k=x.k")
+}
+
+test "ST07 uses only aliases exposed by the joined table element" {
+    let config = fix_config(["LINT_ST_007"])
+    let opts = FixOptions { include_unsafe: true }
+    for (dialect, source) in [("ansi", "(s x)"), ("mssql", "(s AS x)"), ("postgres", "s AS x(k)")] {
+        let sql = "SELECT q.id FROM q JOIN $source USING(k)"
+        let at = sql.find("USING")?
+        let hits = lint_test_findings(sql, dialect, "LINT_ST_007")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: at, end: at + 5 })
+        let fixed = fix_sql(sql, dialect, config, FixOptions {})
+        assert fixed.sql == sql.replace("USING(k)", "ON q.k = x.k")
+        assert !fix_sql(fixed.sql, dialect, config, opts).changed
+    }
+    for (dialect, sql) in [
+        ("ansi", "SELECT q.id FROM ((s x)) JOIN q USING(k)"),
+        ("mssql", "SELECT q.id FROM q JOIN ((s)) USING(k)"),
+        ("databricks", "SELECT q.id FROM q JOIN VALUES (1) x AS SELECT USING(k)"),
+        ("databricks", "SELECT q.id FROM q JOIN VALUES (1) x select USING(k)"),
+        ("bigquery", "SELECT a.id FROM a JOIN (VALUES (UNNEST(a.x))) AS x USING(id)"),
+        ("postgres", "SELECT a.id FROM a JOIN (VALUES (UNNEST(a.x))) AS x USING(id)"),
+    ] {
+        let hits = lint_test_findings(sql, dialect, "LINT_ST_007")?
+        assert hits.len() == 1 && hits[0].autofix.is_none()
+        assert !fix_sql(sql, dialect, config, opts).changed
+    }
+}
+
+test "ST09 orders an external VALUES alias separately from the row mapping" {
+    let config = fix_config(["LINT_ST_009"])
+    for (dialect, rows) in [
+        ("ansi", "(VALUES(1) AS x)"), ("postgres", "VALUES (1) m(id INT) x(k ns.typ)"),
+        ("duckdb", "(VALUES (1) m AS x)"), ("redshift", "((VALUES (1) m x))"),
+    ] {
+        let sql = "SELECT 1 FROM $rows LEFT JOIN q ON q.k=x.k"
+        let at = sql.find("q.k")?
+        let hits = lint_test_findings(sql, dialect, "LINT_ST_009")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: at, end: at + 3 })
+        let fixed = fix_sql(sql, dialect, config, FixOptions {})
+        assert fixed.sql == sql.replace("q.k=x.k", "x.k=q.k")
+        assert !fix_sql(fixed.sql, dialect, config, FixOptions {}).changed
+    }
+}
+
+test "ST05 does not extract a table call containing a scalar query" {
+    let config = fix_config(["LINT_ST_005"])
+    let opts = FixOptions { include_unsafe: true }
+    for dialect in ["postgres", "ansi", "duckdb"] {
+        let sql = "SELECT a.id FROM a JOIN (SELECT (SELECT COUNT(*) FROM b)) AS j ON a.id=j.id"
+        let hits = lint_test_findings(sql, dialect, "LINT_ST_005")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: 24, end: 25 })
+        assert hits[0].autofix.is_none() && !fix_sql(sql, dialect, config, opts).changed
+        let correlated = sql.replace("COUNT(*)", "a.id")
+        assert lint_test_findings(correlated, dialect, "LINT_ST_005")?.is_empty()
+    }
+}

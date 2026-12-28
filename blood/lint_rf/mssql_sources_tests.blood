@@ -1,0 +1,104 @@
+namespace flowscope
+
+test "T-SQL index hints expose names before an alias without qualifying the index" {
+    let qualified = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    let rule = "LINT_RF_003"
+    for hint in ["INDEX(ix)", "INDEX = @ix", "FORCESEEK(ix(id,col))"] {
+        let from = "FROM t WITH ($hint)"
+        let sql = "SELECT id $from"
+        let findings = lint_test_findings(sql, "mssql", rule, qualified)?
+        assert findings.len() == 2
+        assert rf_test_fix(sql, findings, rule) == "SELECT t.id $from"
+        let alias = "SELECT id FROM t AS src WITH ($hint)"
+        let after = lint_test_findings(alias, "mssql", rule, qualified)?
+        assert after.len() == 1
+        assert rf_test_fix(alias, after, rule) == alias.replace("SELECT id", "SELECT src.id")
+    }
+    rf_write_names("SELECT id FROM t WITH (FORCESEEK(ix(id,col)))", "mssql", "id t ix id col")?
+    rf_write_names("SELECT id FROM t AS u WITH (INDEX(ix))", "mssql", "id t u ix")?
+    let joined = "SELECT id FROM t WITH (INDEX(ix)), s"
+    assert lint_test_findings(joined, "mssql", "LINT_RF_002")?.len() == 2
+    let bad = "SELECT id FROM t WITH (INDEX(bad.ix))"
+    let unknown = lint_test_findings(bad, "mssql", "LINT_RF_001")?
+    assert unknown.len() == 1 && unknown[0].span == .Some(Span { start: 29, end: 32 })
+}
+
+test "T-SQL separates a bare hint, a function call, and an alias column list" {
+    let cfg = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    let hint = "SELECT id FROM t (NOLOCK)"
+    let call = "SELECT id FROM t(nolock,id)"
+    let alias = "SELECT id FROM t AS u (NOLOCK)"
+    rf_write_names(hint, "mssql", "id t")?
+    rf_write_names(call, "mssql", "id nolock id")?
+    rf_write_names(alias, "mssql", "id t u NOLOCK")?
+    let rule = "LINT_RF_003"
+    assert rf_test_fix(hint, rf_test(hint, "mssql", cfg)?, rule) == "SELECT t.id FROM t (NOLOCK)"
+    assert lint_test_findings(call, "mssql", rule, cfg)?.is_empty()
+    assert lint_test_findings(alias, "mssql", "LINT_AL_005")?.is_empty()
+    let ambiguous = "SELECT * FROM t AS u (INDEX(ix))"
+    let unused = lint_test_findings(ambiguous, "mssql", "LINT_AL_005")?
+    assert unused.len() == 1 && unused[0].autofix.is_none()
+    let explicit = "SELECT * FROM t AS u WITH(INDEX(ix))"
+    let safe = lint_test_findings(explicit, "mssql", "LINT_AL_005")?
+    assert safe.len() == 1 && al_test_fix(explicit, safe[0]) == "SELECT * FROM t WITH(INDEX(ix))"
+}
+
+test "T-SQL alias expansion preserves hint placement and identifier spelling" {
+    let cfg = r#"{"AL07":{"force_enable":true}}"#
+    for sql in ["SELECT u.id FROM t WITH(INDEX(ix)) u", "SELECT u.id FROM t u WITH(INDEX(ix))"] {
+        let issues = lint_test_findings(sql, "mssql", "LINT_AL_007", cfg)?
+        assert issues.len() == 1 && al_test_fix(sql, issues[0]) == "SELECT t.id FROM t WITH(INDEX(ix))"
+    }
+    let before = "SELECT id FROM t WITH (INDEX(u.ix)) AS u"
+    let after = "SELECT id FROM t AS u WITH (INDEX(u.ix))"
+    assert lint_test_findings(before, "mssql", "LINT_AL_005")?.is_empty()
+    assert lint_test_findings(after, "mssql", "LINT_AL_005")?.len() == 1
+    let mapped = "SELECT u.id FROM t u (NOLOCK)"
+    let blocked = lint_test_findings(mapped, "mssql", "LINT_AL_007", cfg)?
+    assert blocked.len() == 1 && blocked[0].autofix.is_none()
+}
+
+test "RF06 visits remote object paths and typed rowsets without inspecting provider strings" {
+    for (sql, names) in [
+        ("SELECT r.a FROM OPENROWSET('SQLNCLI','dsn',db.dbo.tab) AS r", "r a db dbo tab r"),
+        ("SELECT r.a FROM OPENROWSET(BULK 'input', FORMAT='CSV') WITH (a int, b varchar(2) COLLATE Latin1_General_CI_AS) AS r",
+            "r a a b Latin1_General_CI_AS r"),
+        ("SELECT r.x FROM OPENXML(@doc,'/items') WITH dbo.Orders AS r", "r x dbo Orders r"),
+        ("INSERT OPENQUERY(server1,'SELECT x FROM t')(k) VALUES(1)", "server1 k"),
+        ("DELETE FROM OPENDATASOURCE('provider','connection').db.dbo.t WHERE id=1", "db dbo t id"),
+        ("SELECT id COLLATE Latin1_General_CI_AS FROM t", "id Latin1_General_CI_AS t"),
+    ] {
+        rf_write_names(sql, "mssql", names)?
+    }
+    let predict = "SELECT x FROM PREDICT(MODEL=bad.col, DATA=dbo.tab AS src) WITH (score float) p"
+    rf_write_names(predict, "mssql", "x bad col dbo tab src score p")?
+    let refs = lint_test_findings(predict, "mssql", "LINT_RF_001")?
+    assert refs.len() == 1 && refs[0].span == .Some(Span { start: 28, end: 31 })
+}
+
+test "T-SQL builtins distinguish type arguments, language, and partition function names" {
+    let cfg = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    for (sql, column) in [
+        ("SELECT ISJSON(doc, OBJECT) FROM t", "doc"),
+        ("SELECT name, IDENTITY(int) AS ID INTO #dst FROM src AS t", "name"),
+        (r"SELECT dbo.$PARTITION.f(x) FROM t", "x"),
+        ("SELECT id FROM t WHERE CONTAINS(*, N'term', LANGUAGE 1033)", "id"),
+        ("SELECT id FROM CONTAINSTABLE(dbo.tab, (id, label), 'x', LANGUAGE 1033) AS t", "id"),
+    ] {
+        let issues = lint_test_findings(sql, "mssql", "LINT_RF_003", cfg)?
+        let first = sql.find(column)?
+        assert rf_test_fix(sql, issues, "LINT_RF_003") == "${sql[..first]}t.${sql[first..]}"
+    }
+}
+
+test "T-SQL USING aliases retain their own column mappings and are visible to RF01" {
+    let mapped = "SELECT using.id FROM t using (id, label)"
+    assert lint_test_findings(mapped, "mssql", "LINT_RF_001")?.is_empty()
+    assert lint_test_findings(mapped, "mssql", "LINT_AL_001")?.len() == 1
+    let terminal = "SELECT a.id FROM a CROSS JOIN dbo.tab using"
+    let issues = lint_test_findings(terminal, "mssql", "LINT_AL_001")?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: 38, end: 43 })
+    let join = "SELECT natural.id FROM t natural JOIN u ON u.id=natural.id"
+    assert lint_test_findings(join, "mssql", "LINT_RF_001")?.is_empty()
+    assert lint_test_findings(join, "mssql", "LINT_AL_005")?.is_empty()
+}

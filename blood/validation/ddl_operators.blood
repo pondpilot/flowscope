@@ -1,16 +1,65 @@
 namespace flowscope
 
-// In an operator name each component is a single token. This includes
-// punctuation such as >=, and preserves where a second operator starts.
+// The expression lexer can split a PostgreSQL operator name (e.g. ===)
+// across tokens. Whitespace, comments and SQL delimiters end the name.
+priv fn val_pg_operator_part(p: ValParser) -> bool {
+    if !val_kind(p, "operator") { return false }
+    let value = p.t[p.i].text
+    for i in 0..value.len() {
+        if !(value.byte(i) is '+' | '-' | '*' | '/' | '<' | '>' | '=' | '~' |
+            '!' | '@' | '#' | '%' | '^' | '&' | '|' | '`' | '?') { return false }
+    }
+    true
+}
+
 priv fn val_operator_name(mut p: ValParser) {
     loop {
+        if val_in_family(p, "postgres") && val_pg_operator_part(p) {
+            p.i += 1
+            while val_pg_operator_part(p) && p.t[p.i - 1].end == p.t[p.i].start { p.i += 1 }
+            return
+        }
         if p.i < p.t.len() { p.i += 1 }
         if !val_take(mut p, ".") { break }
     }
 }
 
-priv fn val_operator_signature(mut p: ValParser) fails { ValError } {
+priv fn val_ddl_operator_name(mut p: ValParser) fails { ValError } {
+    if val_in_family(p, "postgres") {
+        if val_ident_at(p) && val_next_is(p, ".") {
+            val_pg_ident(mut p)?
+            p.i += 1
+        }
+        if !val_pg_operator_part(p) { fail val_expected(p, "operator name") }
+        if val_matches(p, "=>") { fail val_expected(p, "operator name") }
+        // The native PostgreSQL scanner already separates a trailing
+        // arithmetic sign from an operator (e.g. <=-1).
+        if p.dialect == "postgres" { p.i += 1 }
+        else { val_operator_name(mut p) }
+        return
+    }
     val_operator_name(mut p)
+}
+
+// Legacy extension definitions also pass COMMUTATOR, NEGATOR and
+// SORTOP as string literals. The whole value must be one operator.
+priv fn val_ddl_operator_reference(mut p: ValParser, wrapped_allowed: bool = true) fails { ValError } {
+    if p.dialect == "postgres" && val_kind(p, "string") {
+        let op = unquote(p.t[p.i].text)
+        if op.is_empty() || op.len() >= 64 || op == "!=" || lex_symbol_end(op, 0) != op.len() {
+            fail val_expected(p, "a valid operator name")
+        }
+        p.i += 1
+        return
+    }
+    let wrapped = wrapped_allowed && val_take(mut p, "OPERATOR")
+    if wrapped { val_need(mut p, "(")? }
+    val_ddl_operator_name(mut p)?
+    if wrapped { val_need(mut p, ")")? }
+}
+
+priv fn val_operator_signature(mut p: ValParser) fails { ValError } {
+    val_ddl_operator_name(mut p)?
     val_need(mut p, "(")?
     if !val_take(mut p, "NONE") { val_type(mut p)? }
     val_need(mut p, ",")?
@@ -25,6 +74,7 @@ priv fn val_operator_options(mut p: ValParser, creating: bool) fails { ValError 
         let key = p.i
         match val_key(p) {
             "FUNCTION" | "PROCEDURE" | "LEFTARG" | "RIGHTARG" if creating => p.i += 1,
+            "SORT1" | "SORT2" | "LTCMP" | "GTCMP" if creating && p.dialect == "postgres" => p.i += 1,
             "COMMUTATOR" | "NEGATOR" | "RESTRICT" | "JOIN" | "HASHES" | "MERGES" => p.i += 1,
             _ if creating => fail val_expected(p, "one of FUNCTION or PROCEDURE or LEFTARG or RIGHTARG or COMMUTATOR or NEGATOR or RESTRICT or JOIN or HASHES or MERGES"),
             _ => fail val_expected(p, "one of RESTRICT or JOIN or COMMUTATOR or NEGATOR or HASHES or MERGES"),
@@ -35,15 +85,21 @@ priv fn val_operator_options(mut p: ValParser, creating: bool) fails { ValError 
                 fail ValError { text: "Duplicate or unexpected keyword ${p.t[key].upper} in CREATE OPERATOR" }
             }
         }
-        if !(p.t[key].upper is "HASHES" | "MERGES") {
+        // PostgreSQL interprets the four historical sort properties as
+        // MERGES. An explicitly supplied sort operator must be complete.
+        if p.t[key].upper is "SORT1" | "SORT2" | "LTCMP" | "GTCMP" {
+            if val_take(mut p, "=") { val_ddl_operator_reference(mut p)? }
+        } else if p.t[key].upper is "HASHES" | "MERGES" {
+            if p.dialect == "postgres" && val_take(mut p, "=") && !val_pg_boolean(mut p) {
+                fail val_expected(p, "a boolean operator property")
+            }
+        } else {
             val_need(mut p, "=")?
             match p.t[key].upper {
                 "LEFTARG" | "RIGHTARG" => val_type(mut p)?,
                 "COMMUTATOR" | "NEGATOR" => {
-                    let wrapped = creating && val_take(mut p, "OPERATOR")
-                    if wrapped { val_need(mut p, "(")? }
-                    val_operator_name(mut p)
-                    if wrapped { val_need(mut p, ")")? }
+                    let wrapped = creating || val_in_family(p, "postgres")
+                    val_ddl_operator_reference(mut p, wrapped)?
                 },
                 _ => val_name(mut p)?,
             }
@@ -59,7 +115,7 @@ priv fn val_operator_options(mut p: ValParser, creating: bool) fails { ValError 
 priv fn val_create_operator(mut p: ValParser) fails { ValError } {
     let class = val_take(mut p, "CLASS")
     if !class && !val_take(mut p, "FAMILY") {
-        val_operator_name(mut p)
+        val_ddl_operator_name(mut p)?
         val_operator_options(mut p, true)?
         return
     }
@@ -96,7 +152,7 @@ priv fn val_alter_operator(mut p: ValParser) fails { ValError } {
     } else if val_pair(mut p, "SET", "SCHEMA") || ((class || family) && val_pair(mut p, "RENAME", "TO")) {
         val_name(mut p)?
     } else if family && (val_key(p) is "ADD" | "DROP") {
-        let drop = val_key(p) == "DROP"
+        let drop = val_matches(p, "DROP")
         p.i += 1
         loop {
             val_operator_member(mut p, true, drop)?
@@ -127,7 +183,7 @@ priv fn val_operator_member(mut p: ValParser, family: bool, drop: bool) fails { 
     if drop {
         val_operator_types(mut p)?
     } else if operator {
-        val_operator_name(mut p)
+        val_ddl_operator_name(mut p)?
         if family { val_operator_types(mut p)? }
         else if val_take(mut p, "(") {
             val_type(mut p)?
@@ -140,16 +196,16 @@ priv fn val_operator_member(mut p: ValParser, family: bool, drop: bool) fails { 
             val_name(mut p)?
         }
     } else {
-        if val_key(p) == "(" {
-            if val_next(p) == ")" { p.i += 1 }
+        if val_matches(p, "(") {
+            if val_next_is(p, ")") { p.i += 1 }
             else { val_operator_types(mut p)? }
         }
         val_name(mut p)?
         if val_take(mut p, "(") {
-            while val_key(p) != ")" {
+            while !val_matches(p, ")") {
                 val_type(mut p)?
                 if !val_take(mut p, ",") { break }
-                if family && p.dialect != "duckdb" && val_key(p) == ")" {
+                if family && p.dialect != "duckdb" && val_matches(p, ")") {
                     fail val_expected(p, "a data type name")
                 }
             }

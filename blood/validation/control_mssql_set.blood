@@ -1,0 +1,139 @@
+namespace flowscope
+
+// SET can change a local variable, toggle several options together,
+// or supply a separate constant for each command in a comma list.
+priv fn val_mssql_set(mut p: ValParser) fails { ValError } {
+    if val_key(p).starts_with("@") { val_mssql_set_local(mut p)?; return }
+    let commands = val_mssql_set_command(val_key(p))
+    loop {
+        if commands && !p.lint_extensions {
+            if !val_mssql_set_command(val_key(p)) { fail val_expected(p, "a SET command") }
+            let fips = val_matches(p, "FIPS_FLAGGER")
+            p.i += 1
+            if fips {
+                if !(val_key(p) is "OFF" | "'ENTRY'" | "'INTERMEDIATE'" | "'FULL'") {
+                    fail val_expected(p, "a FIPS compliance level")
+                }
+                p.i += 1
+            } else { val_mssql_constant_or_identifier(mut p, false)? }
+        } else { val_mssql_set_option(mut p)? }
+        if !(commands || p.lint_extensions) || !val_take(mut p, ",") { return }
+    }
+}
+
+priv fn val_mssql_set_local(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    if val_pair(mut p, "=", "CURSOR") { val_mssql_cursor(mut p)?; return }
+    if val_take(mut p, ".") || val_take(mut p, "::") {
+        val_mssql_source_ident(mut p)?
+        if val_take(mut p, "(") { val_mssql_mutator_arguments(mut p)?; return }
+        val_mssql_set_value(mut p)?
+        return
+    }
+    // Retain comma-separated assignments to ordinary local variables.
+    loop {
+        val_mssql_set_value(mut p, true)?
+        if !val_take(mut p, ",") { return }
+        if !val_key(p).starts_with("@") { fail val_expected(p, "local variable") }
+        p.i += 1
+    }
+}
+
+priv fn val_mssql_set_value(mut p: ValParser, variable: bool = false) fails { ValError } {
+    let plain = !val_mssql_compound_assignment(mut p)
+    if plain { val_need(mut p, "=")? }
+    if variable && p.lint_extensions && p.t[p.i - 1].text != "||=" {
+        val_mssql_set_lint_expr(mut p)?
+        return
+    }
+    if val_matches(p, "DEFAULT") { fail val_expected(p, "an expression") }
+    if (try val_mssql_scalar(mut p)) is .Err(e) {
+        if !plain || e.text == "recursion limit exceeded" { fail e }
+        fail val_expected(p, "variable value")
+    }
+}
+
+priv fn val_mssql_set_lint_expr(mut p: ValParser) fails { ValError } {
+    if val_key(p) is "SELECT" | "WITH" { val_query(mut p, .ReadOnly)? }
+    else { val_expr(mut p)? }
+}
+
+priv fn val_mssql_date_format(key: view str) -> bool {
+    key is "DMY" | "DYM" | "MDY" | "MYD" | "YMD" | "YDM"
+}
+
+priv fn val_mssql_set_command(key: view str) -> bool {
+    key is "DATEFIRST" | "DATEFORMAT" | "DEADLOCK_PRIORITY" | "LOCK_TIMEOUT" |
+        "LANGUAGE" | "QUERY_GOVERNOR_COST_LIMIT" | "CONTEXT_INFO" | "FIPS_FLAGGER"
+}
+
+priv fn val_mssql_set_switch(key: view str) -> bool {
+    key is "QUOTED_IDENTIFIER" | "CONCAT_NULL_YIELDS_NULL" | "CURSOR_CLOSE_ON_COMMIT" |
+        "ARITHABORT" | "ARITHIGNORE" | "FMTONLY" | "NOCOUNT" | "NOEXEC" | "NUMERIC_ROUNDABORT" |
+        "PARSEONLY" | "ANSI_DEFAULTS" | "ANSI_NULL_DFLT_OFF" | "ANSI_NULL_DFLT_ON" | "ANSI_NULLS" |
+        "ANSI_PADDING" | "ANSI_WARNINGS" | "FORCEPLAN" | "SHOWPLAN_ALL" | "SHOWPLAN_TEXT" |
+        "SHOWPLAN_XML" | "IMPLICIT_TRANSACTIONS" | "REMOTE_PROC_TRANSACTIONS" | "XACT_ABORT" |
+        "NO_BROWSETABLE"
+}
+
+priv fn val_mssql_offset_item(key: view str) -> bool {
+    key is "SELECT" | "FROM" | "ORDER" | "COMPUTE" | "TABLE" |
+        "PROCEDURE" | "PROC" | "EXECUTE" | "EXEC" | "STATEMENT" | "PARAM"
+}
+
+priv fn val_mssql_set_option(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "TRANSACTION") || val_take(mut p, "TRAN") {
+        val_need(mut p, "ISOLATION")?
+        val_need(mut p, "LEVEL")?
+        val_isolation_level(mut p)?
+        return
+    }
+    if !p.lint_extensions && val_take(mut p, "ROWCOUNT") { val_mssql_integer_arg(mut p)?; return }
+    if val_take(mut p, "ERRLVL") || !p.lint_extensions && val_take(mut p, "TEXTSIZE") {
+        let _ = val_take(mut p, "-")
+        val_mssql_integer(mut p)?
+        return
+    }
+    if val_matches(p, "OFFSETS") && (!p.lint_extensions || val_mssql_offset_item(val_next(p))) {
+        p.i += 1
+        loop {
+            if !val_mssql_offset_item(val_key(p)) { fail val_expected(p, "SQL keyword") }
+            p.i += 1
+            if !val_take(mut p, ",") { break }
+        }
+        val_mssql_ddl_switch(mut p)?
+        return
+    }
+    if p.lint_extensions && val_pair(mut p, "DATEFORMAT", "=") {
+        if val_mssql_date_format(val_key(p)) || val_key(p).starts_with("@") { p.i += 1 }
+        else { val_mssql_literal_string(mut p, "date format")? }
+        return
+    }
+    let start = p.i
+    // SQLFluff permits a shared value for different kinds of SET options.
+    // Native STATISTICS and IDENTITY_INSERT each require their own switch.
+    loop {
+        if val_mssql_set_switch(val_key(p)) || p.lint_extensions && (val_mssql_set_command(val_key(p)) ||
+            (val_key(p) is "ROWCOUNT" | "TEXTSIZE" | "RESULT_SET_CACHING" | "OFFSETS")) {
+            p.i += 1
+        } else if p.i != start && !p.lint_extensions { fail val_expected(p, "a session option") }
+        else if val_take(mut p, "IDENTITY_INSERT") {
+            if p.lint_extensions { val_mssql_output_target(mut p)? }
+            else { val_mssql_object_name(mut p)?; break }
+        } else if val_take(mut p, "STATISTICS") {
+            val_set_statistics(mut p)?
+            if !p.lint_extensions { break }
+        } else { fail val_expected(p, "a session option") }
+        if !val_take(mut p, ",") { break }
+    }
+    if !p.lint_extensions || (val_key(p) is "ON" | "OFF") { val_mssql_ddl_switch(mut p)?; return }
+    if val_take(mut p, "=") { val_mssql_set_lint_expr(mut p)?; return }
+    if val_mssql_set_command(p.t[start].upper) && !val_matches(p, "+") && !val_matches(p, "-") {
+        val_mssql_constant_or_identifier(mut p, false)?
+    } else if val_key(p).starts_with("@") || (val_key(p) is "LOW" | "NORMAL" | "HIGH") { p.i += 1 }
+    else {
+        if !val_take(mut p, "-") { let _ = val_take(mut p, "+") }
+        if !val_kind(p, "number") { fail val_expected(p, "a session parameter value") }
+        p.i += 1
+    }
+}

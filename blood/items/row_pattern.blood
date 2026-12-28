@@ -1,0 +1,162 @@
+namespace flowscope
+
+// A row pattern introduces a namespace distinct from the input table.
+// The same MEASURES and DEFINE clauses can occur inside a Trino window.
+@derive(Copy)
+priv struct ItemPattern {
+    priv open: u64
+    priv define: bool
+    priv window: bool
+    priv aggregate: bool
+    priv mode: bool
+}
+
+priv fn items_pattern_dialect(dialect: str) -> bool {
+    dialect_family(dialect) == "trino" || dialect is "oracle" | "snowflake" | "flink" | "bigquery" | "databricks"
+}
+
+// Walk only the parentheses containing the caret. A closed sibling, an
+// inner query and words inside PATTERN itself cannot introduce functions.
+priv fn items_pattern_site(t: Vec<Token>, end: u64, dialect: str) -> Option<ItemPattern> {
+    if end < 3 || !items_pattern_dialect(dialect) { return .None }
+    let prev = t[end - 1]
+    let mode = prev.upper is "FINAL" | "RUNNING"
+    if !items_value_start(prev) && !(prev.upper is "MEASURES" | "AS" | "." | "DISTINCT") && !mode { return .None }
+    let depth = prev.depth
+    if prev.text == "(" { depth += 1 }
+    let aggregate = false
+    let open = end
+    while depth > 0 && open > 1 {
+        open -= 1
+        if t[open].depth == depth && t[open].word("SELECT") { return .None }
+        if t[open].depth >= depth || t[open].text != "(" { continue }
+        depth = t[open].depth
+        let head = t[open - 1]
+        let window = dialect == "trino" && (head.word("OVER") ||
+            head.word("AS") && open >= 3 && (t[open - 3].upper is "WINDOW" | ","))
+        if !window && !head.word("MATCH_RECOGNIZE") {
+            if dialect == "bigquery" && head.ident() && (aggregate_function(head.upper, dialect) ||
+                head.upper is "STRING_AGG" | "COUNTIF" | "MAX_BY" | "MIN_BY") { aggregate = true }
+            continue
+        }
+        if !window && (open < 2 || t[open - 2].upper is "SELECT" | "FROM" | "." | "," | "(") { return .None }
+        let at = end
+        while at > open + 1 {
+            at -= 1
+            if t[at].depth != depth + 1 || t[at - 1].text == "." { continue }
+            let next = val_at(t.view_of(), at + 1)
+            if (t[at].upper is "PATTERN" | "OPTIONS") && next == "(" ||
+                (t[at].upper is "ONE" | "ALL") && (next is "ROW" | "ROWS") ||
+                t[at].word("AFTER") && next == "MATCH" || t[at].word("SUBSET") { return .None }
+            let define = t[at].word("DEFINE")
+            if !define && !t[at].word("MEASURES") { continue }
+            if at > open + 1 && (t[at - 1].upper is "AS" | "," | "DEFINE") { continue }
+            if define {
+                // Before AS (and after a top-level comma), a pattern
+                // variable is expected, not a SQL expression.
+                if end < at + 3 || prev.depth == depth + 1 && prev.text == "," { return .None }
+            } else if prev.word("AS") { return .None }
+            return .Some(ItemPattern { open, define, window, aggregate, mode })
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn items_pattern_variable(t: Vec<Token>, site: ItemPattern, reg: Registry, key: str) -> bool {
+    let stop = matching_paren(t, site.open)
+    let depth = t[site.open].depth + 1
+    let pattern_end: u64 = 0
+    let subset = false
+    for i in site.open + 1..stop {
+        if i < pattern_end {
+            if t[i].word("PERMUTE") && val_at(t.view_of(), i + 1) == "(" { continue }
+        } else {
+            if t[i].depth != depth || i + 1 >= stop { continue }
+            if t[i].word("PATTERN") && t[i + 1].text == "(" {
+                pattern_end = matching_paren(t, i + 1)
+                continue
+            }
+            if t[i].word("SUBSET") { subset = true }
+            if t[i].word("DEFINE") { subset = false }
+            if !(subset && t[i + 1].text == "=" || t[i + 1].word("AS") && pattern_end > 0) { continue }
+        }
+        if t[i].ident() && normalize_identifier(reg, t[i].text) == key { return true }
+    }
+    false
+}
+
+// Only the relation feeding MATCH_RECOGNIZE contributes columns. The
+// general scope can also include preceding comma sources and later JOINs.
+// Bind the input before the wrapper hides derived aliases and their lists.
+priv fn items_pattern_inputs(
+    t: Vec<Token>, site: ItemPattern, range: Span, request: CompletionRequest, context: CompletionContext, reg: Registry,
+) -> Vec<CompletionColumn> {
+    let stop = site.open - 1
+    let from = completion_source_start(t, Span { start: range.start, end: stop }, .None)
+    if from + 1 >= stop { return [] }
+    let start = from + 1
+    for i in start..stop {
+        if t[i].depth == t[from].depth && t[i].text == "," { start = i + 1 }
+    }
+    let p = ValParser { t: t.view_of()[..stop], i: start, dialect: request.dialect, sql: request.sql }
+    let last = start
+    let result = try val_visit_joins(mut p) { factor => if factor.end == stop { last = factor.start } }
+    // A JOIN can still be waiting for its ON clause after the match.
+    if result.is_err() && p.i < stop { return [] }
+    let group = Span { start: last, end: stop }
+    let tables = completion_tables(t, reg, [], .None, .None, .Some(group))
+    let columns = completion_columns(tables, reg)
+    let cursor = t[stop].start
+    let active = Span { start: range.start, end: stop }
+    if request.dialect is "snowflake" | "bigquery" {
+        let fields = completion_generated_fields(t, group, .None, reg, tables, true)
+        for i in 0..tables.len() {
+            if fields.lookup(i) is .Some(values) { columns.append_move(move values) }
+        }
+    }
+    if t[last].text == "(" || (t.any { token => token.word("WITH") }) {
+        let source = CompletionRequest {
+            dialect: request.dialect.clone(), sql: request.sql[..cursor].clone(), cursor_offset: cursor,
+        }
+        completion_enrich(source, context, reg, mut tables, mut columns, false, .None, t)
+    }
+    items_table_aliases(t, active, request, reg, tables, mut columns)
+    completion_ambiguity(mut columns, reg)
+    columns.retain { col => !col.is_ambiguous }
+    columns
+}
+
+priv fn items_pattern_signatures(site: ItemPattern, dialect: str) -> Vec<str> {
+    let choices: Vec<str> = []
+    if dialect == "bigquery" {
+        if site.define { return choices }
+        choices.push("MATCH_NUMBER()")
+        if site.aggregate {
+            // Per-row results in GoogleSQL must be aggregated.
+            choices.append_move(["CLASSIFIER()", "MATCH_ROW_NUMBER()"])
+        } else { choices.append_move(["FIRST(value)", "LAST(value)"]) }
+        return choices
+    }
+    let trino = dialect_family(dialect) == "trino"
+    if !site.mode && dialect != "flink" && (!site.define || trino || dialect == "oracle") {
+        if !site.window { choices.push("MATCH_NUMBER()") }
+        choices.push(if trino { "CLASSIFIER([variable])" } else { "CLASSIFIER()" })
+        if dialect == "snowflake" { choices.push("MATCH_SEQUENCE_NUMBER()") }
+    }
+    if dialect == "snowflake" {
+        if !site.define { choices.push("FIRST(value)") }
+        choices.push("LAST(value)")
+        if !site.mode {
+            if !site.define { choices.push("PREV(value, [offset, [default]])") }
+            choices.push("NEXT(value, [offset, [default]])")
+        }
+    } else {
+        choices.append_move(["FIRST(value, [offset])", "LAST(value, [offset])"])
+        if dialect != "flink" && !site.mode {
+            choices.push("PREV(value, [offset])")
+            if dialect != "databricks" { choices.push("NEXT(value, [offset])") }
+        }
+    }
+    choices
+}

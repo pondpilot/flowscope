@@ -1,0 +1,360 @@
+namespace flowscope
+
+test "LT02 distinguishes a predicate's SQL margin from its template margin" {
+    let config = lint_test_selection("LINT_LT_002")?
+    for mode in ["jinja", "dbt"] {
+        let template: Option<std.json.Value> = .Some(tmpl_mode_config(mode))
+        let sql = "SELECT x FROM t WHERE {% if true %}x = 1\r\nAND y = 2{% endif %};\r\n"
+        let fixed = "SELECT x FROM t WHERE {% if true %}\r\n    x = 1\r\n    AND y = 2{% endif %};\r\n"
+        let issues = lint_source(sql, "ansi", config, template)
+        let start = sql.find("x = 1")?
+        assert issues.len() == 2 && issues[0].span == .Some(Span { start, end: start + 1 })
+        assert issues[0].message == "Expected line break and indent of 4 spaces before 'x'."
+        let separate = sql.replace("2{%", "2\r\n{%")
+        let both = "SELECT x FROM t WHERE\r\n    {% if true %}\r\n        x = 1\r\n        AND y = 2\r\n{% endif %};\r\n"
+        let breaks = lint_source(separate, "ansi", config, template)
+        let before = sql.find(" {% if")?
+        assert breaks.len() == 3 && breaks[0].span == .Some(Span { start: before, end: before + 1 })
+        assert breaks[0].message == "Expected line break and indent of 4 spaces before ''."
+        assert breaks[1].message == "Expected line break and indent of 8 spaces before 'x'."
+        for (original, expected) in [(sql, fixed), (separate, both)] {
+            for unsafe in [false, true] {
+                let options = FixOptions { include_unsafe: unsafe }
+                assert fix_sql(original, "ansi", config, options, template).sql == expected
+                assert !fix_sql(expected, "ansi", config, options, template).changed
+            }
+            assert lint_source(expected, "ansi", config, template).is_empty()
+        }
+    }
+}
+
+test "LT02 moves a wrapped predicate together with its child expression" {
+    let config = lint_test_selection("LINT_LT_002")?
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let sql = "SELECT x FROM t WHERE {% if true %}x = (1\n+ 2)\n{% endif %};\n"
+    let fixed = "SELECT x FROM t WHERE\n    {% if true %}\n        x = (\n            1\n            + 2\n        )\n{% endif %};\n"
+    let issues = lint_source(sql, "ansi", config, template)
+    assert issues.len() == 3 && issues[2].message == "Expected indent of 8 spaces."
+    assert fix_sql(sql, "ansi", config, FixOptions {}, template).sql == fixed
+    assert lint_source(fixed, "ansi", config, template).is_empty()
+    let final = "SELECT x FROM t WHERE k = 2\n{% if true %}\nAND x = (1\n+ 2){% endif %}\n;\n"
+    let expected = "SELECT\n    x FROM t WHERE k = 2\n{% if true %}\n    AND x = (\n        1\n        + 2\n    ){% endif %}\n;\n"
+    let tail = lint_source(final, "ansi", config, template)
+    assert tail.len() == 6 && tail[5].message == "Expected line break and indent of 8 spaces before ')'."
+    assert fix_sql(final, "ansi", config, FixOptions {}, template).sql == expected
+    assert !fix_sql(expected, "ansi", config, FixOptions {}, template).changed
+}
+
+test "LT02 carries a template clause and its explicit JOIN condition independently" {
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let config = lint_test_selection("LINT_LT_002")?
+    let sql = "SELECT x FROM t JOIN s ON\n{% if true %}x = 1\nAND y = 2\n{% endif %}\n;\n"
+    let fixed = "SELECT x FROM t JOIN s\n    ON\n        {% if true %}\n            x = 1\n            AND y = 2\n        {% endif %}\n;\n"
+    let issues = lint_source(sql, "ansi", config, template)
+    assert issues.len() == 4 && issues[0].message == "Expected line break and no indent before 'ON'."
+    assert fix_sql(sql, "ansi", config, FixOptions {}, template).sql == fixed
+    assert lint_source(fixed, "ansi", config, template).is_empty()
+    let disabled = lint_test_selection("LINT_LT_002", r#"{"indentation":{"template_blocks_indent":false}}"#)?
+    let suffix = "SELECT x FROM t WHERE k = 2 {% if true %}AND x = 1\nAND y = 2{% endif %};\n"
+    let expected = suffix.replace("SELECT x", "SELECT\n    x")
+    assert lint_source(suffix, "ansi", disabled, template).len() == 2
+    assert fix_sql(suffix, "ansi", disabled, FixOptions {}, template).sql == expected
+    assert !fix_sql(expected, "ansi", disabled, FixOptions {}, template).changed
+}
+
+test "LT02 checks implicit template conditions against clause exceptions" {
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("dbt"))
+    let allow = lint_test_selection("LINT_LT_002", r#"{"indentation":{"implicit_indents":"allow"}}"#)?
+    let require = lint_test_selection("LINT_LT_002", r#"{"indentation":{"implicit_indents":"require"}}"#)?
+    let skip = lint_test_selection("LINT_LT_002",
+        r#"{"indentation":{"implicit_indents":"require","skip_implicit_indents_in":"where_clause"}}"#)?
+    let sql = "SELECT k FROM t WHERE\n{% if true %}x=1\nAND y=2{% endif %};\n"
+    let kept = "SELECT k FROM t WHERE\n    {% if true %}\n        x=1\n        AND y=2{% endif %};\n"
+    let joined = kept.replace("WHERE\n    {%", "WHERE {%")
+    let issues = lint_source(sql, "ansi", require, template)
+    assert issues.len() == 3 && issues[0].message == "Removed line break in favor of implicit indentation."
+    assert issues[0].span == .Some(Span { start: 21, end: 21 })
+    for cfg in [allow, skip] {
+        assert fix_sql(sql, "ansi", cfg, FixOptions {}, template).sql == kept
+        assert lint_source(kept, "ansi", cfg, template).is_empty()
+    }
+    assert fix_sql(sql, "ansi", require, FixOptions {}, template).sql == joined
+    assert lint_source(joined, "ansi", require, template).is_empty()
+}
+
+test "LT02 respects source controls and template visibility in a conditional predicate" {
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let config = lint_test_selection("LINT_LT_002")?
+    let single = lint_test_selection("LINT_LT_002", r#"{"core":{"render_variant_limit":1}}"#)?
+    let comment = "SELECT x FROM t WHERE {% if true %}x > 0 -- noqa: LT02\nAND y = 2{% endif %};\n"
+    let expected = comment.replace("\nAND", "\n    AND")
+    let issues = lint_source(comment, "ansi", config, template)
+    assert issues.len() == 1 && issues[0].message == "Expected indent of 4 spaces."
+    assert fix_sql(comment, "ansi", config, FixOptions {}, template).sql == expected
+    assert lint_source(expected, "ansi", config, template).is_empty()
+    let disabled = lint_test_selection("LINT_LT_002", r#"{"indentation":{"template_blocks_indent":false}}"#)?
+    assert fix_sql(comment, "ansi", disabled, FixOptions {}, template).sql == expected
+    let allowed = lint_test_selection("LINT_LT_002", r#"{"indentation":{"implicit_indents":"allow"}}"#)?
+    let ignored = comment.replace("2{%", "2\n{%")
+    let child = ignored.replace("\nAND", "\n            AND")
+    assert fix_sql(ignored, "ansi", allowed, FixOptions {}, template).sql == child
+    assert lint_source(child, "ansi", allowed, template).is_empty()
+    let sql = "SELECT x FROM t WHERE k = 2 {% if false %}AND x = 1\nAND y = 2{% endif %};\n"
+    assert lint_source(sql, "ansi", single, template).is_empty()
+    assert !fix_sql(sql, "ansi", single, FixOptions { include_unsafe: true }, template).changed
+}
+
+test "LT02 starts at the first rendered predicate arm and preserves the skipped literal" {
+    let config = lint_test_selection("LINT_LT_002")?
+    let single = lint_test_selection("LINT_LT_002", r#"{"core":{"render_variant_limit":1}}"#)?
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let arm = "{% if false %}x = 1\nAND y = 2{% else %}"
+    let sql = "SELECT x FROM t WHERE ${arm}b{% endif %};\n"
+    let shown = sql.replace("x = 1\nAND", "\n    x = 1\n    AND")
+    assert lint_source(sql, "ansi", single, template).is_empty()
+    assert !fix_sql(sql, "ansi", single, FixOptions { include_unsafe: true }, template).changed
+    assert fix_sql(sql, "ansi", config, FixOptions {}, template).sql == shown
+    assert !fix_sql(shown, "ansi", config, FixOptions {}, template).changed
+    let body = "SELECT x FROM t WHERE $arm\nb = 0\nAND c = 1\n{% endif %};\n"
+    let fixed = "SELECT x FROM t WHERE\n    $arm\n        b = 0\n        AND c = 1\n{% endif %};\n"
+    let issues = lint_source(body, "ansi", single, template)
+    assert issues.len() == 3 && issues[0].message == "Expected line break and indent of 4 spaces before ''."
+    assert fix_sql(body, "ansi", single, FixOptions {}, template).sql == fixed
+    assert lint_source(fixed, "ansi", single, template).is_empty()
+}
+
+test "LT02 coalesces compatible branch edits but reports each distinct ON margin" {
+    let config = lint_test_selection("LINT_LT_002")?
+    let single = lint_test_selection("LINT_LT_002", r#"{"core":{"render_variant_limit":1}}"#)?
+    let sql = "SELECT x FROM t JOIN s ON\n{% if true %}x = 1\nAND y = 2\n{% else %}b{% endif %}\nORDER BY 1;\n"
+    let fixed = "SELECT x FROM t JOIN s\n    ON\n        {% if true %}\n            x = 1\n            AND y = 2\n        {% else %}b{% endif %}\nORDER BY 1;\n"
+    for mode in ["jinja", "dbt"] {
+        let template: Option<std.json.Value> = .Some(tmpl_mode_config(mode))
+        let issues = lint_source(sql, "ansi", config, template)
+        let at = sql.find("{% if")?
+        let shared = Span { start: at, end: at + "{% if true %}".len() }
+        assert issues.len() == 5 && issues[1].span == .Some(shared) && issues[2].span == .Some(shared)
+        assert issues[1].message == "Expected indent of 4 spaces." && issues[1].autofix.is_none()
+        assert issues[2].message == "Expected indent of 8 spaces." && issues[2].autofix.is_some()
+        assert lint_source(sql, "ansi", single, template).len() == 4
+        for cfg in [config.clone(), single.clone()] {
+            assert fix_sql(sql, "ansi", cfg, FixOptions {}, template).sql == fixed
+            assert !fix_sql(fixed, "ansi", cfg, FixOptions { include_unsafe: true }, template).changed
+            assert lint_source(fixed, "ansi", cfg, template).is_empty()
+        }
+    }
+}
+
+test "LT02 releases a nested query margin outside the condition's last tag" {
+    let config = lint_test_selection("LINT_LT_002")?
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let sql = "SELECT * FROM (SELECT x FROM s WHERE {% if true %}x = 1\nAND y = 2{% endif %}) AS q;\n"
+    let fixed = "SELECT * FROM (SELECT x FROM s WHERE {% if true %}\n    x = 1\n    AND y = 2{% endif %}) AS q;\n"
+    assert lint_source(sql, "ansi", config, template).len() == 2
+    assert fix_sql(sql, "ansi", config, FixOptions {}, template).sql == fixed
+    assert lint_source(fixed, "ansi", config, template).is_empty()
+    let explicit = sql.replace("(SELECT", "(\nSELECT")
+    let both = "SELECT * FROM (\n    SELECT x FROM s WHERE {% if true %}\n        x = 1\n        AND y = 2{% endif %}\n) AS q;\n"
+    let issues = lint_source(explicit, "ansi", config, template)
+    let pos = explicit.find(") AS q")?
+    assert issues.len() == 4 && issues[3].span == .Some(Span { start: pos, end: pos + 1 })
+    assert issues[3].message == "Expected line break and indent of 4 spaces before ')'."
+    assert fix_sql(explicit, "ansi", config, FixOptions {}, template).sql == both
+    assert lint_source(both, "ansi", config, template).is_empty()
+}
+
+test "LT02 releases an inline predicate before a multiline alternative" {
+    let config = lint_test_selection("LINT_LT_002")?
+    let single = lint_test_selection("LINT_LT_002", r#"{"core":{"render_variant_limit":1}}"#)?
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let sql = "SELECT a FROM t WHERE\n{% if true %}x IN (1,\n2){% else %}\nz IN (3,4)\n{% endif %};\n"
+    let fixed = "SELECT a FROM t WHERE\n    {% if true %}x IN (\n        1,\n        2\n    ){% else %}\n        z IN (3,4)\n{% endif %};\n"
+    let issues = lint_source(sql, "ansi", config, template)
+    assert issues.len() == 5 && issues[4].message == "Expected indent of 8 spaces."
+    assert fix_sql(sql, "ansi", config, FixOptions {}, template).sql == fixed
+    assert !fix_sql(fixed, "ansi", config, FixOptions {}, template).changed
+    let hidden = fixed.replace("        z IN", "z IN")
+    assert fix_sql(sql, "ansi", single, FixOptions { include_unsafe: true }, template).sql == hidden
+    assert lint_source(hidden, "ansi", single, template).is_empty()
+}
+
+test "LT02 reports original margins when a query and predicate break together" {
+    let config = lint_test_selection("LINT_LT_002")?
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let sql = "SELECT * FROM (SELECT x FROM s\nWHERE {% if true %}x = 1\nAND y = 2\n{% endif %}) AS q;\n"
+    let fixed = "SELECT * FROM (\n    SELECT x FROM s\n    WHERE\n        {% if true %}\n            x = 1\n            AND y = 2\n        {% endif %}\n) AS q;\n"
+    let issues = lint_source(sql, "ansi", config, template)
+    assert issues.len() == 7 && issues[2].message == "Expected line break and indent of 4 spaces before ''."
+    assert issues[3].message == "Expected line break and indent of 8 spaces before 'x'."
+    assert issues[4].message == "Expected indent of 12 spaces."
+    assert fix_sql(sql, "ansi", config, FixOptions {}, template).sql == fixed
+    assert lint_source(fixed, "ansi", config, template).is_empty()
+    let attached = "SELECT * FROM (SELECT x FROM s WHERE {% if true %}x = 1\nAND y = 2{% endif %}\n) AS q;\n"
+    let expected = "SELECT * FROM (\n    SELECT x FROM s WHERE {% if true %}\n        x = 1\n        AND y = 2{% endif %}\n) AS q;\n"
+    let opening = lint_source(attached, "ansi", config, template)
+    assert opening.len() == 2 && opening[1].message == "Expected indent of 4 spaces."
+    assert fix_sql(attached, "ansi", config, FixOptions {}, template).sql == expected
+    assert !fix_sql(expected, "ansi", config, FixOptions {}, template).changed
+}
+
+test "LT02 distinguishes the visible and stable close of a predicate subquery" {
+    let config = lint_test_selection("LINT_LT_002")?
+    let allow = lint_test_selection("LINT_LT_002", r#"{"indentation":{"implicit_indents":"allow"}}"#)?
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("dbt"))
+    let sql = "SELECT x FROM t WHERE\n{% if true %}\nx IN (SELECT u\nFROM s){% endif %};\n"
+    let fixed = "SELECT x FROM t WHERE\n    {% if true %}\n        x IN (\n            SELECT u\n            FROM s\n        ){% endif %};\n"
+    let defaults = lint_source(sql, "ansi", config, template)
+    let hanging = lint_source(sql, "ansi", allow, template)
+    assert defaults.len() == 5 && defaults[4].message == "Expected line break and indent of 4 spaces before ')'."
+    assert hanging.len() == 5 && hanging[4].message == "Expected line break and indent of 8 spaces before ')'."
+    for cfg in [config, allow] {
+        assert fix_sql(sql, "ansi", cfg, FixOptions {}, template).sql == fixed
+        assert lint_source(fixed, "ansi", cfg, template).is_empty()
+    }
+}
+
+test "LT02 distinguishes the opening argument's diagnostic from the stable template margin" {
+    let normal = lint_test_selection("LINT_LT_002")?
+    let allow = lint_test_selection("LINT_LT_002", r#"{"indentation":{"implicit_indents":"allow"}}"#)?
+    let sql = "SELECT COUNT(*) FROM t WHERE {% if true %}x=1\r\nAND y=2{% endif %};\r\n"
+    let hanging = sql.replace("COUNT(", "COUNT(\r\n    ")
+    let implicit = hanging.replace("\r\nAND", "\r\n    AND")
+    for mode in ["jinja", "dbt"] {
+        let template: Option<std.json.Value> = .Some(tmpl_mode_config(mode))
+        let issues = lint_source(sql, "ansi", normal, template)
+        assert issues.len() == 2 && issues[0].span == .Some(Span { start: 13, end: 14 })
+        assert issues[0].message == "Expected line break and indent of 4 spaces before '*'."
+        assert issues[1].message == "Expected indent of 4 spaces." && issues[1].autofix.is_none()
+        let open = lint_source(sql, "ansi", allow, template)
+        assert open.len() == 2 && open[1].message == "Expected indent of 8 spaces."
+        for (config, fixed) in [(normal.clone(), hanging.clone()), (allow.clone(), implicit.clone())] {
+            for unsafe in [false, true] {
+                let options = FixOptions { include_unsafe: unsafe }
+                assert fix_sql(sql, "ansi", config, options, template).sql == fixed
+                assert !fix_sql(fixed, "ansi", config, options, template).changed
+            }
+            assert lint_source(fixed, "ansi", config, template).is_empty()
+        }
+    }
+}
+
+test "LT02 uses only the preceding expression on the inline predicate's own SQL line" {
+    let config = lint_test_selection("LINT_LT_002")?
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let predicate = " WHERE {% if true %}x > 1\nAND y=2{% endif %}"
+    for (left, wrapped, right) in [
+        ("SELECT a+b AS x FROM t", "SELECT a+b\n    AS x FROM t", ";\n"),
+        ("SELECT x FROM t JOIN s ON t.id=s.id", "SELECT x FROM t JOIN s ON\n    t.id=s.id", ";\n"),
+        ("SELECT * FROM (SELECT row_number() over () FROM t",
+            "SELECT * FROM (SELECT row_number()\n    over () FROM t", ") AS q;\n"),
+        ("SELECT\n    coalesce(1, 2) FROM t", "SELECT\n    coalesce(\n        1, 2) FROM t", ";\n"),
+    ] {
+        let sql = "$left$predicate$right"
+        let fixed = "$wrapped$predicate$right"
+        assert lint_source(sql, "ansi", config, template).len() == 2
+        assert fix_sql(sql, "ansi", config, FixOptions {}, template).sql == fixed
+        assert lint_source(fixed, "ansi", config, template).is_empty()
+        assert !fix_sql(fixed, "ansi", config, FixOptions {}, template).changed
+    }
+    let prior = "SELECT coalesce(1, 2)\nFROM t$predicate;\n"
+    let wrapped = "SELECT coalesce(1, 2)\nFROM t WHERE {% if true %}\n    x > 1\n    AND y=2{% endif %};\n"
+    assert fix_sql(prior, "ansi", config, FixOptions {}, template).sql == wrapped
+    assert lint_source(wrapped, "ansi", config, template).is_empty()
+}
+
+test "LT02 applies a deferred query break together with its templated JOIN condition" {
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let config = lint_test_selection("LINT_LT_002")?
+    let contents = "t.k = s.k\nAND t.y=s.y\n{% endif %}) AS q;\n"
+    let fixed = "SELECT * FROM (\n    SELECT x FROM t JOIN s\n        ON\n            {% if true %}\n                t.k = s.k\n                AND t.y=s.y\n            {% endif %}\n) AS q;\n"
+    for tag in [" {% if true %}", "\n{% if true %}\n"] {
+        let sql = "SELECT * FROM (SELECT x FROM t JOIN s ON$tag$contents"
+        let issues = lint_source(sql, "ansi", config, template)
+        assert issues.len() == 4 && issues[0].message == "Expected line break and no indent before 'ON'."
+        assert issues[3].message == "Expected indent of 12 spaces."
+        assert fix_sql(sql, "ansi", config, FixOptions {}, template).sql == fixed
+    }
+    assert lint_source(fixed, "ansi", config, template).is_empty()
+    assert !fix_sql(fixed, "ansi", config, FixOptions { include_unsafe: true }, template).changed
+    let next = "SELECT * FROM (SELECT x FROM t JOIN s ON {% if true %}t.id = s.id\nAND t.x = s.x{% endif %} WHERE t.x=1) AS q;\n"
+    let hanging = next.replace("%}t.id", "%}\n    t.id").replace("\nAND", "\n    AND")
+    assert fix_sql(next, "ansi", config, FixOptions {}, template).sql == hanging
+    assert lint_source(hanging, "ansi", config, template).is_empty()
+}
+
+test "LT02 leaves the concealed condition untouched on both sides of an inline branch" {
+    let single = lint_test_selection("LINT_LT_002", r#"{"core":{"render_variant_limit":1}}"#)?
+    let shown = "x = 1"
+    for mode in ["jinja", "dbt"] {
+        let template: Option<std.json.Value> = .Some(tmpl_mode_config(mode))
+        for hidden in ["", "   ", "\r\n   \r\n", "x = 1\r\nAND y = 2\r\n", "{{ missing }}\r\n"] {
+            for branch in ["{% if true %}$shown{% else %}$hidden", "{% if false %}$hidden{% else %}$shown"] {
+                let sql = "SELECT * FROM (SELECT x FROM t WHERE $branch{% endif %}) AS q;\r\n"
+                assert lint_source(sql, "ansi", single, template).is_empty()
+                assert !fix_sql(sql, "ansi", single, FixOptions { include_unsafe: true }, template).changed
+            }
+        }
+    }
+}
+
+test "LT02 carries alternate CTE closing margins as diagnostics without a second edit" {
+    let config = lint_test_selection("LINT_LT_002")?
+    let single = lint_test_selection("LINT_LT_002", r#"{"core":{"render_variant_limit":1}}"#)?
+    let sql = "WITH q AS (SELECT x\nFROM t WHERE {% if true %}x=1\nAND y=1{% else %}k=1{% endif %}) SELECT * FROM q;\n"
+    let fixed = "WITH q AS (\n    SELECT x\n    FROM t WHERE {% if true %}\n        x=1\n        AND y=1{% else %}k=1{% endif %}\n) SELECT *\nFROM q;\n"
+    let bracket = sql.find(") SELECT")?
+    let from = sql.find(" FROM q")?
+    for mode in ["jinja", "dbt"] {
+        let template: Option<std.json.Value> = .Some(tmpl_mode_config(mode))
+        let issues = lint_source(sql, "ansi", config, template)
+        assert issues.len() == 8
+        assert issues[4].span == .Some(Span { start: bracket, end: bracket + 1 })
+        assert issues[6].span == .Some(Span { start: from, end: from + 1 })
+        for i in [4u64, 6u64] {
+            assert issues[i].span == issues[i + 1].span
+            assert issues[i].message.contains("indent of 4 spaces") && issues[i + 1].message.contains("no indent")
+            assert issues[i + 1].autofix.is_none()
+        }
+        assert lint_source(sql, "ansi", single, template).len() == 6
+        assert fix_sql(sql, "ansi", config, FixOptions {}, template).sql == fixed
+        assert !fix_sql(fixed, "ansi", config, FixOptions {}, template).changed
+        let hidden = sql.replace("if true", "if false")
+        let visible = fixed.replace("if true", "if false").replace("\n        x=1\n        AND", "x=1\nAND")
+        assert lint_source(hidden, "ansi", single, template).len() == 4
+        assert fix_sql(hidden, "ansi", single, FixOptions { include_unsafe: true }, template).sql == visible
+        assert lint_source(visible, "ansi", single, template).is_empty()
+    }
+}
+
+test "LT02 keeps an explicit predicate control separate from its outer projection" {
+    let config = lint_test_selection("LINT_LT_002")?
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let sql = "SELECT * FROM (SELECT x FROM t WHERE\n{% if true %}x = 1{% else %}x = 1{% endif %}\n) AS q;\n"
+    let fixed = "SELECT * FROM (\n    SELECT x FROM t WHERE\n        {% if true %}x = 1{% else %}x = 1{% endif %}\n) AS q;\n"
+    let issues = lint_source(sql, "ansi", config, template)
+    assert issues.len() == 2 && issues[1].message == "Expected indent of 8 spaces."
+    assert fix_sql(sql, "ansi", config, FixOptions {}, template).sql == fixed
+    assert lint_source(fixed, "ansi", config, template).is_empty()
+    let allow = lint_test_selection("LINT_LT_002", r#"{"indentation":{"implicit_indents":"allow"}}"#)?
+    let wrapped = "SELECT * FROM (SELECT x FROM t WHERE {% if true %}x=1\nAND y=1{% else %}\nk=1\n{% endif %}\n) AS q;\n"
+    let expected = "SELECT * FROM (\n    SELECT\n        x FROM t WHERE {% if true %}\n            x=1\n            AND y=1{% else %}\n            k=1\n    {% endif %}\n) AS q;\n"
+    let margins = lint_source(wrapped, "ansi", allow, template)
+    assert margins.len() == 5 && margins[2].message == "Expected indent of 8 spaces."
+    assert margins[3].message == "Expected indent of 16 spaces."
+    assert fix_sql(wrapped, "ansi", allow, FixOptions {}, template).sql == expected
+    assert !fix_sql(expected, "ansi", allow, FixOptions {}, template).changed
+}
+
+test "LT02 aligns a child predicate with its matching argument depth and respects comments" {
+    let config = lint_test_selection("LINT_LT_002")?
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("dbt"))
+    let sql = "SELECT f(g(h(k))) FROM t WHERE {% if true %}k = (1\n+ 2){% endif %};\n"
+    let fixed = "SELECT f(g(\n    h(k))) FROM t WHERE {% if true %}k = (\n    1\n    + 2\n){% endif %};\n"
+    let issues = lint_source(sql, "ansi", config, template)
+    assert issues.len() == 3 && issues[0].message == "Expected line break and indent of 4 spaces before 'h'."
+    assert fix_sql(sql, "ansi", config, FixOptions {}, template).sql == fixed
+    assert lint_source(fixed, "ansi", config, template).is_empty()
+    let comment = sql.replace("k = (1\n+ 2)", "k > 0\n-- hello\nAND n > 5")
+    assert lint_source(comment, "ansi", config, template).is_empty()
+    assert !fix_sql(comment, "ansi", config, FixOptions { include_unsafe: true }, template).changed
+}

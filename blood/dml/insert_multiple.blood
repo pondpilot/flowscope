@@ -1,0 +1,50 @@
+namespace flowscope
+
+// A multi-table INSERT runs a single SELECT. Expose that result as a
+// derived relation so each VALUES list can depend on its own subset of
+// columns without reanalyzing the source or treating WHEN names as tables.
+priv fn dml_insert_multiple(mut ctx: Context, t: Vec<Token>, names: Vec<Span>, source: Span) {
+    if source.start >= source.end { return }
+    let targets: Vec<Option<str>> = []
+    for name in names { targets.push(dml_write_target(mut ctx, t, name)) }
+    push_scope(mut ctx)
+    rel_derived(mut ctx, t, source.start, source.end, .None)
+    let depth = ctx.scopes.len() - 1
+    if !ctx.scopes[depth].relations.is_empty() {
+        let input = ctx.scopes[depth].relations[0].clone()
+        for i in 0..targets.len() {
+            let .Some(id) = targets[i] else { continue }
+            column_flow(mut ctx, input.id, id, .None, false)
+            if !ctx.column_lineage { continue }
+            let first = names[i].end
+            let columns = rel_alias_columns(t, first, source.start, ctx.reg.dialect)
+            if first < source.start && t[first].text == "(" { first = infer_step(t, first, source.start) }
+            if first + 1 < source.start && t[first].word("VALUES") && t[first + 1].text == "(" {
+                let close = matching_paren(t, first + 1)
+                let values = dml_list(t, first + 2, close)
+                for index in 0..values.len() {
+                    let (a, b) = values[index]
+                    let refs = column_refs_with_warning(mut ctx, t, a, b)
+                    // These are fields of the single SELECT result, even
+                    // when the VALUES list repeats an inner qualifier.
+                    for reference in mut refs { reference.table = .None }
+                    let name = if index < columns.len() { columns[index].clone() }
+                        else { derive_column_name(t, a, b, index, ctx.reg.dialect) }
+                    let expression: Option<str> = if projection_simple(t, a, b, ctx.reg.dialect) { .None }
+                        else { .Some(format_sql(t, a, b, ctx.reg.dialect)) }
+                    let _ = add_output(mut ctx, targets[i], name, refs, expression, .None, .None, false)
+                }
+            } else if !columns.is_empty() {
+                for j in 0..std.num.min(columns.len(), input.columns.len()) {
+                    let output = input.columns[j]
+                    let refs: Vec<ColumnRef> = [ColumnRef { column: output.name.clone() }]
+                    let _ = add_output(mut ctx, targets[i], columns[j], refs, .None, output.data_type, .None, false)
+                }
+            } else {
+                let outputs: Vec<OutputColumn> = []
+                wildcard_expand_relation(mut ctx, t, input.clone(), input.canonical, targets[i], mut outputs)
+            }
+        }
+    }
+    pop_scope(mut ctx)
+}

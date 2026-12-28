@@ -1,0 +1,81 @@
+namespace flowscope
+
+test "Typed records expose type schemas while untyped output names stay visible" {
+    for d in ["postgres", "greenplum", "materialize", "redshift"] {
+        rf_write_names("SELECT a.x AS lab(id,k) FROM a,b", d, "a x lab id k a b")?
+        rf_write_names("SELECT a.x AS lab(id INT,k ns.typ) FROM a,b", d, "a x lab ns a b")?
+        rf_write_names("SELECT a.* AS (id INT,k VARCHAR(8)) FROM a,b", d, "a a b")?
+        let sql = "SELECT f(a.x) (id ns.typ,k INT) FROM a,b"
+        rf_write_names(sql, d, "a x ns a b")?
+        let labels = lint_test_findings(sql, d, "LINT_AL_002")?
+        assert labels.len() == 1 && al_test_fix(sql, labels[0]) == sql.replace(" (id", " AS (id")
+        assert lint_test_findings(sql, d, "LINT_RF_002")?.is_empty()
+    }
+}
+
+test "Nested labels stay with their own SELECT and STRUCT argument" {
+    for (d, sql, expected) in [
+        ("bigquery", "STRUCT(a.x id, CAST(a.y AS INT64) AS k)", "id k"),
+        ("athena", "STRUCT(a.x AS id, a.y AS k)", "id k"),
+        ("duckdb", "STRUCT(a.x AS id)", ""),
+        ("duckdb", "STRUCT(a.x AS id, a.y AS k)", "id k"),
+        ("duckdb", "f(0, FROM c SELECT COLUMNS(* RENAME x AS id))", ""),
+        ("duckdb", "f(0, FROM c SELECT COLUMNS(* RENAME x AS id) LIMIT 2, COLUMNS(* RENAME y AS k))", "k"),
+        ("bigquery", "STRUCT((SELECT STRUCT(y AS id) FROM c) AS lab)", "lab"),
+        ("hive", "f(SELECT x FROM c, STRUCT(y AS k))", "k"),
+    ] {
+        let t = lex(sql, d)
+        let names: Vec<str> = []
+        for span in rf_nested_labels(t, 0, t.len(), d) { names.push(t[span.end - 1].text.clone()) }
+        assert std.text.join(names, " ") == expected
+    }
+}
+
+test "Quoted calls and named generator outputs have different list boundaries" {
+    for d in ["hive", "impala", "sparksql"] {
+        let sql = "SELECT a.`lab`(id,k) FROM a,b"
+        let issues = al_test(sql, d, "LINT_AL_002")
+        assert issues.len() == 1 && issues[0].autofix.is_none()
+        rf_write_names(sql, d, "a id k a b")?
+        assert al_test("SELECT a.* AS `lab`(id,k) FROM a,b", d, "LINT_AL_002").is_empty()
+        assert al_test("SELECT a.x AS `lab`(id,k) FROM a,b", d, "LINT_AL_002").is_empty()
+        assert al_test("SELECT f(id,k) FROM a,b", d, "LINT_AL_002").is_empty()
+    }
+    let sql = "SELECT explode(x) (id,k) FROM tab"
+    let label = al_test(sql, "sparksql", "LINT_AL_002")
+    assert label.len() == 1 && al_test_fix(sql, label[0]) == "SELECT explode(x) AS (id,k) FROM tab"
+    let cfg = r#"{"RF03":{"single_table_references":"qualified","force_enable":true}}"#
+    let issues = lint_test_findings(sql, "sparksql", "LINT_RF_003", cfg)?
+    assert rf_test_fix(sql, issues, "LINT_RF_003") == "SELECT explode(tab.x) (id,k) FROM tab"
+    assert al_test("SELECT quantile(0.5)(x) FROM t", "clickhouse", "LINT_AL_002").is_empty()
+}
+
+test "Anonymous PostgreSQL records distinguish reserved field names from arguments" {
+    for d in ["postgres", "greenplum", "redshift"] {
+        let sql = "SELECT f(BINARY u.k), t.y FROM t, u"
+        rf_write_names(sql, d, "f u t y t u")?
+        let issues = al_test(sql, d, "LINT_AL_002")
+        assert issues.len() == 1 && issues[0].autofix.is_none()
+        assert al_test("SELECT f(DISTINCT u.k), t.y FROM t,u", d, "LINT_AL_002").is_empty()
+        let config = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+        for issue in lint_test_findings("SELECT f(ALL u.k) FROM t", d, "LINT_RF_003", config)? {
+            assert issue.autofix.is_none()
+        }
+    }
+}
+
+test "A STRUCT subquery and its field label have different scopes" {
+    rf_write_names("SELECT STRUCT((SELECT 1 AS id FROM c) AS k) FROM a", "bigquery", "id c k a")?
+    rf_write_names("SELECT STRUCT(a.x AS id) AS v FROM a,b", "databricks", "a x AS id v a b")?
+    rf_write_names("SELECT STRUCT(a.x AS INT) AS v FROM a,b", "databricks", "a x v a b")?
+}
+
+test "A quoted sorting key need not be an input in a partition expression" {
+    let rule = "LINT_RF_002"
+    for d in ["hive", "athena", "impala"] {
+        assert lint_test_findings("SELECT 1 FROM a,b ORDER BY `k`", d, rule)?.len() == 1
+        assert lint_test_findings("SELECT 1 FROM a,b GROUP BY `k`", d, rule)?.len() == 1
+        assert lint_test_findings("SELECT 1 FROM a,b ORDER BY `k` + 1", d, rule)?.is_empty()
+        assert lint_test_findings("SELECT SUM(a.x) OVER (PARTITION BY `k`) FROM a,b", d, rule)?.is_empty()
+    }
+}

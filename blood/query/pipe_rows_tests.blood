@@ -1,0 +1,221 @@
+namespace flowscope
+
+priv fn query_pipe_schema() -> SchemaMetadata {
+    SchemaMetadata { tables: [
+        SchemaTable { name: "src", columns: [ColumnSchema { name: "x" }, ColumnSchema { name: "arr" }] },
+        SchemaTable { name: "side", columns: [ColumnSchema { name: "k" }, ColumnSchema { name: "z" }] }
+    ] }
+}
+
+// Follow only data dependencies. An ownership edge must never make all
+// fields of an intermediate relation appear to feed each result.
+priv fn query_pipe_has_source(ctx: Context, table: str, column: str, target: str) -> bool {
+    let source = column_id(.Some(node_id("table", table)), column)
+    let todo: Vec<str> = [target.clone()]
+    let seen: Set<str> = []
+    while todo.try_pop() is .Some(id) {
+        if id == source { return true }
+        if !seen.insert(id.clone()) { continue }
+        for edge in ctx.edges {
+            if edge.target == id && (edge.edge_type is "data_flow" | "derivation") { todo.push(edge.source.clone()) }
+        }
+    }
+    false
+}
+
+test "BigQuery pipe aliases and aggregate keys read the preceding row simultaneously" {
+    for sql in [
+        "FROM src |> SELECT x AS arr, arr AS x |> SELECT arr AS a, x AS b",
+        "FROM src |> SELECT x AS arr, arr AS x |> AS w |> SELECT w.arr AS a, w.x AS b",
+        "FROM src |> AGGREGATE sum(x) AS arr GROUP BY arr AS x |> SELECT arr AS a, x AS b",
+    ] {
+        let ctx = query_test_context("bigquery")
+        assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == ["src"]
+        let fields = query_test_sql(mut ctx, sql)
+        assert fields.map { c => c.name.clone() } == ["a", "b"] && ctx.issues.is_empty()
+        assert query_source_flow(ctx, "src", "x", "a") && !query_source_flow(ctx, "src", "arr", "a")
+        assert query_source_flow(ctx, "src", "arr", "b") && !query_source_flow(ctx, "src", "x", "b")
+    }
+    let sql = "FROM src |> SELECT x AS a |> AS w |> WHERE w.a > 0 |> ORDER BY a"
+    let result = analyze_at(AnalyzeRequest { dialect: "bigquery", sql, schema: .Some(query_pipe_schema()) }, 0)
+    assert !result.summary.has_errors && !result.issues.any { i => i.code == "UNKNOWN_COLUMN" }
+    assert !result.nodes.any { n => n.qualified_name == .Some("src.a") }
+    assert result.nodes.any { n => n.qualified_name == .Some("src") && n.filters.any { f => f.clause_type == "WHERE" } }
+}
+
+test "BigQuery pipe sets preserve first labels, named positions and right-only fields for later stages" {
+    for (operator, right, output, expected, missing, from_src) in [
+        ("UNION ALL", "k, z", "a", "k", "z", true),
+        ("UNION ALL BY NAME", "k AS b, z AS a", "a", "z", "k", true),
+        ("INNER UNION ALL BY NAME", "k AS c, z AS a", "a", "z", "k", true),
+        ("FULL OUTER UNION ALL BY NAME", "k AS c, z AS a", "c", "k", "z", false),
+        ("FULL OUTER UNION ALL BY NAME ON (c,a)", "k AS c, z AS a", "a", "z", "k", true),
+    ] {
+        let sql = "FROM src |> SELECT x AS a,x+1 AS b |> $operator (SELECT $right FROM side) |> AS w |> SELECT w.$output AS result"
+        assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == ["src", "side"]
+        for enabled in [true, false] {
+            let ctx = query_test_context("bigquery")
+            ctx.column_lineage = enabled
+            let columns = query_test_sql(mut ctx, sql)
+            assert ctx.scopes.is_empty() && ctx.issues.is_empty()
+            assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["src", "side"]
+            assert ctx.edges.all { e => ctx.node_index.contains(e.source) && ctx.node_index.contains(e.target) }
+            if !enabled { assert columns.is_empty(); continue }
+            assert columns.map { c => c.name.clone() } == ["result"]
+            assert query_pipe_has_source(ctx, "src", "x", columns[0].node_id) == from_src
+            assert query_pipe_has_source(ctx, "side", expected, columns[0].node_id)
+            assert !query_pipe_has_source(ctx, "side", missing, columns[0].node_id)
+            assert !ctx.node_index.contains(column_id(ctx.sink, expected))
+        }
+    }
+}
+
+test "BigQuery pipe row order survives explicit alignment lists, joins, extensions and star edits" {
+    for (sql, labels) in [
+        ("FROM src |> SELECT x AS a,arr AS b |> AS w |> SELECT w.*", "a b"),
+        ("FROM src |> SELECT x AS a |> JOIN side ON a=side.k |> SELECT *", "a k z"),
+        ("FROM src |> SELECT x AS a |> JOIN side ON a=side.k |> AS w |> SELECT w.*", "a k z"),
+        ("FROM src |> SELECT x AS a |> AS w |> EXTEND w.a AS b |> SELECT w.*", "a"),
+        ("FROM src |> SELECT x AS a |> UNION ALL (SELECT k FROM side) |> EXTEND a AS y |> SELECT *", "a y"),
+        ("FROM src |> SELECT x AS a,arr AS b |> AS w |> RENAME a AS new_name |> SELECT *", "new_name b"),
+        ("FROM src |> SELECT x AS a,arr AS b |> AS w |> RENAME a AS new_name |> SELECT w.*", "a b"),
+        ("FROM src |> SELECT x AS a,arr AS b |> SELECT * REPLACE(0 AS a)", "a b"),
+        ("FROM src |> SET x=2 |> EXTEND arr AS x", "x arr x"),
+        ("FROM src |> SELECT x AS a,arr AS b |> EXTEND a+1 AS c |> JOIN side r ON c=r.k |> AS q |> EXTEND q.k+1 AS c |> SELECT q.*", "a b c k z"),
+        ("FROM src |> AS q |> RENAME x AS y |> EXTEND 1 AS x |> SELECT q.* EXCEPT(arr)", "x"),
+        ("FROM src |> SELECT x AS a,arr AS b |> AS w |> SELECT w.* EXCEPT(b)", "a"),
+        ("FROM src |> SELECT x AS a,arr AS b |> AS w |> SELECT w.* REPLACE(a+1 AS a)", "a b"),
+        ("FROM src |> AGGREGATE COUNT(*) AS n GROUP BY x AS a |> SELECT * EXCEPT(a)", "n"),
+        ("FROM src |> SELECT x AS a,x+1 AS b |> FULL OUTER UNION ALL BY NAME ON (c,b,a) (SELECT k AS c,z AS a FROM side) |> SELECT *", "c b a"),
+    ] {
+        let ctx = query_test_context("bigquery")
+        ctx.reg = schema_new(.Some(query_pipe_schema()), "bigquery", mut ctx.issues)
+        let _ = parse_sql_with_dialect(sql, "bigquery")?
+        let fields = query_test_sql(mut ctx, sql)
+        assert fields.map { c => c.name.clone() } == labels.split(" ") && ctx.issues.is_empty()
+        assert ctx.edges.all { e => ctx.node_index.contains(e.source) && ctx.node_index.contains(e.target) }
+    }
+    let ctx = query_test_context("bigquery")
+    let sql = "FROM src |> SELECT x AS a,arr AS b |> SELECT * EXCEPT(b) REPLACE(0 AS a)"
+    let fields = query_test_sql(mut ctx, sql)
+    assert fields.map { c => c.name.clone() } == ["a"]
+    assert !query_pipe_has_source(ctx, "src", "x", fields[0].node_id)
+    assert !query_pipe_has_source(ctx, "src", "arr", fields[0].node_id)
+}
+
+test "a pipe WITH binding survives consecutive sets and remains internal to the pipeline" {
+    let sql = "FROM src |> WITH q AS (SELECT k,z FROM side) |> SELECT x AS a |> UNION ALL (SELECT k FROM q) |> UNION ALL (SELECT z FROM q) |> SELECT a AS result"
+    let parsed = parse_sql_with_dialect(sql, "bigquery")?
+    assert extract_tables(parsed) == ["src", "q", "q"]
+    let ctx = query_test_context("bigquery")
+    let fields = query_test_sql(mut ctx, sql)
+    assert fields.map { c => c.name.clone() } == ["result"] && ctx.scopes.is_empty()
+    assert !ctx.node_index.contains(node_id("table", "q"))
+    assert ctx.tracker.consumed.map { r => r.canonical.clone() } == ["src", "side"]
+    assert query_pipe_has_source(ctx, "src", "x", fields[0].node_id)
+    for col in ["k", "z"] { assert query_pipe_has_source(ctx, "side", col, fields[0].node_id) }
+}
+
+test "BigQuery USING keeps both predicate inputs while the pipe key tracks its preserved side" {
+    for (kind, left, right) in [
+        ("JOIN", true, false), ("LEFT JOIN", true, false), ("RIGHT JOIN", false, true), ("FULL JOIN", true, true),
+    ] {
+        let sql = "FROM src |> SELECT x AS k, arr AS b |> AS u |> $kind side r USING(k) |> SELECT k AS merged"
+        assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == ["src", "side"]
+        let ctx = query_test_context("bigquery")
+        ctx.reg = schema_new(.Some(query_pipe_schema()), "bigquery", mut ctx.issues)
+        let fields = query_test_sql(mut ctx, sql)
+        assert ctx.scopes.is_empty() && ctx.issues.is_empty() && fields.len() == 1
+        assert fields[0].name == "merged"
+        assert query_pipe_has_source(ctx, "src", "x", fields[0].node_id) == left
+        assert query_pipe_has_source(ctx, "side", "k", fields[0].node_id) == right
+        finish_joins(mut ctx)
+        for (table, name, contributes) in [("src", "x", left), ("side", "k", right)] {
+            let owner = node_id("table", table)
+            let id = if contributes { column_id(.Some(owner.clone()), name) } else { owner.clone() }
+            assert ctx.edges.any { e => e.source == id && e.join_condition == .Some("USING (k)") &&
+                (contributes && e.target == fields[0].node_id || !contributes && e.edge_type == "join_dependency") }
+        }
+        let qualified = query_test_context("bigquery")
+        let query = "FROM src |> SELECT x AS k, arr AS b |> AS u |> $kind side r USING(k) |> SELECT u.k AS lk,r.k AS rk,k AS merged"
+        let cols = query_test_sql(mut qualified, query)
+        assert cols.map { c => c.name.clone() } == ["lk", "rk", "merged"]
+        assert query_pipe_has_source(qualified, "src", "x", cols[0].node_id)
+        assert !query_pipe_has_source(qualified, "side", "k", cols[0].node_id)
+        assert query_pipe_has_source(qualified, "side", "k", cols[1].node_id)
+        assert !query_pipe_has_source(qualified, "src", "x", cols[1].node_id)
+        assert query_pipe_has_source(qualified, "src", "x", cols[2].node_id) == left
+        assert query_pipe_has_source(qualified, "side", "k", cols[2].node_id) == right
+    }
+    let standalone = query_test_context("bigquery")
+    let _ = query_test_sql(mut standalone, "SELECT k FROM l JOIN r USING(k)")
+    assert query_source_flow(standalone, "l", "k", "k") && query_source_flow(standalone, "r", "k", "k")
+}
+
+test "BigQuery pipe duplicate names retain separate positions and first IDs through stars and sets" {
+    let head = "FROM src |> SELECT x AS a, arr AS a"
+    for query in [head.clone(), "$head |> AS w |> SELECT w.*", "SELECT d.* FROM ($head) d",
+        "$head |> UNION ALL (SELECT z, [k] FROM side)", "$head |> UNION ALL (SELECT z, [k] FROM side) |> SELECT *"] {
+        let ctx = query_test_context("bigquery")
+        let _ = parse_sql_with_dialect(query, "bigquery")?
+        let fields = query_test_sql(mut ctx, query)
+        assert fields.map { c => c.name.clone() } == ["a", "a"]
+        assert fields[0].node_id == column_id(ctx.sink, "a") && fields[1].node_id != fields[0].node_id
+        assert query_pipe_has_source(ctx, "src", "x", fields[0].node_id)
+        assert !query_pipe_has_source(ctx, "src", "arr", fields[0].node_id)
+        assert query_pipe_has_source(ctx, "src", "arr", fields[1].node_id)
+        assert !query_pipe_has_source(ctx, "src", "x", fields[1].node_id)
+        if query.contains("UNION") {
+            assert query_pipe_has_source(ctx, "side", "z", fields[0].node_id)
+            assert !query_pipe_has_source(ctx, "side", "k", fields[0].node_id)
+            assert query_pipe_has_source(ctx, "side", "k", fields[1].node_id)
+            assert !query_pipe_has_source(ctx, "side", "z", fields[1].node_id)
+        }
+        assert ctx.edges.all { e => ctx.node_index.contains(e.source) && ctx.node_index.contains(e.target) }
+        assert ctx.scopes.is_empty() && ctx.issues.is_empty()
+    }
+    let result = analyze_at(AnalyzeRequest { dialect: "bigquery", sql: "$head |> SELECT *" }, 0)
+    let ids: Set<str> = []
+    for n in result.nodes { assert ids.insert(n.id.clone()) }
+    let output = output_id(0)
+    let fields = result.edges.filter { e => e.edge_type == "ownership" && e.source == output }
+    assert fields.len() == 2 && fields[0].target != fields[1].target
+    assert fields[0].target == column_id(.Some(output), "a")
+    let standalone = query_test_context("bigquery")
+    let cols = query_test_sql(mut standalone, "SELECT x AS a, arr AS a FROM src")
+    assert cols.len() == 2 && cols[0].node_id == cols[1].node_id && cols[0].node_id == column_id(standalone.sink, "a")
+}
+
+test "BigQuery ambiguous pipe fields cannot silently bind to the last value" {
+    for sql in [
+        "FROM src |> SELECT x AS q, arr AS q |> SELECT q",
+        "FROM src |> SELECT x AS q, arr AS q |> AS w |> SELECT w.q",
+        "SELECT q FROM (FROM src |> SELECT x AS q, arr AS q)",
+        "FROM src |> EXTEND arr AS x |> SELECT x AS q",
+        "FROM src |> EXTEND arr AS x |> AS w |> SELECT w.x AS q",
+        "FROM src |> SELECT *, arr AS x |> SELECT x AS q",
+        "FROM src |> SELECT x AS arr, * |> SELECT arr AS q",
+        "FROM src |> SELECT x,arr |> JOIN side r ON x=r.k |> EXTEND arr AS k |> SELECT k AS q",
+    ] {
+        let ctx = query_test_context("bigquery")
+        ctx.reg = schema_new(.Some(query_pipe_schema()), "bigquery", mut ctx.issues)
+        let _ = parse_sql_with_dialect(sql, "bigquery")?
+        let fields = query_test_sql(mut ctx, sql)
+        assert ctx.issues.any { i => i.code == "UNRESOLVED_REFERENCE" && i.message.contains("multiple projected fields") }
+        for field in fields {
+            assert !query_pipe_has_source(ctx, "src", "x", field.node_id)
+            assert !query_pipe_has_source(ctx, "src", "arr", field.node_id)
+        }
+    }
+}
+
+test "a BigQuery pipe REPLACE must identify one input position" {
+    let sql = "FROM src |> EXTEND arr AS x |> SELECT * REPLACE (42 AS x)"
+    let ctx = query_test_context("bigquery")
+    ctx.reg = schema_new(.Some(query_pipe_schema()), "bigquery", mut ctx.issues)
+    let _ = parse_sql_with_dialect(sql, "bigquery")?
+    let fields = query_test_sql(mut ctx, sql)
+    assert ctx.issues.any { i => i.code == "UNRESOLVED_REFERENCE" && i.message.contains("multiple projected fields") }
+    assert fields.map { c => c.name.clone() } == ["arr"]
+    assert query_pipe_has_source(ctx, "src", "arr", fields[0].node_id)
+}

@@ -1,0 +1,77 @@
+namespace flowscope
+
+test "RF03 cannot copy the alias or last table component out of a MySQL version comment" {
+    let cfg = std.json.Value.parse(r#"{"ruleConfigs":{"RF03":{"single_table_references":"qualified"}}}"#)?
+    for dialect in ["mysql", "mariadb"] {
+        for sql in [
+            "SELECT y /*!50120 , x.id AS z */ FROM t /*!50120 AS x */",
+            "SELECT y FROM t /*!50120 .u */",
+            "SELECT y FROM (SELECT 1 AS y) /*!50120 AS x */",
+            "SELECT 1 /*!50120 , y */ FROM t /*!60120 AS q */",
+        ] {
+            let issues = lint_document(sql, dialect, cfg, statement_spans(sql, dialect), 0, .None)
+            assert rf_test_count(issues, "LINT_RF_003") == 1
+            assert rf_test_fix(sql, issues, "LINT_RF_003") == sql
+        }
+        for sql in ["SELECT 1 /*!50120 , y FROM t AS x */", "SELECT 1 /*!50120 , y */ FROM t AS x"] {
+            let issues = lint_document(sql, dialect, cfg, statement_spans(sql, dialect), 0, .None)
+            assert rf_test_fix(sql, issues, "LINT_RF_003") == sql.replace(", y", ", x.y")
+        }
+    }
+}
+
+test "RF03 respects disabled aliases across ordinary comments" {
+    let cfg = std.json.Value.parse(r#"{"ruleConfigs":{"RF03":{"single_table_references":"qualified"}}}"#)?
+    for (dialect, comment) in [("mysql", "/*!99999 AS x */"), ("mysql", "/*M! AS x */"),
+        ("mariadb", "/*!80000 .other */"), ("mariadb", "/*M!110415 AS x */")] {
+        let sql = "SELECT y FROM t /* note */ -- more\n $comment"
+        let issues = lint_document(sql, dialect, cfg, statement_spans(sql, dialect), 0, .None)
+        assert rf_test_count(issues, "LINT_RF_003") == 1
+        assert rf_test_fix(sql, issues, "LINT_RF_003") == sql
+        let stable = "SELECT y FROM t /* not a guard */ WHERE 2 > 1 $comment"
+        let ok = lint_document(stable, dialect, cfg, statement_spans(stable, dialect), 0, .None)
+        assert rf_test_fix(stable, ok, "LINT_RF_003") == stable.replace("SELECT y", "SELECT t.y")
+    }
+}
+
+test "A conditional source retains the individual generic RF03 diagnostic locations" {
+    let cfg = std.json.Value.parse(r#"{"ruleConfigs":{"RF03":{"single_table_references":"qualified"}}}"#)?
+    let sql = "SELECT y FROM t /*!50120 AS q */ WHERE y > 0"
+    let issues = lint_document(sql, "generic", cfg, statement_spans(sql, "generic"), 0, .None)
+    assert rf_test_count(issues, "LINT_RF_003") == 2
+    for pos in [sql.find("y")?, sql.rfind("y")?] {
+        assert issues.any { v => v.code == "LINT_RF_003" && v.autofix.is_none() &&
+            v.span == .Some(Span { start: pos, end: pos + 1 }) }
+    }
+}
+
+test "AL05 and AL07 retain an outer binding shadowed only by a conditional source" {
+    let cfg = std.json.Value.parse(r#"{"ruleConfigs":{"AL07":{"force_enable":true}}}"#)?
+    let outer = "SELECT 1 FROM t AS x"
+    for inner in ["FROM u /*!50120 AS x */", "FROM u /*!50120 JOIN x */", "/*!50120 FROM u AS x */"] {
+        let sql = "$outer WHERE EXISTS (SELECT x.id $inner)"
+        let issues = lint_document(sql, "mysql", cfg, statement_spans(sql, "mysql"), 0, .None)
+        for code in ["LINT_AL_005", "LINT_AL_007"] {
+            assert issues.any { v => v.code == code && v.autofix.is_none() &&
+                v.span == .Some(Span { start: outer.len() - 1, end: outer.len() }) }
+        }
+    }
+    let changing = "SELECT x.id FROM t AS x WHERE EXISTS (SELECT x.id FROM x /*!50120 AS y */)"
+    let refs = lint_document(changing, "mysql", cfg, statement_spans(changing, "mysql"), 0, .None)
+    assert rf_test_count(refs, "LINT_AL_007") == 2
+    assert rf_test_fix(changing, refs, "LINT_AL_007") == changing
+    let stable = "$outer WHERE EXISTS (SELECT x.id FROM u AS x WHERE x.a=1 /*!50120 AND x.b=1 */)"
+    let issues = lint_document(stable, "mysql", cfg, statement_spans(stable, "mysql"), 0, .None)
+    assert rf_test_fix(stable, issues, "LINT_AL_005") == stable.replace(outer, "SELECT 1 FROM t")
+}
+
+test "AL07 keeps a conditional schema inside its version comment" {
+    let cfg = std.json.Value.parse(r#"{"ruleConfigs":{"AL07":{"force_enable":true}}}"#)?
+    let sql = "SELECT x.id FROM /*!50120 db. */ t AS x"
+    let issues = lint_document(sql, "mysql", cfg, statement_spans(sql, "mysql"), 0, .None)
+    assert rf_test_count(issues, "LINT_AL_007") == 1
+    assert rf_test_fix(sql, issues, "LINT_AL_007") == sql
+    let one = "SELECT 1 /*!50120 , x.id FROM t AS x */"
+    let local = lint_document(one, "mysql", cfg, statement_spans(one, "mysql"), 0, .None)
+    assert local.any { v => v.code == "LINT_AL_007" && al_test_fix(one, v) == "SELECT 1 /*!50120 , t.id FROM t */" }
+}

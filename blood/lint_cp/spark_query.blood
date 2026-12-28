@@ -1,0 +1,157 @@
+namespace flowscope
+
+// The expression following AS OF distinguishes time travel from an
+// ordinary column or table named VERSION with an alias named OF.
+priv fn cp_spark_temporal(t: [Token], at: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    if at == 0 || t[at - 1].text == "." || (val_at(t, at + 3) is "" | ";" | "," | ")" |
+        "FROM" | "JOIN" | "WHERE" | "GROUP" | "ORDER" | "LIMIT") { return }
+    let p = ValParser { t, i: at, dialect, sql: "", lint_extensions: true }
+    if !val_spark_temporal_start(p) { return }
+    // SQLFluff accepts a bare function here even when the engine's
+    // catalog-independent grammar rejects it as a column reference.
+    if t[at].word("TIMESTAMP") && cp_bare_function(t[at + 3].upper, dialect) && val_at(t, at + 4) != "(" {
+        p.i = at + 4
+    } else if (try val_spark_temporal(mut p, { _ => () })).is_err() { return }
+    cp_mark_words(t[at..at + 3], .Keyword, mut words)
+    let alias = p.i
+    if (try val_alias(mut p, true)).is_ok() && p.i > alias {
+        let name = if t[alias].word("AS") { alias + 1 } else { alias }
+        if name < p.i && t[name].kind == "word" { words.insert(t[name].start, .TableAlias) }
+    }
+}
+
+// A single Spark expression can be parsed as an ordinary TABLE call.
+// Use the table-argument grammar for a list of arguments or a query
+// that cannot be split at a projection comma (e.g. SELECT a, b FROM t).
+priv fn cp_spark_table_query(t: [Token], at: u64, dialect: str) -> bool {
+    let first = val_at(t, at + 2)
+    if first == "WITH" { return true }
+    if !(first is "SELECT" | "VALUES") { return false }
+    if dialect == "databricks" || t[at - 1].text == "," { return true }
+    let depth = t[at + 2].depth
+    let comma = false
+    for i in at + 3..t.len() {
+        if t[i].depth < depth { return val_at(t, i + 1) == "," }
+        if t[i].depth != depth { continue }
+        if first == "VALUES" && t[i].word("AS") { return true }
+        if first == "SELECT" && t[i].word("FROM") && comma { return true }
+        if t[i].text == "," { comma = true }
+    }
+    false
+}
+
+// SQLFluff also accepts quoted strings as names in a parenthesized
+// output list. Reserved words such as NULL in Spark instead start rows.
+priv fn cp_spark_output_list(t: [Token], open: u64, dialect: str) -> bool {
+    if dialect == "databricks" && val_spark_alias_list(t, open, .Some((t[open].depth, false))) { return true }
+    let i = open + 1
+    loop {
+        if i >= t.len() || !(t[i].kind == "string" || t[i].ident() && !cp_reserved_word(t[i].upper, dialect)) {
+            return false
+        }
+        i += 1
+        if val_at(t, i) != "," { break }
+        i += 1
+    }
+    val_at(t, i) == ")" && (val_at(t, i + 1) is "" | ";" | ")" | "," | "FROM" | "WHERE" | "GROUP" |
+        "HAVING" | "ORDER" | "SORT" | "CLUSTER" | "DISTRIBUTE" | "LIMIT" | "OFFSET" | "WINDOW" |
+        "UNION" | "EXCEPT" | "INTERSECT" | "MINUS" | "|>")
+}
+
+priv fn cp_spark_math(t: [Token], i: u64) -> bool {
+    let prev = t[i - 1].upper
+    (prev is "+" | "-" | "/" | "%" | "||" | "^" | "&") ||
+        prev == "*" && i > 1 && !(t[i - 2].upper is "." | "INSERT" | "UPDATE" | "ALL") &&
+            !cp_expression_boundary(t[i - 2].upper)
+}
+
+// In an expression slot many clause words are also function names.
+// Keep a SELECT modifier, a predicate and the source of a subquery
+// separate from those calls. The outer call owns its argument commas.
+priv fn cp_spark_operand(t: [Token], i: u64, dialect: str, projection: bool, calls: Vec<CpCall>,
+    mut words: Map<u64, CpWord>) -> bool {
+    if i == 0 { return false }
+    let prev = t[i - 1].upper
+    let key = t[i].upper
+    let next = val_at(t, i + 1)
+    let math = cp_spark_math(t, i)
+    if next != "(" && !(key == "WITH" && prev == "(") {
+        if (prev is "(" | ",") && (next is "," | ")") && !calls.is_empty() &&
+            (key is "FROM" | "END" | "COLLATE" | "LATERAL" | "AS" | "AND" | "OR") && !cp_reserved_word(key, dialect) {
+            let group = calls[calls.len() - 1]
+            if cp_argument_call(t, group.open, dialect, words) {
+                // AS, AND and OR can end the expression before a
+                // Databricks output list instead of supplying arguments.
+                if dialect == "databricks" && (key is "AS" | "AND" | "OR") &&
+                    group.projection && cp_spark_output_list(t, group.open, dialect) {
+                    words.insert(t[group.open - 1].start, .Identifier)
+                }
+                words.insert(t[i].start, .ArgumentName)
+                return true
+            }
+        }
+        if math && (next is "," | ")" | "AS" | "FROM" | ";" | "") && !cp_reserved_word(key, dialect) &&
+            !cp_value_word(key, dialect) && !cp_bare_function(key, dialect) &&
+            (cp_keyword_at(t, i, dialect) || cp_syntax_word(t, i) || key == "MERGE") {
+            words.insert(t[i].start, .Identifier)
+            return true
+        }
+        return false
+    }
+    let argument = false
+    if (prev is "(" | ",") && !calls.is_empty() {
+        let open = calls[calls.len() - 1].open
+        // Resolve the complete argument list before treating SELECT
+        // or WITH as a name inside a quantified comparison.
+        if prev == "(" && (key is "SELECT" | "WITH") && cp_quantified_call(t, open) { return false }
+        let modifier = open > 1 && t[open - 2].word("SELECT") && (t[open - 1].upper is "ALL" | "DISTINCT")
+        argument = open > 0 && !modifier && ((t[open - 1].upper is "LATERAL" | "DISTINCT") ||
+            (t[open - 1].word("NOT") && calls[calls.len() - 1].projection) || cp_argument_call(t, open, dialect, words))
+    }
+    if key == "WITH" && next != "(" && argument && prev == "(" && dialect == "databricks" {
+        // Databricks accepts an index expression before a query in a
+        // function. A WITH list here uses AS(...) as a nested call.
+        let p = ValParser { t, i: i + 1, dialect, sql: "", lint_extensions: true }
+        if (try val_with_items(mut p)).is_err() { return false }
+        words.insert(t[i].start, .Identifier)
+        for k in i + 1..p.i {
+            if t[k].depth == t[i].depth && t[k].word("AS") && val_at(t, k + 1) == "(" {
+                words.insert(t[k].start, .Function)
+            }
+        }
+        return true
+    }
+    let conditional = (prev is "THEN" | "ELSE" | "WHEN") && (projection || !calls.is_empty())
+    let relation = prev is "FROM" | "JOIN"
+    // A grouped call must consume its parenthesized expression. Keep
+    // SELECT(x) FROM t as a query even in an optional table wrapper.
+    let grouped = next == "(" && prev == "(" && i > 1 && !argument &&
+        (t[i - 2].upper is "SELECT" | "," | "FROM" | "JOIN") &&
+        ((key is "VALUES" | "TABLE" | "WITH") || (cp_keyword_at(t, i, dialect) || cp_syntax_word(t, i)) &&
+            val_at(t, cp_group_end(t, i + 1)) == ")")
+    if next != "(" || !(math || argument || conditional || relation || grouped || (prev == "," && projection) ||
+        (prev is "SELECT" | "WHERE" | "HAVING" | "QUALIFY" | "AND" | "OR" | "=")) {
+        return false
+    }
+    if relation && (key is "VALUES" | "TABLE" | "LATERAL") { return false }
+    if (key == "TABLE" || dialect == "sparksql" && key == "SELECT" && grouped &&
+        val_at(t, i + 2) == "SELECT") && cp_spark_table_query(t, i, dialect) {
+        words.insert(t[i].start, .Keyword)
+        return true
+    }
+    if key == "VALUES" || (key == "TABLE" && dialect == "databricks") {
+        let names = !argument && cp_spark_output_list(t, i + 1, dialect)
+        if grouped && ((t[i - 2].upper is "FROM" | "JOIN") || !names) { return false }
+        words.insert(t[i].start, .Identifier)
+        if names { cp_columns(t, i + 1, dialect, true, mut words) }
+        return true
+    }
+    if (key is "INSERT" | "EXISTS" | "CASE" | "END" | "IN" | "ALL") ||
+        key == "NOT" && !(relation || grouped && (t[i - 2].upper is "FROM" | "JOIN")) ||
+        key == "DISTINCT" && !relation ||
+        !(cp_keyword_at(t, i, dialect) || cp_syntax_word(t, i) || (key is "MERGE" | "OPTIONS" | "SAMPLE")) {
+        return false
+    }
+    words.insert(t[i].start, .Function)
+    true
+}

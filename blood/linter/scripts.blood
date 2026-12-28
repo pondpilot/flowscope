@@ -1,0 +1,91 @@
+namespace flowscope
+
+// Keep literal client arguments and foreign-language payloads out of SQL
+// fixes. In particular, whitespace in COPY rows and notebook cells is data.
+priv fn lint_script_ranges(sql: str, dialect: str, tokens: Vec<Token>, spans: Vec<Span>) -> Vec<Span> {
+    let postgres = dialect_family(dialect) == "postgres"
+    if !(dialect is "databricks" | "oracle" | "exasol") && !postgres { return [] }
+    let ranges: Vec<Span> = []
+    let statement: u64 = 0
+    let resume: u64 = 0
+    let previous: u64 = 0
+    for i in 0..tokens.len() {
+        let token = tokens[i]
+        if token.kind == "comment" { continue }
+        let before = previous
+        previous = token.end
+        if token.kind == "copy_data" || (token.kind == "batch" &&
+            (dialect == "databricks" || (dialect == "oracle" && token.text != "/"))) {
+            ranges.push(token.span())
+            continue
+        }
+        if token.kind == "script" {
+            // The Exasol lexer trims the script token around the body.
+            // Include the whitespace before the slash on its own line.
+            let end = if i + 1 < tokens.len() { tokens[i + 1].start } else { sql.len() }
+            ranges.push(Span { start: before, end })
+            continue
+        }
+        if postgres {
+            // A query-buffer command lies outside the SQL statement
+            // ranges. Stop at the next command or explicit \\ separator
+            // so SQL on the same line can still be fixed.
+            if token.text == "\\" && i >= resume {
+                let command = ValParser { t: tokens.view_of(), sql, dialect, i }
+                if val_psql_buffer(command) || val_client_start(tokens, i, dialect) {
+                    resume = val_client_bounds(command).1
+                    let limit = if resume < tokens.len() { tokens[resume].start } else { sql.len() }
+                    let end = std.bytes.find_byte2(sql, token.start, limit, '\r', '\n')
+                    if token.start < end { ranges.push(Span { start: token.start, end }) }
+                }
+            }
+            continue
+        }
+        while statement < spans.len() && spans[statement].end <= token.start { statement += 1 }
+        if statement >= spans.len() { continue }
+        let span = spans[statement]
+        if token.start < span.start || before > span.start { continue }
+        if val_client_start(tokens, i, dialect) {
+            // SHOW, SET and WHENEVER have a parsed command grammar. Only
+            // the free-form commands and script paths carry opaque text.
+            if dialect == "oracle" && (token.upper is "SHOW" | "SHO" | "SET" | "WHENEVER") { continue }
+            // A client payload can itself contain a SQL comment opener.
+            let end = lex_line_end(sql, token.start)
+            if statement + 1 < spans.len() { end = std.num.min(end, spans[statement + 1].start) }
+            if token.start < end { ranges.push(Span { start: token.start, end }) }
+        }
+    }
+    move ranges
+}
+
+priv fn lint_script_overlap(ranges: Vec<Span>, size: u64, s: Span) -> bool {
+    let i = ranges.view_of().partition_point { span => span.end <= s.start }
+    if i == ranges.len() { return i > 0 && ranges[i - 1].end == size && s.start == size }
+    ranges[i].start == s.start || ranges[i].start < s.end
+}
+
+priv fn lint_script_edit(ranges: Vec<Span>, size: u64, issue: Issue) -> bool {
+    let .Some(patch) = issue.autofix else { return false }
+    let .Some(offset) = lint_edit_offset(issue, patch) else { return true }
+    for edit in patch.edits {
+        if offset > size || edit.span.end > size - offset { return true }
+        let span = Span { start: offset + edit.span.start, end: offset + edit.span.end }
+        if lint_script_overlap(ranges, size, span) { return true }
+    }
+    false
+}
+
+// Layout visitors can report a gap inside an opaque range or propose a
+// multi-part edit that crosses it. Keep the remaining SQL diagnostics.
+priv fn lint_protect_scripts(ranges: Vec<Span>, size: u64, mut issues: Vec<Issue>) {
+    if ranges.is_empty() { return }
+    // A missing terminator for the preceding SQL can be reported at
+    // the end of a psql query-buffer command, without an edit.
+    issues.retain { issue =>
+        (issue.code == "LINT_CV_006" && issue.autofix.is_none()) ||
+            !(issue.span is .Some(s) && lint_script_overlap(ranges, size, s))
+    }
+    for issue in mut issues {
+        if lint_script_edit(ranges, size, issue) { issue.autofix = .None }
+    }
+}

@@ -3,26 +3,41 @@ namespace flowscope
 // AS (name type, ...) defines a composite, while bare (name = value, ...)
 // defines a base type. Both allow empty lists, as do ENUM and RANGE.
 priv fn val_create_user_type(mut p: ValParser) fails { ValError } {
-    val_name(mut p)?
+    if val_in_family(p, "mssql") { val_mssql_create_type(mut p)?; return }
+    val_ddl_name(mut p)?
     let definition = !val_take(mut p, "AS")
+    if !definition && p.dialect == "materialize" && val_materialize_type(mut p)? { return }
     let labels = !definition && val_take(mut p, "ENUM")
     let range = !definition && !labels && val_take(mut p, "RANGE")
-    if definition && val_key(p) != "(" { return }
-    if !definition && !labels && !range && val_key(p) != "(" {
+    if definition && !val_matches(p, "(") { return }
+    if !definition && !labels && !range && !val_matches(p, "(") {
         fail val_expected(p, "ENUM, RANGE, or '(' after AS")
     }
     val_need(mut p, "(")?
     if val_take(mut p, ")") { return }
+    if p.dialect == "postgres" && p.lint_extensions && !labels && !range && val_next_is(p, "=") {
+        definition = true
+    }
     if p.dialect == "duckdb" && (definition || labels || range) && val_pair(mut p, ",", ")") { return }
     loop {
         if definition { val_base_type_option(mut p)? }
         else if range { val_range_type_option(mut p)? }
-        else {
-            val_ident(mut p)?
-            if !labels {
-                val_type(mut p)?
-                if val_take(mut p, "COLLATE") { val_name(mut p)? }
+        else if labels && p.dialect == "postgres" && val_kind(p, "string") {
+            if val_key(p).starts_with("B'") || val_key(p).starts_with("X'") {
+                fail val_expected(p, "a string literal for an enum label")
             }
+            val_pg_string(mut p)?
+        }
+        else if labels {
+            if p.dialect == "postgres" && !p.lint_extensions && val_ident_at(p) {
+                fail val_expected(p, "a string literal for an enum label")
+            }
+            val_ident(mut p)?
+        }
+        else {
+            val_ddl_ident(mut p)?
+            val_type(mut p)?
+            if val_take(mut p, "COLLATE") { val_ddl_name(mut p)? }
         }
         if !val_take(mut p, ",") { break }
         if p.dialect == "duckdb" && (definition || labels || range) && val_list_end(p) { break }
@@ -55,8 +70,23 @@ priv fn val_base_type_option(mut p: ValParser) fails { ValError } {
     }
     val_need(mut p, "=")?
     match p.t[key].upper {
-        "INTERNALLENGTH" => { if !val_take(mut p, "VARIABLE") { val_uint(mut p)? } },
+        "INTERNALLENGTH" => {
+            if val_take(mut p, "VARIABLE") { return }
+            if p.dialect != "postgres" { val_uint(mut p)?; return }
+            if val_take(mut p, "'VARIABLE'") { return }
+            // PostgreSQL reserves -1 for variable-width data and -2 for
+            // null-terminated strings. Fixed-width types have a positive size.
+            if val_take(mut p, "-") { val_pg_positive_integer(mut p, 2, "an internal length of -1 or -2")? }
+            else {
+                let _ = val_take(mut p, "+")
+                val_pg_positive_integer(mut p, 32767, "an internal length from 1 to 32767")?
+            }
+        },
         "ALIGNMENT" => {
+            if p.dialect == "postgres" {
+                if val_take(mut p, "DOUBLE") { let _ = val_take(mut p, "PRECISION"); return }
+                if val_key(p) is "INT" | "INTEGER" | "SMALLINT" | "FLOAT8" { p.i += 1; return }
+            }
             if !(val_key(p) is "CHAR" | "INT2" | "INT4" | "DOUBLE") {
                 fail val_expected(p, "alignment value (char, int2, int4, or double)")
             }
@@ -75,7 +105,9 @@ priv fn val_base_type_option(mut p: ValParser) fails { ValError } {
             }
         },
         "DELIMITER" => val_literal_string(mut p)?,
-        "PREFERRED" | "COLLATABLE" => { if !val_take(mut p, "TRUE") { let _ = val_take(mut p, "FALSE") } },
+        "PREFERRED" | "COLLATABLE" => {
+            if !val_take(mut p, "TRUE") && !val_take(mut p, "FALSE") { fail val_expected(p, "TRUE or FALSE") }
+        },
         "DEFAULT" => val_expr(mut p)?,
         "ELEMENT" => val_type(mut p)?,
         _ => val_name(mut p)?,

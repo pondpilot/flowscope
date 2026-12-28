@@ -1,0 +1,97 @@
+namespace flowscope
+
+// CV13 inspects the file's final statement only. Set expressions and other
+// compound bodies have no single SELECT clause to use as the anchor.
+priv fn cv_last_select(doc: LintInput, mut issues: Vec<Issue>) {
+    // In T-SQL and Oracle the file's children are batches, not statements.
+    if doc.spans.is_empty() || (doc.dialect is "mssql" | "oracle") { return }
+    let t = doc.tokens
+    let index = doc.spans.len() - 1
+    let (start, end) = lint_query_ranges(doc)[index]
+    let with_at = start
+    if doc.dialect == "teradata" {
+        let p = ValParser { t: t.view_of()[..end], sql: doc.sql, dialect: doc.dialect, i: start }
+        if (try val_teradata_locking(mut p)).is_err() { return }
+        with_at = p.i
+    }
+    if with_at >= end || !t[with_at].word("WITH") { return }
+    // The statement splitter also recognizes trailing hash comments.
+    // Ignore those and empty separators, but keep later failed SQL distinct.
+    if end < t.len() && !statement_spans(doc.sql[t[end].start..], doc.dialect).is_empty() { return }
+    // ClickHouse scalar variables also form a WITH compound. A Teradata
+    // locking modifier is part of its full span, including on a set query.
+    let scalars: Vec<Span> = []
+    let (body, ctes) = query_with_items(t, with_at, end, doc.dialect, mut scalars, true)
+    if (ctes.is_empty() && scalars.is_empty()) || body >= end { return }
+    let span = st_span(t, start, end)
+    // DuckDB allows the FROM clause to precede or replace SELECT. The
+    // select clause still owns the finding if an explicit one is present.
+    let leading = doc.dialect == "duckdb" && t[body].word("FROM")
+    if leading {
+        let .Some(after) = st_leading_end(t, body, end, doc.dialect, doc.sql) else { return }
+        if after < end && t[after].word("SELECT") { body = after }
+        else if !st_select(t, body, body, end, doc.dialect).in_set { span = st_span(t, body, end) }
+    }
+    if lint_select_keyword(t[body], doc.dialect) {
+        let query = st_select(t, body, body, end, doc.dialect)
+        if !query.in_set {
+            let select_end = if query.projection_end < query.from_at && t[query.projection_end].word("INTO") {
+                query.projection_end
+            } else { query.from_at }
+            let wildcard = select_end == query.from_at && query.items.len() == 1 &&
+                query.items[0].start == body + 1 && query.argument_end.is_none() &&
+                lint_wildcard_target(t, body + 1, query.items[0].end, doc.dialect)
+            if wildcard && (cv_passthrough(doc, query, leading, false) ||
+                val_lint_extensions(doc.dialect) && cv_passthrough(doc, query, leading, true)) { return }
+            span = st_span(t, body, select_end)
+        }
+    }
+    if lint_ignored_anchor(doc, span) { return }
+    let message = "The final 'SELECT' of a CTE model should be 'SELECT * FROM ...'."
+    issues.push(cv_issue(index, "LINT_CV_013", message, .Some(span), []))
+}
+
+// Consume the source grammar, including time travel and table sampling.
+// Any remaining query clause except a named WINDOW transforms the rows.
+// Try the native grammar first. The lint retry also accepts sources
+// such as an unaliased MySQL subquery or an inline VALUES constructor.
+priv fn cv_passthrough(doc: LintInput, query: StSelect, leading: bool, lint_extensions: bool) -> bool {
+    let p = ValParser {
+        t: doc.tokens.view_of()[..query.end], sql: doc.sql, dialect: doc.dialect, i: query.from_at, lint_extensions,
+    }
+    if !leading {
+        if !val_take(mut p, "FROM") { return false }
+        let values = query.end
+        if (try val_visit_tables(mut p, { range =>
+            if range.start < range.end && doc.tokens[range.start].word("VALUES") { values = range.start }
+        })).is_err() { return false }
+        if values < p.i && (try cv_values_tail(doc, values, mut p)).is_err() { return false }
+        if (try val_lateral_views(mut p)).is_err() { return false }
+        if doc.dialect == "duckdb" && (try val_using_sample(mut p)).is_err() { return false }
+    }
+    if val_take(mut p, "WINDOW") && (try val_windows(mut p)).is_err() { return false }
+    p.i == query.end
+}
+
+// A table alias outside a VALUES clause leaves ORDER BY and LIMIT
+// on the SELECT. DB2 also allows OFFSET and FETCH on the row list.
+priv fn cv_values_tail(doc: LintInput, start: u64, mut p: ValParser) fails { ValError } {
+    let db2 = doc.dialect == "db2"
+    // In DB2 a scalar can follow VALUES without parentheses. The
+    // grammar reads LIMIT 2 as a typed literal, or LIMIT alone as
+    // a column when its next token is an alias.
+    if db2 && p.i == start + 1 && (val_key(p) is "LIMIT" | "OFFSET" | "WHERE" | "HAVING" | "WITH") {
+        let literal = val_lint_argument_literal(p.t, p.i, doc.dialect)
+        p.i += 1
+        if literal || val_key(p) == "(" { val_expr_list(mut p)? }
+        val_alias(mut p, true)?
+    }
+    if !(val_key(p) is "ORDER" | "LIMIT") && !(db2 && (val_key(p) is "OFFSET" | "FETCH")) { return }
+    if !am_values_tail(doc.tokens, start, p.i, doc.dialect) { return }
+    if val_pair(mut p, "ORDER", "BY") { val_query_order(mut p)? }
+    if val_take(mut p, "LIMIT") { val_query_limit(mut p, false)? }
+    else if db2 {
+        if val_take(mut p, "OFFSET") { val_lint_offset_rows(mut p)? }
+        if val_take(mut p, "FETCH") { val_lint_fetch(mut p)? }
+    }
+}

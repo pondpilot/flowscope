@@ -1,6 +1,6 @@
 namespace flowscope
 
-// RF04 uses sqlparser's complete keyword set, including contextual keywords.
+// The legacy generic dialect uses sqlparser's lexical keywords.
 // Compound function names and dialect-specific parser tokens are exceptions.
 priv fn rf_keyword(value: str) -> bool {
     let word = upper(value.trim())
@@ -15,7 +15,7 @@ priv fn rf_keyword(value: str) -> bool {
     completion_keyword(word)
 }
 
-// RF06 deliberately uses a smaller reserved list. A keyword is never
+// Generic RF06 uses a deliberately smaller reserved list. A keyword is never
 // unnecessarily quoted, including when prefer_quoted_keywords is false.
 priv fn rf_quote_keyword(value: str) -> bool {
     match upper(value) {
@@ -39,74 +39,199 @@ priv fn rf_bare(name: str) -> bool {
     true
 }
 
-priv fn rf_unnecessary(name: str, rules: RfOptions) -> bool {
-    if !rf_bare(name) || rf_quote_keyword(name) { return false }
-    if !rules.case_sensitive { return true }
-    match rules.dialect {
-        "postgres" => name == lower(name),
-        "snowflake" | "oracle" | "ansi" => name == upper(name),
-        _ => true,
-    }
-}
-
 priv fn rf_disallowed(name: str, allowed: Set<u64>, extras: str) -> bool {
     for ch in name.chars() {
-        if ch < 128 && (std.text.is_ascii_alnum(ch.to_u8()) || ch == '_') { continue }
+        if std.text.is_alphanumeric(ch) || ch == '_' { continue }
         if allowed.contains(ch.to_u64()) { continue }
         if extras.is_empty() || !extras.contains(std.text.from_scalar(ch)) { return true }
     }
     false
 }
 
-priv fn rf_special_name(name: str, quote: u8, rules: RfOptions) -> bool {
-    if quote != 0 && name.starts_with("'") && name.ends_with("'") { return false }
-    if quote == '`' && rules.dialect == "databricks" { return false }
-    if quote == '`' && rules.dialect == "bigquery" {
-        let star = name.find("*") ?? name.len()
-        return star + 1 < name.len() || rf_disallowed(name, rules.allowed, "-.*")
+priv fn rf_special_name(name: str, kind: RfKind, rules: RfOptions) -> bool {
+    if kind == .File || kind == .OptionKey { return false }
+    if kind == .Property { return rf_disallowed(name, rules.allowed, ".") }
+    if kind == .Relation {
+        if rules.dialect == "bigquery" {
+            let end = if name.ends_with("*") { name.len() - 1 } else { name.len() }
+            return rf_disallowed(name[..end], rules.allowed, "-.")
+        }
+        if rules.dialect == "redshift" && name.starts_with("#") {
+            return rf_disallowed(name[1..], rules.allowed, "")
+        }
     }
-    let extras = if quote == 0 && rules.dialect == "bigquery" {
-        "-."
-    } else if quote == 0 && rules.dialect == "snowflake" {
-        r"$"
-    } else { "" }
+    let extras = match rules.dialect {
+        "bigquery" => "-",
+        "snowflake" => r"$",
+        _ => "",
+    }
     rf_disallowed(name, rules.allowed, extras)
 }
 
 priv fn rf_applies(filter: RfFilter, kind: RfKind, quoted: bool, name: str) -> bool {
     let policy = if quoted { filter.quoted } else { filter.unquoted }
-    rf_allows(policy, kind) && !rf_ignored(filter, name, false)
+    rf_allows(policy, kind) && !rf_ignored(filter, name)
 }
 
-priv fn rf_candidate(token: Token, kind: RfKind, rules: RfOptions, mut out: RfFindings) {
+// SQLFluff's ANSI double-quote lexer normalizes the first delimited
+// piece. PostgreSQL and other dialects that replace this lexer decode
+// the doubled quotes as part of the name. RF06 always sees the full name.
+priv fn rf_special_text(token: Token, name: str, kind: RfKind, dialect: str) -> str {
+    // BigQuery's lexer decodes the raw/bytes prefix and the full
+    // triple delimiter before the special-character check.
+    if dialect == "bigquery" && kind == .ColumnAlias && val_bigquery_chunk(token) {
+        let prefix: u64 = if token.upper.starts_with("RB") || token.upper.starts_with("BR") { 2 }
+            else if token.upper.starts_with("R") || token.upper.starts_with("B") { 1 } else { 0 }
+        let text = token.text
+        if prefix + 2 <= text.len() && text.byte(prefix) == '\'' && text.ends_with("'") {
+            let width: u64 = if prefix + 6 <= text.len() && text[prefix..].starts_with("'''") &&
+                text.ends_with("'''") { 3 } else { 1 }
+            return text[prefix + width..text.len() - width].clone()
+        }
+    }
+    if dialect == "snowflake" && token.kind == "string" &&
+        (kind is .LiteralName | .TableAlias | .ColumnAlias) { return token.text.clone() }
+    if token.text.starts_with("\"") && token.text.contains("\"\"") &&
+        (dialect is "ansi" | "athena" | "databricks" | "flink" | "hive" | "impala" |
+            "mssql" | "snowflake" | "soql" | "sparksql" | "teradata") {
+        let i: u64 = 1
+        while i + 1 < token.text.len() {
+            if token.text.byte(i) == '\\' { i += 2; continue }
+            if token.text.byte(i) == '"' { return unquote(token.text[..i + 1].clone()) }
+            i += 1
+        }
+    }
+    name.clone()
+}
+
+// Inherited PostgreSQL and BigQuery grammars allow a reserved word
+// after a dot. It participates in path resolution but is parsed as a
+// separate segment type outside the ordinary naked-identifier rules.
+priv fn rf_keyword_component(t: Vec<Token>, start: u64, i: u64, rules: RfOptions) -> bool {
+    i > start && t[i - 1].text == "." && t[i].kind == "word" &&
+        (dialect_family(rules.dialect) is "postgres" | "duckdb" | "redshift" | "bigquery") &&
+        (rf_keyword_mask(RF_KEYWORDS, t[i].upper) & (rules.dialect_bit << 32)) != 0
+}
+
+priv fn rf_candidate(token: Token, kind: RfKind, rules: RfOptions, mut out: RfFindings, aliased: bool = false) {
+    if al_rf_parameter(token, rules.dialect) { return }
+    // Exasol bracket escapes are generic identifier segments, outside
+    // both the naked- and quoted-identifier policies.
+    if rules.dialect == "exasol" && token.text.starts_with("[") { return }
+    // T-SQL has a dedicated token for bare temporary names. Delimited
+    // names beginning with # are still regular quoted identifiers.
+    if rules.dialect == "mssql" && token.kind == "word" && token.text.starts_with("#") { return }
+    if rules.dialect == "oracle" && kind == .Relation && token.kind == "word" && token.text.contains("@") {
+        // The lexer preserves a database link on the same token as the
+        // table. Each side has its own spelling and diagnostic location.
+        let offset: u64 = 0
+        for part in token.text.split("@") {
+            if !part.is_empty() {
+                rf_identifier(Token {
+                    text: part.clone(), upper: upper(part), kind: "word", depth: token.depth,
+                    start: token.start + offset, end: token.start + offset + part.len(),
+                }, kind, rules, mut out)
+            }
+            offset += part.len() + 1
+        }
+        return
+    }
+    rf_identifier(token, kind, rules, mut out, aliased)
+}
+
+priv fn rf_identifier(token: Token, kind: RfKind, rules: RfOptions, mut out: RfFindings, aliased: bool = false) {
     let quoted = token.kind == "quoted" || token.kind == "string"
-    rf_identifier(unquote(token.text), if quoted { token.text.byte(0) } else { 0 }, kind, rules, mut out)
+    // U&"..." can contain escapes. Its raw spelling cannot be safely
+    // replaced by the decoded value as a bare name.
+    let name = if val_unicode_token(token, rules.dialect) { token.text.clone() } else { unquote(token.text) }
+    let word = upper(name)
+    let mask = if rules.dialect_bit == 0 { 0 } else { rf_keyword_mask(RF_KEYWORDS, word) }
+    let reserved = (mask & (rules.dialect_bit << 32)) != 0
+    let unreserved = if rules.dialect_bit == 0 { rf_keyword(name) } else { (mask & rules.dialect_bit) != 0 }
+    let keyword = unreserved || reserved || (dialect_family(rules.dialect) == "mssql" && (mask & (1 << 31)) != 0)
+    if token.text.len() > 1 && (if quoted { keyword } else { unreserved }) &&
+        rf_applies(rules.keywords, kind, quoted, token.text) { out.keyword.push(token.span()) }
+    // RF05 skips the entire input of an aliased select element, including
+    // functions and cast types. The alias and RF04/RF06 remain eligible.
+    if !aliased && !(quoted && kind == .Extension) {
+        let special = if quoted { rf_special_text(token, name, kind, rules.dialect) } else { name.clone() }
+        if rf_applies(rules.special, kind, quoted, special) && rf_special_name(special, kind, rules) &&
+            !(quoted && rf_ignored(rules.special, token.text)) { out.special.push(token.span()) }
+    }
+    rf_quote_candidate(token, name, word, kind, quoted, reserved, keyword, rules, mut out)
 }
 
-priv fn rf_identifier(name: str, quote: u8, kind: RfKind, rules: RfOptions, mut out: RfFindings) {
-    let quoted = quote != 0
-    if !out.keyword && name.len() > 1 && rf_applies(rules.keywords, kind, quoted, name) &&
-        rf_keyword(name) {
-        out.keyword = true
-    }
-    if !out.special && rf_applies(rules.special, kind, quoted, name) &&
-        rf_special_name(name, quote, rules) {
-        out.special = true
-    }
-    if !out.quoting && rules.prefer_quoted != quoted && rf_applies(rules.quoting, kind, quoted, name) &&
-        (!quoted || rf_unnecessary(name, rules)) {
-        out.quoting = true
+@derive(Copy, Eq)
+priv enum RfPathUse { Expression, Aliased, Declaration }
+
+// Only inspect names inside field-bearing types. Wrapper types such as
+// ARRAY, MAP or Nullable may contain these at any nesting level. Anonymous
+// tuple members and numeric precision arguments have no field name.
+priv fn rf_type_fields(
+    t: Vec<Token>, start: u64, end: u64, aliased: bool, rules: RfOptions, mut out: RfFindings
+) {
+    if start + 1 >= end || !(t[start + 1].text is "(" | "<") { return }
+    let dialect = rules.dialect
+    if !(dialect is "athena" | "clickhouse" | "snowflake" | "sparksql" | "databricks" | "hive" | "flink") { return }
+    let stop = fmt_type_end(t, start, end, dialect)
+    let fields: Vec<bool> = []
+    for i in start + 1..stop {
+        match t[i].text {
+            "(" | "<" => fields.push(match dialect {
+                "clickhouse" => t[i - 1].upper is "TUPLE" | "NESTED",
+                "snowflake" => t[i - 1].word("OBJECT"),
+                "athena" => t[i - 1].word("ROW"),
+                "flink" => t[i - 1].upper is "ROW" | "STRUCTURED",
+                _ => t[i - 1].word("STRUCT"),
+            }),
+            ")" | ">" | ">>" => {
+                let _ = fields.try_pop()
+                if t[i].text == ">>" { let _ = fields.try_pop() }
+            },
+            _ => {
+                if i + 1 >= stop || !t[i].ident() || fields.is_empty() || !fields[fields.len() - 1] ||
+                    !(t[i - 1].text is "(" | "<" | ",") { continue }
+                if t[i + 1].text != ":" && (!t[i + 1].ident() ||
+                    t[i].word("DOUBLE") && t[i + 1].word("PRECISION") ||
+                    (t[i].upper is "TIME" | "TIMESTAMP") && (t[i + 1].upper is "WITH" | "WITHOUT")) { continue }
+                rf_candidate(t[i], .Other, rules, mut out, aliased)
+            },
+        }
     }
 }
 
-priv fn rf_property_key(sql: str, rules: RfOptions) -> bool {
-    if rules.dialect != "databricks" || !lower(sql).contains("show tblproperties") { return false }
-    let open = sql.find("(") ?? return false
-    let close = sql.find_from(")", open + 1) ?? return false
-    let value = sql[open + 1..close].trim()
-    if value.len() < 2 || !value.starts_with("'") || !value.ends_with("'") { return false }
-    let key = unquote(value)
-    !rf_ignored(rules.special, key, false) && rf_disallowed(key, rules.allowed, ".")
+// Qualified function names and types allow keywords in more positions
+// than bare names. Ordinary function and type keywords aren't identifiers.
+priv fn rf_function_or_type_path(
+    tokens: Vec<Token>, start: u64, end: u64, data_type: bool, rules: RfOptions, mut out: RfFindings,
+    usage: RfPathUse = .Expression
+) {
+    if start >= end { return }
+    let aliased = usage == .Aliased && rules.dialect != "generic"
+    if data_type { rf_type_fields(tokens, start, end, aliased, rules, mut out) }
+    let stop = if data_type { std.num.min(qualified_end(tokens, start), end) }
+        else { al_rf_column_end(tokens, start, end, rules.dialect) }
+    for i in start..stop {
+        if tokens[i].kind == "string" && i + 1 < stop {
+            rf_candidate(tokens[i], .LiteralName, rules, mut out, aliased)
+            continue
+        }
+        if !tokens[i].ident() || (tokens[i].kind != "quoted" && (rules.dialect == "generic" || i + 1 == stop)) {
+            continue
+        }
+        // BigQuery lexes the terminal name as a function even if the
+        // entire path is backtick-quoted. Prefixes are identifiers.
+        if rules.dialect == "bigquery" && !data_type && (i + 1 == stop || tokens[i].word("SAFE")) { continue }
+        // A delimited T-SQL function or type token is not itself an
+        // identifier when used in an expression. Prefixes and declared
+        // objects still are. A variable may supply the receiver of .nodes().
+        if rules.dialect == "mssql" && usage != .Declaration && i + 1 == stop && tokens[i].text.starts_with("[") {
+            let name = unquote(tokens[i].text)
+            if !name.is_empty() && std.text.is_ascii_alpha(name.byte(0)) && rf_bare(name) { continue }
+        }
+        let bare = if data_type { i == start } else { stop == start + 1 }
+        rf_candidate(tokens[i], if bare { .TypeOrFunction } else { .Other }, rules, mut out, aliased)
+    }
 }
 
 // The Rust rule edits only simple, explicit FROM/JOIN aliases. Keep the
@@ -134,7 +259,7 @@ priv fn rf_keyword_edits(doc: LintInput, start: u64, end: u64, rules: RfOptions)
         let name = unquote(tokens[alias].text)
         if !rf_bare(name) { continue }
         i = alias + 1
-        if !explicit || !rf_keyword(name) || rf_ignored(rules.keywords, name, false) { continue }
+        if !explicit || !rf_keyword(name) || rf_ignored(rules.keywords, name) { continue }
         let source = doc.sql[tokens[table].start..tokens[cursor - 1].end]
         edits.push(IssuePatchEdit {
             span: Span { start: tokens[clause].start, end: tokens[alias].end },
@@ -144,77 +269,33 @@ priv fn rf_keyword_edits(doc: LintInput, start: u64, end: u64, rules: RfOptions)
     move edits
 }
 
-priv fn rf_quote_char(dialect: str, ch: u8) -> bool {
-    match dialect {
-        "mssql" => ch == '"' || ch == '[',
-        "bigquery" | "databricks" | "hive" | "mysql" => ch == '`',
-        _ => ch == '"',
+priv fn rf_stage_name(name: str, token: Token, rules: RfOptions, mut out: RfFindings) {
+    if rf_applies(rules.special, .Other, false, name) && rf_special_name(name, .Other, rules) {
+        out.special.push(token.span())
     }
 }
 
-priv fn rf_spark_options(sql: str, rules: RfOptions) -> bool {
-    if rules.dialect != "databricks" { return false }
-    let text = upper(sql)
-    text.contains("INSERT OVERWRITE DIRECTORY") && text.contains("USING") && text.contains("OPTIONS")
-}
-
-priv fn rf_option_key(sql: str, start: u64, end: u64) -> bool {
-    let left = start
-    while left > 0 && std.text.is_ascii_space(sql.byte(left - 1)) { left -= 1 }
-    let right = end
-    while right < sql.len() && std.text.is_ascii_space(sql.byte(right)) { right += 1 }
-    left > 0 && (sql.byte(left - 1) == '(' || sql.byte(left - 1) == ',') &&
-        right < sql.len() && sql.byte(right) == '='
-}
-
-// RF06 detects violations on semantic identifiers but scans original statement
-// bytes for fixes. Parser recovery can change identifier spellings and lengths.
-priv fn rf_scan_quotes(
-    original: str, span: Span, rules: RfOptions, option_keys: bool, mut edits: Vec<IssuePatchEdit>
-) {
-    let sql = original[span.start..span.end]
-    let i: u64 = 0
-    let in_literal = false
-    while i < sql.len() {
-        let start = i
-        let b = sql.byte(i)
-        i += 1
-        if option_keys {
-            if b != '"' { continue }
-        } else {
-            if b == '\'' {
-                in_literal = !in_literal
-                continue
+priv fn rf_grant_names(tokens: Vec<Token>, start: u64, end: u64, rules: RfOptions, mut out: RfFindings) {
+    let object = false
+    let mysql = dialect_family(rules.dialect) == "mysql"
+    let role = false
+    let depth = tokens[start].depth
+    for i in start + 1..end {
+        if tokens[i].depth != depth { continue }
+        if tokens[i].word("ON") || rules.dialect == "redshift" && tokens[i].word("FOR") { object = true }
+        if tokens[i].word("TO") || tokens[i].word("FROM") {
+            if mysql {
+                if !object { rf_mysql_accounts(tokens, start + 1, i, rules, mut out) }
+                rf_mysql_accounts(tokens, i + 1, end, rules, mut out)
+                return
             }
-            if in_literal || !rf_quote_char(rules.dialect, b) { continue }
+            role = true
+            object = false
         }
-        let close = if b == '[' { ']' } else { b }
-        while i < sql.len() {
-            if sql.byte(i) != close {
-                i += 1
-            } else if !option_keys && close != ']' && i + 1 < sql.len() && sql.byte(i + 1) == close {
-                i += 2
-            } else { break }
-        }
-        if i >= sql.len() { break }
-        let name = sql[start + 1..i]
-        i += 1
-        if option_keys && !rf_option_key(sql, start, i) { continue }
-        if rf_unnecessary(name, rules) && !rf_ignored(rules.quoting, name, false) {
-            edits.push(IssuePatchEdit {
-                span: Span { start: span.start + start, end: span.start + i }, replacement: name.clone(),
-            })
+        // Roles can precede TO. BigQuery's grantees are strings. Its
+        // ON TABLE paths can contain a whole dot-separated quoted name.
+        if tokens[i].kind == "quoted" && (!mysql || object) && !(role && rules.dialect == "bigquery") {
+            rf_candidate(tokens[i], if object { .Relation } else { .Other }, rules, mut out)
         }
     }
-}
-
-priv fn rf_quote_edits(sql: str, span: Span, rules: RfOptions, spark: bool) -> Vec<IssuePatchEdit> {
-    if rules.prefer_quoted || !rf_allows(rules.quoting.quoted, .Other) { return [] }
-    let edits: Vec<IssuePatchEdit> = []
-    rf_scan_quotes(sql, span, rules, false, mut edits)
-    if spark {
-        rf_scan_quotes(sql, span, rules, true, mut edits)
-        edits.sort_by { a, b => a.span.start.cmp(b.span.start) }
-    }
-    move edits
 }

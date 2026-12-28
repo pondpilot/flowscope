@@ -1,0 +1,163 @@
+namespace flowscope
+
+// PostgreSQL dump rows are not SQL. Recognize the destination first, so a
+// column called copy, a subquery reading stdin or a quoted FROM cannot
+// introduce a data block. The parser still validates the complete header.
+@derive(Copy, Eq)
+priv enum LexCopyStage { Start, Target, Table, Name, Columns, From, Options, Where, Client(u64), Sql }
+
+@derive(Copy)
+priv struct LexCopy {
+    priv stage: LexCopyStage = .Start
+    priv csv: bool = false
+    priv grouped: bool = false
+    priv quote: u8 = '"'
+    priv escape: u8 = 0
+    priv option: u8 = 0
+}
+
+priv fn lex_copy_scan(sql: str, at: u64, prev: u8, primary: bool, mut copy: LexCopy) -> (u64, str) {
+    let (end, kind) = lex_scan(sql, at, "postgres", prev, primary)
+    if kind == "space" || kind == "comment" { return (end, move kind) }
+    if sql.byte(at) == ';' {
+        let stop = if copy.stage is .Options | .Where { lex_copy_rows(sql, end, copy) } else { end }
+        copy = LexCopy {}
+        if stop > end { return (stop, "copy_data") }
+    } else {
+        if copy.stage is .Client(line) {
+            if at < line {
+                if at > 0 && sql.byte(at) == '\\' && sql.byte(at - 1) == '\\' { copy.stage = .Start }
+                return (end, move kind)
+            }
+            copy.stage = .Start
+        }
+        if sql.byte(at) == '\\' {
+            // A psql command can submit a query without a semicolon.
+            copy.stage = .Client(lex_line_end(sql, end))
+        } else if copy.stage != .Sql {
+            lex_copy_next(sql[at..end], kind, mut copy)
+        }
+    }
+    (end, move kind)
+}
+
+// CSV quotes and escapes are single bytes. Decode escape strings the
+// same way as SQL character literals, including E'\x7c' and U&'\007C'.
+priv fn lex_copy_char(text: str) -> u8 {
+    let i: u64 = if text.starts_with("E'") || text.starts_with("e'") { 2 }
+        else if text.starts_with("U&'") || text.starts_with("u&'") { 3 }
+        else { 1 }
+    if i > 1 && i + 2 < text.len() && text.byte(i) == '\\' {
+        let prefix = if i == 2 { "E" } else { "U&" }
+        i += 1
+        let code = lex_literal_escape(text, mut i, text.len() - 1, prefix, "postgres")
+        if code < 128 { return code.to_u8() }
+    }
+    text.byte(text.len() - 2)
+}
+
+priv fn lex_copy_next(text: str, kind: str, mut copy: LexCopy) {
+    let word = if kind == "word" && text.len() <= 6 { upper(text) } else { "" }
+    copy.stage = match copy.stage {
+        .Start if word == "COPY" => .Target,
+        .Target if word == "BINARY" => .Table,
+        .Target | .Table if kind == "word" || kind == "quoted" => .Name,
+        .Name if text == "." => .Table,
+        .Name if text == "(" => .Columns,
+        .Columns if text == ")" => .Name,
+        .Columns if text == "," || kind == "word" || kind == "quoted" => .Columns,
+        .Name if word == "FROM" => .From,
+        .From if word == "STDIN" || word == "STDOUT" => .Options,
+        .Options if word == "WHERE" => .Where,
+        .Options => {
+            if text == "(" { copy.grouped = true }
+            if (!copy.grouped && word == "CSV") || (copy.option == 'f' &&
+                (word == "CSV" || std.text.eq_ignore_ascii_case(text, "'csv'") ||
+                 std.text.eq_ignore_ascii_case(text, "\"csv\""))) { copy.csv = true }
+            if word == "FORMAT" { copy.option = 'f' }
+            else if word == "QUOTE" { copy.option = 'q' }
+            else if word == "ESCAPE" { copy.option = 'e' }
+            else if word != "AS" {
+                if (copy.option is 'q' | 'e') && kind == "string" && text.len() >= 3 {
+                    let value = lex_copy_char(text)
+                    if copy.option == 'q' { copy.quote = value }
+                    if copy.option == 'e' { copy.escape = value }
+                }
+                copy.option = 0
+            }
+            .Options
+        },
+        .Where => .Where,
+        _ => .Sql,
+    }
+}
+
+// A client can send a series of standalone COPY commands, supplying
+// their data separately. Do not steal the next command's terminator or
+// repeatedly scan the rest of a script with no embedded data.
+priv fn lex_copy_follows(sql: str, start: u64, mut examined: u64) -> bool {
+    // A raw row can look like an unfinished COPY, or even open an
+    // unterminated SQL comment. Never rescan its contents for each row.
+    if start < examined { return false }
+    let i = start
+    while i < sql.len() && (sql.byte(i) is ' ' | '\t') { i += 1 }
+    if i + 4 >= sql.len() || !sql.is_char_boundary(i + 4) ||
+        !std.text.eq_ignore_ascii_case(sql[i..i + 4], "COPY") { return false }
+    let next = LexCopy {}
+    while i < sql.len() {
+        let (end, kind) = lex_scan(sql, i, "postgres", 0, true)
+        examined = end
+        if kind != "space" && kind != "comment" {
+            if sql.byte(i) == ';' { return next.stage is .Options | .Where }
+            if sql[i..].starts_with(r"\.") { return false }
+            lex_copy_next(sql[i..end], kind, mut next)
+            if next.stage == .Sql { return false }
+        }
+        i = end
+    }
+    false
+}
+
+priv fn lex_copy_rows(sql: str, after: u64, copy: LexCopy) -> u64 {
+    let i = after
+    while i < sql.len() && (sql.byte(i) is ' ' | '\t') { i += 1 }
+    if i == sql.len() || !(sql.byte(i) is '\r' | '\n') { return after }
+    let quoted = false
+    let examined = after
+    let escape = if copy.escape == 0 { copy.quote } else { copy.escape }
+    while i < sql.len() {
+        if sql.byte(i) == '\r' { i += 1 }
+        if i < sql.len() && sql.byte(i) == '\n' { i += 1 }
+        if !quoted {
+            if sql[i..].starts_with(r"\.") {
+                let stop = i + 2
+                while stop < sql.len() && (sql.byte(stop) is ' ' | '\t') { stop += 1 }
+                if stop == sql.len() || (sql.byte(stop) is '\r' | '\n' | ';') { return i + 2 }
+            }
+            if lex_copy_follows(sql, i, mut examined) { return after }
+        }
+        let end = lex_line_end(sql, i)
+        if copy.csv {
+            // Quoted CSV fields may contain physical line breaks, even a
+            // line that would otherwise look like the end marker.
+            while i < end {
+                let b = sql.byte(i)
+                i += 1
+                if quoted && b == escape && i < end && (sql.byte(i) == escape || sql.byte(i) == copy.quote) {
+                    i += 1
+                } else if b == copy.quote { quoted = !quoted }
+                else if !quoted && b == ';' && lex_copy_follows(sql, i, mut examined) { return after }
+            }
+        } else {
+            while i < end {
+                let semi = std.bytes.find_byte(sql, i, end, ';')
+                if semi == end { break }
+                if lex_copy_follows(sql, semi + 1, mut examined) { return after }
+                i = semi + 1
+            }
+        }
+        i = end
+    }
+    // Without a marker, leave the following input to ordinary SQL parsing.
+    after
+}

@@ -1,0 +1,141 @@
+namespace flowscope
+
+priv fn val_materialize_stream_options(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "WITH") { return }
+    val_need(mut p, "(")?
+    let seen: Set<str> = []
+    loop {
+        let key = val_key(p).to_owned()
+        if val_take(mut p, "SIZE") { val_materialize_size(mut p)? }
+        else if val_pair(mut p, "TIMESTAMP", "INTERVAL") || val_pair(mut p, "RETAIN", "HISTORY") {
+            val_materialize_interval(mut p)?
+        } else if val_take(mut p, "SNAPSHOT") || val_take(mut p, "PROGRESS") {
+            if val_take(mut p, "=") || !(val_key(p) is ")" | ",") {
+                if !val_pg_boolean(mut p) { fail val_expected(p, "boolean value") }
+            }
+        } else if val_triple(mut p, "TRANSACTIONAL", "ID", "PREFIX") || val_pair(mut p, "COMPRESSION", "TYPE") {
+            let _ = val_take(mut p, "=")
+            val_comment_value(mut p)?
+        } else { fail val_expected(p, "source or sink option") }
+        if !seen.insert(move key) { fail val_expected(p, "distinct source or sink option") }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_materialize_source(mut p: ValParser) fails { ValError } {
+    val_if_not_exists(mut p)
+    val_name(mut p)?
+    val_materialize_in_cluster(mut p)?
+    if val_matches(p, "(") { val_names(mut p)? }
+    val_need(mut p, "FROM")?
+    if val_take(mut p, "KAFKA") { val_materialize_kafka(mut p, false)? }
+    else if val_pair(mut p, "LOAD", "GENERATOR") { val_materialize_generator(mut p)? }
+    else if val_take(mut p, "POSTGRES") || val_take(mut p, "MYSQL") { val_materialize_database_source(mut p)? }
+    else if val_take(mut p, "WEBHOOK") { val_materialize_webhook(mut p)? }
+    else { fail val_expected(p, "source type") }
+    val_materialize_stream_options(mut p)?
+}
+
+priv fn val_materialize_sink(mut p: ValParser) fails { ValError } {
+    val_if_not_exists(mut p)
+    val_name(mut p)?
+    val_materialize_in_cluster(mut p)?
+    val_need(mut p, "FROM")?
+    val_name(mut p)?
+    val_need(mut p, "INTO")?
+    val_need(mut p, "KAFKA")?
+    val_materialize_kafka(mut p, true)?
+    val_materialize_stream_options(mut p)?
+}
+
+priv fn val_materialize_tables(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "FOR") { return }
+    if val_take(mut p, "ALL") { val_need(mut p, "TABLES")?; return }
+    let schemas = val_take(mut p, "SCHEMAS")
+    if !schemas { val_need(mut p, "TABLES")? }
+    val_need(mut p, "(")?
+    loop {
+        val_name(mut p)?
+        if !schemas && val_take(mut p, "AS") { val_name(mut p)? }
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_materialize_database_source(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "CONNECTION")?
+    val_name(mut p)?
+    if val_take(mut p, "(") {
+        loop {
+            if val_take(mut p, "PUBLICATION") {
+                let _ = val_take(mut p, "=")
+                val_comment_value(mut p)?
+            } else if val_pair(mut p, "TEXT", "COLUMNS") || val_pair(mut p, "EXCLUDE", "COLUMNS") {
+                let _ = val_take(mut p, "=")
+                val_need(mut p, "(")?
+                val_ddl_name_list(mut p)?
+                val_need(mut p, ")")?
+            } else { fail val_expected(p, "database source option") }
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+    }
+    val_materialize_tables(mut p)?
+}
+
+priv fn val_materialize_generator(mut p: ValParser) fails { ValError } {
+    if !(val_key(p) is "AUCTION" | "COUNTER" | "MARKETING" | "TPCH") { fail val_expected(p, "load generator") }
+    p.i += 1
+    if val_take(mut p, "(") {
+        loop {
+            if val_pair(mut p, "SCALE", "FACTOR") || val_pair(mut p, "MAX", "CARDINALITY") {
+                let _ = val_take(mut p, "=")
+                val_uint(mut p)?
+            } else if val_pair(mut p, "TICK", "INTERVAL") { val_materialize_interval(mut p)? }
+            else { fail val_expected(p, "generator option") }
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+    }
+    val_materialize_tables(mut p)?
+}
+
+// A webhook's CHECK has a local input list. Its predicate uses regular
+// PostgreSQL expressions, including JSON extraction and function calls.
+priv fn val_materialize_webhook(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "BODY")?
+    val_need(mut p, "FORMAT")?
+    if !(val_key(p) is "TEXT" | "JSON" | "BYTES") { fail val_expected(p, "TEXT, JSON or BYTES") }
+    p.i += 1
+    while val_take(mut p, "INCLUDE") {
+        if val_take(mut p, "HEADER") {
+            val_comment_value(mut p)?
+            if val_take(mut p, "AS") { val_ident(mut p)? }
+        } else {
+            val_need(mut p, "HEADERS")?
+            if val_take(mut p, "(") {
+                loop {
+                    let _ = val_take(mut p, "NOT")
+                    val_comment_value(mut p)?
+                    if !val_take(mut p, ",") { break }
+                }
+                val_need(mut p, ")")?
+            }
+        }
+    }
+    if !val_take(mut p, "CHECK") { return }
+    val_need(mut p, "(")?
+    if val_take(mut p, "WITH") {
+        val_need(mut p, "(")?
+        loop {
+            if val_take(mut p, "SECRET") { val_name(mut p)? }
+            else if !val_take(mut p, "BODY") { val_need(mut p, "HEADERS")? }
+            if val_take(mut p, "AS") { val_ident(mut p)? }
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+    }
+    val_expr(mut p)?
+    val_need(mut p, ")")?
+}

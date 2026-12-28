@@ -1,0 +1,179 @@
+namespace flowscope
+
+// SQLite's nm production admits strings, join modifiers and keywords
+// with an ID fallback. These keywords have no such fallback. Quoted
+// spellings remain legal, including the historical single-quoted names.
+priv fn val_sqlite_ident_at(p: ValParser) -> bool {
+    if !val_kind(p, "word") { return val_kind(p, "quoted") || val_plain_literal(p) }
+    !(val_key(p) is "ADD" | "ALL" | "ALTER" | "AND" | "AS" | "AUTOINCREMENT" | "BETWEEN" | "CASE" |
+        "CHECK" | "COLLATE" | "COMMIT" | "CONSTRAINT" | "CREATE" | "DEFAULT" | "DEFERRABLE" | "DELETE" |
+        "DISTINCT" | "DROP" | "ELSE" | "ESCAPE" | "EXCEPT" | "EXISTS" | "FOREIGN" | "FROM" | "GROUP" |
+        "HAVING" | "IN" | "INDEX" | "INSERT" | "INTERSECT" | "INTO" | "IS" | "ISNULL" | "JOIN" | "LIMIT" |
+        "NOT" | "NOTHING" | "NOTNULL" | "NULL" | "ON" | "OR" | "ORDER" | "PRIMARY" | "REFERENCES" |
+        "RETURNING" | "SELECT" | "SET" | "TABLE" | "THEN" | "TO" | "TRANSACTION" | "UNION" | "UNIQUE" |
+        "UPDATE" | "USING" | "VALUES" | "WHEN" | "WHERE")
+}
+
+priv fn val_sqlite_ident(mut p: ValParser) fails { ValError } {
+    if !val_sqlite_ident_at(p) { fail val_expected(p, "identifier") }
+    p.i += 1
+}
+
+// The ids production is narrower than nm for type and collation names.
+priv fn val_sqlite_ids_at(p: ValParser) -> bool {
+    val_sqlite_ident_at(p) && !(val_key(p) is
+        "CROSS" | "FULL" | "INDEXED" | "INNER" | "LEFT" | "NATURAL" | "OUTER" | "RIGHT")
+}
+
+priv fn val_sqlite_name(mut p: ValParser) fails { ValError } {
+    val_sqlite_ident(mut p)?
+    if val_take(mut p, ".") { val_sqlite_ident(mut p)? }
+}
+
+priv fn val_sqlite_names(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    val_sqlite_ident(mut p)?
+    while val_take(mut p, ",") { val_sqlite_ident(mut p)? }
+    val_need(mut p, ")")?
+}
+
+priv fn val_sqlite_if_not_exists(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "IF") {
+        val_need(mut p, "NOT")?
+        val_need(mut p, "EXISTS")?
+    }
+}
+
+priv fn val_sqlite_temp_name(p: ValParser) -> bool {
+    val_next_is(p, ".") && upper(unquote(p.t[p.i].text)) == "TEMP"
+}
+
+priv fn val_sqlite_create_name(mut p: ValParser, temporary: bool = false) fails { ValError } {
+    val_sqlite_if_not_exists(mut p)?
+    if temporary && val_next_is(p, ".") && !val_sqlite_temp_name(p) {
+        fail val_expected(p, "an unqualified name or the temp database")
+    }
+    val_sqlite_name(mut p)?
+}
+
+priv fn val_sqlite_select_start(p: ValParser) fails { ValError } {
+    if !(val_key(p) is "SELECT" | "VALUES" | "WITH") { fail val_expected(p, "SELECT, VALUES or WITH") }
+}
+
+priv fn val_sqlite_create(mut p: ValParser) fails { ValError } {
+    let temporary = val_take(mut p, "TEMP") || val_take(mut p, "TEMPORARY")
+    if val_take(mut p, "TABLE") { val_create_table(mut p)? }
+    else if val_take(mut p, "VIEW") {
+        val_sqlite_create_name(mut p, temporary)?
+        if val_matches(p, "(") { val_sqlite_names(mut p)? }
+        val_need(mut p, "AS")?
+        val_sqlite_select_start(p)?
+        val_query(mut p)?
+    } else if val_take(mut p, "TRIGGER") { val_sqlite_trigger(mut p, temporary)? }
+    else if !temporary && val_pair(mut p, "VIRTUAL", "TABLE") {
+        val_sqlite_if_not_exists(mut p)?
+        let temp = val_sqlite_temp_name(p)
+        val_sqlite_name(mut p)?
+        let table = p.i - 1
+        val_need(mut p, "USING")?
+        val_sqlite_module(mut p, table, temp)?
+    } else if !temporary && (val_take(mut p, "INDEX") || val_pair(mut p, "UNIQUE", "INDEX")) {
+        val_sqlite_create_name(mut p)?
+        val_need(mut p, "ON")?
+        val_sqlite_ident(mut p)?
+        val_need(mut p, "(")?
+        loop {
+            val_expr(mut p)?
+            if !val_take(mut p, "ASC") { let _ = val_take(mut p, "DESC") }
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+        if val_take(mut p, "WHERE") { val_expr(mut p)? }
+    } else { fail val_expected(p, "a SQLite object type after CREATE") }
+}
+
+// Triggers own a nonempty, semicolon-terminated list of query or DML
+// statements. Only UPDATE permits an OF list. Timing is optional.
+priv fn val_sqlite_trigger(mut p: ValParser, temporary: bool) fails { ValError } {
+    val_sqlite_if_not_exists(mut p)?
+    let qualified = val_next_is(p, ".")
+    if temporary && qualified { fail val_expected(p, "an unqualified temporary trigger name") }
+    let temp = temporary || val_sqlite_temp_name(p)
+    val_sqlite_name(mut p)?
+    if val_take(mut p, "INSTEAD") { val_need(mut p, "OF")? }
+    else if !val_take(mut p, "BEFORE") { let _ = val_take(mut p, "AFTER") }
+    if val_take(mut p, "UPDATE") {
+        if val_take(mut p, "OF") {
+            val_sqlite_ident(mut p)?
+            while val_take(mut p, ",") { val_sqlite_ident(mut p)? }
+        }
+    } else if !val_take(mut p, "INSERT") && !val_take(mut p, "DELETE") {
+        fail val_expected(p, "INSERT, UPDATE or DELETE")
+    }
+    val_need(mut p, "ON")?
+    // An unqualified trigger on a temp table is itself temporary.
+    // Only temporary triggers can write to another database in SQLite 3.54.
+    let context: ValSqliteMutation = if temp || (!qualified && val_sqlite_temp_name(p)) { .TempTrigger }
+        else { .Trigger }
+    val_sqlite_name(mut p)?
+    if val_take(mut p, "FOR") {
+        val_need(mut p, "EACH")?
+        val_need(mut p, "ROW")?
+    }
+    if val_take(mut p, "WHEN") { val_expr(mut p)? }
+    val_need(mut p, "BEGIN")?
+    loop {
+        if val_key(p) is "UPDATE" | "INSERT" | "REPLACE" | "DELETE" {
+            val_sqlite_dml(mut p, context)?
+        } else {
+            // A trigger's WITH belongs to a SELECT, even when another
+            // trigger statement ends immediately before it.
+            if val_take(mut p, "WITH") { val_with_items(mut p)? }
+            if !(val_key(p) is "SELECT" | "VALUES") {
+                fail val_expected(p, "a query or data modification in the trigger")
+            }
+            val_query(mut p)?
+        }
+        // END can be an implicit alias. At EOF, diagnose the missing
+        // statement separator at the trigger terminator it consumed.
+        if p.i == p.t.len() && val_at(p.t, p.i - 1) == "END" { p.i -= 1 }
+        val_need(mut p, ";")?
+        if val_take(mut p, "END") { break }
+    }
+}
+
+// SQLite allows one action per ALTER TABLE. ALTER COLUMN changes
+// nullability. A new table constraint must be a CHECK.
+priv fn val_sqlite_alter(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "TABLE")?
+    val_sqlite_name(mut p)?
+    if val_take(mut p, "RENAME") {
+        if !val_matches(p, "TO") {
+            let _ = val_take(mut p, "COLUMN")
+            val_sqlite_ident(mut p)?
+        }
+        val_need(mut p, "TO")?
+        val_sqlite_ident(mut p)?
+    } else if val_take(mut p, "DROP") {
+        if !val_take(mut p, "CONSTRAINT") { let _ = val_take(mut p, "COLUMN") }
+        val_sqlite_ident(mut p)?
+    } else if val_take(mut p, "ALTER") {
+        let _ = val_take(mut p, "COLUMN")
+        val_sqlite_ident(mut p)?
+        let setting = val_take(mut p, "SET")
+        if !setting { val_need(mut p, "DROP")? }
+        val_need(mut p, "NOT")?
+        val_need(mut p, "NULL")?
+        if setting { val_sqlite_conflict(mut p)? }
+    } else if val_take(mut p, "ADD") {
+        if val_key(p) is "CHECK" | "CONSTRAINT" {
+            if val_take(mut p, "CONSTRAINT") { val_sqlite_ident(mut p)? }
+            val_need(mut p, "CHECK")?
+            val_check_expr(mut p)?
+            val_sqlite_conflict(mut p)?
+        } else {
+            let _ = val_take(mut p, "COLUMN")
+            val_column(mut p)?
+        }
+    } else { fail val_expected(p, "RENAME, DROP, ALTER or ADD") }
+}

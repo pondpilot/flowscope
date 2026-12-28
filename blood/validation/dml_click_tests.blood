@@ -1,0 +1,132 @@
+namespace flowscope
+
+test "ClickHouse mutations separate ordinary IN predicates, partitions and settings" {
+    for sql in [
+        "UPDATE db.t SET v=1, active=x IN (1,2) IN PARTITION 0,1 WHERE id=2 SETTINGS mutations_sync=1",
+        "UPDATE {db:Identifier}.t ON CLUSTER 'prod' SET v=x IN (SELECT k FROM s) IN PARTITION (1,'x'), ID '2' WHERE id=1",
+        "UPDATE t SET where=1 IN PARTITION ALL WHERE x IN t.partition",
+        "DELETE FROM {db:Identifier}.{t:Identifier} ON CLUSTER '{cluster}' IN PARTITION {p:String}, ID 'p2' WHERE x=1 SETTINGS a=1",
+        "DELETE FROM t IN PARTITION 'p', 'q' WHERE id IN (SELECT id FROM s)",
+        "DELETE FROM t WHERE ('0' AS _partition_id)='0'", "DELETE FROM t WHERE (x AS a) = (y AS b)",
+        "UPDATE t SET x=(2 AS c) WHERE (CAST(1 AS UInt8))", "DELETE FROM t WHERE (SELECT true AS x)",
+        "DELETE FROM t WHERE (a,b AS y)",
+    ] { check_utility(sql, "clickhouse")? }
+    check_val_error("UPDATE t SET x=1", "clickhouse", "WHERE, found: EOF")
+    check_val_error("DELETE FROM t", "clickhouse", "WHERE, found: EOF")
+    check_val_error("DELETE t WHERE x=1", "clickhouse", "FROM, found: t")
+    check_val_error("UPDATE t SET x= IN PARTITION 1 WHERE id=2", "clickhouse", "an expression, found: IN")
+    check_val_error("UPDATE t SET t.x=1 WHERE 1", "clickhouse", "=, found: .")
+    check_val_error("DELETE FROM t IN PARTITION key WHERE id=1", "clickhouse", "a partition literal")
+    check_val_error("DELETE FROM t WHERE (true AS a0)", "clickhouse", "an unaliased predicate")
+    check_val_error("UPDATE t SET x=1 WHERE (((true AS a)))", "clickhouse", "an unaliased predicate")
+    for sql in [
+        "UPDATE t SET WHERE 1", "UPDATE t AS a SET x=1 WHERE 1", "DELETE FROM t AS a WHERE a.x=1",
+        "UPDATE t SET (x,y)=(1,2) WHERE true", "UPDATE t SET {key:Identifier}=1 WHERE 1",
+        "UPDATE t SET x=1 FROM s WHERE t.id=s.id", "UPDATE t SET x=1 WHERE 1 RETURNING x",
+        "DELETE FROM t IN PARTITION 1, WHERE id=1", "DELETE FROM t WHERE 1 ORDER BY id LIMIT 2",
+        "DELETE FROM t WHERE 1 SETTINGS x=", "DELETE FROM t WHERE 1 FORMAT TSV",
+        "MERGE INTO t USING s ON t.x=s.x WHEN MATCHED THEN DELETE",
+    ] { assert (try check_utility(sql, "clickhouse")).is_err() }
+    check_utility("UPDATE t SET x=1; DELETE FROM t", "postgres")?
+}
+
+test "ClickHouse INSERT supports function targets and transformed column matchers" {
+    for sql in [
+        "INSERT INTO {db:Identifier}.t(t.* EXCEPT (x,y), b) SELECT * FROM s",
+        "INSERT INTO TABLE {db:Identifier}.{t:Identifier} (a.b,c,) SELECT 1,2",
+        "INSERT INTO t(x.@k, x.^y, x.:z) SELECT 1,2,3",
+        "INSERT INTO t(COLUMNS('^tmp') EXCEPT k APPLY abs) SELECT * FROM s",
+        "INSERT INTO t({db:Identifier}.t.COLUMNS(x,y) REPLACE (3 AS x)) SELECT * FROM s",
+        "INSERT INTO t(* APPLY abs) SELECT * FROM s", "INSERT INTO t(SELECT,FROM,WITH) SELECT 1,2,3",
+        "INSERT INTO FUNCTION remote('host',db,t) (x) SELECT * FROM s",
+        "INSERT INTO TABLE FUNCTION s3('url','CSV') PARTITION BY concat(x,y) AS p SETTINGS x=1 SELECT * FROM s",
+        "INSERT INTO local (a) SELECT 1", "INSERT INTO directory SELECT 1",
+    ] { check_utility(sql, "clickhouse")? }
+    check_val_error("INSERT t SELECT 1", "clickhouse", "INTO, found: t")
+    check_val_error("INSERT OVERWRITE TABLE t SELECT 1", "clickhouse", "INTO, found: OVERWRITE")
+    for columns in ["", "a+1", "'x'", "a EXCEPT b", "t.* EXCEPT", "{c:Identifier}", "COLUMNS()", "f(x)", "t.columns(x)"] {
+        assert (try check_utility("INSERT INTO t ($columns) SELECT 1", "clickhouse")).is_err()
+    }
+    for sql in [
+        "INSERT INTO t PARTITION BY k SELECT 1", "INSERT INTO t ON CLUSTER c SELECT 1",
+        "INSERT INTO FUNCTION remote SELECT 1", "INSERT INTO t AS alias SELECT 1",
+        "INSERT INTO {db:String}.t SELECT 1", "INSERT INTO t DEFAULT VALUES",
+    ] { assert (try check_utility(sql, "clickhouse")).is_err() }
+}
+
+test "ClickHouse INSERT places RETURNING and file options ahead of the source" {
+    for sql in [
+        "INSERT INTO t RETURNING (SELECT count() FROM t) VALUES (1),(2)",
+        "INSERT INTO t (id) RETURNING ((SELECT id FROM t) UNION ALL SELECT 2) SELECT id FROM s",
+        "INSERT INTO t FROM INFILE 'input.tsv'", "INSERT INTO t FROM INFILE 'in.gz' COMPRESSION 'gz' FORMAT TSV",
+        "INSERT INTO t FROM INFILE 'in' SETTINGS x=1 SELECT * FROM input('x Int32') FORMAT CSV",
+        "INSERT INTO FUNCTION null('x String') FROM INFILE '/dev/null'",
+        "EXPLAIN AST (INSERT INTO t FROM INFILE 'f') FORMAT TSV",
+        "INSERT INTO t SETTINGS async_insert=1 FORMAT Values('a',1)",
+        "INSERT INTO t (SELECT 1) FORMAT CSV", "INSERT INTO t (FROM s)",
+        "INSERT INTO t ((SELECT 1)) UNION ALL SELECT 2 SETTINGS a=1 FORMAT CSV",
+        "INSERT INTO t (WITH q AS (SELECT 1) SELECT * FROM q)",
+        "WITH q AS (SELECT 1) INSERT INTO t SELECT * FROM q",
+    ] { check_utility(sql, "clickhouse")? }
+    check_val_error("INSERT INTO t FROM INFILE", "clickhouse", "a string literal, found: EOF")
+    check_val_error("INSERT INTO t FROM INFILE 'i' COMPRESSION gzip", "clickhouse", "a string literal, found: gzip")
+    check_val_error("INSERT INTO t RETURNING x SELECT 1", "clickhouse", "(, found: x")
+    check_val_error("INSERT INTO t RETURNING (VALUES(1)) SELECT 1", "clickhouse", "a RETURNING query")
+    for sql in [
+        "INSERT INTO t FROM INFILE 'f' VALUES(1)", "INSERT INTO t (SELECT 1) SETTINGS x=1",
+        "INSERT INTO t SELECT 1 INTO OUTFILE 'foo'", "INSERT INTO t SELECT 1 FORMAT CSV SETTINGS x=1",
+        "INSERT INTO t WITH q AS (SELECT 1) INSERT INTO u SELECT 1", "INSERT INTO t FORMAT",
+        "INSERT INTO t VALUES", "INSERT INTO t VALUES 1", "INSERT INTO t VALUES (1),",
+        "INSERT INTO t VALUES (1) RETURNING id", "INSERT INTO t RETURNING (SELECT 1)",
+    ] { assert (try check_utility(sql, "clickhouse")).is_err() }
+}
+
+test "ClickHouse singular VALUE starts a complete row list only during lint" {
+    let ranges: Vec<Span> = []
+    for sql in ["VALUE (1)", "VALUE (1), (2) UNION ALL SELECT 3"] {
+        let t = lex(sql, "clickhouse")
+        assert (try val_parse_document(sql, t.view_of(), "clickhouse")).is_err()
+        let _ = val_parse_ranges_with_dialect(sql, t.view_of(), "clickhouse", mut ranges, true)?
+        assert ranges == [Span { start: 0, end: t.len() }]
+    }
+    for sql in ["VALUE", "VALUE 1", "VALUE (1),", "VALUE (1) UNION ALL"] {
+        let t = lex(sql, "clickhouse")
+        assert (try val_parse_ranges_with_dialect(sql, t.view_of(), "clickhouse", mut ranges, true)).is_err()
+    }
+}
+
+test "ClickHouse VALUES reads literal maps without changing SQL expressions" {
+    for sql in [
+        "INSERT INTO tab VALUES ({'key1': 1, 'key2': 10}), ({'key1': 2, 'key2': 20})",
+        "INSERT INTO t VALUES (now(), {1: 'a', 2: 'b'}, {value:UInt64})",
+        "INSERT INTO t VALUES ([{'x':1}], ({'y':2}, 3), {'z':[1,2]})", "INSERT INTO t FORMAT Values ({})",
+    ] { check_utility(sql, "clickhouse")? }
+    for sql in [
+        "INSERT INTO t VALUES ({'key':})", "INSERT INTO t VALUES ({'a':1,})", "INSERT INTO t VALUES ({1:'a', 2})",
+        "INSERT INTO t VALUES ({'x':f()})", "INSERT INTO t VALUES ({x:1})", "INSERT INTO t VALUES ({x:})",
+        "INSERT INTO t SELECT {'key': 1}", "SELECT {'key':1}", "VALUES ({'key':1})", "SELECT 1 UNION ALL VALUES ({'key':1})",
+    ] { assert (try check_utility(sql, "clickhouse")).is_err() }
+}
+
+test "ClickHouse WITH before INSERT applies to immediate set operands only" {
+    let head = "WITH q AS (SELECT 1) INSERT INTO t"
+    for source in [
+        "SELECT * FROM q", "SELECT 1 UNION ALL SELECT 2", "VALUES (1)",
+        "SELECT * FROM (WITH u AS (SELECT 1) SELECT * FROM u)",
+        "SELECT 1 UNION ALL SELECT * FROM (WITH u AS (SELECT 2) SELECT * FROM u)",
+        "SELECT 1 UNION ALL (SELECT 2 UNION ALL WITH u AS (SELECT 2) SELECT 1)",
+        "(WITH u AS (SELECT 1) SELECT 1 UNION ALL SELECT 2) UNION ALL SELECT 3",
+        "RETURNING (WITH u AS (SELECT 2) SELECT * FROM u) SELECT 1",
+    ] { check_utility("$head $source", "clickhouse")? }
+    check_utility("EXPLAIN AST ($head SELECT * FROM q) FORMAT TSV", "clickhouse")?
+    for source in [
+        "WITH u AS (SELECT 1) SELECT * FROM u", "((WITH u AS (SELECT 1) SELECT 1))",
+        "(WITH u AS (SELECT 2) SELECT 1 UNION ALL SELECT 2)",
+        "SELECT 1 UNION ALL WITH u AS (SELECT 2) SELECT * FROM u",
+        "(SELECT 1) UNION ALL (WITH u AS (SELECT 2) SELECT 1)",
+        "SELECT 1 INTERSECT WITH u AS (SELECT 2) SELECT 1",
+    ] { check_val_error("$head $source", "clickhouse", "Only one WITH") }
+    for body in ["UPDATE t SET x=1 WHERE 1", "DELETE FROM t WHERE 1"] {
+        check_val_error("WITH q AS (SELECT 1) $body", "clickhouse", "SELECT or FROM after WITH")
+    }
+}

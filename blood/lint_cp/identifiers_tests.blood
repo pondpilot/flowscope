@@ -7,23 +7,42 @@ priv fn cp_test_identifiers(doc: LintInput) -> Vec<Issue> {
     move issues
 }
 
-test "capitalisation identifiers reset at statement boundaries, with one safe edit per location" {
+test "capitalisation identifiers share a file-wide style with one safe edit per location" {
     let sql = "SELECT Col, col FROM t; SELECT x, FOO FROM bar;"
     let issues = cp_test_identifiers(cp_test_doc(sql, "generic", "{}")?)
-    assert issues.len() == 3
+    assert issues.len() == 5
     assert issues[0].statement_index == .Some(0)
     assert issues[1].statement_index == .Some(0)
     assert issues[2].statement_index == .Some(1)
-    assert issues[2].span == .Some(Span { start: 34, end: 37 })
+    assert issues[2].span == .Some(Span { start: 31, end: 32 })
+    assert issues[3].span == .Some(Span { start: 34, end: 37 })
+    assert issues[4].span == .Some(Span { start: 43, end: 46 })
+    assert issues[3].statement_index == .Some(1) && issues[4].statement_index == .Some(1)
     for issue in issues {
         assert issue.severity == "info"
-        assert issue.message == "Identifiers use inconsistent capitalisation."
+        assert issue.message == "Unquoted identifiers must be consistently capitalised."
         let .Some(fix) = issue.autofix else { fail NotFound {} }
         assert fix.applicability == "safe"
         assert fix.edits.len() == 1
         assert issue.span == .Some(fix.edits[0].span)
     }
-    assert cp_test_fixed(sql, issues, "LINT_CP_002") == "SELECT Col, Col FROM T; SELECT x, foo FROM bar;"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") == "SELECT Col, Col FROM T; SELECT X, Foo FROM Bar;"
+}
+
+test "capitalisation cannot convert a number to a name or a name to a number" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["CP02"],"ruleConfigs":{"CP02":{"extended_capitalisation_policy":"lower"}}}"#)?
+    for dialect in ["mysql", "mariadb"] {
+        let sql = "SELECT 0XAB, 0B11, 2E2F, 10FOO FROM T"
+        let issues = lint_source(sql, dialect, config, .None)
+        assert issues.len() == 5
+        for i in 0..3 {
+            assert issues[i].code == "LINT_CP_002" && issues[i].autofix.is_none()
+        }
+        for unsafe in [false, true] {
+            let result = fix_sql(sql, dialect, config, FixOptions { include_unsafe: unsafe })
+            assert result.sql == "SELECT 0XAB, 0B11, 2E2F, 10foo FROM t"
+        }
+    }
 }
 
 test "capitalisation alias policies distinguish identical column and table spellings" {
@@ -32,27 +51,32 @@ test "capitalisation alias policies distinguish identical column and table spell
     let tables = r#"{"ruleConfigs":{"CP02":{"extended_capitalisation_policy":"upper","unquoted_identifiers_policy":"TABLE_ALIASES"}}}"#
     let a = cp_test_identifiers(cp_test_doc(sql, "generic", columns)?)
     let b = cp_test_identifiers(cp_test_doc(sql, "generic", tables)?)
+    assert a[0].message == "Unquoted identifiers must be upper case."
     assert cp_test_fixed(sql, a, "LINT_CP_002") == "SELECT a AS MIXED, b AS MIXED FROM t AS Mixed"
     assert cp_test_fixed(sql, b, "LINT_CP_002") == "SELECT a AS Mixed, b AS mixed FROM t AS MIXED"
 }
 
-test "capitalisation implicit aliases and column definitions report without an AS edit" {
+test "capitalisation locates implicit aliases and column definitions without AS" {
     let config = r#"{"ruleConfigs":{"capitalisation.identifiers":{"unquoted_identifiers_policy":"aliases"}}}"#
-    for sql in ["SELECT a B, b c FROM tab t", "CREATE TABLE t (a int, B text)"] {
-        let issues = cp_test_identifiers(cp_test_doc(sql, "generic", config)?)
-        assert issues.len() == 1
-        assert issues[0].span.is_none()
-        assert issues[0].autofix.is_none()
-    }
+    let sql = "SELECT a B, b c FROM tab t"
+    let issues = cp_test_identifiers(cp_test_doc(sql, "generic", config)?)
+    assert issues.len() == 2
+    assert issues[0].span == .Some(Span { start: 14, end: 15 })
+    assert issues[1].span == .Some(Span { start: 25, end: 26 })
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") == "SELECT a B, b C FROM tab T"
+    let ddl = "CREATE TABLE t (a int, B text)"
+    let fields = cp_test_identifiers(cp_test_doc(ddl, "generic", config)?)
+    assert fields.len() == 1 && fields[0].span == .Some(Span { start: 23, end: 24 })
+    assert cp_test_fixed(ddl, fields, "LINT_CP_002") == "CREATE TABLE t (a int, b text)"
 }
 
 test "capitalisation distinguishes MSSQL aliases from separately parsed batches" {
     let single = cp_test_doc("select b from tbl2\nGO", "mssql", "{}")?
-    let whole = cp_test_identifiers(single)
-    assert whole.len() == 1 && whole[0].span.is_none() && whole[0].autofix.is_none()
+    assert single.tokens[4].kind == "batch" && single.tokens[4].upper == ";"
+    assert cp_test_identifiers(single).is_empty()
     single.statement_local_positions = true
     assert cp_test_identifiers(single).is_empty()
-    let sql = "select a from tbl1\nGO\nselect b from tbl2\nGO\n"
+    let sql = "select a from tbl1\nGO\nGO\nselect b from tbl2\nGO\n"
     let doc = cp_test_doc(sql, "mssql", "{}")?
     assert doc.spans.len() == 2
     assert cp_test_identifiers(doc).is_empty()
@@ -74,15 +98,17 @@ test "capitalisation distinguishes typed literals and casts from identifiers" {
     }
 }
 
-test "capitalisation visits CTEs in grouped queries and set operands but excludes expression subqueries" {
+test "capitalisation classifies CTEs as ordinary names in grouped queries and set operands" {
     let config = r#"{"ruleConfigs":{"CP02":{"unquoted_identifiers_policy":"aliases"}}}"#
-    for sql in [
-        "(WITH MixedName AS (SELECT 1) SELECT 1)",
-        "WITH y AS ((WITH MixedName AS (SELECT 1) SELECT 1)) SELECT 1",
-        "SELECT 1 UNION ALL (WITH MixedName AS (SELECT 1) SELECT 1)",
+    for (sql, name) in [
+        ("(WITH MixedName AS (SELECT 1) SELECT 1)", "MIXEDNAME"),
+        ("WITH y AS ((WITH MixedName AS (SELECT 1) SELECT 1)) SELECT 1", "mixedname"),
+        ("SELECT 1 UNION ALL (WITH MixedName AS (SELECT 1) SELECT 1)", "MIXEDNAME"),
     ] {
-        let issues = cp_test_identifiers(cp_test_doc(sql, "generic", config)?)
-        assert issues.len() == 1 && issues[0].span.is_none()
+        assert cp_test_identifiers(cp_test_doc(sql, "generic", config)?).is_empty()
+        let issues = cp_test_identifiers(cp_test_doc(sql, "generic", "{}")?)
+        assert issues.len() == 1
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") == sql.replace("MixedName", name)
     }
     for sql in [
         "SELECT (WITH inner_cte AS (WITH MixedName AS (SELECT 1) SELECT 1) SELECT 1) AS x",
@@ -95,8 +121,6 @@ test "capitalisation visits CTEs in grouped queries and set operands but exclude
 test "capitalisation identifier inference respects reference roles and quoted names" {
     for sql in [
         "SELECT A, Boo FROM \"lower\"",
-        "SELECT x FROM FOO(UPPER_COLUMN) AS x",
-        "SELECT row_number() OVER (PARTITION BY NAME ORDER BY ID) AS n, foo FROM foo t",
         "SELECT COALESCE(x, ARRAY[]::text[]) FROM t",
         "SELECT a FROM t GROUP BY GROUPING SETS ((a), ())",
         "INSERT INTO t (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET updated_at = now()",
@@ -107,15 +131,27 @@ test "capitalisation identifier inference respects reference roles and quoted na
     let sql = "SELECT AppleFritter, Banana"
     let issues = cp_test_identifiers(cp_test_doc(sql, "generic", "{}")?)
     assert cp_test_fixed(sql, issues, "LINT_CP_002") == "SELECT APPLEFRITTER, BANANA"
+    let call = "SELECT x FROM FOO(UPPER_COLUMN) AS x"
+    let args = cp_test_identifiers(cp_test_doc(call, "ansi", "{}")?)
+    assert cp_test_fixed(call, args, "LINT_CP_002") == "SELECT x FROM FOO(upper_column) AS x"
+    let window = "SELECT row_number() OVER (PARTITION BY NAME ORDER BY ID) AS n, foo FROM foo t"
+    let refs = cp_test_identifiers(cp_test_doc(window, "ansi", "{}")?)
+    assert refs.len() == 4
+    assert cp_test_fixed(window, refs, "LINT_CP_002") ==
+        "SELECT row_number() OVER (PARTITION BY NAME ORDER BY ID) AS N, FOO FROM FOO T"
 }
 
-test "capitalisation assignment and predicate identifiers set style before table names are fixed" {
+test "capitalisation uses DML table names to set the style before assignments and predicates" {
     let update = "UPDATE t SET Col = col"
     let delete = "DELETE FROM t WHERE Col = col"
     let u = cp_test_identifiers(cp_test_doc(update, "generic", "{}")?)
     let d = cp_test_identifiers(cp_test_doc(delete, "generic", "{}")?)
-    assert cp_test_fixed(update, u, "LINT_CP_002") == "UPDATE T SET Col = Col"
-    assert cp_test_fixed(delete, d, "LINT_CP_002") == "DELETE FROM T WHERE Col = Col"
+    assert cp_test_fixed(update, u, "LINT_CP_002") == "UPDATE t SET col = col"
+    assert cp_test_fixed(delete, d, "LINT_CP_002") == "DELETE FROM t WHERE col = col"
+    let insert = "INSERT INTO t (x, y) VALUES (A, B)"
+    let rows = cp_test_identifiers(cp_test_doc(insert, "postgres", "{}")?)
+    assert cp_test_fixed(insert, rows, "LINT_CP_002") == "INSERT INTO t (x, y) VALUES (a, b)"
+    assert cp_test_upper(insert, "postgres")? == "INSERT INTO T (X, Y) VALUES (A, B)"
 }
 
 test "capitalisation identifiers handle case-sensitive Databricks configuration and properties" {
@@ -135,21 +171,26 @@ test "capitalisation statementless fallback protects Snowflake paths, parameters
     assert cp_test_fixed(sql, issues, "LINT_CP_002") == sql.replace("ProblemHere", "PROBLEMHERE")
 }
 
-test "capitalisation alias filtering uses enclosing select order before derived aliases and CTE names" {
+test "capitalisation alias filtering distinguishes derived column aliases from table aliases and CTE names" {
     let columns = r#"{"ruleConfigs":{"CP02":{"extended_capitalisation_policy":"upper","unquoted_identifiers_policy":"column_aliases"}}}"#
     let sql = "SELECT t.x FROM (SELECT y AS shared FROM tab AS alpha) AS shared"
     let issues = cp_test_identifiers(cp_test_doc(sql, "generic", columns)?)
-    // Rust collects the outer table alias before descending into the derived
-    // select. The edit scan then matches each AS occurrence in source order.
-    assert cp_test_fixed(sql, issues, "LINT_CP_002") == "SELECT t.x FROM (SELECT y AS shared FROM tab AS alpha) AS SHARED"
+    assert issues.len() == 1
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") == "SELECT t.x FROM (SELECT y AS SHARED FROM tab AS alpha) AS shared"
+    let tables = columns.replace("column_aliases", "table_aliases")
+    let table_issues = cp_test_identifiers(cp_test_doc(sql, "generic", tables)?)
+    assert table_issues.len() == 2
+    assert cp_test_fixed(sql, table_issues, "LINT_CP_002") == "SELECT t.x FROM (SELECT y AS shared FROM tab AS ALPHA) AS SHARED"
     let cte = "WITH shared AS (SELECT x AS shared FROM a AS b) SELECT * FROM shared"
     let findings = cp_test_identifiers(cp_test_doc(cte, "generic", columns)?)
     assert cp_test_fixed(cte, findings, "LINT_CP_002") == cte.replace("x AS shared", "x AS SHARED")
 }
 
-test "capitalisation identifiers preserve the distinction between detecting and fixing an expression" {
+test "capitalisation identifiers check references inside both sides of predicates" {
     let sql = "SELECT id FROM users WHERE MixedName LIKE 'A%' AND lower(other) IS NOT NULL"
-    assert cp_test_identifiers(cp_test_doc(sql, "generic", "{}")?).is_empty()
+    let like = cp_test_identifiers(cp_test_doc(sql, "generic", "{}")?)
+    assert like.len() == 1 && like[0].span == .Some(Span { start: 27, end: 36 })
+    assert cp_test_fixed(sql, like, "LINT_CP_002") == sql.replace("MixedName", "mixedname")
     let changed = sql.replace("other", "ABCD")
     let issues = cp_test_identifiers(cp_test_doc(changed, "generic", "{}")?)
     assert cp_test_fixed(changed, issues, "LINT_CP_002") == "SELECT id FROM users WHERE mixedname LIKE 'A%' AND lower(abcd) IS NOT NULL"
@@ -166,7 +207,7 @@ test "capitalisation identifiers distinguish CONVERT syntax by dialect" {
     assert cp_test_fixed(sql, mssql, "LINT_CP_002") == "SELECT convert(int, 1) AS X FROM T"
 }
 
-test "capitalisation identifiers visit VALUES and assignments while excluding RETURNING aliases" {
+test "capitalisation identifiers visit VALUES, assignments and RETURNING aliases" {
     let rows = "SELECT a FROM (VALUES (MixedName)) AS t(b)"
     let insert = "INSERT INTO t (x) VALUES (1) ON DUPLICATE KEY UPDATE MixedName = VALUES(x)"
     for sql in [rows, insert] {
@@ -174,38 +215,51 @@ test "capitalisation identifiers visit VALUES and assignments while excluding RE
         assert cp_test_fixed(sql, issues, "LINT_CP_002") == sql.replace("MixedName", "mixedname")
     }
     let update = "UPDATE foo SET x = 1 WHERE y = 2 RETURNING z AS MixedName"
-    assert cp_test_identifiers(cp_test_doc(update, "generic", "{}")?).is_empty()
+    let returning = cp_test_identifiers(cp_test_doc(update, "postgres", "{}")?)
+    assert returning.len() == 1
+    assert cp_test_fixed(update, returning, "LINT_CP_002") == update.replace("MixedName", "mixedname")
 }
 
 test "capitalisation follows the DML command following or inside a WITH clause" {
     let sql = "WITH cte AS (SELECT workspace_id FROM ledger.query_history WHERE start_time >= $1) INSERT INTO metrics.cold_start_daily (workspace_id) SELECT workspace_id FROM cte ON CONFLICT (workspace_id) DO UPDATE SET workspace_id = excluded.workspace_id"
     assert cp_test_identifiers(cp_test_doc(sql, "postgres", "{}")?).is_empty()
     let nested = "WITH changed AS (UPDATE t SET x = 1, MixedName = y RETURNING x) SELECT x FROM changed"
-    assert cp_test_identifiers(cp_test_doc(nested, "postgres", "{}")?).is_empty()
+    let assigned = cp_test_identifiers(cp_test_doc(nested, "postgres", "{}")?)
+    assert assigned.len() == 1
+    assert cp_test_fixed(nested, assigned, "LINT_CP_002") == nested.replace("MixedName", "mixedname")
     let changed = sql.replace("excluded.workspace_id", "excluded.WorkspaceId")
     let issues = cp_test_identifiers(cp_test_doc(changed, "postgres", "{}")?)
     assert issues.len() == 1
     assert cp_test_fixed(changed, issues, "LINT_CP_002") == sql.replace("excluded.workspace_id", "excluded.workspaceid")
 }
 
-test "capitalisation skips table hints, sample clauses and wrapped join expressions" {
+test "capitalisation visits index names in hints and references in wrapped queries" {
     let hint = "SELECT col FROM tab FORCE INDEX FOR ORDER BY (MyIndex)"
-    assert cp_test_identifiers(cp_test_doc(hint, "mysql", "{}")?).is_empty()
+    let indexes = cp_test_identifiers(cp_test_doc(hint, "mysql", "{}")?)
+    assert indexes.len() == 1 && indexes[0].span == .Some(Span { start: 46, end: 53 })
+    assert cp_test_fixed(hint, indexes, "LINT_CP_002") == hint.replace("MyIndex", "myindex")
+    assert cp_test_upper_aliases(hint, "mysql")?.is_empty()
     for sql in [
         "SELECT col FROM tab TABLESAMPLE SYSTEM (10) REPEATABLE (100)",
-        "SELECT tbl.id FROM tbl JOIN (bar AS t JOIN baz AS b ON t.Mixed = b.Mixed) ON tbl.id = t.id",
-        "SELECT (WITH MixedName AS (SELECT 1) SELECT 1) AS z FROM tab",
         "SELECT ts::TIMESTAMP WITHOUT TIME ZONE FROM tab",
     ] {
         assert cp_test_identifiers(cp_test_doc(sql, "generic", "{}")?).is_empty()
     }
+    let joined = "SELECT tbl.id FROM tbl JOIN (bar AS t JOIN baz AS b ON t.Mixed = b.Mixed) ON tbl.id = t.id"
+    let nested = cp_test_identifiers(cp_test_doc(joined, "generic", "{}")?)
+    assert nested.len() == 2
+    assert cp_test_fixed(joined, nested, "LINT_CP_002") == joined.replace("Mixed", "mixed")
+    let scalar = "SELECT (WITH MixedName AS (SELECT 1) SELECT 1) AS z FROM tab"
+    let cte = cp_test_identifiers(cp_test_doc(scalar, "generic", "{}")?)
+    assert cp_test_fixed(scalar, cte, "LINT_CP_002") == "SELECT (WITH MIXEDNAME AS (SELECT 1) SELECT 1) AS Z FROM TAB"
 }
 
-test "capitalisation handles Snowflake stage names separately from unparsed path fragments" {
-    let sql = "COPY INTO tab (a,b) FROM @MixedName/path"
+test "capitalisation preserves case-sensitive Snowflake stage names and path fragments" {
+    let sql = "COPY INTO tab (a,b) FROM @MixedName/Folder.schema/file.csv"
     let doc = cp_test_doc(sql, "snowflake", "{}")?
     let issues = cp_test_identifiers(doc)
-    assert cp_test_fixed(sql, issues, "LINT_CP_002") == sql.replace("MixedName", "mixedname")
+    assert issues.is_empty()
+    assert cp_test_upper(sql, "snowflake")? == "COPY INTO TAB (A,B) FROM @MixedName/Folder.schema/file.csv"
     doc.spans.clear()
     assert cp_test_identifiers(doc).is_empty()
 }
@@ -230,15 +284,116 @@ test "capitalisation identifiers retain raw source positions after parser recove
 }
 
 test "capitalisation duplicate statement ranges retain the correct per-statement index" {
-    let sql = "SELECT a FROM #UnionA; SELECT b FROM ##UnionB;"
+    let sql = "SELECT a FROM #UnionA AS AliasA; SELECT b FROM ##UnionB AS AliasB;"
     let doc = cp_test_doc(sql, "mssql", "{}")?
     let range = Span { start: 0, end: sql.len() }
     doc.spans = [range, range]
     let issues = cp_test_identifiers(doc)
     assert issues.len() == 4
+    let first = sql.find("AliasA")?
+    let second = sql.find("AliasB")?
+    assert issues[0].span == .Some(Span { start: first, end: first + 6 })
+    assert issues[1].span == .Some(Span { start: second, end: second + 6 })
     for i in 0..2 {
         assert issues[i].statement_index == .Some(0)
         assert issues[i + 2].statement_index == .Some(1)
         assert issues[i].span == issues[i + 2].span
     }
+}
+
+test "CP02 infers style from named windows and partition names even when the other names conform" {
+    let snake = r#"{"ruleConfigs":{"CP02":{"extended_capitalisation_policy":"snake"}}}"#
+    for (dialect, sql, expected) in [
+        ("ansi", "select sum(x) over w1 as total from t window w1 as (order by id)",
+            "select sum(x) over w_1 as total from t window w_1 as (order by id)"),
+        ("db2", "alter table t add partition p1 starting 1 ending 10 in ts2",
+            "alter table t add partition p_1 starting 1 ending 10 in ts_2"),
+        ("mysql", "drop table t, t2", "drop table t, t_2"),
+        ("postgres", "select schema1.fn2(x) from t", "select schema1.fn2(x) from t"),
+    ] {
+        let issues = cp_test_identifiers(cp_test_doc(sql, dialect, snake)?)
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") == expected
+        assert cp_test_identifiers(cp_test_doc(expected, dialect, snake)?).is_empty()
+        assert cp_test_upper_aliases(sql, dialect)?.len() == if dialect == "ansi" { 1 } else { 0 }
+    }
+    let mixed = "select sum(x) over MyWindow from t window MyWindow as (order by id)"
+    let issues = cp_test_identifiers(cp_test_doc(mixed, "ansi", "{}")?)
+    assert issues.len() == 2 && cp_test_fixed(mixed, issues, "LINT_CP_002") == mixed.replace("MyWindow", "mywindow")
+}
+
+test "CP02 leaves T-SQL local and global temporary identifiers unchanged" {
+    let sql = "SELECT a FROM #UnionA; SELECT b FROM ##UnionB;"
+    assert cp_test_identifiers(cp_test_doc(sql, "mssql", "{}")?).is_empty()
+    assert cp_test_upper(sql, "mssql")? == "SELECT A FROM #UnionA; SELECT B FROM ##UnionB;"
+}
+
+test "CP02 protects namespace prefixes, bind variables and names of qualified functions" {
+    let xml = "WITH XMLNAMESPACES ('https://example.com/orders' AS o) SELECT ORDER_XML.value('(/o:Order/@Id)[1]', 'INT') AS ORDER_ID FROM DBO.ORDERS"
+    assert cp_test_upper(xml, "mssql")? == xml
+    assert cp_test_upper("SELECT @target = customer_id FROM orders", "mssql")? ==
+        "SELECT @target = CUSTOMER_ID FROM ORDERS"
+    assert cp_test_upper("SELECT item FROM tbl WHERE id = :itemId", "ansi")? ==
+        "SELECT ITEM FROM TBL WHERE ID = :itemId"
+    let snowflake = r#"SELECT VALUE FROM T, LATERAL FLATTEN("input" => T.ARR, outer => TRUE)"#
+    assert cp_test_upper(snowflake, "snowflake")? == snowflake.replace("outer", "OUTER")
+    assert cp_test_upper("SELECT 1 FROM TABLE(GENERATOR(rowcount => 10))", "snowflake")? ==
+        "SELECT 1 FROM TABLE(GENERATOR(ROWCOUNT => 10))"
+}
+
+test "CP02 checks only literal fragments of a rendered identifier" {
+    let template: Option<std.json.Value> = .Some(std.json.Value.parse(r#"{"mode":"jinja","context":{"env":"DEV"}}"#)?)
+    let code = "LINT_CP_002"
+    let capitalise = lint_test_selection(code, r#"{"CP02":{"extended_capitalisation_policy":"capitalise"}}"#)?
+    for (sql, expected) in [
+        ("SELECT A FROM ab{{ env }}CD", "SELECT A FROM Ab{{ env }}cd"),
+        ("SELECT A FROM {{ env }}Db", "SELECT A FROM {{ env }}db"),
+        ("SELECT A FROM DB_{{ env }}", "SELECT A FROM Db_{{ env }}"),
+    ] {
+        let issues = lint_source(sql, "ansi", capitalise, template)
+        assert issues.len() == 1 && issues[0].code == code
+        let .Some(location) = issues[0].span else { fail NotFound {} }
+        assert location == Span { start: "SELECT A FROM ".len(), end: sql.len() }
+        let .Some(fix) = issues[0].autofix else { fail NotFound {} }
+        let generated = sql.find("{{ env }}")?
+        for edit in fix.edits {
+            assert edit.span.end <= generated || edit.span.start >= generated + "{{ env }}".len()
+        }
+        let fixed = fix_sql(sql, "ansi", capitalise, FixOptions {}, template)
+        assert fixed.sql == expected
+        assert !fix_sql(fixed.sql, "ansi", capitalise, FixOptions {}, template).changed
+    }
+    let snake = lint_test_selection(code, r#"{"CP02":{"extended_capitalisation_policy":"snake"}}"#)?
+    let unsafe = "SELECT a FROM {{ env }}_MyDb"
+    let issues = lint_source(unsafe, "ansi", snake, template)
+    assert issues.len() == 1 && issues[0].code == code && issues[0].autofix.is_none()
+    assert issues[0].span == .Some(Span { start: "SELECT a FROM ".len(), end: unsafe.len() })
+    assert !fix_sql(unsafe, "ansi", snake, FixOptions { include_unsafe: true }, template).changed
+}
+
+test "CP02 projects mixed identifiers across two expressions without editing either" {
+    let template: Option<std.json.Value> = .Some(std.json.Value.parse(r#"{"mode":"jinja","context":{"prefix":"X","suffix":"Y"}}"#)?)
+    let code = "LINT_CP_002"
+    let config = lint_test_selection(code, r#"{"CP02":{"extended_capitalisation_policy":"upper"}}"#)?
+    let prefix = "-- π\r\nSELECT A FROM "
+    let name = "{{ prefix }}_my_{{ suffix }}"
+    let sql = "$prefix$name;\r\n"
+    let issues = lint_source(sql, "ansi", config, template)
+    assert issues.len() == 1 && issues[0].code == code
+    assert issues[0].span == .Some(Span { start: prefix.len(), end: prefix.len() + name.len() })
+    let .Some(fix) = issues[0].autofix else { fail NotFound {} }
+    let start = sql.find("_my_")?
+    assert fix.edits.len() == 1 && fix.edits[0].span == Span { start, end: start + 4 }
+    let fixed = fix_sql(sql, "ansi", config, FixOptions {}, template)
+    assert fixed.sql == sql.replace("_my_", "_MY_")
+    assert !fix_sql(fixed.sql, "ansi", config, FixOptions {}, template).changed
+}
+
+test "CP02 ignores generated identifiers and matches regex filters against the literal spelling" {
+    let template: Option<std.json.Value> = .Some(std.json.Value.parse(r#"{"mode":"jinja","context":{"env":"DEV"}}"#)?)
+    let sql = "SELECT a FROM {{ env }}_MY_DB"
+    let literal = lint_test_selection("LINT_CP_002", r#"{"CP02":{"ignore_words_regex":"MY_DB$"}}"#)?
+    assert lint_source(sql, "ansi", literal, template).is_empty()
+    let generated = lint_test_selection("LINT_CP_002", r#"{"CP02":{"ignore_words_regex":"^DEV"}}"#)?
+    assert fix_sql(sql, "ansi", generated, FixOptions {}, template).sql == "SELECT a FROM {{ env }}_my_db"
+    assert lint_source("SELECT a FROM {{ env }}", "ansi", fix_config(["LINT_CP_002"]), template).is_empty()
 }

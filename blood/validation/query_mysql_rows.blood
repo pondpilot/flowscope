@@ -1,0 +1,97 @@
+namespace flowscope
+
+// LIMIT accepts an unsigned integer, a parameter marker or a stored
+// routine variable. MariaDB also permits a field of a row variable.
+priv fn val_mysql_limit_value(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "?") { return }
+    if p.lint_extensions {
+        if val_key(p).starts_with("@") { val_mysql_user_variable(mut p)?; return }
+        if val_take(mut p, "-") || val_take(mut p, "+") { val_uint(mut p)?; return }
+    }
+    if val_kind(p, "number") && val_number_suffix(p.t[p.i].text, "") {
+        val_uint(mut p)?
+        return
+    }
+    if !val_mysql_identifier_at(p) { fail val_expected(p, "an unsigned row count, ? or local variable") }
+    p.i += 1
+    if p.dialect == "mariadb" && val_take(mut p, ".") { val_mysql_identifier(mut p, true)? }
+}
+
+// Start after LIMIT. ROWS EXAMINED can stand alone or follow either
+// spelling of the row limit, but is separate from OFFSET ... FETCH.
+priv fn val_mysql_limit(mut p: ValParser) fails { ValError } {
+    if p.dialect != "mariadb" || !val_matches(p, "ROWS") {
+        val_mysql_limit_value(mut p)?
+        if val_take(mut p, ",") {
+            if val_key(p) == "" { fail val_expected(p, "literal int") }
+            val_mysql_limit_value(mut p)?
+        } else if val_take(mut p, "OFFSET") { val_mysql_limit_value(mut p)? }
+    }
+    if p.dialect == "mariadb" && val_take(mut p, "ROWS") {
+        val_need(mut p, "EXAMINED")?
+        val_mysql_limit_value(mut p)?
+    }
+}
+
+priv fn val_mysql_name_list(mut p: ValParser) fails { ValError } {
+    val_mysql_identifier(mut p)?
+    while val_take(mut p, ",") { val_mysql_identifier(mut p)? }
+}
+
+// MySQL uses ROW on every query row. MariaDB uses bare tuples.
+// INSERT also allows an empty tuple to request the column defaults.
+// Query rows must have a value, including in each set operand.
+priv fn val_mysql_rows(mut p: ValParser, insert: bool = false, source: bool = false) fails { ValError } {
+    let first = p.i
+    loop {
+        if !insert && p.lint_extensions {
+            // SQLFluff accepts both spellings in one constructor.
+            let row = val_take(mut p, "ROW")
+            // In FROM, a bare VALUES() can be a zero-argument call.
+            if source && !row && p.i == first && val_pair(mut p, "(", ")") { return }
+        } else if p.dialect == "mysql" && !insert { val_need(mut p, "ROW")? }
+        val_need(mut p, "(")?
+        if source && p.lint_extensions && val_matches(p, "SELECT") {
+            val_lint_row_select(mut p)?
+            val_need(mut p, ")")?
+        } else if !insert || !val_take(mut p, ")") {
+            val_mysql_expr_or_default(mut p)?
+            while val_take(mut p, ",") { val_mysql_expr_or_default(mut p)? }
+            val_need(mut p, ")")?
+        }
+        // For a bare SQLFluff source, the next comma can start
+        // another FROM item rather than another constructor row.
+        if source && !val_next_is(p, "(") && !(val_next_is(p, "ROW") && val_at(p.t, p.i + 2) == "(" &&
+            val_at(p.t, p.i + 3) != ")") { break }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+// Only an explicit sign enters this production. Hex and bit values
+// are literals, but cannot follow the sign on a numeric literal.
+priv fn val_mysql_signed_number(mut p: ValParser) -> bool fails { ValError } {
+    if !val_take(mut p, "+") && !val_take(mut p, "-") { return false }
+    if !val_kind(p, "number") || val_mysql_hex_literal(p) || val_mysql_bit_literal(p) {
+        fail val_expected(p, "a numeric literal")
+    }
+    p.i += 1
+    true
+}
+
+// Window offsets in MariaDB and both dialects' defaults share the
+// literal production. Only MySQL's JSON_TABLE default excludes NULL.
+priv fn val_mysql_literal(mut p: ValParser, nullable: bool = true) -> bool fails { ValError } {
+    if val_mysql_introduced_literal(mut p) { return true }
+    if val_plain_literal(p) || val_kind(p, "string") && val_key(p).starts_with("N'") {
+        p.i += 1
+        val_concat_literals(mut p)
+    } else if val_kind(p, "number") || val_mysql_hex_literal(p) || val_mysql_bit_literal(p) ||
+        (val_key(p) is "TRUE" | "FALSE") || nullable && val_matches(p, "NULL") {
+        p.i += 1
+    } else if (val_key(p) is "DATE" | "TIME" | "TIMESTAMP") && p.i + 1 < p.t.len() && p.t[p.i + 1].kind == "string" {
+        p.i += 1
+        if !val_plain_literal(p) { fail val_expected(p, "a string literal") }
+        p.i += 1
+    } else { return false }
+    true
+}

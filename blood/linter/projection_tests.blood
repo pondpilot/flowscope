@@ -1,0 +1,221 @@
+namespace flowscope
+
+test "LT01 projects a single space before a Jinja or dbt print without changing the tag" {
+    let config = lint_test_selection("LINT_LT_001", r#"{"core":{"ignore_templated_areas":false}}"#)?
+    for mode in ["jinja", "dbt"] {
+        let template: Option<std.json.Value> = .Some(tmpl_mode_config(mode))
+        for (prefix, tag, suffix) in [
+            ("SELECT x =", "{{1}}", ""),
+            ("SELECT 'λ🚀',", "{{ '1 + 1' }}", " AS n"),
+            ("SELECT x{# keep #} FROM t WHERE x =", "{{ 1 }}", " -- keep\r\n"),
+        ] {
+            let sql = "$prefix$tag$suffix"
+            let findings = lint_source(sql, "ansi", config, template)
+            assert findings.len() == 1 && findings[0].code == "LINT_LT_001"
+            let start = prefix.len()
+            assert findings[0].span == .Some(Span { start, end: start + tag.len() })
+            let .Some(patch) = findings[0].autofix else { fail NotFound {} }
+            assert patch.applicability == "safe" && patch.edits == [st_edit(Span { start, end: start }, " ")]
+            for unsafe in [false, true] {
+                let options = FixOptions { include_unsafe: unsafe }
+                let result = fix_sql(sql, "ansi", config, options, template)
+                assert result.sql == "$prefix $tag$suffix"
+                assert lint_source(result.sql, "ansi", config, template).is_empty()
+                assert !fix_sql(result.sql, "ansi", config, options, template).changed
+            }
+        }
+        let sql = "SELECT x={{ 1 }}"
+        assert fix_sql(sql, "ansi", config, FixOptions {}, template).sql == "SELECT x = {{ 1 }}"
+        assert lint_source("$sql -- noqa: LT01", "ansi", config, template).is_empty()
+    }
+}
+
+test "LT01 leaves generated interiors, repeated SQL and Jinja whitespace controls unedited" {
+    let config = lint_test_selection("LINT_LT_001", r#"{"core":{"ignore_templated_areas":false}}"#)?
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    for sql in [
+        "SELECT x ={{- 1 }}", "SELECT x ={{+ 1 }}", "SELECT x ={{ 1 -}}", "SELECT x ={{ 1 +}}",
+        "SELECT x ={{ 1 }}{{ 2 }}", "SELECT {{ 'x=1' }}", "SELECT x ={{- 'ab' }}cd",
+        "SELECT {% for i in [1,2] %}x ={{ i }}{% if not loop.last %}, {% endif %}{% endfor %}",
+    ] {
+        let findings = lint_source(sql, "ansi", config, template)
+        assert !findings.is_empty()
+        for issue in findings { assert issue.code == "LINT_LT_001" && issue.autofix.is_none() }
+        assert !fix_sql(sql, "ansi", config, FixOptions { include_unsafe: true }, template).changed
+    }
+}
+
+test "LT01 highlights contiguous mixed tokens and leaves gaps across hidden template text alone" {
+    let config = lint_test_selection("LINT_LT_001", r#"{"core":{"ignore_templated_areas":false}}"#)?
+    let template: Option<std.json.Value> = .Some(tmpl_mode_config("jinja"))
+    let prefix = "SELECT 'λ',"
+    for token in [
+        "{{ 'ab' }}cd", "ab{{ 'cd' }}", "a{{ 'bc' }}d", "{{ 'a' }}b{{ 'c' }}", "{{ 'a' }}{{ 'b' }}c",
+    ] {
+        let sql = "$prefix$token"
+        let issues = lint_source(sql, "ansi", config, template)
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: prefix.len(), end: sql.len() })
+        assert fix_sql(sql, "ansi", config, FixOptions {}, template).sql == "$prefix $token"
+    }
+    for token in [
+        "{{ '' }}{{ 1 }}", "{# gap #}{{ 1 }}", "{% if true %}{{ 1 }}{% endif %}",
+        "{# gap #}{{ 'ab' }}cd", "{{ 'a' }}{# gap #}b", "a{{ '' }}b",
+    ] {
+        let sql = "$prefix$token"
+        assert lint_source(sql, "ansi", config, template).is_empty()
+        assert !fix_sql(sql, "ansi", config, FixOptions { include_unsafe: true }, template).changed
+    }
+}
+
+test "only a whole LT01 insertion at the literal edge can accompany a generated anchor" {
+    let raw = "SELECT x ={{ '12' }}"
+    let errors: Vec<Issue> = []
+    let mapping = TemplateSourceMap { track: true }
+    let sql = tmpl_render(raw, tmpl_mode_config("jinja"), mut errors, mut mapping)
+    assert errors.is_empty()
+    let start = sql.find("12")?
+    let point = Span { start, end: start }
+    let inside = Span { start: start + 1, end: start + 1 }
+    let elsewhere = Span { start: 6, end: 6 }
+    let span = Span { start, end: sql.len() }
+    let doc = LintInput { sql, dialect: "ansi", tokens: [], spans: [], source_map: mapping }
+    let rejected: Vec<(str, Vec<IssuePatchEdit>)> = [
+        ("LINT_LT_001", [st_edit(point, "x")]), ("LINT_LT_001", [st_edit(point, "")]),
+        ("LINT_LT_001", [st_edit(elsewhere, " ")]), ("LINT_LT_001", [st_edit(inside, " ")]),
+        ("LINT_LT_001", [st_edit(span, " ")]), ("LINT_LT_001", [st_edit(point, " "), st_edit(elsewhere, " ")]),
+        ("LINT_LT_002", [st_edit(point, " ")]),
+    ]
+    for (code, edits) in rejected {
+        let issue = Issue { code: code.clone(), severity: "info", message: "missing space", span: .Some(span),
+            autofix: .Some(IssueAutofix { applicability: "safe", edits: edits.clone() }) }
+        assert lint_project_rendered(doc, raw, [], false, mut issue)
+        assert issue.span == .Some(Span { start, end: raw.len() }) && issue.autofix.is_none()
+    }
+}
+
+test "LT01 literal boundary edits leave tag formatting to JJ01 and inactive branches untouched" {
+    let combined = std.json.Value.parse(r#"{"enabledRules":["LT01","JJ01"],
+        "ruleConfigs":{"core":{"ignore_templated_areas":false}}}"#)?
+    let spacing = lint_test_selection("LINT_LT_001", r#"{"core":{"ignore_templated_areas":false}}"#)?
+    for mode in ["jinja", "dbt"] {
+        let template: Option<std.json.Value> = .Some(tmpl_mode_config(mode))
+        let sql = "SELECT x={{1}} -- keep\r\n"
+        let safe = fix_sql(sql, "ansi", combined, FixOptions {}, template)
+        assert safe.sql == "SELECT x = {{1}} -- keep\r\n" && safe.skipped_counts.protected_range_blocked > 0
+        let unsafe = FixOptions { include_unsafe: true }
+        assert fix_sql(sql, "ansi", combined, unsafe, template).sql == "SELECT x = {{ 1 }} -- keep\r\n"
+        let branches = "{% if true %}SELECT n ={{ 1 }}{% else %}SELECT n ={{ 2 }}{% endif %}"
+        assert fix_sql(branches, "ansi", spacing, unsafe, template).sql ==
+            "{% if true %}SELECT n = {{ 1 }}{% else %}SELECT n ={{ 2 }}{% endif %}"
+        // A missing gap inside the expression cannot move to the end
+        // of the tag. That would split the rendered identifier bcd.
+        let mixed = "SELECT n ={# keep #}{{ 'a+b' }}cd"
+        let found = lint_source(mixed, "ansi", spacing, template)
+        assert found.len() == 2 && found.all { issue => issue.autofix.is_none() }
+        assert !fix_sql(mixed, "ansi", spacing, unsafe, template).changed
+    }
+}
+
+priv fn lint_test_call_anchor(raw: str, mode: str, rendered: Span, expected: Span, generated: bool,
+                              config: std.json.Value = .Null) {
+    let mapping = TemplateSourceMap { track: true }
+    let errors: Vec<Issue> = []
+    let sql = tmpl_render(raw, tmpl_mode_config(mode), mut errors, mut mapping)
+    assert errors.is_empty() && rendered.end <= sql.len()
+    let doc = LintInput { sql, dialect: "ansi", tokens: [], spans: [], source_map: mapping, config: config.clone() }
+    for ignore in [true, false] {
+        let issue = Issue { code: "LINT_LT_006", severity: "info", message: "call", span: .Some(rendered) }
+        // Even an otherwise literal leading space must not be removed
+        // when the source contains an intervening template segment.
+        if rendered.start < doc.sql.len() && lt_inline(doc.sql.byte(rendered.start)) {
+            let first = Span { start: rendered.start, end: rendered.start + 1 }
+            issue.autofix = .Some(IssueAutofix { applicability: "safe", edits: [st_edit(first, "")] })
+        }
+        let visible = lint_project_rendered(doc, raw, [], ignore, mut issue)
+        assert visible == (!generated || !ignore) && issue.autofix.is_none()
+        if visible { assert issue.span == .Some(expected) }
+    }
+}
+
+test "LT06 marks only the first erased template segment after a function name" {
+    let point = Span { start: 12, end: 12 }
+    for mode in ["jinja", "dbt"] {
+        for (prefix, gap, first) in [
+            ("SELECT COUNT", "{# π🚀 #}", "{# π🚀 #}"),
+            ("SELECT COUNT", "{# one #}{# two #}", "{# one #}"),
+            ("SELECT COUNT", "{{ '' }}{# next #}", "{{ '' }}"),
+            ("SELECT COUNT", "{% if true %}{% endif %}", "{% if true %}"),
+            ("SELECT COUNT", "{% set a = '%}' %}", "{% set a = '%}' %}"),
+            ("SELECT {{ 'COUNT' }}", "{# missing #}", "{# missing #}"),
+            ("SELECT CO{{ 'UNT' }}", "{{ '' }}", "{{ '' }}"),
+        ] {
+            for tail in ["(x) FROM t", " (x) FROM t"] {
+                let expected = Span { start: prefix.len(), end: prefix.len() + first.len() }
+                lint_test_call_anchor("$prefix$gap$tail", mode, point, expected, true)
+            }
+        }
+    }
+}
+
+test "LT06 template dedents are source points before branch changes and closing tags" {
+    let off = std.json.Value.parse(r#"{"ruleConfigs":{"indentation":{"template_blocks_indent":false}}}"#)?
+    for (expr, marker, at) in [
+        ("{% if true %}COUNT{% else %}SUM{% endif %}", "{% else %}", 12u64),
+        ("{% if false %}COUNT{% else %}SUM{% endif %}", "{% endif %}", 10u64),
+        ("{% if true %}COUNT{%- elif false %}SUM{% endif %}", "{%- elif false %}", 12u64),
+        ("{% for k in [1] %}COUNT{% endfor %}", "{% endfor %}", 12u64),
+        ("{% raw %}COUNT{% endraw %}", "{% endraw %}", 12u64),
+    ] {
+        let raw = "SELECT $expr (x)"
+        let start = raw.find(marker)?
+        let rendered = Span { start: at, end: at }
+        lint_test_call_anchor(raw, "jinja", rendered, Span { start, end: start }, false)
+        lint_test_call_anchor(raw, "jinja", rendered, Span { start, end: start + marker.len() }, true, off)
+    }
+}
+
+test "LT06 distinguishes split literal whitespace from generated whitespace and comments" {
+    for (gap, rendered, anchor, generated) in [
+        (" {# note #} ", "  ", " ", false),
+        ("\t{{ '' }}  ", "\t  ", "\t", false),
+        (" \r\n {#- trim #}", "", " \r\n ", false),
+        (" {{ '  ' }} ", "    ", " ", false),
+        ("{{ ' ' }} ", "  ", "{{ ' ' }} ", true),
+        ("/* a{{ 'b' }}c */", "/* abc */", "/* a{{ 'b' }}c */", true),
+        ("/* a{# b #}c */", "/* ac */", "{# b #}", true),
+    ] {
+        let raw = "SELECT COUNT$gap(x)"
+        let start = raw.find_from(anchor, 12)?
+        let span = Span { start: 12, end: 12 + rendered.len() }
+        lint_test_call_anchor(raw, "jinja", span, Span { start, end: start + anchor.len() }, generated)
+    }
+}
+
+test "LT06 retains the first loop marker between iterations sharing one expression" {
+    let off = std.json.Value.parse(r#"{"ruleConfigs":{"indentation":{"template_blocks_indent":false}}}"#)?
+    let point = Span { start: 12, end: 12 }
+    for marker in ["", "{# note #}"] {
+        let prefix = "SELECT {% for part in ['COUNT', ' (x)'] %}{{ part }}"
+        let source = "$prefix$marker{% endfor %} FROM t"
+        let expected = Span { start: prefix.len(), end: prefix.len() + marker.len() }
+        lint_test_call_anchor(source, "jinja", point, expected, !marker.is_empty(), off)
+    }
+}
+
+test "LT06 distinguishes nested closing tags from jumps with identical rendered SQL" {
+    let off = std.json.Value.parse(r#"{"ruleConfigs":{"indentation":{"template_blocks_indent":false}}}"#)?
+    let point = Span { start: 12, end: 12 }
+    for (header, inner_jumps) in [
+        ("{% for p in ['COUNT','(x)'] %}{% for a in [p] %}", false),
+        ("{% for p in [['COUNT','(x)']] %}{% for a in p %}", true),
+    ] {
+        let prefix = "SELECT $header{{ a }}"
+        let source = "$prefix{% endfor %}{% endfor %} FROM t"
+        let start = prefix.len()
+        let end = if inner_jumps { start } else { start + "{% endfor %}".len() }
+        for mode in ["jinja", "dbt"] {
+            lint_test_call_anchor(source, mode, point, Span { start, end: start }, false)
+            lint_test_call_anchor(source, mode, point, Span { start, end }, !inner_jumps, off)
+        }
+    }
+}

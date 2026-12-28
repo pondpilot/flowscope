@@ -1,0 +1,46 @@
+namespace flowscope
+
+test "T-SQL omits schema slots in statistics and index targets without hiding later names" {
+    for dialect in ["mssql", "fabric"] {
+        for table in [".t", "..t", "t"] {
+            rf_write_names("UPDATE STATISTICS $table st WITH FULLSCAN", dialect, "t st")?
+            rf_write_names("UPDATE STATISTICS $table (ix,other_ix)", dialect, "t ix other_ix")?
+            rf_write_names("CREATE STATISTICS st ON $table(a,b) WHERE y IS NOT NULL AND k IN (1,2) WITH SAMPLE 10 PERCENT",
+                           dialect, "st t a b y k")?
+            rf_write_names("CREATE INDEX ix ON $table(x ASC) INCLUDE (a,b) WHERE y IS NULL WITH (SORT_IN_TEMPDB=ON) ON ps(z)",
+                           dialect, "ix t x a b y ps z")?
+        }
+        rf_write_names("CREATE CLUSTERED COLUMNSTORE INDEX ix ON dbo.tbl ORDER (id) ON ps(x)",
+                       dialect, "ix dbo tbl id ps x")?
+        rf_write_names("CREATE UNIQUE INDEX ix ON db..t (k) WITH (FILLFACTOR=80) ON fg", dialect, "ix db t k fg")?
+    }
+}
+
+test "T-SQL special indexes distinguish named paths, storage and options" {
+    for dialect in ["mssql", "fabric"] {
+        rf_write_names("CREATE PRIMARY XML INDEX px ON dbo.docs(body) WITH (XML_COMPRESSION = ON)",
+                       dialect, "px dbo docs body")?
+        rf_write_names("CREATE XML INDEX ix ON docs(body) USING XML INDEX px FOR (title)",
+                       dialect, "ix docs body px title")?
+        let xml = "CREATE SELECTIVE XML INDEX ix ON docs(body) WITH XMLNAMESPACES ('urn:test' AS ns) FOR (title = '/ns:doc/title' AS XQUERY 'xs:string' SINGLETON, rank = '/rank' AS SQL INT)"
+        rf_write_names(xml, dialect, "ix docs body ns title rank")?
+        let spatial = "CREATE SPATIAL INDEX sx ON maps(g) USING GEOMETRY_GRID WITH (BOUNDING_BOX = (XMIN=-10.5, YMIN=0, XMAX=10, YMAX=14)) ON fg"
+        rf_write_names(spatial, dialect, "sx maps g fg")?
+    }
+    let json = "CREATE JSON INDEX j ON docs(payload) FOR ('$.a', '$.b') WITH (OPTIMIZE_FOR_ARRAY_SEARCH = ON)"
+    rf_write_names(json, "mssql", "j docs payload")?
+    let vector = "CREATE VECTOR INDEX v ON docs(embedding) WITH (METRIC='cosine', TYPE='diskann') ON ps(x)"
+    rf_write_names(vector, "mssql", "v docs embedding ps x")?
+}
+
+test "RF uses the lint assignment grammar before OUTPUT and retains each DML input scope" {
+    let sql = "UPDATE a SET k = k=k OUTPUT inserted.id INTO audit_log(id) FROM a JOIN b ON b.k=a.k"
+    for dialect in ["mssql", "fabric"] {
+        let cfg = r#"{"RF06":{"prefer_quoted_identifiers":true}}"#
+        let refs = lint_test_findings(sql, dialect, "LINT_RF_006", cfg)?
+        assert refs.len() == 13
+        rf_write_names(sql, dialect, "a k k k id audit_log id a b b k a k")?
+        let target = "UPDATE t SET x=1 OUTPUT inserted.id INTO db..log_table(id)"
+        rf_write_names(target, dialect, "t x id db log_table id")?
+    }
+}

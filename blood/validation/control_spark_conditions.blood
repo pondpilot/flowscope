@@ -1,0 +1,120 @@
+namespace flowscope
+
+priv fn val_spark_sqlstate(mut p: ValParser) -> str fails { ValError } {
+    val_need(mut p, "SQLSTATE")?
+    let _ = val_take(mut p, "VALUE")
+    let start = p.i
+    let state = ""
+    while p.i < p.t.len() && val_spark_string(p.t[p.i]) {
+        state.push(val_spark_literal_text(p.t[p.i]))
+        p.i += 1
+    }
+    if p.i == start { fail val_expected(p, "SQLSTATE string") }
+    // Catalyst checks the reserved XX prefix before folding case.
+    let valid = state.len() == 5 && !state.starts_with("00") && !state.starts_with("01") && !state.starts_with("XX")
+    for i in 0..state.len() {
+        if !std.text.is_ascii_alnum(state.byte(i)) { valid = false; break }
+    }
+    if !valid { fail ValError { text: "Invalid SQLSTATE value", offset: .Some(p.t[start].start) } }
+    upper(state)
+}
+
+priv fn val_spark_condition_declared(p: ValParser, name: str) -> bool {
+    for scope in p.spark_scopes {
+        if scope.kind == .Block && scope.conditions.contains(name) { return true }
+    }
+    false
+}
+
+// A named condition is one identifier. A built-in error can also have
+// a subclass, for example UNRESOLVED_COLUMN.WITH_SUGGESTION.
+priv fn val_spark_condition_name(name: str, subclass: bool = false) -> bool {
+    if name.is_empty() { return false }
+    let dot = false
+    for i in 0..name.len() {
+        if name.byte(i) == '_' || std.text.is_ascii_alnum(name.byte(i)) { continue }
+        if !subclass || dot || i == 0 || name.byte(i) != '.' { return false }
+        dot = true
+    }
+    true
+}
+
+priv fn val_spark_condition(mut p: ValParser) fails { ValError } {
+    if p.spark_scopes.is_empty() || p.spark_scopes[p.spark_scopes.len() - 1].kind != .Block {
+        fail val_expected(p, "a condition declaration inside BEGIN")
+    }
+    let start = p.i
+    let name = val_spark_script_name(mut p)?
+    if !val_spark_condition_name(name) { fail ValError { text: "Invalid condition name", offset: .Some(p.t[start].start) } }
+    if val_spark_condition_declared(p, name) {
+        fail ValError { text: "Duplicate condition in scope", offset: .Some(p.t[start].start) }
+    }
+    val_need(mut p, "CONDITION")?
+    if val_take(mut p, "FOR") { let _ = val_spark_sqlstate(mut p)? }
+    let block = p.spark_scopes.len() - 1
+    let _ = p.spark_scopes[block].conditions.insert(name)
+}
+
+// Built-in error classes can be qualified. Resolve the spelling to
+// detect duplicates, leaving the version-specific catalog to Spark.
+priv fn val_spark_handler_name(mut p: ValParser) -> str fails { ValError } {
+    let first = p.i
+    let name = ""
+    loop {
+        let start = p.i
+        val_spark_static_part(mut p, true)?
+        if p.i == start + 1 { name.push(unquote(p.t[start].text)) }
+        else {
+            let parts = val_spark_literal_parts(p.t, start + 1, p.i - 1, p.dialect, true)
+            for part in parts { name.push(unquote(part.text)) }
+        }
+        if !val_take(mut p, ".") { break }
+        name.push(".")
+    }
+    if !val_spark_condition_name(name, true) {
+        fail ValError { text: "Invalid handler condition name", offset: .Some(p.t[first].start) }
+    }
+    upper(name)
+}
+
+priv fn val_spark_handler(mut p: ValParser) fails { ValError } {
+    if p.level == 1 { fail val_expected(p, "a handler inside a script") }
+    p.i += 1
+    val_need(mut p, "HANDLER")?
+    val_need(mut p, "FOR")?
+    let states: Set<str> = []
+    let names: Set<str> = []
+    let exception = false
+    let missing = false
+    loop {
+        let start = p.i
+        let duplicate = false
+        if val_take(mut p, "SQLEXCEPTION") {
+            duplicate = exception
+            exception = true
+        } else if val_pair(mut p, "NOT", "FOUND") {
+            duplicate = missing
+            missing = true
+        } else if val_matches(p, "SQLSTATE") && (val_next_is(p, "VALUE") ||
+            p.i + 1 < p.t.len() && val_spark_string(p.t[p.i + 1]) || !val_spark_condition_declared(p, "SQLSTATE")) {
+            duplicate = !states.insert(val_spark_sqlstate(mut p)?)
+        } else {
+            if val_matches(p, "NOT") && !val_spark_condition_declared(p, "NOT") { fail val_expected(p, "NOT FOUND") }
+            duplicate = !names.insert(val_spark_handler_name(mut p)?)
+        }
+        if duplicate { fail ValError { text: "Duplicate handler condition", offset: .Some(p.t[start].start) } }
+        if (exception || missing) && (!names.is_empty() || !states.is_empty()) {
+            fail ValError { text: "SQLEXCEPTION and NOT FOUND cannot be mixed with other conditions", offset: .Some(p.t[start].start) }
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    // A handler accepts a single SQL statement, an assignment or a
+    // complete BEGIN block. Other control flow belongs inside that block.
+    if val_spark_script_label(p) {
+        if val_at(p.t, val_spark_after_name(p, p.i) + 1) != "BEGIN" { fail val_expected(p, "a handler block") }
+    } else if (val_key(p) is "IF" | "CASE" | "WHILE" | "REPEAT" | "LOOP" | "FOR" | "LEAVE" | "ITERATE") ||
+        val_matches(p, "DECLARE") && (val_spark_declaration_kind(p, p.i + 1) is .Handler | .Condition) {
+        fail val_expected(p, "a handler statement or BEGIN block")
+    }
+    val_script_statement(mut p)?
+}

@@ -22,6 +22,7 @@
 ## Development
 
 - [Workspace and checks](workspace-structure.md)
+- [SQLGlot and SQLFluff comparisons](dialect-parity.md)
 - [Compatibility results](../blood/PARITY.md) and [performance](../blood/benchmark/README.md)
 - [Publishing the npm package and CLI](publishing.md)
 

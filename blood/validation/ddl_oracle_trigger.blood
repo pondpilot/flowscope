@@ -1,0 +1,80 @@
+namespace flowscope
+
+priv fn val_oracle_trigger(mut p: ValParser) fails { ValError } {
+    val_if_not_exists(mut p)
+    val_name(mut p)?
+    val_oracle_sharing(mut p)?
+    if val_pair(mut p, "DEFAULT", "COLLATION") { val_ident(mut p)? }
+    let compound = val_take(mut p, "FOR")
+    if !compound && !val_take(mut p, "BEFORE") && !val_take(mut p, "AFTER") &&
+        !val_pair(mut p, "INSTEAD", "OF") { fail val_expected(p, "trigger timing") }
+    loop {
+        if val_take(mut p, "UPDATE") {
+            if val_take(mut p, "OF") { val_ddl_name_list(mut p)? }
+        } else if !val_take(mut p, "INSERT") && !val_take(mut p, "DELETE") {
+            fail val_expected(p, "INSERT, UPDATE or DELETE")
+        }
+        if !val_take(mut p, "OR") { break }
+    }
+    val_need(mut p, "ON")?
+    if val_pair(mut p, "NESTED", "TABLE") {
+        val_name(mut p)?
+        val_need(mut p, "OF")?
+    }
+    val_name(mut p)?
+    if val_take(mut p, "REFERENCING") {
+        let start = p.i
+        while val_key(p) is "NEW" | "OLD" | "PARENT" {
+            p.i += 1
+            let _ = val_take(mut p, "AS")
+            val_ident(mut p)?
+        }
+        if p.i == start { fail val_expected(p, "trigger correlation name") }
+    }
+    if !compound && val_pair(mut p, "FOR", "EACH") { val_need(mut p, "ROW")? }
+    if val_take(mut p, "FORWARD") || val_take(mut p, "REVERSE") { val_need(mut p, "CROSSEDITION")? }
+    else { let _ = val_take(mut p, "CROSSEDITION") }
+    if val_take(mut p, "FOLLOWS") || val_take(mut p, "PRECEDES") { val_ddl_name_list(mut p)? }
+    if !val_take(mut p, "DISABLE") { let _ = val_take(mut p, "ENABLE") }
+    if val_take(mut p, "WHEN") { val_check_expr(mut p)? }
+    if compound { val_oracle_compound_trigger(mut p)? }
+    else if val_matches(p, "CALL") { val_statement(mut p)? }
+    else if val_key(p) is "BEGIN" | "DECLARE" { val_oracle_block(mut p)? }
+    else { fail val_expected(p, "trigger body") }
+}
+
+// Each timing section owns its semicolon. The final END and optional
+// trigger name belong to the compound trigger, outside the last section.
+priv fn val_oracle_compound_trigger(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "COMPOUND")?
+    val_need(mut p, "TRIGGER")?
+    while p.i < p.t.len() && !(val_key(p) is "BEFORE" | "AFTER" | "INSTEAD" | "END") {
+        val_oracle_declaration(mut p)?
+    }
+    let sections = p.i
+    while val_key(p) is "BEFORE" | "AFTER" | "INSTEAD" {
+        let timing = val_key(p).to_owned()
+        p.i += 1
+        if timing == "INSTEAD" { val_need(mut p, "OF")? }
+        let row = val_oracle_timing_row(mut p)?
+        val_need(mut p, "IS")?
+        val_need(mut p, "BEGIN")?
+        val_begin_block(mut p)?
+        if val_key(p) != timing { fail val_expected(p, timing) }
+        p.i += 1
+        if timing == "INSTEAD" { val_need(mut p, "OF")? }
+        if row != val_oracle_timing_row(mut p)? { fail val_expected(p, "matching timing point") }
+        if val_kind(p, "batch") { fail val_expected(p, ";") }
+        val_need(mut p, ";")?
+    }
+    if p.i == sections { fail val_expected(p, "trigger timing section") }
+    val_need(mut p, "END")?
+    if val_ident_at(p) { val_name(mut p)? }
+}
+
+priv fn val_oracle_timing_row(mut p: ValParser) -> bool fails { ValError } {
+    if val_take(mut p, "STATEMENT") { return false }
+    val_need(mut p, "EACH")?
+    val_need(mut p, "ROW")?
+    true
+}

@@ -1,0 +1,264 @@
+namespace flowscope
+
+// A routine signature can contain named arguments, argument modes or
+// just the overload's types. Parse one type at a time, skipping defaults
+// until the next comma at the declaration's depth.
+priv fn cp_signature(t: [Token], open: u64, dialect: str, mut words: Map<u64, CpWord>,
+    named: bool = false) -> u64 {
+    if val_at(t, open) != "(" { return open }
+    let end = cp_group_end(t, open)
+    let i = open + 1
+    while i < end {
+        let at = i
+        i += 1
+        if t[at].depth != t[open].depth + 1 || !t[at].ident() { continue }
+        if t[at].word("DEFAULT") { words.insert(t[at].start, .Keyword) }
+        if !(t[at - 1].text is "(" | ",") { continue }
+        if t[at].word("TABLE") && val_at(t, i) == "(" {
+            words.insert(t[at].start, .Keyword)
+            cp_mark_words(t[i..cp_group_end(t, i)], .Type, mut words)
+            continue
+        }
+        let first = at
+        if t[first].upper is "IN" | "OUT" | "INOUT" | "VARIADIC" {
+            // MySQL uses a dedicated parameter_direction segment.
+            words.insert(t[first].start, if dialect is "mysql" | "mariadb" { .Protected } else { .Keyword })
+            first += 1
+        }
+        if first >= end || !t[first].ident() { continue }
+        let next = val_at(t, first + 1)
+        let p = ValParser { sql: "", t, i: first, dialect }
+        if named || (dialect_family(dialect) == "mssql" && t[first].text.starts_with("@")) ||
+            ((try val_type(mut p)).is_ok() && p.i == first + 1 && p.i < end &&
+            t[p.i].ident() && !(next is "DEFAULT" | "READONLY")) {
+            let name: CpWord = if dialect == "databricks" && named { .Identifier } else { .Protected }
+            words.insert(t[first].start, name)
+            first += 1
+            if (next is "AS" | "IN" | "OUT" | "INOUT" | "VARIADIC") ||
+                (dialect == "snowflake" && (next is "INPUT" | "OUTPUT")) {
+                words.insert(t[first].start, .Keyword)
+                first += 1
+            }
+        }
+        if first >= end { continue }
+        if dialect == "snowflake" && t[first].word("TABLE") && val_at(t, first + 1) == "(" {
+            // A data metric function receives a named table argument,
+            // whose column parameters each carry their own data type.
+            words.insert(t[first].start, .Keyword)
+            i = cp_snow_table_argument(t, first + 1, mut words)
+            continue
+        }
+        if dialect == "bigquery" && t[first].word("ANY") && val_at(t, first + 1) == "TYPE" {
+            // Scalar UDF signatures use the dedicated ANY TYPE parameter
+            // mode. Table functions instead parse it as a column datatype.
+            cp_mark_words(t[first..first + 2], .Keyword, mut words)
+            i = first + 2
+            continue
+        }
+        let path = cp_path_end(t, first)
+        if val_at(t, path) == "%" && val_at(t, path + 1) == "TYPE" {
+            cp_mark_words(t[first..path], .Identifier, mut words)
+            words.insert(t[path + 1].start, .Keyword)
+            i = path + 2
+        } else { i = std.num.max(i, cp_declared_type(t, first, dialect, mut words)) }
+    }
+    end
+}
+
+priv fn cp_schema_header(t: [Token], dialect: str, mut words: Map<u64, CpWord>) {
+    let p = ValParser { sql: "", t, i: 1, dialect }
+    let create = t[0].word("CREATE") || (dialect == "flink" && t[0].word("REPLACE")) ||
+        (dialect == "snowflake" && t[0].word("DEFINE"))
+    if create && (try val_create_prefix(mut p)).is_err() { return }
+    if dialect == "databricks" && val_key(p) == "PRIVATE" &&
+        (val_next(p) is "STREAMING" | "MATERIALIZED") { p.i += 2 }
+    if dialect == "bigquery" && val_key(p) == "TABLE" && val_next(p) == "FUNCTION" { p.i += 1 }
+    if dialect == "redshift" && (val_key(p) is "MASKING" | "RLS") && val_next(p) == "POLICY" { p.i += 1 }
+    if !create {
+        while val_key(p) is "TEMPORARY" | "MATERIALIZED" | "EXTERNAL" | "DYNAMIC" | "ICEBERG" | "FOREIGN" {
+            p.i += 1
+        }
+        if dialect == "flink" && val_key(p) == "SYSTEM" && val_next(p) == "FUNCTION" { p.i += 1 }
+    }
+    if dialect == "snowflake" {
+        if (val_key(p) == "EVENT" && val_next(p) == "TABLE") ||
+            (val_key(p) == "AGGREGATE" && val_next(p) == "FUNCTION") { p.i += 1 }
+        let snow = val_snow_object_kind(mut p)
+        if !snow.is_empty() {
+            cp_snow_object(t, snow, p.i, mut words)
+            return
+        }
+    }
+    let kind = val_at(t, p.i)
+    let foreign = dialect == "postgres" && p.i > 1 && t[p.i - 1].word("FOREIGN")
+    let table_function = dialect == "bigquery" && create && kind == "FUNCTION" && t[p.i - 1].word("TABLE")
+    let routine = kind is "FUNCTION" | "PROCEDURE" | "PROC" | "AGGREGATE" | "ROUTINE" | "MACRO"
+    if !routine && !(kind == "LOGIN" && dialect_family(dialect) == "mssql") &&
+        !(dialect == "ansi" && kind == "MODEL") &&
+        !(dialect == "flink" && (kind is "MODEL" | "CONNECTION" | "CATALOG")) &&
+        !(dialect == "redshift" && (kind is "GROUP" | "DATASHARE" | "MODEL")) &&
+        !(kind is "TABLE" | "VIEW" | "INDEX" | "TYPE" | "SCHEMA" | "DATABASE" | "ROLE" |
+        "USER" | "SEQUENCE" | "TRIGGER" | "STAGE" | "TASK" | "STREAM" | "PUBLICATION" | "DOMAIN" |
+        "POLICY" | "SYNONYM" | "WAREHOUSE" | "PROJECTION" | "EVENT" | "SERVER" | "EXTENSION" | "COLLATION" |
+        "FLOW" | "DICTIONARY") { return }
+    p.i += 1
+    if kind == "INDEX" && !(dialect is "mysql" | "mariadb") { let _ = val_take(mut p, "CONCURRENTLY") }
+    if create { val_if_not_exists(mut p) } else { let _ = val_pair(mut p, "IF", "EXISTS") }
+    if t[0].word("ALTER") { let _ = val_take(mut p, "ONLY") }
+    cp_mark_words(t[..p.i], .Keyword, mut words)
+    if p.i >= t.len() || (kind == "INDEX" && val_key(p) == "ON") ||
+        (kind == "SCHEMA" && val_key(p) == "AUTHORIZATION") { return }
+    if kind == "TYPE" && dialect_family(dialect) != "mssql" && !(dialect == "ansi" && t[0].word("DROP")) {
+        let after = cp_declared_type(t, p.i, dialect, mut words)
+        if dialect == "postgres" && t[0].word("DROP") {
+            let next = after
+            while val_at(t, next) == "," {
+                next = cp_declared_type(t, next + 1, dialect, mut words)
+            }
+        } else if dialect == "postgres" && create && val_at(t, after) == "AS" &&
+            val_at(t, after + 1) == "RANGE" && val_at(t, after + 2) == "(" {
+            cp_mark_words(t[after..after + 2], .Keyword, mut words)
+            cp_mark_words(t[after + 2..cp_group_end(t, after + 2)], .Protected, mut words)
+        } else if dialect == "duckdb" && create && val_at(t, after) == "AS" {
+            let _ = cp_declared_type(t, after + 1, dialect, mut words)
+        } else if dialect_family(dialect) == "postgres" && create && val_at(t, after) == "AS" &&
+            val_at(t, after + 1) == "(" {
+            cp_mark_words(t[after + 1..cp_group_end(t, after + 1)], .Protected, mut words)
+        }
+        return
+    }
+    let proc_name = kind == "PROCEDURE" && ((dialect is "databricks" | "bigquery") ||
+        (t[0].word("DROP") && (dialect is "mysql" | "mariadb")))
+    let role: CpWord = if routine && !proc_name && dialect_family(dialect) != "mssql" { .Function } else { .Identifier }
+    let after = if dialect == "bigquery" && (table_function || (kind is "TABLE" | "VIEW")) {
+        cp_bigquery_name(t, p.i, mut words)
+    } else if dialect == "duckdb" && kind == "TABLE" && t[p.i].kind == "string" {
+        p.i + 1
+    } else if dialect == "databricks" && (kind is "TABLE" | "VIEW") {
+        cp_spark_schema_name(t, p.i, mut words)
+    } else if dialect == "snowflake" && !routine {
+        cp_snow_name(t, p.i, mut words)
+    } else if (dialect is "snowflake" | "databricks") && val_key(p) == "IDENTIFIER" && val_next(p) == "(" {
+        words.insert(t[p.i].start, .Keyword)
+        cp_group_end(t, p.i + 1)
+    } else if words.lookup(t[p.i].start) == .Some(CpWord.Keyword) && val_next(p) == "." &&
+        dialect_family(dialect) == "databricks" { cp_path_end(t, p.i) }
+    else { cp_object_name(t, p.i, role, mut words) }
+    if dialect == "redshift" { cp_redshift_object(t, kind, after, mut words) }
+    if kind == "MODEL" && dialect == "ansi" && val_at(t, after) == "OPTIONS" && val_at(t, after + 1) == "(" {
+        words.insert(t[after].start, .Keyword)
+        cp_option_keys(t, after + 1, .Protected, mut words)
+    }
+    if kind == "SEQUENCE" && (dialect == "db2" || dialect_family(dialect) == "postgres") {
+        // AS type is one of the sequence options and can follow START,
+        // INCREMENT or CYCLE. An owner name can itself contain a dot.
+        for i in after..t.len() {
+            if t[i].depth == t[0].depth && t[i].word("AS") && t[i - 1].text != "." {
+                words.insert(t[i].start, .Keyword)
+                let _ = cp_declared_type(t, i + 1, dialect, mut words)
+                break
+            }
+        }
+    }
+    if dialect == "duckdb" { cp_duck_object(t, kind, after, mut words) }
+    if dialect == "vertica" && create && kind == "PROJECTION" { cp_vertica_projection(t, after, mut words) }
+    if routine {
+        if proc_name && dialect == "bigquery" && after > p.i { words.insert(t[after - 1].start, .Protected) }
+        if dialect == "bigquery" && kind == "FUNCTION" {
+            cp_bigquery_function(t, p.i, after, table_function, mut words)
+            return
+        }
+        // Spark requires parameter names. Its strict type grammar rejects
+        // a parameter name as a standalone type, even in an overload.
+        let named = create && (dialect == "bigquery" || dialect_family(dialect) == "mssql" || proc_name ||
+            (dialect == "sparksql" && kind == "FUNCTION"))
+        if dialect_family(dialect) == "postgres" {
+            cp_pg_routines(t, after, dialect, kind == "AGGREGATE", mut words)
+        } else if dialect_family(dialect) == "mssql" && (kind is "PROCEDURE" | "PROC") &&
+            (val_at(t, after) != "(" || val_at(t, after + 1).starts_with("@")) {
+            let first = if val_at(t, after) == "(" { after + 1 } else { after }
+            cp_mssql_parameters(t, first, dialect, mut words)
+        } else { let _ = cp_signature(t, after, dialect, mut words, named) }
+    } else if create && (kind is "TABLE" | "VIEW" | "DICTIONARY") {
+        let open = after
+        if dialect == "teradata" {
+            p.i = after
+            while val_take(mut p, ",") {
+                let at = p.i
+                if (try val_teradata_attribute(mut p)).is_err() { break }
+                cp_mark_words(t[at..p.i], .Keyword, mut words)
+                if t[at].word("MAP") { let _ = cp_object_name(t, at + 2, .Identifier, mut words) }
+            }
+            open = p.i
+        } else if (val_at(t, after) is "PARTITION" | "ON" | "LIKE" | "ILIKE" | "CLONE") ||
+            (dialect == "snowflake" && val_at(t, after) != "(") {
+            if val_at(t, after) == "LIKE" && dialect == "flink" {
+                let end = cp_object_name(t, after + 1, .Identifier, mut words)
+                if val_at(t, end) == "(" { cp_mark_words(t[end..cp_group_end(t, end)], .Keyword, mut words) }
+                return
+            }
+            if kind == "VIEW" && dialect == "snowflake" {
+                // Materialized views allow a column list after governance
+                // clauses and properties with the same grammar as a table.
+                let layout = ValParser { t, i: after, sql: "", dialect, lint_extensions: true }
+                if (try val_snow_table_layout(mut layout, false)) is .Ok(body) { open = body.open }
+            } else { open = ddl_column_list(std.slice.to_vec(t), after, dialect) }
+            if dialect == "snowflake" && open < t.len() && open > after && t[open - 1].kind == "word" &&
+                t[open - 2].text == "=" && !(t[open - 1].upper is "TRUE" | "FALSE" | "NULL") {
+                words.insert(t[open - 1].start, .Identifier)
+            }
+        }
+        if kind == "TABLE" && dialect_family(dialect) == "databricks" &&
+            cp_spark_create_query(t, open, dialect, mut words) { return }
+        let names_only = kind == "VIEW" && dialect_family(dialect) != "databricks" && dialect != "bigquery"
+        if open < t.len() { cp_columns(t, open, dialect, names_only, mut words, foreign) }
+        if kind == "TABLE" && (dialect is "mysql" | "mariadb") && val_at(t, open) == "(" {
+            let end = cp_group_end(t, open)
+            if end > open { cp_mysql_create_options(t, end, dialect, mut words) }
+        }
+    } else if t[0].word("ALTER") && kind == "TABLE" {
+        cp_alter_columns(t, after, dialect, mut words)
+        if dialect == "snowflake" && val_at(t, 1) == "TABLE" && (val_at(t, after) is "SET" | "UNSET") {
+            cp_snow_settings(t, after, kind, mut words)
+        }
+    } else if create && kind == "DOMAIN" {
+        let at = if val_at(t, after) == "AS" { after + 1 } else { after }
+        let _ = cp_declared_type(t, at, dialect, mut words)
+    } else if create && kind == "TYPE" && val_at(t, after) == "FROM" {
+        let end = cp_declared_type(t, after + 1, dialect, mut words)
+        if dialect_family(dialect) == "mssql" {
+            let nullable = if val_at(t, end) == "NOT" { end + 1 } else { end }
+            if val_at(t, nullable) == "NULL" { cp_mark_words(t[end..nullable + 1], .Keyword, mut words) }
+        }
+    }
+}
+
+// BigQuery and Spark declare SQL identifiers. MySQL and Snowflake
+// variable spellings are separate tokens in the grammar.
+priv fn cp_variable_declaration(t: [Token], start: u64, dialect: str, mut words: Map<u64, CpWord>) {
+    if dialect == "snowflake" { cp_snow_declarations(t, start, mut words); return }
+    let family = dialect_family(dialect)
+    let p = ValParser { sql: "", t, i: start + 1, dialect }
+    if family == "databricks" {
+        if (val_key(p) is "CONTINUE" | "EXIT") && val_next(p) == "HANDLER" {
+            words.insert(t[start].start, .Keyword)
+            cp_spark_handler(t, p.i, mut words)
+            return
+        }
+        let _ = val_pair(mut p, "OR", "REPLACE")
+        let _ = val_take(mut p, "VARIABLE")
+    }
+    cp_mark_words(t[start..p.i], .Keyword, mut words)
+    if family == "mysql" && (val_key(p) is "CONTINUE" | "EXIT" | "UNDO") { return }
+    let role: CpWord = if (family is "bigquery" | "databricks") ||
+        (family == "mysql" && (val_next(p) is "CURSOR" | "CONDITION")) { .Identifier } else { .Protected }
+    while p.i < t.len() && (t[p.i].ident() || t[p.i].text.starts_with("@")) {
+        words.insert(t[p.i].start, role)
+        p.i += 1
+        if !val_take(mut p, ",") { break }
+    }
+    if val_key(p) == "AS" { words.insert(t[p.i].start, .Keyword); p.i += 1 }
+    if val_key(p) is "DEFAULT" | "TABLE" | "CONDITION" | "EXCEPTION" | "FOR" { return }
+    if val_key(p) == "CURSOR" { return }
+    let _ = cp_declared_type(t, p.i, dialect, mut words)
+}

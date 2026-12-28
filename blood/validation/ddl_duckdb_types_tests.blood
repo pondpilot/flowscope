@@ -1,0 +1,215 @@
+namespace flowscope
+
+test "DuckDB enum, declared and cast types share bounded constant array dimensions" {
+    for length in ["", "0", "-0", "1_000", "(2)", "(- -3)", "9223372036854775807"] {
+        let suffix = "[$length] ARRAY[3][]"
+        check_val_accept("CREATE TYPE moods AS ENUM ('a', 'b')$suffix", "duckdb")
+        check_val_accept("CREATE TABLE t (a INT$suffix)", "duckdb")
+        check_val_accept("SELECT CAST(x AS VARCHAR$suffix), y::INT$suffix FROM t", "duckdb")
+    }
+    for length in ["-1", "-(1)", "+1", "1+2", "1.2", "1e2", "10L", "'2'", "?", "x",
+        "9223372036854775808", "-9223372036854775808", "18446744073709551616"] {
+        for sql in [
+            "CREATE TYPE moods AS ENUM ('one') ARRAY[$length]",
+            "CREATE TABLE t (a INT[$length])",
+            "SELECT CAST(x AS INT[$length]) FROM t",
+        ] { assert (try parse_sql_with_dialect(sql, "duckdb")).is_err() }
+    }
+    check_val_accept("SELECT custom ARRAY[3] 'abc', custom[(2)] 'xy'", "duckdb")
+    check_val_accept("CREATE TYPE n AS INTEGER ARRAY ARRAY[2][] ARRAY", "duckdb")
+    check_val_accept("CREATE SEQUENCE s INCREMENT -9223372036854775808", "duckdb")
+    check_val_accept("SELECT NULL::INT[2]", "postgres")
+    check_val_error("SELECT NULL::INT[(2)]", "postgres", "Expected: ], found: (")
+    check_val_error("SELECT NULL::INT[1_0]", "postgres", "Expected: ], found: 1_0")
+    check_val_error("SELECT NULL::INT[-1]", "generic", "Expected: ], found: -")
+    let deep = "(".repeat(60)
+    let close = ")".repeat(60)
+    check_val_error("CREATE TABLE t(x INT[${deep}1$close])", "duckdb", "recursion limit exceeded")
+}
+
+test "DuckDB generated and CHECK probes leave subqueries enabled for later fields" {
+    let sql = "CREATE TABLE t (i INT, j AS (i+1), CHECK(j>0), k INT DEFAULT (SELECT 1)); SELECT (SELECT k FROM t)"
+    assert parse_sql_with_dialect(sql, "duckdb")?.len() == 2
+    for expr in ["((SELECT 1))", "(coalesce((SELECT 1),2))", "(i IN (SELECT id FROM src))", "(i = ANY [1,2])"] {
+        let p = ValParser { sql: expr, t: lex(expr, "duckdb"), dialect: "duckdb" }
+        assert (try val_stored_column_expr(mut p)).is_err()
+        assert p.expression_context == .Ordinary
+        p.i = 0
+        p.level = 0
+        val_check_expr(mut p)?
+        assert p.i == p.t.len()
+    }
+}
+
+test "DuckDB generated columns distinguish a qualified reference from field access and a routine" {
+    for expression in [
+        "\"s.a\"", "(s).a", "(s).a.b", "(\"s\").\"a\"", "s[1].\"a\"", "s.a.f()", "s.abs()",
+        "main.\"f\"(s)", "main.abs(s)", "main.f(s).a", "s::schema.ty", "main.ty 'abc'", "s.*",
+    ] { check_val_accept("CREATE TABLE t (s STRUCT(a INT), y AS ($expression))", "duckdb") }
+    for expression in [
+        "s.a", "s.\"a.b\"", "\"s\".\"a\"", "s.a[1]", "db.t.s", "main.f(s.a)",
+        "coalesce(main.abs(s.\"a\"),0)", "CAST(t.s AS INTEGER)", "list_transform([s], x -> x.a)",
+    ] {
+        for column in ["y AS ($expression)", "y INT GENERATED ALWAYS AS ($expression) VIRTUAL"] {
+            assert (try parse_sql_with_dialect("CREATE TABLE t(s STRUCT(a INT), $column)", "duckdb")).is_err()
+        }
+        check_val_accept("CREATE TABLE t(s STRUCT(a INT), CHECK($expression))", "duckdb")
+    }
+    check_val_accept("CREATE TABLE t(s INT CHECK(t.s>0), y AS (s+1), z INT DEFAULT t.s)", "duckdb")
+    let sql = "(coalesce(main.abs(s.\"a\"),0))"
+    let p = ValParser { sql, t: lex(sql, "duckdb"), dialect: "duckdb" }
+    assert (try val_stored_column_expr(mut p)).is_err()
+    assert p.expression_context == .Ordinary
+    p.i = 0
+    p.level = 0
+    val_stored_column_expr(mut p, true)?
+    assert p.expression_context == .Ordinary && p.i == p.t.len()
+}
+
+test "DuckDB type aliases and column declarations check complete constant modifiers" {
+    for (sql, kind) in [
+        ("CREATE TYPE ll AS main.mytype(1, 'v', NULL, TRUE, -2, 1.5, (FALSE), ((-4)),)", "CREATE_TYPE"),
+        ("CREATE TYPE aliases AS text() ARRAY[4]", "CREATE_TYPE"),
+        ("CREATE TYPE coordinate AS GEOMETRY('EPSG:4326')", "CREATE_TYPE"),
+        ("CREATE TYPE coordinate AS GEOMETRY((1))", "CREATE_TYPE"),
+        ("CREATE TYPE bins AS ENUM (('happy'),('sad'))[]", "CREATE_TYPE"),
+        ("CREATE TYPE bins AS ENUM ((SELECT x FROM t))", "CREATE_TYPE"),
+        ("CREATE TABLE t(i NCHAR VARYING(12) COLLATE nocase, j NATIONAL CHAR VARYING(10), k ENUM('x',-1,'z',))", "CREATE_TABLE"),
+        ("CREATE TABLE t(i main.geometry(1,2), n \"geometry\"(1,2), j s.mytype(), k BOOLEAN)", "CREATE_TABLE"),
+        ("CREATE TABLE t (i DOUBLE PRECISION, j FLOAT(2.2), k INT8(4), l DECIMAL(18,4), m UUID('foo'))", "CREATE_TABLE"),
+        ("SELECT CAST(x AS mytype(1, FALSE, ('a'), -2.5)), 1::BIT(1+2), y::BIT VARYING(1,2,) FROM t", "SELECT"),
+        ("CREATE MACRO m(x main.mytype(1,-2)) AS x", "UNKNOWN"),
+        ("ALTER TABLE t ALTER x TYPE mytype(((1)), 'a'\n'b')", "ALTER_TABLE"),
+    ] {
+        let rows = parse_sql_with_dialect(sql, "duckdb")?
+        assert rows.len() == 1 && rows[0].kind == kind
+        assert rows[0].span == Span { start: 0, end: sql.len() }
+    }
+    for sql in [
+        "CREATE TYPE ll AS XX(a,2,3,4,5,6,7,8,9)",
+        "CREATE TYPE ll AS XX(,1)",
+        "CREATE TABLE t(i mytype(1,,2))",
+        "CREATE TYPE ll AS XX((1,2))",
+        "CREATE TYPE ll AS XX(1::int)",
+        "CREATE TYPE ll AS XX((-TRUE))",
+        "CREATE TYPE ll AS geometry()",
+        "CREATE TYPE ll AS geometry(POINT,4326)",
+        "CREATE TYPE ll AS geometry(1,)",
+        "CREATE TABLE t (i INT(4))",
+        "CREATE TABLE t (i SMALLINT(1))",
+        "CREATE TABLE t (i REAL(5))",
+        "CREATE TABLE t (i FLOAT(-1))",
+        "CREATE TABLE t (i FLOAT(2,3))",
+        "CREATE TABLE t(i VARCHAR(MAX))",
+        "CREATE TABLE t(i BOOL(x))",
+        "CREATE TABLE t(i BIT())",
+        "CREATE TABLE t(i ENUM(x))",
+        "CREATE TABLE t(i mytype(1+2))",
+        "SELECT CAST(x AS mytype(?))",
+        "SELECT CAST(x AS mytype('a',f()))",
+        "SELECT CAST(x AS mytype(X'xyz'))",
+        "ALTER TABLE t ALTER x TYPE mytype(1,-'abc')",
+    ] { assert (try parse_sql_with_dialect(sql, "duckdb")).is_err() }
+}
+
+test "DuckDB timestamp precision is bounded and depends on time zone syntax" {
+    for (sql, kind) in [
+        ("CREATE TABLE t(a TIMESTAMP(), b TIMESTAMP(10), c TIMESTAMP(1_0) WITHOUT TIME ZONE, d TIMESTAMP((3)))", "CREATE_TABLE"),
+        ("CREATE TABLE t(a TIMESTAMP(-0), b TIMESTAMP(1,), c TIMESTAMP() WITH TIME ZONE, d TIME() WITHOUT TIME ZONE)", "CREATE_TABLE"),
+        ("CREATE TYPE clock AS TIME WITH TIME ZONE", "CREATE_TYPE"),
+        ("SELECT NULL::TIMESTAMP(0), CAST(x AS TIMESTAMP(-(-3))) FROM t", "SELECT"),
+    ] {
+        let rows = parse_sql_with_dialect(sql, "duckdb")?
+        assert rows.len() == 1 && rows[0].kind == kind
+        assert rows[0].span == Span { start: 0, end: sql.len() }
+    }
+    for sql in [
+        "CREATE TABLE ts_precision(sec TIMESTAMP(99999))",
+        "CREATE TYPE bad AS TIMESTAMP(11)",
+        "CREATE TYPE bad AS TIMESTAMP(-1)",
+        "CREATE TYPE bad AS TIMESTAMP(1.0)",
+        "CREATE TYPE bad AS TIMESTAMP(1e1)",
+        "SELECT CAST(x AS TIMESTAMP(1,2))",
+        "SELECT x::TIMESTAMP(1) WITH TIME ZONE",
+        "SELECT CAST(x AS TIME(6))",
+        "CREATE TABLE t(i TIME(1) WITHOUT TIME ZONE)",
+    ] { assert (try parse_sql_with_dialect(sql, "duckdb")).is_err() }
+}
+
+test "DuckDB timestamp aliases accept empty parentheses and MAP needs both type arguments" {
+    for name in ["TIMESTAMP_S", "TIMESTAMP_MS", "TIMESTAMP_US", "TIMESTAMP_NS", "TIMESTAMPTZ_NS"] {
+        check_val_accept("SELECT CAST(NULL AS ${name}()), NULL::${name}()", "duckdb")
+        check_val_accept("CREATE TYPE clock AS ${name}()", "duckdb")
+        check_val_accept("CREATE TABLE t(x ${name}())", "duckdb")
+        for args in ["1", ",", "x"] {
+            assert (try parse_sql_with_dialect("SELECT CAST(NULL AS ${name}($args))", "duckdb")).is_err()
+            assert (try parse_sql_with_dialect("CREATE TYPE clock AS ${name}($args)", "duckdb")).is_err()
+            assert (try parse_sql_with_dialect("CREATE TABLE t(x ${name}($args))", "duckdb")).is_err()
+        }
+    }
+    check_val_accept("SELECT TIMESTAMP_NS() '2020-01-01'", "duckdb")
+    check_val_accept("CREATE TYPE lookup AS MAP(INT, INT)", "duckdb")
+    check_val_accept("CREATE TABLE t(x MAP(INT, INT))", "duckdb")
+    check_val_accept("SELECT CAST(NULL AS MAP(INT, INT))", "duckdb")
+    assert (try parse_sql_with_dialect("CREATE TABLE t(x MAP(INT))", "duckdb")).is_err()
+    assert (try parse_sql_with_dialect("SELECT CAST(NULL AS MAP(INT))", "duckdb")).is_err()
+}
+
+test "DuckDB qualified string literals use complete type names" {
+    for (sql, kind) in [
+        ("SELECT (main.ty 'value'), (db.s.\"Ty\" E'abc'), (s.select 'x')", "SELECT"),
+        ("SELECT (s.ty X'ff'), (s.ty 'a'\n'b'), (s.ty(4)[] 'x')", "SELECT"),
+        ("CREATE TABLE t(i INT, y AS (main.ty 'x'))", "CREATE_TABLE"),
+        ("SELECT s.f(i), s.f(1,2), (s.f(i)).x FROM s.t", "SELECT"),
+    ] {
+        let rows = parse_sql_with_dialect(sql, "duckdb")?
+        assert rows.len() == 1 && rows[0].kind == kind
+        assert rows[0].span == Span { start: 0, end: sql.len() }
+    }
+    for sql in [
+        "SELECT (main.ty 12)",
+        "SELECT (main.ty ?)",
+        "SELECT (s.ty TRUE)",
+        "SELECT (s.ty 'x' 'y')",
+        "SELECT (s..ty 'x')",
+        "SELECT (s.f(i) 'x')",
+        "SELECT (left.ty 'x')",
+        "SELECT (main.ty(,1)[] 'x')",
+    ] { assert (try parse_sql_with_dialect(sql, "duckdb")).is_err() }
+}
+
+test "DuckDB modifier constants and BIT expressions keep the recursion budget" {
+    let deep = "(".repeat(60)
+    let close = ")".repeat(60)
+    check_val_error("CREATE TYPE ll AS t(${deep}1$close)", "duckdb", "recursion limit exceeded")
+    check_val_error("CREATE TABLE t(a TIMESTAMP(${deep}1$close))", "duckdb", "recursion limit exceeded")
+    // Each typed BIT literal enters both a type and an expression.
+    let literals = "bit(".repeat(22)
+    let ends = ") '1'".repeat(22)
+    check_val_accept("SELECT ${literals}x$ends FROM t", "duckdb")
+    check_val_accept("SELECT CAST(x AS BIT(${literals}x$ends)) FROM t", "duckdb")
+    check_val_error("SELECT BIT(BIT(${literals}x$ends) '1') '1' FROM t", "duckdb", "recursion limit exceeded")
+    let calls = "bit(".repeat(24)
+    let quoted = "\"bit\"(".repeat(24)
+    let groups = ")".repeat(24)
+    check_val_accept("SELECT ${quoted}x$groups FROM t", "duckdb")
+    check_val_accept("SELECT CAST(x AS BIT(${quoted}x$groups)) FROM t", "duckdb")
+    check_query_lint_only("SELECT ${calls}x$groups FROM t", "duckdb")
+    check_query_lint_only("SELECT CAST(x AS BIT(${calls}x$groups)) FROM t", "duckdb")
+    check_val_accept("SELECT CAST(x AS TIME(6)), CAST(x AS TIMESTAMP(6) WITH TIME ZONE)", "postgres")
+    check_val_accept("SELECT CAST(x AS geometry(POINT,4326))", "postgres")
+}
+
+test "DuckDB interval types have unit ranges without a precision" {
+    for suffix in ["", " YEAR", " WEEK", " YEAR TO MONTH", " DAY TO SECOND", " HOUR TO MINUTE",
+        " YEARS TO MONTHS", " DAY TO HOURS", " HOURS TO SECOND", " MILLENNIA"] {
+        check_val_accept("CREATE TABLE t (span INTERVAL$suffix)", "duckdb")
+        check_val_accept("SELECT CAST(x AS INTERVAL$suffix)", "duckdb")
+    }
+    for suffix in ["(3)", " DAY(2)", " DAY TO SECOND(3)", " HOUR TO SECOND(1)", " MONTH TO YEAR",
+        " YEARS TO DAYS", " EPOCH", " NANOSECONDS"] {
+        assert (try parse_sql_with_dialect("CREATE TYPE duration AS INTERVAL$suffix", "duckdb")).is_err()
+        assert (try parse_sql_with_dialect("SELECT CAST(x AS INTERVAL$suffix)", "duckdb")).is_err()
+    }
+    check_val_accept("SELECT CAST(x AS INTERVAL DAY TO SECOND(3))", "postgres")
+}

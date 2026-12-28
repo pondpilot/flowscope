@@ -1,0 +1,520 @@
+namespace flowscope
+
+test "RF07 checks inline and named windows in the SELECT defining the alias" {
+    let options = r#"{"references.window_alias":{"force_enable":true}}"#
+    let code = "LINT_RF_007"
+    let source = "FROM a JOIN b ON a.c=b.c"
+    let sql = "SELECT a.c AS ID, SUM(b.v) OVER (PARTITION BY id ORDER BY a.id) AS s, MAX(a.x) OVER w $source WINDOW w AS (ORDER BY id)"
+    let issues = lint_test_findings(sql, "ansi", code, options)?
+    assert issues.len() == 2
+    let a = sql.find("id")?
+    let b = sql.rfind("id")?
+    assert issues[0].span == .Some(Span { start: a, end: a + 2 })
+    assert issues[1].span == .Some(Span { start: b, end: b + 2 })
+    assert issues[0].autofix.is_none()
+    for query in [
+        "SELECT a.c AS id, SUM(a.x) OVER (PARTITION BY id) FROM a",
+        "SELECT a.c AS id, MAX(b.v) OVER (ORDER BY b.id) $source ORDER BY id",
+        "SELECT a.c AS id, (SELECT SUM(s.c) OVER (ORDER BY id) FROM s) AS v $source",
+        "SELECT a.c AS \"ID\", SUM(b.v) OVER (ORDER BY \"id\", id) $source",
+    ] {
+        assert lint_test_findings(query, "ansi", code, options)?.is_empty()
+    }
+    let quoted = "SELECT a.c AS \"id\", SUM(b.v) OVER (ORDER BY \"id\") $source"
+    let match_quoted = lint_test_findings(quoted, "ansi", code, options)?
+    let at = quoted.rfind("\"id\"")?
+    assert match_quoted.len() == 1 && match_quoted[0].span == .Some(Span { start: at, end: at + 4 })
+}
+
+test "RF07 folds each class of identifier using its dialect rules" {
+    let code = "LINT_RF_007"
+    let options = r#"{"RF07":{"force_enable":true}}"#
+    for (dialect, alias, name) in [("mssql", "[id]", "[ID]"), ("bigquery", "`id`", "`ID`")] {
+        let sql = "SELECT x.a AS $alias, SUM(y.v) OVER (ORDER BY $name, id) FROM x, y"
+        let issues = lint_test_findings(sql, dialect, code, options)?
+        let at = sql.find(name)?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: at, end: at + name.len() })
+    }
+    let sql = "SELECT x.a AS id, SUM(y.v) OVER (ORDER BY ID, id) FROM x, y"
+    for dialect in ["mysql", "clickhouse"] {
+        let issues = lint_test_findings(sql, dialect, code, options)?
+        let at = sql.rfind("id")?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: at, end: at + 2 })
+    }
+}
+
+test "RF07 counts T-SQL assignment aliases and skips ordinary comparisons" {
+    let code = "LINT_RF_007"
+    let options = r#"{"RF07":{"force_enable":true}}"#
+    let suffix = "SUM(u.y) OVER (ORDER BY x) FROM t, u"
+    let matched = lint_test_findings("SELECT x = t.id, $suffix", "mssql", code, options)?
+    assert matched.len() == 1
+    assert lint_test_findings("SELECT x = ANY (SELECT id FROM v), $suffix", "mssql", code, options)?.is_empty()
+    let comparison = "SELECT x = t.id AND 1=1 AS alt, SUM(u.y) OVER (ORDER BY x, alt) FROM t, u"
+    let issues = lint_test_findings(comparison, "mssql", code, options)?
+    let start = comparison.rfind("alt")?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + 3 })
+}
+
+test "RF07 excludes value-table aliases while counting actual joined tables" {
+    let code = "LINT_RF_007"
+    let options = r#"{"RF07":{"force_enable":true}}"#
+    let query = "SELECT t.x AS id, SUM(y) OVER (ORDER BY id) FROM t"
+    for dialect in ["bigquery", "postgres", "duckdb"] {
+        let with_array = "$query CROSS JOIN UNNEST(t.v) AS v"
+        assert lint_test_findings(with_array, dialect, code, options)?.is_empty()
+        assert lint_test_findings("$with_array CROSS JOIN u", dialect, code, options)?.len() == 1
+    }
+    let series = "$query, generate_series(1,5) AS i"
+    assert lint_test_findings(series, "postgres", code, options)?.is_empty()
+    assert lint_test_findings(series, "ansi", code, options)?.len() == 1
+    let nested = "$query, fn(unnest(t.v)) AS v"
+    assert lint_test_findings(nested, "postgres", code, options)?.is_empty()
+    assert lint_test_findings("$query, (SELECT unnest(a) FROM v) AS x", "postgres", code, options)?.len() == 1
+}
+
+test "RF07 counts a value table function only outside child SELECTs and alias declarations" {
+    let config = lint_test_selection("LINT_RF_007", r#"{"RF07":{"force_enable":true}}"#)?
+    let query = "SELECT t.x AS id, SUM(y) OVER (ORDER BY id) FROM t,"
+    for (dialect, source) in [
+        ("postgres", "(VALUES (UNNEST(t.v))) AS x"), ("bigquery", "(VALUES (UNNEST(t.v))) AS x"),
+        ("postgres", "(SELECT 1 UNION VALUES (generate_series(1, 3))) AS x"),
+        ("duckdb", "(WITH q AS (VALUES (UNNEST(t.v))) SELECT 1 FROM q) AS x"),
+        ("postgres", "fn(SELECT 0, UNNEST(t.v)) AS x"),
+    ] {
+        assert lint_source("$query $source", dialect, config, .None).is_empty()
+    }
+    let start = query.rfind("id")?
+    for source in [
+        "(VALUES ((SELECT UNNEST(t.v)))) AS x", "(VALUES (1) UNION SELECT generate_series(1, 3)) AS x",
+        "fn(0, SELECT UNNEST(t.v) FROM u) AS x", "t2 AS generate_series(x)",
+        "(VALUES (1) unnest(k)) AS x", "f(1) AS v(id generate_series(10))", "f(CAST(1 AS UNNEST(10))) AS v",
+    ] {
+        let issues = lint_source("$query $source", "postgres", config, .None)
+        assert issues.len() == 1 && issues[0].code == "LINT_RF_007"
+        assert issues[0].span == .Some(Span { start, end: start + 2 })
+    }
+}
+
+test "RF07 counts the outer aliases of grouped table expressions" {
+    let config = lint_test_selection("LINT_RF_007", r#"{"RF07":{"force_enable":true}}"#)?
+    let query = "SELECT t.x AS id, SUM(y) OVER (ORDER BY id) FROM"
+    for (dialect, source) in [
+        ("ansi", "(t JOIN u ON t.y=u.y)"), ("ansi", "t, (u JOIN v ON u.a=v.a)"), ("ansi", "((SELECT 1)), v"),
+        ("ansi", "t, (VALUES (1))"), ("ansi", "((t x)) CROSS JOIN a"), ("mssql", "t, (VALUES (1) AS x)"),
+        ("postgres", "t, (VALUES (1) ORDER BY 1)"), ("clickhouse", "(VALUES (1) x) CROSS JOIN t"),
+        ("sparksql", "(VALUES (1) x AS y) CROSS JOIN t"), ("databricks", "(VALUES (1) x AS y) CROSS JOIN t"),
+    ] {
+        assert lint_source("$query $source", dialect, config, .None).is_empty()
+    }
+    let start = query.rfind("id")?
+    for (dialect, source) in [
+        ("ansi", "(t JOIN u ON t.y=u.y) JOIN v ON t.x=v.x"), ("ansi", "t JOIN (u JOIN v ON u.y=v.y) ON t.x=v.x"),
+        ("ansi", "((SELECT 1)) t, v"), ("ansi", "(VALUES (1)) CROSS JOIN t"), ("mssql", "t, (VALUES (1)) AS x"),
+        ("postgres", "t, (VALUES (1) UNION SELECT 1)"), ("snowflake", "(t) CROSS JOIN a"),
+        ("sparksql", "(VALUES (1) x LIMIT 1) CROSS JOIN t"), ("clickhouse", "(VALUES (1)) CROSS JOIN t"),
+    ] {
+        let issues = lint_source("$query $source", dialect, config, .None)
+        assert issues.len() == 1 && issues[0].code == "LINT_RF_007"
+        assert issues[0].span == .Some(Span { start, end: start + 2 })
+    }
+}
+
+test "RF07 distinguishes quoted order keys from literal values in window expressions" {
+    let options = r#"{"RF07":{"force_enable":true}}"#
+    let code = "LINT_RF_007"
+    for (dialect, alias, key) in [
+        ("athena", "\"Id\"", "\"id\""), ("hive", "`Id`", "`id`"), ("impala", "`Id`", "`id`"),
+        ("sparksql", "\"Id\"", "\"Id\""), ("databricks", "\"Id\"", "\"Id\""),
+    ] {
+        let query = "SELECT a.x AS $alias, SUM(y) OVER (PARTITION BY $alias ORDER BY COALESCE($alias,0), $key) FROM a,b"
+        let issues = lint_test_findings(query, dialect, code, options)?
+        let start = query.rfind(key)?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + key.len() })
+    }
+}
+
+test "RF07 keeps the aliases of Teradata SEL subqueries in their own scope" {
+    let code = "LINT_RF_007"
+    let options = r#"{"RF07":{"force_enable":true}}"#
+    let sql = "SEL a.id AS x, SUM(b.y) OVER (ORDER BY x) FROM a,b"
+    let issues = lint_test_findings(sql, "teradata", code, options)?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: 39, end: 40 })
+    let nested = "SELECT a.id AS x, SUM(b.y) OVER (ORDER BY (SEL x FROM y)) FROM a,b"
+    assert lint_test_findings(nested, "teradata", code, options)?.is_empty()
+}
+
+test "RF07 applies the identifier rules of the alias and the window separately" {
+    let code = "LINT_RF_007"
+    let options = r#"{"RF07":{"force_enable":true}}"#
+    for (dialect, alias, name) in [
+        ("mysql", "'Id'", "`Id`"), ("mariadb", "\"Id\"", "`Id`"), ("duckdb", "'Id'", "\"id\""),
+        ("sqlite", "'Id'", "[ID]"), ("mssql", "'ID'", "[id]"), ("ansi", "'Id'", "\"Id\""),
+        ("exasol", "id", "[ID]"),
+    ] {
+        let sql = "SELECT a.x AS $alias, SUM(b.y) OVER (PARTITION BY $name ORDER BY COALESCE($name,0)) FROM a,b"
+        assert parse_sql_with_dialect(sql, dialect)?.len() == 1
+        let issues = lint_test_findings(sql, dialect, code, options)?
+        assert issues.len() == 2
+        let start = sql.rfind(name)?
+        assert issues[1].span == .Some(Span { start, end: start + name.len() })
+    }
+    for (dialect, alias, name) in [
+        ("hive", "`Id`", "\"id\""), ("impala", "\"Id\"", "\"Id\""),
+        ("sparksql", "`Id`", "'ID'"), ("databricks", "'Id'", "\"Id\""),
+        ("sqlite", "[Id]", "'id'"), ("clickhouse", "`Id`", "'Id'"),
+    ] {
+        let sql = "SELECT a.x AS $alias, SUM(b.y) OVER (PARTITION BY $name ORDER BY COALESCE($name,0), $name DESC) FROM a,b"
+        assert parse_sql_with_dialect(sql, dialect)?.len() == 1
+        let issues = lint_test_findings(sql, dialect, code, options)?
+        let start = sql.rfind(name)?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + name.len() })
+    }
+    for (dialect, alias, name) in [
+        ("mssql", "'Id'", "[id]"), ("mysql", "'Id'", "'Id'"), ("exasol", "\"Id\"", "[Id]"),
+        ("hive", "`Id`", "\"Id\""), ("sparksql", "`Id`", "'Id'"),
+    ] {
+        let sql = "SELECT a.x AS $alias, SUM(b.y) OVER (ORDER BY $name) FROM a,b"
+        assert parse_sql_with_dialect(sql, dialect)?.len() == 1
+        assert lint_test_findings(sql, dialect, code, options)?.is_empty()
+    }
+}
+
+test "RF07 uses the original offsets inside Redshift array keys" {
+    let code = "LINT_RF_007"
+    let options = r#"{"RF07":{"force_enable":true}}"#
+    let cases: Vec<(str, u64)> = [("[id, a.id, ID], a.id", 53), ("[id, coalesce((SELECT id FROM v),id)]", 75)]
+    for (keys, last) in cases {
+        let prefix = "SELECT a.x AS id, SUM(b.y) OVER (ORDER BY $keys"
+        let unframed = "$prefix) FROM a,b"
+        let framed = "$prefix ROWS UNBOUNDED PRECEDING) FROM a,b"
+        // Redshift requires a frame for ordered SUM. SQLFluff lints both forms.
+        let strict = try parse_sql_with_dialect(unframed, "redshift")
+        assert strict is .Err(e) && e.message.contains("an explicit ROWS frame")
+        assert parse_sql_with_dialect(framed, "redshift")?.len() == 1
+        for sql in [unframed, framed] {
+            let issues = lint_test_findings(sql, "redshift", code, options)?
+            assert issues.len() == 2
+            assert issues[0].span == .Some(Span { start: 43, end: 45 })
+            assert issues[1].span == .Some(Span { start: last, end: last + 2 })
+            assert lint_test_findings(sql.replace("AS id", "AS \"id\""), "redshift", code, options)?.is_empty()
+        }
+    }
+}
+
+test "RF07 separates date parts, type names and named arguments from column references" {
+    let code = "LINT_RF_007"
+    let options = r#"{"RF07":{"force_enable":true}}"#
+    let cases: Vec<(str, str, str, u64, u64)> = [
+        ("ansi", "day", "PARTITION BY EXTRACT(day FROM day) ORDER BY day + INTERVAL '1' DAY", 64, 78),
+        ("postgres", "precision", "ORDER BY CAST(precision AS DOUBLE PRECISION), precision::DOUBLE PRECISION", 54, 86),
+        ("snowflake", "day", "ORDER BY DATEADD(day,1,day), day", 57, 63),
+        ("postgres", "id", "ORDER BY f(id => id), (SELECT id FROM v ORDER BY id)", 50, 82),
+        ("snowflake", "id", "ORDER BY id:id, transform(a.items, id -> id+1)", 42, 74),
+        ("databricks", "id", "ORDER BY struct(id AS id), CAST(b.v AS INT)", 49, 55),
+    ]
+    for (dialect, alias, window, first, last) in cases {
+        let sql = "SELECT a.x AS $alias, SUM(b.y) OVER ($window) FROM a,b"
+        assert parse_sql_with_dialect(sql, dialect)?.len() == 1
+        let issues = lint_test_findings(sql, dialect, code, options)?
+        assert issues.len() == 2
+        assert issues[0].span == .Some(Span { start: first, end: first + alias.len() })
+        assert issues[1].span == .Some(Span { start: last, end: last + alias.len() })
+    }
+}
+
+test "RF07 distinguishes type names in window literals from adjacent column references" {
+    let options = r#"{"RF07":{"force_enable":true}}"#
+    for (dialect, name, literal) in [
+        ("ansi", "id", "id '2'"), ("postgres", "id", "id 42"), ("duckdb", "id", "id NULL"),
+        ("clickhouse", "id", "id TRUE"), ("redshift", "super", "super '1'"),
+        ("mssql", "date", "date '2024-01-01'"), ("ansi", "\"id\"", "\"id\" '💡'"),
+        ("vertica", "date", "date + 1"), ("mysql", "date", "date 42"),
+        ("bigquery", "date", "date \"2\""), ("hive", "struct", "struct \"2\""),
+        ("athena", "json", "json \"2\""), ("databricks", "int", "int \"2\""),
+        ("trino", "map", "map '2'"), ("trino", "row", "row '2'"),
+        ("dremio", "int", "int '2'"), ("drill", "date", "date 42"),
+        ("druid", "bigint", "bigint NULL"), ("solr", "text", "text '2'"),
+    ] {
+        let sql = "SELECT a.x AS $name, SUM(b.y) OVER (PARTITION BY $literal ORDER BY $name) FROM a,b"
+        let issues = lint_test_findings(sql, dialect, "LINT_RF_007", options)?
+        let start = sql.rfind(name)?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + name.len() })
+    }
+    let sql = "SELECT a.x AS id, SUM(b.y) OVER (PARTITION BY coalesce(id '2', id) ORDER BY id) FROM a,b"
+    let issues = lint_test_findings(sql, "ansi", "LINT_RF_007", options)?
+    assert issues.len() == 2 && issues[0].span == .Some(Span { start: 63, end: 65 })
+    assert issues[1].span == .Some(Span { start: 76, end: 78 })
+    for (dialect, name, value) in [
+        ("mssql", "id", "'2'"), ("snowflake", "bool", "'2'"), ("postgres", "row", "'2'"),
+        ("trino", "string", "'2'"), ("ansi", "date", "\"2\""), ("mysql", "date", "\"2\""),
+        ("mysql", "date", "-2"), ("mssql", "date", "2"),
+        ("duckdb", "bigint", "\"2\""), ("duckdb", "row", "42"), ("duckdb", "row", "NULL"),
+    ] {
+        let query = sql.replace("id", name).replace("'2'", value)
+        let names = lint_test_findings(query, dialect, "LINT_RF_007", options)?
+        let start = query.find("$name $value")?
+        assert names.len() == 3 && names[0].span == .Some(Span { start, end: start + name.len() })
+    }
+}
+
+test "RF07 returns to the outer window after a SELECT function argument" {
+    let options = r#"{"RF07":{"force_enable":true}}"#
+    let code = "LINT_RF_007"
+    for (dialect, args) in [
+        ("ansi", "SELECT id, id"), ("duckdb", "SELECT id, id"), ("ansi", "SELECT id FROM src, id"),
+        ("mssql", "SELECT id FROM src, id + id"), ("sqlite", "SELECT id FROM src, id + id"),
+        ("ansi", "0, SELECT id FROM src ORDER BY id"), ("ansi", "SELECT g(SELECT id, id) FROM src, id"),
+        ("duckdb", "FROM x SELECT id, id"), ("duckdb", "0, FROM x LIMIT 1, id"),
+    ] {
+        let sql = "SELECT a.x AS id, SUM(b.y) OVER (PARTITION BY f($args)) FROM a,b"
+        let issues = lint_test_findings(sql, dialect, code, options)?
+        let start = sql.rfind("id")?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + 2 })
+    }
+    let sql = "SELECT a.x AS id, SUM(b.y) OVER (PARTITION BY f(SELECT id, id FROM src WHERE id>0)) FROM a,b"
+    let issues = lint_test_findings(sql, "duckdb", code, options)?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: 59, end: 61 })
+    for (dialect, args) in [
+        ("ansi", "0, SELECT id FROM src WHERE id > 0"), ("ansi", "(SELECT id, id FROM src)"),
+        ("duckdb", "SELECT id FROM src, id"), ("mssql", "SELECT id, id"),
+        ("postgres", "SELECT id UNION ALL SELECT id, id"),
+        ("duckdb", "FROM x SELECT id"), ("duckdb", "0, FROM x WHERE id > 0"),
+    ] {
+        let sql = "SELECT a.x AS id, SUM(b.y) OVER (PARTITION BY f($args)) FROM a,b"
+        assert lint_test_findings(sql, dialect, code, options)?.is_empty()
+    }
+}
+
+test "RF07 distinguishes slice bounds and function arguments from placeholders and variant paths" {
+    let options = r#"{"RF07":{"force_enable":true}}"#
+    for (dialect, key) in [
+        ("postgres", "a.list[1: /* λ */ id]"), ("postgres", "a.list[: id]"), ("duckdb", "a.list[1:id]"),
+        ("snowflake", "a.list[1:id]"), ("databricks", "a.list[1:id]"), ("redshift", "f(x: id)"),
+        ("duckdb", "@ id"), ("postgres", "x @ id"), ("snowflake", "a.list[b.x:1:id]"),
+        ("sparksql", "a.list[b.x::int:1:id]"), ("databricks", "a.list[1:2:3:id]"),
+    ] {
+        let sql = "SELECT a.x AS id, SUM(b.y) OVER (PARTITION BY $key) FROM a,b"
+        let issues = lint_test_findings(sql, dialect, "LINT_RF_007", options)?
+        let start = sql.rfind("id")?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + 2 })
+    }
+    for (dialect, key) in [
+        ("duckdb", ":id"), ("duckdb", "a.list[:id]"), ("postgres", "a.list[1 + :id]"),
+        ("snowflake", "a.list[x:id]"), ("databricks", "a.list[x:id]"),
+        ("snowflake", "a.list[:1:id]"), ("sparksql", "a.list[b.x:1:id]"),
+    ] {
+        let sql = "SELECT a.x AS id, SUM(b.y) OVER (PARTITION BY $key) FROM a,b"
+        assert lint_test_findings(sql, dialect, "LINT_RF_007", options)?.is_empty()
+    }
+}
+
+test "RF07 keeps sibling windows outside the scope of SELECT function arguments" {
+    let options = r#"{"RF07":{"force_enable":true}}"#
+    let code = "LINT_RF_007"
+    let window = "SUM(b.y) OVER (ORDER BY id)"
+    for (dialect, args) in [
+        ("ansi", "SELECT a.x, $window"), ("mysql", "SELECT a.x FROM src, $window"),
+        ("duckdb", "SELECT id, g(SELECT $window FROM src), $window"),
+        ("duckdb", "FROM x SELECT 1, $window"),
+        ("mssql", "SELECT a.x FROM src WHERE x = 1, $window"),
+    ] {
+        let sql = "SELECT a.x AS id, f($args) FROM a,b"
+        let issues = lint_test_findings(sql, dialect, code, options)?
+        let start = sql.rfind("id")?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + 2 })
+    }
+    for (dialect, label, args) in [
+        ("ansi", "id", "0, SELECT $window FROM src"),
+        ("ansi", "other", "SELECT 1 AS id, $window FROM b,c"),
+        ("duckdb", "id", "0, SELECT $window FROM src,c"),
+        ("duckdb", "id", "0, FROM src SELECT $window"),
+        ("mssql", "id", "SELECT a.x, $window"),
+        ("postgres", "id", "(SELECT a.x, $window FROM src)"),
+    ] {
+        let sql = "SELECT a.x AS $label, f($args) FROM a,b"
+        assert lint_source(sql, dialect, lint_test_selection(code, options)?, .None).is_empty()
+    }
+}
+
+test "RF07 treats split DuckDB parameter names as part of the marker" {
+    let options = r#"{"RF07":{"force_enable":true}}"#
+    for (name, marker) in [
+        ("id", r"$ id"), ("\"id\"", r#"$ /* λ */ "id""#), ("id", r"$ rows"), ("id", r"$ range"),
+    ] {
+        let sql = "SELECT a.x AS $name, SUM(b.y) OVER (PARTITION BY $marker, $name) FROM a,b"
+        assert parse_sql_with_dialect(sql, "duckdb")?.len() == 1
+        let issues = lint_test_findings(sql, "duckdb", "LINT_RF_007", options)?
+        let start = sql.rfind(name)?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + name.len() })
+        let projection = "SELECT $marker, SUM(b.y) OVER (ORDER BY $name) FROM a,b"
+        assert lint_test_findings(projection, "duckdb", "LINT_RF_007", options)?.is_empty()
+    }
+    for projection in [r"$ /* λ */ from AS id", r"$ limit id", "?1 id", "? /* keep */ 1 id"] {
+        let sql = "SELECT $projection, SUM(b.y) OVER (ORDER BY id) FROM a,b"
+        assert parse_sql_with_dialect(sql, "duckdb")?.len() == 1
+        let issues = lint_test_findings(sql, "duckdb", "LINT_RF_007", options)?
+        let start = sql.rfind("id")?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + 2 })
+    }
+}
+
+test "RF07 visits only the value expressions of typed constructors and lambda calls" {
+    let code = "LINT_RF_007"
+    let options = r#"{"RF07":{"force_enable":true}}"#
+    for (dialect, expression) in [
+        ("bigquery", "STRUCT<id INT64>(id)"), ("duckdb", "list_transform(a.items, id -> id+1)"),
+        ("trino", "transform(a.items, id -> id+1)"), ("duckdb", "array_filter(list, lambda id: id + 1)"),
+        ("snowflake", "func((id, k) -> id + k)"),
+    ] {
+        let sql = "SELECT a.x AS id, SUM(b.y) OVER (ORDER BY $expression) FROM a,b"
+        assert parse_sql_with_dialect(sql, dialect)?.len() == 1
+        let issues = lint_test_findings(sql, dialect, code, options)?
+        let start = sql.rfind("id")?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + 2 })
+    }
+    let qualified = "SELECT a.x AS `a.id`, SUM(b.y) OVER (ORDER BY `a.id`) FROM a,b"
+    assert lint_test_findings(qualified, "bigquery", code, options)?.is_empty()
+}
+
+test "RF07 allows frame keywords as names only in expression positions" {
+    let code = "LINT_RF_007"
+    let options = r#"{"RF07":{"force_enable":true}}"#
+    for (dialect, alias) in [("ansi", "groups"), ("mssql", "rows")] {
+        let sql = "SELECT a.x AS $alias, SUM(b.y) OVER (ORDER BY $alias ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM a,b"
+        let issues = lint_test_findings(sql, dialect, code, options)?
+        let start = sql.rfind(alias)?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + alias.len() })
+    }
+    let sql = "SELECT a.x AS true, SUM(b.y) OVER (PARTITION BY true ORDER BY true, COALESCE(true,0)) FROM a,b"
+    assert lint_test_findings(sql, "snowflake", code, options)?.is_empty()
+    assert lint_test_findings(sql, "ansi", code, options)?.len() == 1
+    assert lint_test_findings(sql, "mssql", code, options)?.len() == 2
+}
+
+test "RF07 escapes non-printing characters in messages while retaining the original reference span" {
+    let options = r#"{"RF07":{"force_enable":true}}"#
+    for (name, rendered) in [
+        ("\"a\r\nb\rc\"", "'\"a\\nb\\nc\"'"),
+        ("\"x\u{7}\u{a0}\u{ad}\"", "'\"x\\x07\\xa0\\xad\"'"),
+        ("\"λ\u{200b}\u{202f}\u{e0001}🍎\"", "'\"λ\\u200b\\u202f\\U000e0001🍎\"'"),
+        ("\"a'b\\c\"", "'\"a\\'b\\\\c\"'"),
+    ] {
+        let sql = "SELECT a.x AS $name, SUM(b.y) OVER (ORDER BY $name) FROM a,b"
+        let issues = lint_test_findings(sql, "ansi", "LINT_RF_007", options)?
+        let start = sql.rfind(name)?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start, end: start + name.len() })
+        assert issues[0].message.starts_with("Reference $rendered in window clause")
+    }
+    assert rf_label("[a'b]") == "\"[a'b]\""
+}
+
+test "RF07 respects the argument boundaries of IN, EXISTS and quantified comparisons" {
+    let options = r#"{"RF07":{"force_enable":true}}"#
+    let config = lint_test_selection("LINT_RF_007", options)?
+    let window = "SUM(b.y) OVER (ORDER BY id)"
+    for projection in [
+        "a.x IN(SELECT a.x, $window)", "a.x NOT IN(SELECT a.x, $window)",
+        "a.x = ANY(SELECT a.x, $window FROM src)", "EXISTS(SELECT a.x, $window FROM src)",
+        "EXISTS(SELECT COUNT(*) UNION (SELECT 1, $window))",
+        "a.x = ANY(SELECT COUNT(*) UNION (SELECT 1, $window))",
+        "SUM(b.y) OVER (ORDER BY a.x = ANY(SELECT COUNT(*) UNION (SELECT 1, id)))",
+    ] {
+        let sql = "SELECT a.x AS id, $projection FROM a,b"
+        let issues = lint_source(sql, "ansi", config, .None)
+        let start = sql.rfind("id")?
+        assert issues.len() == 1 && issues[0].code == "LINT_RF_007"
+        assert issues[0].span == .Some(Span { start, end: start + 2 })
+    }
+    for sql in [
+        "SELECT a.x AS id, a.x IN(SELECT a.x, $window FROM src) FROM a,b",
+        "SELECT a.x AS id, NOT EXISTS(SELECT a.x, $window FROM src) FROM a,b",
+        "SELECT a.x AS id, b.y FROM a,b WHERE EXISTS(SELECT id, $window FROM src)",
+        "SELECT a.x AS id, a.x IN(SELECT COUNT(*) UNION (SELECT 1, $window)) FROM a,b",
+        "SELECT a.x AS id, b.y FROM a,b WHERE EXISTS(SELECT COUNT(*) UNION (SELECT 1, $window))",
+        "SELECT a.x AS id, SUM(b.y) OVER (ORDER BY EXISTS(SELECT COUNT(*) UNION (SELECT 1, id))) FROM a,b",
+    ] {
+        assert lint_source(sql, "ansi", config, .None).is_empty()
+    }
+}
+
+// Exercise the lint parser as well as RF07. In particular, a rejected
+// function call must not pass a test expecting no alias references.
+priv fn rf_window_expect(
+    projection: str, dialect: str, expected: Vec<str>, keys: str = "PARTITION BY a.id, lab ORDER BY id, k"
+) fails { std.json.Bad } {
+    let config = lint_test_selection("LINT_RF_007", r#"{"RF07":{"force_enable":true}}"#)?
+    let sql = "SELECT $projection, SUM(b.y) OVER ($keys) FROM a,b"
+    let issues = lint_source(sql, dialect, config, .None)
+    assert issues.len() == expected.len()
+    for i in 0..expected.len() {
+        let start = sql.rfind(expected[i]) ?? sql.len()
+        assert issues[i].code == "LINT_RF_007" && issues[i].autofix.is_none()
+        assert issues[i].span == .Some(Span { start, end: start + expected[i].len() })
+    }
+}
+
+test "RF07 compares a row alias and each field label with the window references" {
+    rf_window_expect("a.* /* λ */ lab(id,k)", "ansi", ["lab", "id", "k"])?
+    rf_window_expect("a.* AS LAB(Id,K)", "postgres", ["lab", "id", "k"])?
+    rf_window_expect("a.x AS lab(id,k)", "duckdb", ["lab", "id", "k"])?
+    rf_window_expect("a.* lab", "ansi", ["lab"])?
+    rf_window_expect("a.* AS lab(\"id\",\"k\")", "duckdb", ["lab"])?
+    rf_window_expect("(SELECT x AS id FROM c) AS lab(other)", "duckdb", ["lab"])?
+    rf_window_expect("a.* AS (id,k)", "hive", ["id", "k"])?
+    rf_window_expect("explode(a.x) AS (id,k)", "sparksql", ["id", "k"])?
+    rf_window_expect("explode(a.x) (id,k)", "sparksql", ["id", "k"])?
+    rf_window_expect("f(a.x) AS lab(id INT,k VARCHAR(8))", "postgres", ["lab"])?
+    rf_window_expect("f(a.x) AS lab(k id.custom_type)", "postgres", ["lab", "id"])?
+    rf_window_expect("f(a.x) AS (k id.custom_type)", "postgres", ["id"])?
+    rf_window_expect("a.`lab`(id,k)", "sparksql", ["id", "k"])?
+    rf_window_expect("a.* AS `lab`(`id`, k)", "sparksql", ["`lab`", "`id`", "k"], "PARTITION BY `lab` ORDER BY `id`, k")?
+    rf_window_expect("explode(a.x) EMITS(id INT, k INT)", "exasol", [])?
+    for expr in ["a.x + lab(id,k)", "a.x * lab(id,k)", "a.lab(id,k)"] { rf_window_expect(expr, "ansi", [])? }
+    rf_window_expect("a.* lab(id,k)", "mssql", [])?
+    rf_window_expect("a.x AS lab(id,k)", "mssql", ["lab", "id", "k"])?
+    rf_window_expect("a.x COLLATE lab(id,k)", "databricks", ["id", "k"])?
+}
+
+test "RF07 recognizes field aliases only in the wildcard modifiers that declare them" {
+    rf_window_expect("a.* REPLACE(1 AS id, 2 AS k)", "duckdb", ["id", "k"])?
+    rf_window_expect("a.* RENAME(x AS id, y AS k)", "duckdb", ["id", "k"])?
+    rf_window_expect("a.* EXCLUDE(id,k)", "duckdb", [])?
+    rf_window_expect("a.* REPLACE(1 AS id, 2 AS k)", "bigquery", [])?
+    rf_window_expect("a.* RENAME x AS id", "snowflake", [])?
+    rf_window_expect("a.* APPLY(lab)", "clickhouse", [])?
+}
+
+test "RF07 collects nested field labels without importing aliases from another SELECT" {
+    rf_window_expect("STRUCT(a.x AS id, a.y AS k) AS lab", "bigquery", ["lab", "id", "k"])?
+    rf_window_expect("STRUCT(STRUCT(a.x AS id) AS lab, a.y AS k)", "sparksql", ["lab", "id", "k"])?
+    rf_window_expect("COLUMNS(* REPLACE(1 AS id, 2 AS k)) AS lab", "duckdb", ["lab", "id", "k"])?
+    rf_window_expect("a.* REPLACE(STRUCT(a.x AS id) AS k)", "bigquery", ["id"])?
+    rf_window_expect("STRUCT((SELECT 1 AS k FROM c) AS id)", "hive", ["id"])?
+    rf_window_expect("SUM(COLUMNS(* REPLACE(a.x AS id)))", "duckdb", ["id"])?
+    rf_window_expect("f(0, FROM c SELECT COLUMNS(* RENAME x AS id)) AS lab", "duckdb", ["lab"])?
+    rf_window_expect("f(0, FROM c SELECT COLUMNS(* RENAME x AS id), COLUMNS(* RENAME y AS k)) AS lab", "duckdb", ["lab", "k"])?
+    rf_window_expect("(SELECT STRUCT(c.x AS id, c.y AS k) FROM c)", "bigquery", [])?
+    rf_window_expect("STRUCT<id INT64, k STRING>(1, a.y)", "bigquery", [])?
+    rf_window_expect("(SELECT COLUMNS(* RENAME x AS id) FROM c)", "duckdb", [])?
+    rf_window_expect("STRUCT(a.x AS id, a.y AS k)", "databricks", [])?
+}
+
+test "RF07 keeps nested window names separate from expressions of an outer key" {
+    let config = lint_test_selection("LINT_RF_007", r#"{"RF07":{"force_enable":true}}"#)?
+    let query = "SELECT a.x AS id, SUM(b.y) OVER (ORDER BY"
+    for key in [
+        "SUM(a.x) OVER id", "SUM(a.x) OVER (id)",
+        "(SELECT SUM(c.x) OVER (ORDER BY a.id ROWS id PRECEDING) FROM c)",
+    ] {
+        assert lint_source("$query $key) FROM a,b", "duckdb", config, .None).is_empty()
+    }
+    for spec in ["id ORDER BY id", "ROWS id PRECEDING", "ORDER BY a.id ROWS id PRECEDING"] {
+        let sql = "$query SUM(a.x) OVER ($spec)) FROM a,b"
+        let issues = lint_source(sql, "duckdb", config, .None)
+        let start = sql.rfind("id")?
+        assert issues.len() == 1 && issues[0].code == "LINT_RF_007"
+        assert issues[0].span == .Some(Span { start, end: start + 2 })
+    }
+    assert lint_source("$query a.id ROWS id PRECEDING) FROM a,b", "duckdb", config, .None).is_empty()
+}

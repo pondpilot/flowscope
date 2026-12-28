@@ -1,0 +1,248 @@
+namespace flowscope
+
+test "MySQL trigger targets are identifiers even when their names have keyword spellings" {
+    for dialect in ["mysql", "mariadb"] {
+        for sql in [
+            "CREATE TRIGGER tr BEFORE INSERT ON account FOR EACH ROW SET @sum = @sum + NEW.amount",
+            "CREATE DEFINER=CURRENT_USER TRIGGER tr AFTER DELETE ON db.transactions FOR EACH ROW DELETE FROM dst",
+        ] {
+            assert lint_test_findings(sql, dialect, "LINT_CP_001")?.is_empty()
+        }
+    }
+}
+
+test "MariaDB locking timeouts distinguish WAIT syntax from column names and lock targets" {
+    for clause in ["for update", "for share", "lock in share mode"] {
+        let sql = "select wait from jobs limit 1 $clause wait 5"
+        let issues = cp_object_issues(sql, "mariadb")?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") == "SELECT wait FROM jobs LIMIT 1 ${upper(clause)} WAIT 5"
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") == "select WAIT from JOBS limit 1 $clause wait 5"
+    }
+    let nested = "select (select id from jobs for update of jobs, others wait 10) as task"
+    assert cp_test_upper(nested, "mariadb")? == "select (select ID from JOBS for update of JOBS, OTHERS wait 10) as TASK"
+    let chain = "select id from jobs for update of jobs for share of others skip locked"
+    assert cp_test_upper(chain, "mysql")? == "select ID from JOBS for update of JOBS for share of OTHERS skip locked"
+}
+
+test "MySQL partition key lists distinguish subpartition syntax from table options" {
+    let head = "create table tbl(id int, c int) partition by hash(id) partitions 2"
+    let tail = " subpartition by key(id,c) subpartitions 2 partition p values less than 20"
+    for dialect in ["mysql", "mariadb"] {
+        let sql = "$head$tail"
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+            "CREATE TABLE tbl(id int, c int) PARTITION BY HASH(id) PARTITIONS 2$tail"
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+            "create table TBL(ID int, C int) partition by hash(ID) partitions 2 subpartition by key(ID,C) subpartitions 2 partition p values less than 20"
+        let single = "$head subpartition by key(c) subpartitions 2"
+        assert cp_test_fixed(single, cp_object_issues(single, dialect)?, "LINT_CP_001") ==
+            "CREATE TABLE tbl(id int, c int) PARTITION BY HASH(id) PARTITIONS 2 SUBPARTITION BY KEY(c) SUBPARTITIONS 2"
+    }
+}
+
+test "MySQL ALTER targets and generated expressions can use keyword-like column names" {
+    for dialect in ["mysql", "mariadb"] {
+        for (sql, fixed) in [
+            ("alter table users rename to user", "alter table USERS rename to USER"),
+            ("alter table users rename as records", "alter table USERS rename as RECORDS"),
+            ("alter table users rename column id to name", "alter table USERS rename column ID to NAME"),
+            ("alter table users change old_id new_id int after name", "alter table USERS change OLD_ID NEW_ID int after NAME"),
+            ("create table t (flag int, n int generated always as (case when optional=1 then id end) stored)",
+                "create table T (FLAG int, N int generated always as (case when OPTIONAL=1 then ID end) stored)"),
+        ] {
+            assert cp_test_upper(sql, dialect)? == fixed
+        }
+        let sql = "drop procedure if exists app.cleanup"
+        assert cp_test_upper(sql, dialect)? == "drop procedure if exists APP.CLEANUP"
+        assert cp_test_upper("drop function if exists app.scalar_fn", dialect)? == "drop function if exists app.scalar_fn"
+    }
+}
+
+test "MySQL diagnostic condition variables remain unchanged without assignments" {
+    for dialect in ["mysql", "mariadb"] {
+        let sql = "get diagnostics condition condition_number"
+        assert cp_test_upper(sql, dialect)? == sql
+        assert cp_test_fixed(sql, cp_object_issues(sql, dialect)?, "LINT_CP_001") ==
+            "GET DIAGNOSTICS CONDITION condition_number"
+    }
+}
+
+test "MySQL keyword functions report both rules and keep a single stable editor" {
+    let sql = "SeLECT GROUP_concat(id), ConVERT(label, signed), LOWer(name) FROM src;\r\n"
+    let shared = std.json.Value.parse(r#"{
+        "enabledRules":["CP01","CP03"],
+        "ruleConfigs":{"CP01":{"capitalisation_policy":"upper"},"CP03":{"extended_capitalisation_policy":"lower"}}
+    }"#)?
+    let functions = std.json.Value.parse(r#"{
+        "enabledRules":["CP03"],"ruleConfigs":{"CP03":{"extended_capitalisation_policy":"lower"}}
+    }"#)?
+    for dialect in ["mysql", "mariadb", "doris", "starrocks"] {
+        let issues = lint_source(sql, dialect, shared, .None)
+        let owners: u64 = 0
+        let reports: u64 = 0
+        for issue in issues {
+            if issue.span != .Some(Span { start: 7, end: 19 }) { continue }
+            if issue.autofix.is_some() { owners += 1; assert issue.code == "LINT_CP_001" }
+            else { assert issue.code == "LINT_CP_003" }
+            reports += 1
+        }
+        assert reports == 2 && owners == 1
+        let fixed = fix_sql(sql, dialect, shared, FixOptions {}, .None)
+        assert fixed.sql == "SELECT GROUP_CONCAT(id), CONVERT(label, signed), lower(name) FROM src;\r\n"
+        assert !fix_sql(fixed.sql, dialect, shared, FixOptions {}, .None).changed
+        assert fix_sql(sql, dialect, functions, FixOptions {}, .None).sql ==
+            "SeLECT group_concat(id), convert(label, signed), lower(name) FROM src;\r\n"
+    }
+    let call = "call json_value(1)"
+    let ordinary = cp_object_issues(call, "mysql")?
+    assert cp_test_fixed(call, ordinary, "LINT_CP_001") == "CALL json_value(1)"
+    assert cp_test_fixed(call, ordinary, "LINT_CP_003") == "call JSON_VALUE(1)"
+}
+
+test "MySQL search modes, modifiers and locks stay outside identifier style" {
+    let sql = "select match(title,body) against('x' in natural language mode with query expansion) as score from docs"
+    let issues = cp_object_issues(sql, "mysql")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT MATCH(title,body) AGAINST('x' IN NATURAL LANGUAGE MODE WITH QUERY EXPANSION) AS score FROM docs"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select match(TITLE,BODY) against('x' in natural language mode with query expansion) as SCORE from DOCS"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql
+    let query = "select distinctrow sql_buffer_result sql_cache col from src lock in share mode"
+    for dialect in ["mysql", "mariadb"] {
+        assert cp_test_upper(query, dialect)? ==
+            "select distinctrow sql_buffer_result sql_cache COL from SRC lock in share mode"
+        assert cp_test_upper_aliases(query, dialect)?.is_empty()
+        assert cp_test_upper("select v into outfile 'Data' fields terminated by ',' from src", dialect)? ==
+            "select V into outfile 'Data' fields terminated by ',' from SRC"
+        assert cp_test_upper("select v into target_var from src", dialect)? == "select V into target_var from SRC"
+    }
+}
+
+test "MySQL SET variables, toggles and trigger qualifiers differ from assignment expressions" {
+    let sql = "set global max_connections=100, flag=true, count1=counter+increment, @other=if(ok,true,false)"
+    for dialect in ["mysql", "mariadb"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+            "SET GLOBAL max_connections=100, flag=TRUE, count1=counter+increment, @other=if(ok,true,false)"
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+            "set global max_connections=100, flag=true, count1=COUNTER+INCREMENT, @other=if(OK,true,false)"
+        assert cp_test_fixed(sql, issues, "LINT_CP_004") == sql.replace("ok,true,false", "ok,TRUE,FALSE")
+        assert cp_test_upper("set new.salary = old.salary + bonus", dialect)? == "set new.salary = OLD.SALARY + BONUS"
+        assert cp_test_upper("update t set flag=true, name=upper(old.name)", dialect)? ==
+            "update T set FLAG=true, NAME=upper(OLD.NAME)"
+        assert cp_test_upper("select @myVar, @@session.sql_mode, col from t", dialect)? ==
+            "select @myVar, @@session.sql_mode, COL from T"
+        assert cp_test_upper("fetch next from cur into a,b", dialect)? == "fetch next from CUR into a,b"
+        assert cp_test_upper("get diagnostics condition 1 variable=message_text", dialect)? ==
+            "get diagnostics condition 1 variable=message_text"
+        let routine = "create procedure p(in x int) begin select col as item from tbl as t; end"
+        assert cp_test_fixed(routine, cp_test_upper_aliases(routine, dialect)?, "LINT_CP_002") ==
+            "create procedure p(in x int) begin select col as ITEM from tbl as T; end"
+        assert cp_test_fixed(routine, cp_object_issues(routine, dialect)?, "LINT_CP_001") ==
+            "CREATE PROCEDURE p(in x int) BEGIN SELECT col AS item FROM tbl AS t; END"
+    }
+}
+
+test "MySQL timestamps have distinct keyword defaults and bare function names" {
+    let sql = "create table t (a datetime default now(), b timestamp default current_timestamp on update localtime(6), c timestamp default null, d int default null)"
+    for dialect in ["mysql", "mariadb"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+            "CREATE TABLE t (a DATETIME DEFAULT NOW(), b TIMESTAMP DEFAULT current_timestamp ON UPDATE LOCALTIME(6), c TIMESTAMP DEFAULT NULL, d int DEFAULT null)"
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("current_timestamp", "CURRENT_TIMESTAMP")
+        assert cp_test_fixed(sql, issues, "LINT_CP_004") == sql.replace("int default null", "int default NULL")
+        assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("int default", "INT default")
+    }
+}
+
+test "MySQL and MariaDB table option extensions preserve opaque values and resume at the next option" {
+    let mysql = "create table t (a int) default charset default default collate utf8mb4_bin"
+    let maria = "create table t (a int) engine=Aria encrypted yes default character set utf8mb4"
+    for (dialect, sql, fixed) in [
+        ("mysql", mysql, "CREATE TABLE t (a int) DEFAULT charset default DEFAULT collate utf8mb4_bin"),
+        ("mariadb", maria, "CREATE TABLE t (a int) engine=Aria encrypted yes DEFAULT CHARACTER SET utf8mb4")
+    ] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") == fixed
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") == sql.replace("table t (a", "table T (A")
+    }
+}
+
+test "MySQL table options, column collations and index prefixes use distinct grammar" {
+    let sql = "create table t (name varchar(40) binary character set ascii collate ascii_bin, index idx (name(10))) engine=InnoDB default charset=utf8mb4 collate=utf8mb4_bin"
+    for dialect in ["mysql", "mariadb"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+            "CREATE TABLE t (name varchar(40) binary CHARACTER SET ascii COLLATE ascii_bin, INDEX idx (name(10))) engine=InnoDB DEFAULT charset=utf8mb4 collate=utf8mb4_bin"
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+            "create table T (NAME varchar(40) binary character set ascii collate ASCII_BIN, index IDX (NAME(10))) engine=InnoDB default charset=utf8mb4 collate=utf8mb4_bin"
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql
+        assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("varchar(40) binary", "VARCHAR(40) BINARY")
+        assert cp_test_upper("alter table t convert to character set utf8mb4 collate utf8mb4_bin", dialect)? ==
+            "alter table T convert to character set utf8mb4 collate UTF8MB4_BIN"
+        assert cp_test_upper("set names ascii collate ascii_bin", dialect)? == "set names ASCII collate ASCII_BIN"
+        assert cp_test_upper("create index idx on t (name(10), id)", dialect)? == "create index IDX on T (NAME(10), ID)"
+    }
+}
+
+test "MySQL literal introducers are dialect specific and do not consume unrelated names" {
+    let sql = "select _gb18030'x', _utf8mb4'case', _other 'alias' from t"
+    assert cp_test_upper(sql, "mysql")? == "select _gb18030'x', _utf8mb4'case', _OTHER 'alias' from T"
+    assert cp_test_upper(sql, "mariadb")? == "select _GB18030'x', _utf8mb4'case', _OTHER 'alias' from T"
+    let query = "select json_value(doc, '$.a' returning char(10) null on empty error on error) from src"
+    let issues = cp_object_issues(query, "mysql")?
+    assert cp_test_fixed(query, issues, "LINT_CP_001") ==
+        "SELECT JSON_VALUE(doc, '$.a' RETURNING char(10) NULL ON EMPTY ERROR ON ERROR) FROM src"
+    assert cp_test_fixed(query, issues, "LINT_CP_005") == query.replace("char", "CHAR")
+    assert cp_test_fixed(query, issues, "LINT_CP_004") == query
+    let table = "select * from json_table(data, '$' columns(`name` varchar(12) path '$.name')) jt"
+    assert cp_test_fixed(table, cp_object_issues(table, "mysql")?, "LINT_CP_005") == table.replace("varchar", "VARCHAR")
+}
+
+test "MySQL alter actions preserve key names, index methods and character sets" {
+    let sql = "alter table t add constraint c unique key u using btree (name(12), id desc), drop index concurrently, rename index old to new"
+    for dialect in ["mysql", "mariadb"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+            "ALTER TABLE t ADD CONSTRAINT c UNIQUE KEY u USING BTREE (name(12), id DESC), DROP INDEX concurrently, RENAME INDEX old TO new"
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+            "alter table T add constraint C unique key U using btree (NAME(12), ID desc), drop index CONCURRENTLY, rename index OLD to NEW"
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql
+        assert cp_test_upper("alter table t add column b int, default character set = utf8mb4, collate = some_col", dialect)? ==
+            "alter table T add column B int, default character set = utf8mb4, collate = SOME_COL"
+        assert cp_test_upper("alter table t add constraint c foreign key fk (name) references target (id)", dialect)? ==
+            "alter table T add constraint C foreign key FK (NAME) references TARGET (ID)"
+        assert cp_test_upper("drop index concurrently on t", dialect)? == "drop index CONCURRENTLY on T"
+    }
+    assert cp_test_upper("alter table t add unique key if not exists (name(4))", "mariadb")? ==
+        "alter table T add unique key if not exists (NAME(4))"
+}
+
+test "MySQL value targets and operators are distinct from calls and casts" {
+    let sql = "select weight_string(name as char(8)), insert(s, 1, 0, replacement), mod(n, 2), n div (k + 1) from t"
+    for dialect in ["mysql", "mariadb"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+            "SELECT weight_string(name AS char(8)), insert(s, 1, 0, replacement), mod(n, 2), n DIV (k + 1) FROM t"
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") ==
+            "select WEIGHT_STRING(name as char(8)), INSERT(s, 1, 0, replacement), MOD(n, 2), n div (k + 1) from t"
+        assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("char", "CHAR")
+        assert cp_test_upper("insert into value (value) value (1)", dialect)? == "insert into VALUE (VALUE) value (1)"
+        assert cp_test_upper("show grants for role_name", dialect)? == "show grants for ROLE_NAME"
+        assert cp_test_upper("show replica status for channel ch0", dialect)? == "show replica status for channel CH0"
+    }
+}
+
+test "MariaDB temporal clauses and aggregates keep variable and column roles" {
+    let sql = "delete history from tbl partition (p0,p1) before system_time transaction 10"
+    let issues = cp_object_issues(sql, "mariadb")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "DELETE HISTORY FROM tbl PARTITION (p0,p1) BEFORE SYSTEM_TIME TRANSACTION 10"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "delete history from TBL partition (P0,P1) before system_time transaction 10"
+    assert cp_test_upper("select group_concat(v order by v limit n offset m) from src", "mariadb")? ==
+        "select group_concat(V order by V limit n offset m) from SRC"
+    assert cp_test_upper("select previous value for seq", "mariadb")? == "select previous value for SEQ"
+    assert cp_test_upper("alter table t drop partition if exists p1, p2", "mariadb")? ==
+        "alter table T drop partition if exists P1, P2"
+}

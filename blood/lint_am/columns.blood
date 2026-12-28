@@ -6,18 +6,36 @@ namespace flowscope
 priv struct AmWidth {
     first: Option<u64> = .None
     strict: Option<u64> = .None
+    binding: u64 = std.u64.MAX
+    // In a set operand AM04 sees the parent names, while AM07 also
+    // needs the local definitions to check a nested set independently.
+    strict_binding: u64 = std.u64.MAX
+    // A derived WITH contributes its first SELECT in the parent
+    // namespace. Declarations inside that WITH are invisible there.
+    visible_before: u64 = std.u64.MAX
+    // Earliest WITH on which the first width depends. AM07 evaluates
+    // each WITH as a query root without any of its parent bindings.
+    first_cte: u64 = std.u64.MAX
 }
 
 priv struct AmShape {
     result_set: bool = true
     select_one: bool = false
+    stars: AmStars = AmStars {}
     width: AmWidth = AmWidth {}
+    // A wildcard over a derived WITH or TABLE expression follows the
+    // first source exposed by that expression, before its output SELECT.
+    source_width: Option<AmWidth> = .None
+    members: AmSetStats = AmSetStats {}
     names: Vec<str> = []
     named: bool = false
 }
 
 priv struct AmSource {
     name: str = ""
+    cte: str = ""
+    aliased: bool = false
+    query: bool = false
     shape: AmShape = AmShape {}
 }
 
@@ -33,7 +51,8 @@ priv fn am_sum(a: Option<u64>, b: Option<u64>, overlap: u64) -> Option<u64> {
 }
 
 priv fn am_join_width(a: AmWidth, b: AmWidth, overlap: u64) -> AmWidth {
-    AmWidth { first: am_sum(a.first, b.first, overlap), strict: am_sum(a.strict, b.strict, overlap) }
+    AmWidth { first: am_sum(a.first, b.first, overlap), strict: am_sum(a.strict, b.strict, overlap),
+        first_cte: std.num.min(a.first_cte, b.first_cte) }
 }
 
 priv fn am_list_len(tokens: Vec<Token>, start: u64, end: u64) -> u64 {
@@ -106,35 +125,78 @@ priv fn am_projection_name(tokens: Vec<Token>, start: u64, end: u64) -> str {
     am_normalize_name(expression)
 }
 
-priv fn am_wildcard_width(sources: Vec<AmSource>, qualifier: str) -> AmWidth {
+priv fn am_wildcard_width(sources: Vec<AmSource>, qualifier: str, ctes: Map<str, AmWidth>,
+    generic: bool, anchor: Span, mut stars: AmStars) -> AmWidth {
     if !qualifier.is_empty() {
         for source in sources {
-            if source.name == qualifier { return source.shape.width }
+            if source.name == qualifier && (generic || source.aliased) {
+                return am_access(source.shape.width, true, anchor, mut stars)
+            }
         }
-        // RF01 handles unresolved qualifiers. AM04 counts one column.
-        return am_known_width(1)
+        // A qualifier may name a CTE directly, even without a corresponding
+        // table alias. Otherwise there is no schema to expand it against.
+        if generic { return am_known_width(1) }
+        let key = upper(qualifier)
+        let .Some(width) = ctes.lookup(key) else { return AmWidth {} }
+        return am_access(width, false, anchor, mut stars)
     }
     if sources.is_empty() { return AmWidth {} }
     let width = am_known_width(0)
-    for source in sources { width = am_join_width(width, source.shape.width, 0) }
+    let named = false
+    for source in sources {
+        if !generic && source.name.is_empty() { continue }
+        named = true
+        let child = am_access(source.shape.width, source.aliased || source.query, anchor, mut stars)
+        width = am_join_width(width, child, 0)
+    }
+    if !named {
+        // Without any named table, a wildcard resolves against the first
+        // query source, e.g. SELECT * FROM (SELECT ...) or FROM VALUES.
+        for source in sources {
+            if source.query {
+                let nested = am_access(source.shape.width, true, anchor, mut stars)
+                stars.terminal = true
+                return nested
+            }
+        }
+        return AmWidth {}
+    }
     width
 }
 
-priv fn am_projection(tokens: Vec<Token>, start: u64, end: u64, sources: Vec<AmSource>) -> AmShape {
+// SQLFluff's shared wildcard lookup takes the target up to its last
+// dot, including any EXCEPT, EXCLUDE or REPLACE terms. A dotted option
+// can therefore leave the expansion unresolved even for a known CTE.
+priv fn am_wildcard_qualifier(doc: LintInput, start: u64, end: u64) -> str {
+    let text = doc.sql[doc.tokens[start].start..doc.tokens[end - 1].end]
+    let dot = text.rfind(".") ?? 0
+    text[..dot].clone()
+}
+
+priv fn am_projection(doc: LintInput, start: u64, end: u64, sources: Vec<AmSource>,
+    ctes: Map<str, AmWidth>) -> AmShape {
+    let tokens = doc.tokens
+    let dialect = doc.dialect
     let shape = AmShape { width: am_known_width(0), named: true }
     let i = start
     while i < end {
-        let stop = am_item_end(tokens, i, end)
+        let stop = am_item_end(tokens, i, end, dialect)
         if stop == i {
             i += 1
             continue
         }
-        let name_end = qualified_end(tokens, i)
-        let qualified = name_end > i && name_end + 1 < stop && tokens[name_end].text == "." &&
-            tokens[name_end + 1].text == "*"
-        if tokens[i].text == "*" || qualified {
-            let qualifier = if qualified { am_identifier(tokens[name_end - 1]) } else { "" }
-            shape.width = am_join_width(shape.width, am_wildcard_width(sources, qualifier), 0)
+        if lint_wildcard_target(tokens, i, stop, dialect) {
+            let qualified = tokens[i].text != "*"
+            let name_end = if qualified { st_qualified_end(tokens, i, stop, dialect) } else { i }
+            let qualifier = ""
+            if dialect != "generic" { qualifier = am_wildcard_qualifier(doc, i, stop) }
+            else if qualified { qualifier = am_identifier(tokens[name_end - 1]) }
+            let anchor = tokens[if qualified { name_end + 1 } else { i }].span()
+            let terminal = shape.stars.terminal
+            let width = am_wildcard_width(sources, qualifier, ctes, dialect == "generic", anchor, mut shape.stars)
+            if terminal { width.strict = .Some(0) }
+            if width.strict.is_none() && shape.stars.unknown.is_none() { shape.stars.unknown = .Some(anchor) }
+            shape.width = am_join_width(shape.width, width, 0)
             shape.named = false
             shape.names.clear()
         } else {
@@ -146,59 +208,9 @@ priv fn am_projection(tokens: Vec<Token>, start: u64, end: u64, sources: Vec<AmS
     move shape
 }
 
-priv fn am_skip_top(tokens: Vec<Token>, start: u64, end: u64) -> u64 {
-    if start + 1 >= end || !tokens[start].word("TOP") { return start }
-    let i = start + 1
-    if tokens[i].text == "(" {
-        i = std.num.min(matching_paren(tokens, i) + 1, end)
-    } else if tokens[i].kind == "number" {
-        i += 1
-    } else {
-        return start
-    }
-    if i < end && tokens[i].word("PERCENT") { i += 1 }
-    if am_pair(tokens, i, end, "WITH", "TIES") { i += 2 }
-    i
-}
-
-priv fn am_projection_start(doc: LintInput, start: u64, end: u64) -> (u64, bool) {
-    if start >= end { return (end, false) }
-    let i = start + 1
-    let distinct = false
-    if doc.dialect == "bigquery" {
-        // DISTINCT AS STRUCT/VALUE is a value-table mode in sqlparser.
-        let mode = if i < end && (doc.tokens[i].word("DISTINCT") || doc.tokens[i].word("ALL")) { i + 1 } else { i }
-        if am_pair(doc.tokens, mode, end, "AS", "STRUCT") || am_pair(doc.tokens, mode, end, "AS", "VALUE") {
-            i = mode + 2
-        }
-    }
-    if doc.dialect == "redshift" { i = am_skip_top(doc.tokens, i, end) }
-    while i < end {
-        match doc.tokens[i].upper {
-            "ALL" => i += 1,
-            "DISTINCT" => {
-                distinct = true
-                i += 1
-                if i + 1 < end && doc.tokens[i].word("ON") && doc.tokens[i + 1].text == "(" {
-                    i = std.num.min(matching_paren(doc.tokens, i + 1) + 1, end)
-                }
-            },
-            "DISTINCTROW" if doc.dialect == "mysql" => {
-                distinct = true
-                i += 1
-            },
-            "HIGH_PRIORITY" | "STRAIGHT_JOIN" | "SQL_SMALL_RESULT" | "SQL_BIG_RESULT" |
-            "SQL_BUFFER_RESULT" | "SQL_NO_CACHE" | "SQL_CALC_FOUND_ROWS" if doc.dialect == "mysql" => i += 1,
-            _ => break,
-        }
-        if doc.dialect != "mysql" { break }
-    }
-    if doc.dialect != "redshift" { i = am_skip_top(doc.tokens, i, end) }
-    (i, distinct)
-}
-
 priv fn am_select(doc: LintInput, start: u64, end: u64, ctes: Map<str, AmWidth>,
-    scope: AmScope, mut checks: AmChecks) -> AmShape {
+    parent: AmScope, from_expression: Option<u64>, rows_tail: Option<Span>, mut checks: AmChecks) -> AmShape {
+    let scope = parent
     let select = start
     let from = end
     let from_end = end
@@ -209,21 +221,31 @@ priv fn am_select(doc: LintInput, start: u64, end: u64, ctes: Map<str, AmWidth>,
             !doc.tokens[select].word("SELECT")) { select += 1 }
         from_end = select
     }
-    let (projection, distinct) = am_projection_start(doc, select, end)
+    let (projection, distinct) = lint_projection_start(doc.tokens, select + 1, end, doc.dialect)
     let projection_end = end
     let clauses: Vec<u64> = []
-    let has_where = false
+    // A bare DuckDB query following WHERE is a separate child. The
+    // WHERE still belongs to this SELECT for AM08.
+    let has_where = if from_expression is .Some(at) { doc.tokens[at - 1].word("WHERE") } else { false }
     let grouped = false
-    for i in projection..end {
-        if doc.tokens[i].depth != doc.tokens[start].depth { continue }
+    let scan = if from_first && select == end && doc.dialect == "duckdb" { from } else { projection }
+    let suffix_end = scan
+    for i in scan..end {
+        if i < suffix_end || doc.tokens[i].depth != doc.tokens[start].depth { continue }
+        let after_suffix = i == suffix_end && i > scan
+        if from < i {
+            suffix_end = am_source_suffix_end(doc, i, end, i < from_end)
+            if i < suffix_end { continue }
+        }
         if doc.tokens[i].word("FROM") && from == end && doc.tokens[i - 1].text != "." &&
             !(i >= 2 && doc.tokens[i - 1].word("DISTINCT") &&
             (doc.tokens[i - 2].word("IS") || doc.tokens[i - 2].word("NOT"))) {
             projection_end = std.num.min(projection_end, i)
             from = i + 1
-        } else if am_operand_position(doc.tokens, i) {
+        } else if !after_suffix && (am_operand_position(doc.tokens, i) || am_tail_name(doc.tokens, i, end, doc.dialect)) {
             continue
-        } else if doc.tokens[i].word("INTO") {
+        } else if st_projection_suffix(doc.tokens, select, i, end, doc.dialect) ||
+            (doc.dialect == "oracle" && am_pair(doc.tokens, i, end, "BULK", "COLLECT")) {
             projection_end = std.num.min(projection_end, i)
         } else {
             match doc.tokens[i].upper {
@@ -231,7 +253,7 @@ priv fn am_select(doc: LintInput, start: u64, end: u64, ctes: Map<str, AmWidth>,
                 "HAVING" => grouped = true,
                 "GROUP" if am_pair(doc.tokens, i, end, "GROUP", "BY") => grouped = true,
                 "PREWHERE" | "QUALIFY" | "WINDOW" | "CONNECT" | "START" | "CLUSTER" |
-                "DISTRIBUTE" | "SORT" => (),
+                "DISTRIBUTE" | "SORT" if st_tail_word(doc.tokens, i, end) => (),
                 _ => continue,
             }
             projection_end = std.num.min(projection_end, i)
@@ -240,26 +262,71 @@ priv fn am_select(doc: LintInput, start: u64, end: u64, ctes: Map<str, AmWidth>,
         }
     }
     clauses.push(end)
-    am_expr_queries(doc, projection, projection_end, ctes, scope, mut checks)
+    if doc.dialect == "bigquery" {
+        if from_first && select == end { has_where = !scope.unfiltered_select }
+        else { scope.unfiltered_select = !has_where }
+    }
+    // A T-SQL TOP count can itself be a scalar query. Its clauses
+    // precede those of the ordinary targets in the source walk.
+    if dialect_family(doc.dialect) == "mssql" && select + 1 < projection {
+        am_expr_queries(doc, select + 1, projection, ctes, scope, mut checks)
+    }
+    let capture = for i in projection..projection_end {
+        if doc.tokens[i].text == "*" && doc.tokens[i].depth == doc.tokens[start].depth { break doc.dialect != "generic" }
+    } else { false }
+    let scalar = am_expr_source(doc, projection, projection_end, ctes, scope, capture, mut checks)
     // AM06 visits PREWHERE before the FROM sources when recording style.
     if clauses.len() > 1 && doc.tokens[clauses[0]].word("PREWHERE") {
         am_expr_queries(doc, clauses[0] + 1, clauses[1], ctes, scope, mut checks)
     }
-    let (sources, _) = am_sources(doc, from, from_end, ctes, scope, .Select, has_where, mut checks)
+    let (sources, _) = am_sources(doc, from, from_end, ctes, scope, .Select, has_where, mut checks, rows_tail)
+    let anonymous = capture && !(sources.any { source => !source.name.is_empty() })
+    if anonymous && scalar is .Some(width) {
+        sources.clear()
+        sources.push(AmSource { query: true, shape: AmShape { width } })
+    }
     for j in 1..clauses.len() {
         let at = clauses[j - 1]
         let stop = clauses[j]
         match doc.tokens[at].upper {
             "GROUP" if at + 2 < stop => {
-                if scope.distinct && distinct { checks.distinct += 1 }
+                if scope.distinct && distinct is .Some(modifier) &&
+                    am_distinct_redundant(doc.tokens, modifier, at + 2, stop, doc.dialect) {
+                    checks.distinct.push(modifier)
+                }
                 am_group_clause(doc, at + 2, stop, ctes, scope, mut checks)
             },
-            "WHERE" | "HAVING" | "QUALIFY" | "SORT" =>
-                am_expr_queries(doc, at + 1, stop, ctes, scope, mut checks),
+            "WHERE" | "HAVING" | "QUALIFY" | "SORT" => {
+                let missing = anonymous && !(sources.any { source => source.query })
+                if am_expr_source(doc, at + 1, stop, ctes, scope, missing, mut checks) is .Some(width) {
+                    sources.push(AmSource { query: true, shape: AmShape { width } })
+                }
+            },
             _ => (),
         }
     }
-    let shape = am_projection(doc.tokens, projection, projection_end, sources)
+    if anonymous && from_expression is .Some(at) {
+        // A DuckDB FROM-first count can supply the first nested query.
+        // Its width is bound after the preceding clauses are visited.
+        let width = am_binding(at, std.u64.MAX)
+        sources.push(AmSource { query: true, shape: AmShape { width } })
+    }
+    let shape = am_projection(doc, projection, projection_end, sources, ctes)
+    // A DuckDB FROM-only query projects an implicit wildcard. No explicit
+    // star is available to anchor AM04, but its width is unknown to AM07.
+    if from_first && select == end && doc.dialect == "duckdb" { shape.width.first = .None }
+    if from_first && select == end && doc.dialect == "bigquery" {
+        // A derived FROM has no target list. Its wildcard follows the
+        // first table reference or SELECT. Without a table alias only
+        // a query source (possibly a CTE) can resolve the wildcard.
+        shape = AmShape { result_set: false }
+        for source in sources {
+            if !source.shape.result_set || scope.value_stream && !source.query && source.cte.is_empty() { continue }
+            shape.result_set = true
+            shape.width = source.shape.width
+            break
+        }
+    }
     // AM04 tests the parsed statement shape before its CTE fallback.
     shape.select_one = projection_end == projection + 1 && doc.tokens[projection].text == "1" &&
         from == end && !has_where && !grouped

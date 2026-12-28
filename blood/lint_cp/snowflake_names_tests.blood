@@ -1,0 +1,132 @@
+namespace flowscope
+
+test "Snowflake distinguishes aliases that resemble clause words from actual clauses" {
+    let sql = "select x end from tbl asc (a) join b on b.id = asc.id"
+    assert cp_test_alias_scope(sql, "snowflake", "column_aliases")? == sql.replace("x end", "x END")
+    assert cp_test_alias_scope(sql, "snowflake", "table_aliases")? == sql.replace("tbl asc", "tbl ASC")
+    let keys = "select end(x) as pos from t order by end nulls last"
+    let issues = cp_object_issues(keys, "snowflake")?
+    assert cp_test_fixed(keys, issues, "LINT_CP_001") == "SELECT end(x) AS pos FROM t ORDER BY end NULLS LAST"
+    assert cp_test_fixed(keys, issues, "LINT_CP_002") == "select end(X) as POS from T order by END nulls last"
+    assert cp_test_fixed(keys, issues, "LINT_CP_003") == keys.replace("end(x)", "END(x)")
+    let sets = "select x, grouping(a) from tbl group by grouping sets ((x,a), (x))"
+    assert cp_test_fixed(sets, cp_object_issues(sets, "snowflake")?, "LINT_CP_001") ==
+        "SELECT x, grouping(a) FROM tbl GROUP BY GROUPING SETS ((x,a), (x))"
+}
+
+test "Snowflake path elements stay case sensitive after a colon including AS and FROM" {
+    let path = "select doc : a : b : c, doc:key:from as value, doc:as from t"
+    assert cp_test_upper(path, "snowflake")? == "select DOC : a : b : c, DOC:key:from as VALUE, DOC:as from T"
+    assert cp_test_alias_scope(path, "snowflake", "column_aliases")? == path.replace("as value", "as VALUE")
+    let stage = "select $1:KeyId::number, $1:status::text from @my_stage"
+    let issues = cp_object_issues(stage, "snowflake")?
+    assert cp_test_fixed(stage, issues, "LINT_CP_002") == stage
+    assert cp_test_fixed(stage, issues, "LINT_CP_005") == "select $1:KeyId::NUMBER, $1:status::TEXT from @my_stage"
+    let object = "select {'a':x, 'b': y:SessionId, 'c':upper(a)} as data from t"
+    assert cp_test_upper(object, "snowflake")? == "select {'a':X, 'b': Y:SessionId, 'c':upper(A)} as DATA from T"
+}
+
+test "Snowflake keeps function result keys and semi-structured path elements case sensitive" {
+    let paths = "select f(x).Name, x . Id, 'abc'.value, (a+b).count from t"
+    let roles = cp_object_issues(paths, "snowflake")?
+    assert cp_test_fixed(paths, roles, "LINT_CP_002") == "select f(X).Name, X . Id, 'abc'.value, (A+B).count from T"
+    assert cp_test_fixed(paths, roles, "LINT_CP_003") == paths.replace("f(x)", "F(x)")
+    let alias = "select f(x).as as key from t"
+    assert cp_test_fixed(alias, cp_object_issues(alias, "snowflake")?, "LINT_CP_001") == "SELECT f(x).as AS key FROM t"
+    assert cp_test_alias_scope(alias, "snowflake", "column_aliases")? == alias.replace("key", "KEY")
+}
+
+test "Snowflake IDENTIFIER can name a path component, resolve a function or take a scalar expression" {
+    let refs = r"select t.identifier('col'), identifier($db).schema.tbl, identifier($1).foo from t"
+    let issues = cp_object_issues(refs, "snowflake")?
+    assert cp_test_fixed(refs, issues, "LINT_CP_001") ==
+        r"SELECT t.IDENTIFIER('col'), IDENTIFIER($db).schema.tbl, identifier($1).foo FROM t"
+    assert cp_test_fixed(refs, issues, "LINT_CP_002") ==
+        r"select T.identifier('col'), identifier($db).SCHEMA.TBL, identifier($1).foo from T"
+    assert cp_test_fixed(refs, issues, "LINT_CP_003") == refs.replace(r"identifier($1)", r"IDENTIFIER($1)")
+    let calls = "select db.identifier('f')(x), identifier(x), identifier(:b).field from t"
+    let roles = cp_object_issues(calls, "snowflake")?
+    assert cp_test_fixed(calls, roles, "LINT_CP_001") ==
+        "SELECT db.identifier('f')(x), identifier(x), IDENTIFIER(:b).field FROM t"
+    assert cp_test_fixed(calls, roles, "LINT_CP_002") ==
+        "select db.identifier('f')(X), identifier(X), identifier(:b).FIELD from T"
+    assert cp_test_fixed(calls, roles, "LINT_CP_003") == calls.replace("identifier(x)", "IDENTIFIER(x)")
+}
+
+test "Snowflake dynamically named targets end before the column declaration or alias" {
+    let create = "create table db.identifier('t') (id int, tag varchar(10))"
+    let issues = cp_object_issues(create, "snowflake")?
+    assert cp_test_fixed(create, issues, "LINT_CP_001") == "CREATE TABLE db.IDENTIFIER('t') (id int, tag varchar(10))"
+    assert cp_test_fixed(create, issues, "LINT_CP_005") == "create table db.identifier('t') (id INT, tag VARCHAR(10))"
+    let merge = "merge into identifier('db').tbl as dst using src as s on s.id=dst.id when matched then delete"
+    assert cp_test_alias_scope(merge, "snowflake", "column_aliases")? ==
+        "merge into identifier('db').tbl as DST using src as S on s.id=dst.id when matched then delete"
+    let grant = "grant select on table identifier(:tbl) to role tester"
+    assert cp_test_fixed(grant, cp_object_issues(grant, "snowflake")?, "LINT_CP_001") ==
+        "GRANT SELECT ON TABLE IDENTIFIER(:tbl) TO ROLE tester"
+    assert cp_test_upper(grant, "snowflake")? == grant.replace("tester", "TESTER")
+    let copy = "copy into @my_stage from identifier(:tbl)"
+    let source = cp_object_issues(copy, "snowflake")?
+    assert cp_test_fixed(copy, source, "LINT_CP_001") == "COPY INTO @my_stage FROM identifier(:tbl)"
+    assert cp_test_fixed(copy, source, "LINT_CP_003") == copy.replace("identifier", "IDENTIFIER")
+    let rename = "alter view identifier('src') rename to dest"
+    assert cp_test_fixed(rename, cp_object_issues(rename, "snowflake")?, "LINT_CP_001") ==
+        "ALTER VIEW IDENTIFIER('src') RENAME TO dest"
+}
+
+test "Snowflake stage options and time travel resolve independently of aliases" {
+    for path in ["@my_stage/Case/Foo", "'@my_stage/Case/Foo'"] {
+        let sql = "select * from $path (file_format => 'csv') as raw"
+        let issues = cp_object_issues(sql, "snowflake")?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") == "SELECT * FROM $path (FILE_FORMAT => 'csv') AS raw"
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") == sql.replace("raw", "RAW")
+    }
+    let temporal = "select * from t changes(information => default) at(offset => -3600)"
+    assert cp_test_fixed(temporal, cp_object_issues(temporal, "snowflake")?, "LINT_CP_001") ==
+        "SELECT * FROM t CHANGES(INFORMATION => DEFAULT) AT(OFFSET => -3600)"
+    let alias = "select * from src as changes(information)"
+    assert cp_test_upper(alias, "snowflake")? == "select * from SRC as CHANGES(INFORMATION)"
+}
+
+test "Snowflake resolves star modifiers, PRIOR and LATERAL in expression and relation positions" {
+    let stars = "select count(* exclude (x,y)), * exclude (z) from t"
+    let issues = cp_object_issues(stars, "snowflake")?
+    assert cp_test_fixed(stars, issues, "LINT_CP_001") == "SELECT count(* exclude (x,y)), * EXCLUDE (z) FROM t"
+    assert cp_test_fixed(stars, issues, "LINT_CP_003") == "select COUNT(* EXCLUDE (x,y)), * exclude (z) from t"
+    let hierarchy = "select prior(x) as y from t where prior(z)"
+    let roles = cp_object_issues(hierarchy, "snowflake")?
+    assert cp_test_fixed(hierarchy, roles, "LINT_CP_001") == "SELECT prior(x) AS y FROM t WHERE PRIOR(z)"
+    assert cp_test_fixed(hierarchy, roles, "LINT_CP_003") == hierarchy.replace("prior(x)", "PRIOR(x)")
+    let expr = "select x from t where x <> lateral(select y from u)"
+    assert cp_test_fixed(expr, cp_object_issues(expr, "snowflake")?, "LINT_CP_003") == expr.replace("lateral", "LATERAL")
+    let join = "select t.id from t, lateral (select t.id from u) tx"
+    assert cp_test_fixed(join, cp_object_issues(join, "snowflake")?, "LINT_CP_001") ==
+        "SELECT t.id FROM t, LATERAL (SELECT t.id FROM u) tx"
+}
+
+test "Snowflake casts keep type tokens and field modifiers separate" {
+    let cast = "select cast(x as object(x char, y varchar) add fields) from t"
+    let roles = cp_object_issues(cast, "snowflake")?
+    assert cp_test_fixed(cast, roles, "LINT_CP_002") == "select cast(X as object(X char, Y varchar) ADD FIELDS) from T"
+    assert cp_test_fixed(cast, roles, "LINT_CP_005") == "select cast(x as object(x CHAR, y VARCHAR) add fields) from t"
+    let varying = "select x::binary varying, y::char varying from t"
+    let issues = cp_object_issues(varying, "snowflake")?
+    assert cp_test_fixed(varying, issues, "LINT_CP_005") == "select x::BINARY VARYING, y::CHAR varying from t"
+    assert cp_test_alias_scope(varying, "snowflake", "column_aliases")? == varying.replace("char varying", "char VARYING")
+}
+
+test "Snowflake recognizes column lists after options and column definitions with inline constraints" {
+    let create = "create table t change_tracking = true (id int, val varchar(10))"
+    let roles = cp_object_issues(create, "snowflake")?
+    assert cp_test_fixed(create, roles, "LINT_CP_005") == "create table t change_tracking = true (id INT, val VARCHAR(10))"
+    assert cp_test_fixed(create, roles, "LINT_CP_004") == create.replace("true", "TRUE")
+    let view = "create materialized view mv copy grants (id, amount) as select x,y from t"
+    assert cp_test_upper(view, "snowflake")? == "create materialized view MV copy grants (ID, AMOUNT) as select X,Y from T"
+    assert cp_test_upper_aliases(view, "snowflake")?.is_empty()
+    for tail in ["int", "int not null", "int default null", "int not null default 2", "number(10,2)"] {
+        assert cp_test_upper_aliases("alter table t add c $tail", "snowflake")?.is_empty()
+    }
+    for tail in ["int primary key", "int default 2 not null", "map(varchar, number)", "varchar(10) collate 'en'"] {
+        assert cp_test_alias_scope("alter table t add c $tail", "snowflake", "column_aliases")? == "alter table t add C $tail"
+    }
+}

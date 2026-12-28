@@ -1,15 +1,88 @@
 namespace flowscope
 
+// Inside OPERATOR(schema.symbol) even the tokens that would otherwise
+// introduce a pipeline or an incomplete geometric operator are names.
+priv fn lex_named_operator(tokens: [Token], at: u64) -> bool {
+    let i = at
+    while i >= 2 && tokens[i - 1].text == "." && tokens[i - 2].ident() { i -= 2 }
+    (i >= 2 && tokens[i - 1].text == "(" && tokens[i - 2].word("OPERATOR")) ||
+        (i > 0 && tokens[i - 1].word("OPERATOR"))
+}
+
+// The ClickHouse lexer skips one byte after a backslash. The decoder also
+// consumes two bytes after lowercase \x, even non-hex bytes. If that eats
+// half an escaped delimiter, the rest must still be a valid quoted token.
+priv fn lex_clickhouse_short_escape(t: Token) -> Option<(u64, str)> {
+    let s = t.text
+    if s.len() < 2 || !(s.byte(0) is '\'' | '"' | '`') || s.byte(s.len() - 1) != s.byte(0) { return .None }
+    let end = s.len() - 1
+    let i = std.bytes.find_byte(s, 1, end, '\\')
+    let hex: u64 = 0
+    while i < end {
+        let b = s.byte(i)
+        if b == '\\' {
+            if s.byte(i + 1) == 'x' {
+                if i + 4 > end { return .Some((t.start + i, "Expected two bytes after \\x")) }
+                hex = i
+                i += 4
+                continue
+            }
+            i += 2
+        } else if b == s.byte(0) {
+            if s.byte(i + 1) != b { break }
+            i += 2
+        } else { i += 1 }
+    }
+    if hex != 0 && i != end { return .Some((t.start + hex, "Invalid quoted token after \\x")) }
+    .None
+}
+
 /// The tolerant scanner still produces tokens for these errors. Completion
 /// discards the stream, while parsing reports the first error and its
 /// absolute byte offset. Unterminated tokens have separate EOF diagnostics.
 pub fn lex_invalid(tokens: [Token], dialect: str) -> Option<(u64, str)> {
-    let geometric = dialect == "postgres" || dialect == "redshift"
-    for t in tokens {
+    let geometric = dialect_family(dialect) == "postgres" || dialect == "redshift"
+    for index in 0..tokens.len() {
+        let t = tokens[index]
+        if t.kind == "config_value" { continue }
         if t.text == "._" {
             return .Some((t.start, "Unexpected character '_'"))
         }
-        if geometric && t.kind == "operator" && (t.text is "|&" | "|>" | "<-" | "@-") {
+        if dialect == "clickhouse" && (t.kind is "quoted" | "string") {
+            if t.kind == "quoted" && t.text.len() == 2 * lex_quote_width(t.text) {
+                return .Some((t.start, "Zero-length delimited identifier"))
+            }
+            let error = lex_clickhouse_short_escape(t)
+            if error.is_some() { return move error }
+        }
+        // U& prefixes a quoted identifier but contributes no characters
+        // to its name. Plain "" keeps the grammar's contextual errors.
+        if dialect == "postgres" && t.kind == "quoted" && (t.text is "U&\"\"" | "u&\"\"") {
+            return .Some((t.start, "Zero-length delimited identifier"))
+        }
+        if (dialect is "duckdb" | "trino") && t.kind == "quoted" && t.text.len() == 2 &&
+            t.text.byte(0) == t.text.byte(1) {
+            return .Some((t.start, "Zero-length delimited identifier"))
+        }
+        if dialect == "sparksql" && t.kind == "word" && !t.text.is_ascii() && !t.text.starts_with(r"${") {
+            return .Some((t.start, "Use backticks for non-ASCII identifiers"))
+        }
+        if dialect == "trino" {
+            if t.kind == "quoted" && t.text.starts_with("`") {
+                return .Some((t.start, "Use double quotes for delimited identifiers"))
+            }
+            if t.kind == "symbol" && !t.text.is_empty() && std.text.is_ascii_digit(t.text.byte(0)) {
+                return .Some((t.start, "Identifiers must not start with a digit"))
+            }
+            if t.kind == "word" && t.text.byte(0) >= 128 {
+                return .Some((t.start, "Use double quotes for non-ASCII identifiers"))
+            }
+        }
+        if dialect_family(dialect) == "postgres" && t.kind == "operator" && t.text.len() > 63 {
+            return .Some((t.start, "Operator too long"))
+        }
+        if geometric && t.kind == "operator" && (t.text is "|&" | "|>" | "<-" | "@-") &&
+            (dialect == "redshift" || !lex_named_operator(tokens, index)) {
             return .Some((t.end, "Expected a valid binary operator after '${t.text}'"))
         }
         if dialect == "redshift" && t.kind == "quoted" && t.text.starts_with("[") && t.unterminated(dialect) {
@@ -19,11 +92,68 @@ pub fn lex_invalid(tokens: [Token], dialect: str) -> Option<(u64, str)> {
             }
             return .Some((t.start, "Expected close delimiter ']' before EOF."))
         }
-        if t.kind == "string" && (t.upper.starts_with("E'") || t.upper.starts_with("U&'")) &&
-            t.text.contains("\\") {
-            let error = lex_invalid_escape(t)
+        if t.kind == "string" && t.upper.starts_with("E'") && t.text.contains("\\") {
+            let error = lex_invalid_escape(t, "\\", false, 2, dialect_family(dialect) == "postgres")
             if error.is_some() { return move error }
         }
+        if t.kind == "string" && (dialect_family(dialect) is "trino" | "sqlite" | "clickhouse") &&
+            (t.upper.starts_with("X'") || dialect == "clickhouse" && t.upper.starts_with("B'")) &&
+            !t.unterminated(dialect) {
+            let error = lex_invalid_binary(t, dialect_family(dialect))
+            if error.is_some() { return move error }
+        }
+        if (t.kind is "string" | "quoted") && t.upper.starts_with("U&") {
+            let error = lex_invalid_unicode(tokens, index, dialect)
+            if error.is_some() { return move error }
+        }
+    }
+    .None
+}
+
+// Trino removes Unicode whitespace before decoding hexadecimal octets.
+// SQLite requires contiguous octets. ClickHouse accepts a final partial
+// octet, and B'...' restricts its digits to binary.
+priv fn lex_invalid_binary(t: Token, dialect: str) -> Option<(u64, str)> {
+    let bits = t.upper.starts_with("B'")
+    let i: u64 = 2
+    let odd = false
+    while i + 1 < t.text.len() {
+        let b = t.text.byte(i)
+        if (bits && (b is '0' | '1')) || (!bits && std.text.is_ascii_hexdigit(b)) {
+            odd = !odd
+            i += 1
+        } else {
+            let ch = std.text.decode_char(t.text, i)
+            if dialect != "trino" || !std.text.is_whitespace(ch.c) {
+                return .Some((t.start + i, "Invalid digit in binary literal"))
+            }
+            i += ch.len
+        }
+    }
+    if odd && dialect != "clickhouse" { return .Some((t.start + i, "Expected an even number of hex digits in binary literal")) }
+    .None
+}
+
+// UESCAPE changes the marker for every segment of a continued literal.
+// Completion retains comment tokens, unlike the validation token stream.
+priv fn lex_invalid_unicode(tokens: [Token], index: u64, dialect: str) -> Option<(u64, str)> {
+    let end = index + 1
+    while end < tokens.len() && (tokens[end].kind == "comment" ||
+        (tokens[index].kind == "string" && tokens[end].kind == "string" && tokens[end].newline_before)) {
+        end += 1
+    }
+    let marker = "\\"
+    if end < tokens.len() && tokens[end].word("UESCAPE") && (dialect_family(dialect) is "postgres" | "trino") {
+        let i = end + 1
+        while i < tokens.len() && tokens[i].kind == "comment" { i += 1 }
+        let (custom, after) = lex_unicode_marker(tokens, i, dialect)
+        if after > i { marker = move custom }
+    }
+    for i in index..end {
+        if tokens[i].kind == "comment" { continue }
+        let error = lex_invalid_escape(tokens[i], marker, true, if i == index { 3 } else { 1 },
+            dialect_family(dialect) == "postgres")
+        if error.is_some() { return move error }
     }
     .None
 }
@@ -31,18 +161,16 @@ pub fn lex_invalid(tokens: [Token], dialect: str) -> Option<(u64, str)> {
 /// E strings accept variable-width byte escapes and fixed-width Unicode
 /// escapes. U& strings use exactly four hex digits, or six after a plus,
 /// and report the position just after the offending character.
-priv fn lex_invalid_escape(t: Token) -> Option<(u64, str)> {
-    let unicode = t.upper.starts_with("U&'")
+priv fn lex_invalid_escape(t: Token, marker: str, unicode: bool, first: u64, postgres: bool) -> Option<(u64, str)> {
     let text = t.text
     let n = text.len()
-    let i: u64 = 0
+    let i = first
     while i < n {
-        let slash = std.bytes.find_byte(text, i, n, '\\')
-        if slash == n { break }
-        i = slash + 1
+        let slash = text.find_from(marker, i) ?? break
+        i = slash + marker.len()
         let c: u8 = if i < n { text.byte(i) } else { 0 }
-        if c == '\\' {
-            i += 1
+        if text[i..].starts_with(marker) {
+            i += marker.len()
             continue
         }
         let width: u64 = 4
@@ -76,6 +204,8 @@ priv fn lex_invalid_escape(t: Token) -> Option<(u64, str)> {
             i += 1
         }
         let scalar = value <= 0x10ffff && !(value >= 0xd800 && value <= 0xdfff)
+        if postgres && i == limit && !scalar && value <= 0xdbff &&
+            lex_unicode_pair(text, mut i, marker, value.to_u32(), !unicode).is_some() { continue }
         if unicode {
             if i < limit {
                 if i == n {
@@ -84,7 +214,7 @@ priv fn lex_invalid_escape(t: Token) -> Option<(u64, str)> {
                 let end = i + std.text.decode_char(text, i).len
                 return .Some((t.start + end, "Invalid hex digit in escaped unicode string: ${text[i..end]}"))
             }
-            if !scalar {
+            if !scalar || (postgres && value == 0) {
                 let error = "Invalid unicode character: "
                 error.push_hex_u64(value, 0)
                 return .Some((t.start + i, move error))

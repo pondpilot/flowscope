@@ -7,7 +7,7 @@ The official web interface for FlowScope. This application demonstrates the full
 - **Interactive Lineage Graph:** Visualize table and column dependencies.
 - **Multi-File Workspace:** Manage multiple SQL files and analyze cross-file dependencies.
 - **Schema Editor:** Define table schemas to enable advanced analysis features like wildcard expansion and column validation.
-- **SQL Linting:** Real-time lint diagnostics in the Issues panel. 72 rules check aliasing, layout, conventions, and structure.
+- The editor offers completions for [38 SQL dialects](../docs/dialect-coverage.md). The Issues panel shows diagnostics from [81 lint rules](../docs/linter-architecture.md).
 - **Local Analysis:** SQL lineage analysis runs locally in the browser via WebAssembly.
 - **Opt-in Librarian:** After you configure an AI provider and submit a question, Librarian sends the active SQL snippet, formatted lineage, relevant PDF text excerpts and citations, recent chat history, and the question to that provider.
 

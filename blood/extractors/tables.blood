@@ -6,19 +6,43 @@ namespace flowscope
 pub fn extract_tables(statements: Vec<ParsedStatement>) -> Vec<str> {
     let tables: Vec<str> = []
     for statement in statements {
-        extract_body(statement, 0, statement.tokens.len(), mut tables)
+        if statement.dialect == "oracle" {
+            let ranges = val_oracle_opens(statement.tokens.view_of())
+            if ranges.is_empty() { extract_body(statement, 0, statement.tokens.len(), mut tables) }
+            else { extract_oracle_opens(statement, ranges, mut tables) }
+            continue
+        }
+        let parts = query_compound_parts(statement.tokens, statement.dialect)
+        if parts.is_empty() { extract_body(statement, 0, statement.tokens.len(), mut tables) }
+        else {
+            for part in parts { extract_body(part, 0, part.tokens.len(), mut tables) }
+        }
     }
     move tables
+}
+
+// Repeated OPEN statements repeat the names in encounter order.
+// Visit the declared query only once, even if its body is large.
+priv fn extract_oracle_opens(statement: ParsedStatement, ranges: Vec<(Span, bool)>, mut tables: Vec<str>) {
+    let emitted: Map<u64, Span> = []
+    for (range, _) in ranges {
+        if emitted.lookup(range.start) is .Some(names) {
+            for i in names.start..names.end {
+                let name = tables[i].clone()
+                tables.push(move name)
+            }
+        } else {
+            let start = tables.len()
+            extract_body(statement, range.start, range.end, mut tables)
+            emitted.insert(range.start, Span { start, end: tables.len() })
+        }
+    }
 }
 
 // An extractor cursor only visits validated tokens in the requested
 // subtree. Their offsets still point into the caller's source document.
 priv fn extract_cursor(s: ParsedStatement, start: u64, end: u64) -> ValParser {
     ValParser { t: s.tokens.view_of()[..end], sql: "", dialect: s.dialect, i: start }
-}
-
-priv fn extract_key(t: Vec<Token>, i: u64, end: u64) -> view str {
-    if i < end { t[i].upper } else { "" }
 }
 
 priv fn extract_after_group(t: Vec<Token>, open: u64, end: u64) -> u64 {
@@ -28,14 +52,88 @@ priv fn extract_after_group(t: Vec<Token>, open: u64, end: u64) -> u64 {
 priv fn extract_body(s: ParsedStatement, start: u64, end: u64, mut tables: Vec<str>) {
     if start >= end { return }
     let t = s.tokens
-    let (first, _) = query_with_ranges(t, start, end, s.dialect)
+    // A BigQuery script label can be a keyword such as INSERT or TABLE.
+    if s.dialect == "bigquery" && start + 1 < end && t[start + 1].text == ":" { return }
+    let body = query_body_start(t, start, end, s.dialect)
+    let (first, _) = query_with_ranges(t, body, end, s.dialect)
     if first >= end { return }
+    if dml_from_ranges(t, first, end, s.dialect) is .Some(writes) {
+        let _ = extract_sources(s, writes.source.start, writes.source.end, mut tables)
+        for branch in writes.inserts { extract_insert(s, branch.start, branch.end, mut tables) }
+        return
+    }
+    if t[first].word("REPLACE") && val_replace_ddl(s.dialect, val_at(t.view_of(), first + 1)) &&
+        !(s.kind is "CREATE_TABLE_AS" | "CREATE_VIEW") { return }
     match t[first].upper {
-        "INSERT" | "REPLACE" => extract_insert(s, first + 1, end, mut tables)
-        "UPDATE" => extract_update(s, first + 1, end, mut tables)
-        "DELETE" => extract_delete(s, first + 1, end, mut tables)
+        "CREATE" if start == 0 && s.dialect == "fabric" && s.kind == "CREATE_TABLE" => {
+            let .Some(target) = ddl_target(t, s.kind, s.dialect) else { return }
+            let .Some(source) = target.clone_source else { return }
+            let _ = extract_object(s, target.start, target.end, mut tables)
+            let _ = extract_object(s, source.start, source.end, mut tables)
+        }
+        "CREATE" if start == 0 && first > 0 && s.dialect == "generic" && s.kind == "WITH" => {
+            // As for WITH ... INSERT, report the destination before the
+            // outer query's sources and leave CTE definitions opaque.
+            let p = extract_cursor(s, first + 2, end)
+            let name = ddl_skip_if_not_exists(t, p.i)
+            if !(val_create_table_head(mut p) ?? false) { return }
+            let _ = extract_object(s, name, p.i, mut tables)
+            extract_body(s, p.i, end, mut tables)
+        }
+        "CREATE" | "REPLACE" if start == 0 && first == body && s.dialect != "generic" &&
+            s.kind is "CREATE_TABLE_AS" | "CREATE_VIEW" => {
+            let .Some(target) = ddl_target(t, s.kind, s.dialect) else { return }
+            let view_target = s.kind == "CREATE_VIEW"
+            let query = ddl_projection_range(t, target, view_target, s.dialect)
+            if query.start >= query.end { return }
+            let _ = extract_object(s, target.start, target.end, mut tables)
+            if view_target { extract_destination(s, ddl_view_destination(t, target.end, s.dialect), mut tables) }
+            extract_body(s, query.start, query.end, mut tables)
+        }
+        "RECEIVE" | "GET" | "WAITFOR" if dialect_family(s.dialect) == "mssql" => {
+            let .Some(queue) = dml_mssql_queue_ranges(t, first, end, s.dialect) else { return }
+            let _ = extract_object(s, queue.source.start, queue.source.end, mut tables)
+            extract_destination(s, queue.into, mut tables)
+        }
+        "READTEXT" | "WRITETEXT" | "UPDATETEXT" if dialect_family(s.dialect) == "mssql" => {
+            let p = extract_cursor(s, first, end)
+            let .Ok((table, _, source)) = try val_mssql_text_command(mut p) else { return }
+            // The validated column qualifier can exceed the four slots
+            // allowed for an ordinary T-SQL FROM object.
+            tables.push(rel_table_name(t, table.start, table.end, s.dialect))
+            if source is .Some((other, _)) { tables.push(rel_table_name(t, other.start, other.end, s.dialect)) }
+        }
+        "BULK" if dialect_family(s.dialect) == "mssql" => extract_insert(s, first + 1, end, mut tables)
+        "EXECUTE" if s.dialect == "flink" && first + 1 < end && t[first + 1].word("INSERT") =>
+            extract_insert(s, first + 2, end, mut tables)
+        "INSERT" | "REPLACE" | "INS" => extract_insert(s, first + 1, end, mut tables)
+        "UPDATE" | "UPD" | "DELETE" | "DEL" => extract_mutation(s, first, end, mut tables)
         "MERGE" => extract_merge(s, first + 1, end, mut tables)
-        "SELECT" | "FROM" | "(" | "TABLE" | "VALUES" | "VALUE" => {
+        "CALL" if s.dialect == "bigquery" => extract_inputs(s, rel_bigquery_call(t, first, end).inputs, mut tables)
+        "COPY" | "SUBSCRIBE" | "LOAD" if s.dialect != "generic" ||
+            t[first].word("COPY") && val_generic_copy_into(extract_cursor(s, first + 1, end)) => {
+            let .Ok(ranges) = try dml_copy_ranges(t, first, end, s.dialect) else { return }
+            if ranges.target is .Some(name) { let _ = extract_object(s, name.start, name.end, mut tables) }
+            if ranges.source is .Some(input) { extract_inputs(s, [input], mut tables) }
+        }
+        "UNLOAD" if s.dialect == "redshift" && first + 2 < end && t[first + 1].text == "(" &&
+            t[first + 2].kind != "string" =>
+            extract_body(s, first + 2, std.num.min(end, matching_paren(t, first + 1)), mut tables)
+        "EXPORT" if s.dialect == "bigquery" => {
+            if dml_export_input(t, first, end) is .Some(input) { extract_inputs(s, [input], mut tables) }
+        }
+        "IMPORT" if s.dialect == "exasol" => {
+            let ranges = dml_exasol_import_ranges(t, first, end)
+            for name in ranges.targets { let _ = extract_object(s, name.start, name.end, mut tables) }
+            if ranges.source.start < ranges.source.end {
+                let _ = extract_object(s, ranges.source.start, ranges.source.end, mut tables)
+            }
+        }
+        "DESC" | "DESCRIBE" | "SUMMARIZE" | "SHOW" | "EXPLAIN" => {
+            extract_inputs(s, query_description_inputs(t, first, end, s.dialect), mut tables)
+        }
+        "SELECT" | "SEL" | "FROM" | "MAP" | "REDUCE" | "(" | "TABLE" | "VALUES" | "VALUE" |
+        "PIVOT" | "UNPIVOT" | "PIVOT_WIDER" | "PIVOT_LONGER" => {
             // All set operators visit the left side first, so their relative
             // precedence does not affect the resulting sequence of names.
             let operand = first
@@ -45,12 +143,22 @@ priv fn extract_body(s: ParsedStatement, start: u64, end: u64, mut tables: Vec<s
                 // An operator can also name a function, alias or column.
                 // Consult the grammar only when a candidate occurs.
                 let p = extract_cursor(s, operand, end)
-                if (try val_set_operand(mut p)).is_err() ||
-                    !(val_key(p) is "UNION" | "INTERSECT" | "EXCEPT" | "MINUS") { break }
-                extract_operand(s, operand, p.i, mut tables)
-                p.i += 1
-                if !val_take(mut p, "ALL") { let _ = val_take(mut p, "DISTINCT") }
-                let _ = val_pair(mut p, "BY", "NAME")
+                if s.dialect == "clickhouse" && val_take(mut p, "WITH") && (try val_with_items(mut p)).is_err() {
+                    break
+                }
+                // A validated MariaDB VALUE operand is a read-only input to
+                // INSERT, REPLACE or CREATE TABLE. It can lead a compound.
+                let input = s.dialect == "mariadb" && val_key(p) == "VALUE"
+                if (try val_set_operand(mut p, input)).is_err() { break }
+                if dialect_family(s.dialect) == "databricks" {
+                    while val_pipe_start(p.t, p.i, s.dialect) {
+                        p.i += 1
+                        if (try val_pipe_operator(mut p)).is_err() { return }
+                    }
+                }
+                let stop = p.i
+                if (val_set_operator(mut p) ?? .None).is_none() { break }
+                extract_operand(s, operand, stop, mut tables)
                 operand = p.i
             }
             extract_operand(s, operand, end, mut tables)
@@ -62,27 +170,62 @@ priv fn extract_body(s: ParsedStatement, start: u64, end: u64, mut tables: Vec<s
 priv fn extract_operand(s: ParsedStatement, start: u64, end: u64, mut tables: Vec<str>) {
     if start >= end { return }
     let t = s.tokens
+    // Spark also accepts pipelines after TABLE, VALUES and grouped queries.
+    // A single pipe may instead be a bitwise OR inside a SELECT expression.
+    if dialect_family(s.dialect) is "clickhouse" | "databricks" ||
+        s.dialect == "bigquery" && (t[start].upper is "SELECT" | "TABLE" | "(") {
+        for i in start + 1..end {
+            if t[i].depth != t[start].depth || !val_pipe_start(t.view_of()[..end], i, s.dialect) { continue }
+            let aliases = ExtractAliases {}
+            let track = s.dialect == "bigquery"
+            if track && t[start].word("TABLE") {
+                let (inputs, alias) = query_table_operand(t, start, i, s.dialect)
+                if alias is .Some(at) { let _ = aliases.ranges.insert(lower(projection_alias_name(t[at], s.dialect))) }
+                else if rel_input_count(inputs, s.dialect) == 1 && !inputs[0].query && !inputs[0].modifier {
+                    let _ = extract_path(s, Span { start: inputs[0].start, end: inputs[0].end }, mut aliases)
+                }
+                extract_inputs(s, inputs, mut tables)
+            } else { extract_operand(s, start, i, mut tables) }
+            extract_pipe_stages(s, i, end, mut tables, track, mut aliases)
+            return
+        }
+    }
     match t[start].upper {
+        "WITH" if s.dialect == "clickhouse" => extract_body(s, start, end, mut tables)
         "(" => extract_body(s, start + 1, std.num.min(end, matching_paren(t, start)), mut tables)
         "TABLE" => {
-            // SetExpr::Table stores the unquoted last part separately.
-            let last = std.num.min(end, qualified_end(t, start + 1))
-            if last > start + 1 { tables.push(unquote(t[last - 1].text)) }
+            let (inputs, _) = query_table_operand(t, start, end, s.dialect)
+            extract_inputs(s, inputs, mut tables)
         }
-        "SELECT" | "FROM" => {
+        "PIVOT" | "UNPIVOT" | "PIVOT_WIDER" | "PIVOT_LONGER" if s.dialect == "duckdb" => {
+            let stop = extract_sources(s, start + 1, end, mut tables)
+            if t[start].upper is "PIVOT" | "PIVOT_WIDER" {
+                for input in rel_pivot_queries(t, stop, end, s.dialect) {
+                    extract_body(s, input.start, input.end, mut tables)
+                }
+            }
+        }
+        "SELECT" | "SEL" | "FROM" | "MAP" | "REDUCE" => {
+            extract_destination(s, query_into_target(t, start, end, s.dialect), mut tables)
             let from = if t[start].word("FROM") { start } else { extract_find_from(s, start, end) }
-            if from < end { let _ = extract_sources(s, from + 1, end, mut tables) }
+            if from >= end { return }
+            let stop = extract_sources(s, from + 1, end, mut tables, from == start)
+            if s.dialect == "exasol" && stop < end && t[stop].word("REFERENCING") {
+                let _ = extract_object(s, stop + 1, end, mut tables)
+            }
         }
         _ => ()
     }
 }
 
-// Use the grammar's projection and assignment boundaries. A FROM inside a
+// Use the grammar's projection boundaries. A FROM inside a
 // CASE, subscript, DISTINCT FROM or wildcard modifier is part of an expression.
 priv fn extract_find_from(s: ParsedStatement, start: u64, end: u64) -> u64 {
     let p = extract_cursor(s, start + 1, end)
-    if s.tokens[start].word("SET") {
-        if (try val_assignments(mut p)).is_err() { return end }
+    if s.tokens[start].upper is "MAP" | "REDUCE" {
+        if s.dialect != "sparksql" { return end }
+        p.i = start
+        if (try val_query_transform(mut p)).is_err() { return end }
     } else if (try val_select_head(mut p)).is_err() { return end }
     if val_key(p) == "FROM" { p.i } else { end }
 }

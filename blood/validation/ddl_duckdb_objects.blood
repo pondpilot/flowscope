@@ -1,0 +1,83 @@
+namespace flowscope
+
+priv fn val_duck_sequence(mut p: ValParser, alter: bool) fails { ValError } {
+    let seen = Set.new<str>()
+    let lower: Option<i64> = .None
+    let upper: Option<i64> = .None
+    let start: Option<(i64, u64)> = .None
+    let bound: Option<u64> = .None
+    let descending = false
+    loop {
+        if alter && val_matches(p, "OWNED") {
+            if !seen.insert("OWNED") { fail val_expected(p, "a single owner") }
+            p.i += 1
+            val_need(mut p, "BY")?
+            val_duck_qualified(mut p)?
+            continue
+        }
+        let no = val_take(mut p, "NO")
+        let key = p.i
+        if !(val_key(p) is "MINVALUE" | "MAXVALUE" | "CYCLE") {
+            if no { fail val_expected(p, "MINVALUE, MAXVALUE or CYCLE") }
+            if !(val_key(p) is "INCREMENT" | "START") { break }
+        }
+        if !seen.insert(val_key(p).to_owned()) && !alter { fail val_expected(p, "a distinct sequence option") }
+        p.i += 1
+        if no || p.t[key].word("CYCLE") { continue }
+        if p.t[key].word("INCREMENT") { let _ = val_take(mut p, "BY") }
+        else if p.t[key].word("START") { let _ = val_take(mut p, "WITH") }
+        if alter { let _ = val_duck_integer_constant(mut p, .AlterSequence)?; continue }
+        let increment = p.t[key].word("INCREMENT")
+        let value = val_duck_integer_constant(mut p, if increment { .Increment } else { .Sequence })?
+        if increment { descending = value < 0 }
+        else if p.t[key].word("START") { start = .Some((value, p.t[key].start)) }
+        else {
+            bound = .Some(p.t[key].start)
+            if p.t[key].word("MINVALUE") { lower = .Some(value) } else { upper = .Some(value) }
+        }
+    }
+    if alter && !seen.contains("OWNED") { fail val_expected(p, "OWNED BY") }
+    if alter || p.lint_extensions { return }
+    // Options can precede INCREMENT. Resolve omitted bounds only after
+    // its sign is known. SQLFluff accepts these options independently.
+    let minimum = lower ?? (if descending { std.i64.MIN } else { 1 })
+    let maximum = upper ?? (if descending { -1 } else { std.i64.MAX })
+    if minimum >= maximum {
+        fail ValError { text: "MINVALUE must be less than MAXVALUE", offset: bound }
+    }
+    if start is .Some((value, offset)) && (value < minimum || value > maximum) {
+        fail ValError { text: "START must be between MINVALUE and MAXVALUE", offset: .Some(offset) }
+    }
+}
+
+priv fn val_duck_schema(mut p: ValParser) fails { ValError } {
+    val_duck_qualified(mut p)?
+    // Preserve the trailing-comma form of the empty option list.
+    if !val_take(mut p, "WITH") { return }
+    if val_next_is(p, ",") && val_take_empty_list(mut p) { return }
+    val_duck_options(mut p)?
+}
+
+priv fn val_duck_view(mut p: ValParser, recursive: bool) fails { ValError } {
+    val_duck_qualified(mut p)?
+    if recursive || val_matches(p, "(") {
+        let _ = val_duck_column_names(mut p)?
+    }
+    if val_take(mut p, "WITH") { val_duck_view_options(mut p)? }
+    val_need(mut p, "AS")?
+    val_query(mut p)?
+}
+
+// DuckDB parses unnamed and partial indexes before reporting them
+// as Not implemented. Validate the name and predicate when present.
+priv fn val_duck_index(mut p: ValParser) fails { ValError } {
+    if !val_matches(p, "ON") { val_duck_command_name(mut p)? }
+    val_need(mut p, "ON")?
+    val_duck_qualified(mut p, .Relation)?
+    if val_take(mut p, "USING") { val_duck_command_name(mut p)? }
+    val_need(mut p, "(")?
+    val_order_list(mut p)?
+    val_need(mut p, ")")?
+    if val_take(mut p, "WITH") { val_duck_options(mut p, .Index)? }
+    if val_take(mut p, "WHERE") { val_expr(mut p)? }
+}

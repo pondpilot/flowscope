@@ -1,0 +1,90 @@
+namespace flowscope
+
+test "SingleStore SHOW commands distinguish projections, node metrics and plan identifiers" {
+    check_utility("SHOW CREATE AGGREGATE avg_udaf; SHOW CREATE PIPELINE p; SHOW CREATE PROJECTION sort_by_date FOR TABLE sales", "singlestore")?
+    check_utility("SHOW FULLTEXT SERVICE METRICS FOR NODE 1; SHOW FUNCTIONS FROM db LIKE 'f%'; SHOW PLAN JSON 25", "singlestore")?
+    check_utility("SHOW GROUPS FOR USER 'root'; SHOW ROLES FOR GROUP 'staff'; SHOW LINKS ON db; SHOW REPRODUCTION INTO OUTFILE 'a'", "singlestore")?
+    check_utility("SHOW CREATE TABLE t FROM db", "mysql")?
+    check_val_error("SHOW CREATE TABLE t FROM", "mysql", "identifier, found: EOF")
+    check_val_error("SHOW CREATE PROJECTION proj FOR t", "singlestore", "TABLE, found: t")
+    check_val_error("SHOW FULLTEXT SERVICE METRICS FOR NODE", "singlestore", "literal int, found: EOF")
+    check_val_error("SHOW PLAN JSON option", "singlestore", "literal int, found: option")
+    check_val_error("SHOW CREATE PIPELINE p", "mysql", "one of TABLE or TRIGGER")
+    check_val_error("SHOW FUNCTIONS FROM db LIKE", "singlestore", "string literal, found: EOF")
+}
+
+test "MySQL and MariaDB maintenance and account commands retain their clause boundaries" {
+    check_utility("CHECK TABLE db.t, u FAST QUICK; CHECK TABLE t FOR UPGRADE; CHECKSUM TABLE t, db.u EXTENDED", "mysql")?
+    check_utility("REPAIR NO_WRITE_TO_BINLOG TABLE t, u QUICK EXTENDED USE_FRM; OPTIMIZE LOCAL TABLE t", "mariadb")?
+    check_utility("FLUSH LOCAL HOSTS, QUERY CACHE, TABLE_STATISTICS, INDEX_STATISTICS; FLUSH RELAY LOGS ch", "mariadb")?
+    check_utility("RENAME USER 'x'@'host' TO 'y'@'host', old TO new; HELP 'create table'", "mysql")?
+    check_utility("LOCK INSTANCE FOR BACKUP; UNLOCK INSTANCE; LOCK TABLE db.t AS a READ; UNLOCK TABLE", "mysql")?
+    check_utility("LOCK TABLES t READ LOCAL, u WRITE WAIT 5; UNLOCK TABLES; KILL SOFT QUERY ID @q; KILL USER CURRENT_USER()", "mariadb")?
+    check_utility("KILL CONNECTION @thread_id; KILL QUERY CONNECTION_ID(); KILL (1 + 2)", "mysql")?
+    check_val_error("CHECK TABLE t FOR REPAIR", "mysql", "UPGRADE, found: REPAIR")
+    check_val_error("CHECKSUM TABLE t FOR UPGRADE", "mariadb", "end of statement, found: FOR")
+    check_val_error("REPAIR TABLE", "mysql", "identifier, found: EOF")
+    check_val_error("REPAIR TABLE t", "postgres", "an SQL statement, found: REPAIR")
+    check_val_error("LOCK TABLE t READ WAIT 3", "mysql", "end of statement, found: WAIT")
+    check_val_error("LOCK INSTANCE FOR", "mysql", "BACKUP, found: EOF")
+    check_val_error("KILL QUERY ID 7", "mysql", "literal int, found: ID")
+    check_val_error("RENAME USER a TO", "mysql", "identifier, found: EOF")
+}
+
+test "MySQL replication validates thread, channel and log position syntax" {
+    check_utility("START REPLICA SQL_THREAD, IO_THREAD UNTIL SOURCE_LOG_FILE='bin.1', SOURCE_LOG_POS=4 FOR CHANNEL 'primary'; STOP REPLICA IO_THREAD", "mysql")?
+    check_utility("START REPLICA UNTIL SQL_AFTER_GTIDS='id:1' USER='replica' DEFAULT_AUTH='plugin'; STOP REPLICA FOR CHANNEL 'a'", "mysql")?
+    check_utility("START GROUP_REPLICATION USER='replica', DEFAULT_AUTH='plugin'; STOP GROUP_REPLICATION", "mysql")?
+    check_utility("RESET PERSIST IF EXISTS validate_password.length; RESET BINARY LOGS AND GTIDS TO 42; PURGE BINARY LOGS BEFORE TIMESTAMP '2026-01-01'", "mysql")?
+    check_utility("PURGE MASTER LOGS TO 'log.1'; RESET MASTER TO 125", "mariadb")?
+    check_val_error("START REPLICA IO_THREAD, IO_THREAD", "mysql", "SQL_THREAD, found: IO_THREAD")
+    check_val_error("START REPLICA UNTIL RELAY_LOG_FILE='a', SOURCE_LOG_POS=1", "mysql", "RELAY_LOG_POS, found: SOURCE_LOG_POS")
+    check_val_error("START GROUP_REPLICATION USER='x', USER='y'", "mysql", "distinct replication option")
+    check_val_error("STOP REPLICA UNTIL SQL_AFTER_MTS_GAPS", "mysql", "end of statement, found: UNTIL")
+    check_val_error("RESET PERSIST IF EXISTS", "mysql", "identifier, found: EOF")
+    check_val_error("RESET REPLICA FOR CHANNEL", "mysql", "string literal, found: EOF")
+    check_val_error("PURGE BINARY LOGS TO 123", "mysql", "string literal, found: 123")
+}
+
+test "MySQL LOAD, INSTALL and SHOW validate lists and typed option values" {
+    check_utility("LOAD DATA LOCAL INFILE 'data.csv' REPLACE INTO TABLE db.t PARTITION (p) CHARACTER SET utf8 FIELDS TERMINATED BY ',' OPTIONALLY ENCLOSED BY '\"' LINES STARTING BY 'x' IGNORE 1 LINES (id,@v) SET n=@v/100", "mysql")?
+    check_utility("LOAD XML INFILE 'data.xml' INTO TABLE t ROWS IDENTIFIED BY '<row>'", "mariadb")?
+    check_utility("INSTALL COMPONENT 'file://a', 'file://b' SET GLOBAL a.x=1+2, PERSIST b.y='value'; UNINSTALL COMPONENT 'file://a'", "mysql")?
+    check_utility("INSTALL PLUGIN example SONAME 'lib.so'; UNINSTALL PLUGIN example", "mysql")?
+    check_utility("SHOW CREATE DATABASE IF NOT EXISTS d; SHOW EXTENDED INDEXES FROM t IN db WHERE Non_unique=0; SHOW FULL PROCESSLIST", "mysql")?
+    check_utility("EXPLAIN FORMAT=JSON INTO @plan SELECT 1; DESCRIBE t 'col%'; EXPLAIN FOR SCHEMA db SELECT * FROM t; EXPLAIN FOR CONNECTION 5", "mysql")?
+    check_val_error("LOAD DATA INFILE 'a' INTO TABLE t FIELDS TERMINATED ','", "mysql", "BY, found: ','")
+    check_val_error("LOAD DATA INFILE 'a' INTO TABLE t FIELDS", "mysql", "field separator or enclosure")
+    check_val_error("LOAD DATA INFILE 'a' INTO TABLE t IGNORE 1", "mariadb", "ROWS, found: EOF")
+    check_val_error("INSTALL PLUGIN example", "mysql", "SONAME, found: EOF")
+    check_val_error("UNINSTALL COMPONENT 'a' SET x=1", "mysql", "end of statement, found: SET")
+    check_val_error("EXPLAIN FORMAT=JSON INTO local SELECT 1", "mysql", "user variable, found: local")
+    check_val_error("GET DIAGNOSTICS CONDITION 1", "mysql", "identifier, found: EOF")
+    check_val_error("GET DIAGNOSTICS @a=NUMBER CONDITION 1", "mariadb", "end of statement, found: CONDITION")
+}
+
+test "MySQL and MariaDB lint accept SQLFluff condition selectors without weakening strict diagnostics" {
+    for dialect in ["mysql", "mariadb"] {
+        let ranges: Vec<Span> = []
+        for sql in [
+            "GET DIAGNOSTICS CONDITION 1", "GET DIAGNOSTICS CONDITION @test",
+            "GET DIAGNOSTICS CONDITION _test;", "GET DIAGNOSTICS @a=NUMBER CONDITION 1",
+            "GET DIAGNOSTICS @a=ROW_COUNT CONDITION 1;",
+            "GET CURRENT STACKED DIAGNOSTICS @n=NUMBER, n=ROW_COUNT CONDITION @c msg=MESSAGE_TEXT, @t=TABLE_NAME",
+        ] {
+            let tokens = lex(sql, dialect)
+            assert (try val_parse_ranges_with_dialect(sql, tokens, dialect, mut ranges)).is_err()
+            let _ = val_parse_ranges_with_dialect(sql, tokens, dialect, mut ranges, true)?
+            assert ranges.len() == 1
+        }
+        for invalid in [
+            "GET DIAGNOSTICS", "GET DIAGNOSTICS CONDITION", "GET DIAGNOSTICS CONDITION 'x'",
+            "GET DIAGNOSTICS @x=NUMBER CONDITION", "GET DIAGNOSTICS CONDITION 1 x=",
+            "GET DIAGNOSTICS CONDITION 1 x=ROW_COUNT", "GET DIAGNOSTICS x=MESSAGE_TEXT CONDITION 1",
+            "GET DIAGNOSTICS @x=NUMBER CONDITION 1 msg=MESSAGE_TEXT,", "GET CURRENT STACKED DIAGNOSTICS x=NUMBER",
+        ] {
+            assert (try val_parse_ranges_with_dialect(invalid, lex(invalid, dialect), dialect, mut ranges, true)).is_err()
+        }
+        check_utility("GET CURRENT DIAGNOSTICS n=NUMBER; GET STACKED DIAGNOSTICS CONDITION 1 msg=MESSAGE_TEXT", dialect)?
+    }
+}

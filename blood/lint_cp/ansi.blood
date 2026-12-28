@@ -1,0 +1,52 @@
+namespace flowscope
+
+// The trigger event, WHEN expression and procedure call use three
+// separate grammars. A column named NAME is valid in all three.
+priv fn cp_ansi_trigger(t: [Token], mut words: Map<u64, CpWord>) {
+    let i = cp_object_name(t, 2, .Identifier, mut words)
+    while i < t.len() {
+        let at = i
+        i += 1
+        if t[at].kind != "word" || t[at].depth != t[0].depth { continue }
+        let key = t[at].upper
+        words.insert(t[at].start, .Keyword)
+        if key == "OF" && t[at - 1].word("UPDATE") {
+            i = cp_name_list(t, i, mut words)
+        } else if key is "ON" | "FROM" {
+            i = cp_object_name(t, i, .Identifier, mut words)
+        } else if key == "AS" && t[at - 1].word("ROW") {
+            i = cp_object_name(t, i, .Protected, mut words)
+        } else if key == "PROCEDURE" && t[at - 1].word("EXECUTE") {
+            i = cp_object_name(t, i, .Function, mut words)
+            cp_ddl_expression(t, i, t.len(), "ansi", mut words)
+            return
+        } else if key == "WHEN" && val_at(t, i) == "(" {
+            let end = cp_group_end(t, i)
+            if end > i { cp_ddl_expression(t, i + 1, end, "ansi", mut words); i = end }
+        }
+    }
+}
+
+priv fn cp_ansi_statement(t: [Token], mut words: Map<u64, CpWord>) {
+    let head = t[0].upper
+    if head == "CREATE" && val_at(t, 1) == "TRIGGER" { cp_ansi_trigger(t, mut words); return }
+    if head == "DESCRIBE" && t.len() > 2 {
+        // The object kind is itself an unquoted identifier in DESCRIBE.
+        words.insert(t[0].start, .Keyword)
+        words.insert(t[1].start, .Identifier)
+        let _ = cp_object_name(t, 2, .Identifier, mut words)
+        return
+    }
+    for i in 1..t.len() {
+        if t[i].kind != "word" || t[i - 1].text == "." { continue }
+        let key = t[i].upper
+        let next = val_at(t, i + 1)
+        if key == "OVERLAPS" {
+            words.insert(t[i].start, .Keyword)
+        } else if key == "OFFSET" && t[i - 1].text == "[" && next == "(" {
+            words.insert(t[i].start, .Function)
+        } else if head == "INSERT" && key == "DEFAULT" && next == "VALUES" {
+            words.insert(t[i].start, .Keyword)
+        }
+    }
+}

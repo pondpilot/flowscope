@@ -1,0 +1,45 @@
+namespace flowscope
+
+test "warehouse EXPLAIN formats, plan objects and SHOW scopes validate typed clauses" {
+    check_utility("EXPLAIN (TYPE DISTRIBUTED, FORMAT JSON) SELECT id FROM t; DESCRIBE INPUT prepared_name", "trino")?
+    check_utility("SHOW CREATE SCHEMA db.s; SHOW FUNCTIONS FROM db.s LIKE 'to!_%' ESCAPE '!'", "trino")?
+    check_utility("EXPLAIN PHYSICAL PLAN FOR VIEW v; EXPLAIN OPTIMIZED PLAN WITH(arity) AS TEXT FOR VIEW t", "materialize")?
+    check_utility("SHOW CREATE CONNECTION s.conn; SHOW MATERIALIZED VIEWS IN CLUSTER wh; SHOW SECRETS FROM s WHERE name='x'", "materialize")?
+    check_utility("DESC DATASHARE salesshare OF ACCOUNT '123' NAMESPACE 'abc'", "redshift")?
+    check_utility("DESCRIBE TABLE \"my_table\"", "ansi")?
+    check_val_error("EXPLAIN (TYPE IO, TYPE DISTRIBUTED) SELECT 1", "trino", "distinct TYPE or FORMAT option")
+    check_val_error("EXPLAIN (FORMAT xml) SELECT 1", "trino", "plan format, found: xml")
+    check_val_error("EXPLAIN PHYSICAL PLAN FOR VIEW", "materialize", "identifier, found: EOF")
+    check_val_error("DESC DATASHARE sales OF ACCOUNT '123'", "redshift", "NAMESPACE, found: EOF")
+    check_val_error("SHOW CREATE MATERIALIZED TABLE t", "trino", "found: MATERIALIZED")
+}
+
+test "Athena external function declarations own their query and PREPARE validates the body" {
+    check_utility("USING EXTERNAL FUNCTION f(x ARRAY(VARCHAR)) RETURNS ARRAY(VARCHAR) LAMBDA 'f', EXTERNAL FUNCTION g() RETURNS INT LAMBDA 'g' SELECT f(a), g() FROM t", "athena")?
+    check_utility("PREPARE copy_rows FROM INSERT INTO dst SELECT id FROM src WHERE id=?; EXECUTE copy_rows USING 1", "athena")?
+    check_val_error("USING EXTERNAL FUNCTION f() RETURNS INT SELECT f()", "athena", "LAMBDA, found: SELECT")
+    check_val_error("USING EXTERNAL FUNCTION f() RETURNS INT LAMBDA 'f' SELECT * FROM", "athena", "identifier, found: EOF")
+    check_val_error("PREPARE p FROM", "athena", "preparable statement, found: EOF")
+    check_val_error("PREPARE p FROM SELECT 1", "postgres", "AS, found: FROM")
+}
+
+test "ClickHouse exchanges and Exasol administrative commands validate each table and operation" {
+    check_utility("EXCHANGE DICTIONARIES a AND b, db.c AND db.d ON CLUSTER test; RENAME TABLE t TO dst ON CLUSTER local", "clickhouse")?
+    check_utility("PRELOAD TABLE t(i); RECOMPRESS TABLES a,b ENFORCE; RENAME s1.t TO s2.u; OPEN SCHEMA s; CLOSE SCHEMA", "exasol")?
+    check_utility("EXECUTE SCRIPT s.f(1, 2) WITH OUTPUT; KILL STATEMENT 2 IN SESSION 234 WITH MESSAGE 'cancelled'; FLUSH STATISTICS", "exasol")?
+    check_val_error("EXCHANGE TABLES a TO b", "clickhouse", "AND, found: TO")
+    check_val_error("EXCHANGE TABLES a AND b ON CLUSTER", "clickhouse", "identifier, found: EOF")
+    check_val_error("RENAME DICTIONARY a TO b", "mysql", "after RENAME, found: DICTIONARY")
+    check_val_error("EXECUTE SCRIPT f WITH", "exasol", "OUTPUT, found: EOF")
+    check_val_error("KILL STATEMENT 2 SESSION 234", "exasol", "IN, found: SESSION")
+    check_val_error("RECOMPRESS DATABASE", "exasol", "TABLES, found: DATABASE")
+}
+
+test "BigQuery loads bind partition and file options independently" {
+    check_utility("LOAD DATA INTO TEMP TABLE db.t(id INT64) PARTITION BY id CLUSTER BY id OPTIONS(description='events') FROM FILES(format='CSV', uris=['gs://a']) WITH PARTITION COLUMNS(day DATE)", "bigquery")?
+    check_utility("LOAD DATA OVERWRITE db.t FROM FILES(format='AVRO') WITH CONNECTION `us-east1.conn`; UNDROP SCHEMA IF NOT EXISTS db.s", "bigquery")?
+    check_val_error("LOAD DATA INTO db.t FROM FILES()", "bigquery", "identifier, found: )")
+    check_val_error("LOAD DATA INTO db.t FROM FILES(format=)", "bigquery", "an expression, found: )")
+    check_val_error("LOAD DATA INTO db.t FROM FILES(format='CSV') WITH PARTITION", "bigquery", "COLUMNS, found: EOF")
+    check_val_error("UNDROP SCHEMA IF NOT EXISTS", "bigquery", "identifier, found: EOF")
+}

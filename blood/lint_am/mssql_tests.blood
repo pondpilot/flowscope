@@ -1,0 +1,135 @@
+namespace flowscope
+
+test "AM03 applies T-SQL ordering directions to full references including datatype methods" {
+    let config = fix_config(["LINT_AM_003"])
+    for term in ["db..t.v", "t.geom.STArea()", "t.geom.STDistance(t.n)", "@v.k"] {
+        let sql = "SELECT t.k FROM t ORDER BY $term, t.k DESC"
+        let hits = lint_test_findings(sql, "mssql", "LINT_AM_003")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: sql.find("ORDER")?, end: sql.len() })
+        let fixed = fix_sql(sql, "mssql", config, FixOptions {})
+        assert fixed.sql == "SELECT t.k FROM t ORDER BY $term ASC, t.k DESC"
+        assert !fix_sql(fixed.sql, "mssql", config, FixOptions {}).changed
+    }
+    let call = "SELECT t.k FROM t ORDER BY t.geom.starea(), t.k DESC"
+    check_utility(call, "mssql")?
+    assert lint_test_findings(call, "mssql", "LINT_AM_003")?.is_empty()
+    let omitted = "SELECT t.k FROM t ORDER BY t.k DESC, t. OPTION (RECOMPILE)"
+    let hits = lint_test_findings(omitted, "mssql", "LINT_AM_003")?
+    let span = Span { start: omitted.find("ORDER")?, end: omitted.find(" OPTION")? }
+    assert hits.len() == 1 && hits[0].span == .Some(span) && hits[0].autofix.is_none()
+    assert !fix_sql(omitted, "mssql", config, FixOptions { include_unsafe: true }).changed
+}
+
+test "AM04 and AM07 resolve T-SQL rowset table inputs and explicit aliases through hints" {
+    let head = "WITH u AS (SELECT 1 k) "
+    for source in ["u (NOLOCK) AS v", "u AS v WITH (NOLOCK)", "u FOR SYSTEM_TIME AS OF @t AS v",
+        "CONTAINSTABLE(u, *, @q)", "FREETEXTTABLE(u, *, @q) v", "OPENXML(@h,'/item') WITH u",
+        "OPENROWSET('provider','connection',u)", "OPENXML(@h,'/item') WITH u AS v"] {
+        let sql = "${head}SELECT * FROM $source UNION ALL SELECT 1,2"
+        let hits = lint_test_findings(sql, "mssql", "LINT_AM_007")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: head.len(), end: sql.len() })
+        assert lint_test_findings(sql, "mssql", "LINT_AM_004")?.is_empty()
+        assert lint_test_findings(sql.replace("1,2", "1"), "mssql", "LINT_AM_007")?.is_empty()
+    }
+    for source in ["u (NOLOCK)", "u WITH (NOLOCK)", "u FOR SYSTEM_TIME AS OF @t", "u TABLESAMPLE (100 ROWS)",
+        "OPENXML(@h,'/item') WITH (k int) v", "OPENROWSET('provider','connection','u') AS v",
+        "CONTAINSTABLE(dbo.u, *, @q) v"] {
+        let sql = "${head}SELECT * FROM $source UNION ALL SELECT 1,2"
+        let hits = lint_test_findings(sql, "mssql", "LINT_AM_004")?
+        let start = sql.find("*")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + 1 })
+        assert lint_test_findings(sql, "mssql", "LINT_AM_007")?.is_empty()
+    }
+}
+
+test "AM04 and AM07 distinguish T-SQL multipart qualifiers, aliases and table variables" {
+    for dialect in ["mssql", "fabric"] {
+        for sql in ["SELECT db..u.*, t.k FROM t LEFT JOIN u ON u.k=t.k",
+            "WITH u AS (SELECT 1) SELECT u.* FROM db..u AS u UNION ALL SELECT 1,2",
+            "SELECT * FROM @u", "WITH t AS (SELECT 1 a, 2 b) SELECT * FROM t LEFT JOIN @u u ON t.a=u.a UNION ALL SELECT 1"] {
+            let hits = lint_test_findings(sql, dialect, "LINT_AM_004")?
+            let start = sql.find("*")?
+            assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + 1 })
+            assert lint_test_findings(sql, dialect, "LINT_AM_007")?.is_empty()
+        }
+        let known = "WITH t AS (SELECT 1 a, 2 b) SELECT * FROM t LEFT JOIN @u ON t.a=@u.a UNION ALL SELECT 1"
+        assert lint_test_findings(known, dialect, "LINT_AM_004")?.is_empty()
+        assert lint_test_findings(known, dialect, "LINT_AM_007")?.len() == 1
+        assert lint_test_findings("$known,2", dialect, "LINT_AM_007")?.is_empty()
+    }
+}
+
+test "AM01 AM04 and AM07 start after the complete T-SQL SELECT modifier" {
+    for dialect in ["mssql", "fabric"] {
+        for head in ["TOP 3 DISTINCT", "TOP 3 ALL DISTINCT", "DISTINCT TOP 3 DISTINCT",
+            "TOP 3.1 PERCENT WITH TIES DISTINCT"] {
+            let sql = "SELECT $head (x) FROM t GROUP BY x ORDER BY x"
+            let hits = lint_test_findings(sql, dialect, "LINT_AM_001")?
+            let start = sql.find("DISTINCT")?
+            assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + 8 })
+            assert hits[0].autofix.is_none()
+        }
+        let count = "SELECT TOP (SELECT DISTINCT x FROM z) y FROM t GROUP BY y"
+        assert lint_test_findings(count, dialect, "LINT_AM_001")?.is_empty()
+        for modifier in ["TOP 1+2", "TOP @n", "TOP 3 DISTINCT", "ALL TOP (1)"] {
+            let target = "SELECT $modifier * FROM q"
+            let unknown = lint_test_findings(target, dialect, "LINT_AM_004")?
+            let at = target.find("*")?
+            assert unknown.len() == 1 && unknown[0].span == .Some(Span { start: at, end: at + 1 })
+            let union = "$target UNION ALL SELECT 2"
+            assert lint_test_findings(union, dialect, "LINT_AM_007")?.is_empty()
+            let sql = "WITH q AS (SELECT a,b FROM t) $union"
+            let hits = lint_test_findings(sql, dialect, "LINT_AM_007")?
+            assert hits.len() == 1 && hits[0].span == .Some(Span { start: sql.find(target)?, end: sql.len() })
+            assert lint_test_findings("$sql,3", dialect, "LINT_AM_007")?.is_empty()
+        }
+    }
+}
+
+test "AM03 AM05 and AM06 visit a scalar TOP expression before the outer clauses" {
+    for (code, body, anchor, replacement) in [
+        ("LINT_AM_005", "SELECT MAX(v) FROM z JOIN (SELECT 1) s ON 1=1", "JOIN", "INNER JOIN"),
+        ("LINT_AM_003", "SELECT MAX(v) FROM z ORDER BY v, x DESC", "ORDER BY v, x DESC", "ORDER BY v ASC, x DESC"),
+    ] {
+        let sql = "SELECT TOP ($body) PERCENT t.id FROM t"
+        let start = sql.find(anchor)?
+        let hits = lint_test_findings(sql, "mssql", code)?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + anchor.len() })
+        let config = fix_config([code.clone()])
+        let fixed = fix_sql(sql, "mssql", config, FixOptions {})
+        assert fixed.sql == sql.replace(anchor, replacement)
+        assert !fix_sql(fixed.sql, "mssql", config, FixOptions {}).changed
+    }
+    let scoped = "SELECT TOP (SELECT MAX(v) FROM z GROUP BY 1) t.id FROM t ORDER BY t.id"
+    let hits = lint_test_findings(scoped, "mssql", "LINT_AM_006")?
+    assert hits.len() == 1 && hits[0].span == .Some(Span { start: scoped.find("ORDER")?, end: scoped.len() })
+    assert lint_test_findings(scoped.replace("BY 1", "BY v"), "mssql", "LINT_AM_006")?.is_empty()
+}
+
+test "AM03 and AM06 distinguish T-SQL GROUP BY ALL and ORDER BY paging boundaries" {
+    for dialect in ["mssql", "fabric"] {
+        for (tail, anchor) in [("GROUP BY ALL 1, t.n", "GROUP"), ("GROUP BY ALL t.k, 1", "GROUP"),
+            ("GROUP BY ALL t.k, t.n ORDER BY 1", "ORDER")] {
+            let sql = "SELECT t.k FROM t $tail"
+            let hits = lint_test_findings(sql, dialect, "LINT_AM_006")?
+            assert hits.len() == 1 && hits[0].span == .Some(Span { start: sql.find(anchor)?, end: sql.len() })
+            assert lint_test_findings(sql.replace("1", "t.p"), dialect, "LINT_AM_006")?.is_empty()
+        }
+    }
+    for tail in ["GROUP BY ALL ORDER BY 1", "GROUP BY 1 ORDER BY ALL DESC"] {
+        let sql = "SELECT t.k FROM t $tail"
+        check_utility(sql, "fabric")?
+        assert lint_test_findings(sql, "fabric", "LINT_AM_006")?.is_empty()
+    }
+    let order = "ORDER BY t.k, t.n DESC"
+    for tail in ["OFFSET 2 ROWS FETCH NEXT 1 ROW ONLY", "FETCH APPROX FIRST 10 ROWS ONLY"] {
+        let sql = "SELECT t.k FROM t $order $tail"
+        let start = sql.find(order)?
+        let end = if tail.starts_with("OFFSET") { sql.len() } else { start + order.len() }
+        let hits = lint_test_findings(sql, "mssql", "LINT_AM_003")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start, end })
+        let config = fix_config(["LINT_AM_003"])
+        assert fix_sql(sql, "mssql", config, FixOptions {}).sql == sql.replace("t.k,", "t.k ASC,")
+        assert lint_test_findings(sql, "mssql", "LINT_AM_009")?.is_empty()
+    }
+}

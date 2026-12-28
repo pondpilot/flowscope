@@ -1,0 +1,81 @@
+namespace flowscope
+
+test "RF03 never doubles or drops a possible table qualifier whose case differs" {
+    let qualify = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let unqualify = r#"{"RF03":{"force_enable":true,"single_table_references":"unqualified"}}"#
+    let rule = "LINT_RF_003"
+    for d in ["athena", "hive", "redshift", "bigquery"] {
+        let mixed = "SELECT tablex.id FROM tableX"
+        let expected = rf_test(mixed, d, qualify)?
+        assert rf_test_count(expected, rule) == 1
+        assert rf_test_fix(mixed, expected, rule) == mixed
+        assert rf_test_count(rf_test(mixed, d, unqualify)?, rule) == 0
+        let exact = "SELECT tableX.id FROM tableX"
+        assert rf_test_fix(exact, rf_test(exact, d, unqualify)?, rule) == "SELECT id FROM tableX"
+        let field = "SELECT payload.id FROM tableX"
+        assert rf_test_fix(field, rf_test(field, d, qualify)?, rule) == "SELECT tableX.payload.id FROM tableX"
+    }
+    let schema = "SELECT s.t.field FROM s.t"
+    assert rf_test_fix(schema, rf_test(schema, "bigquery", qualify)?, rule) == schema
+    let wrong = "SELECT other.age FROM people"
+    let issues = rf_test(wrong, "postgres", unqualify)?
+    assert rf_test_count(issues, rule) == 1 && rf_test_fix(wrong, issues, rule) == wrong
+    let cte = "WITH c AS (SELECT outer_t.age FROM people AS p) SELECT outer_t.id FROM c JOIN ages outer_t ON c.age=outer_t.age"
+    let fixed = cte.replace("SELECT outer_t.age", "SELECT age")
+    assert rf_test_fix(cte, rf_test(cte, "ansi", unqualify)?, rule) == fixed
+    let outer = "SELECT * FROM ages a WHERE EXISTS (SELECT 1 FROM people p WHERE a.age=p.age)"
+    assert rf_test_fix(outer, rf_test(outer, "ansi", unqualify)?, rule) == outer
+}
+
+test "BigQuery RF01 resolves aliases separately from case-sensitive physical names" {
+    let options = r#"{"RF01":{"force_enable":true},"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let examples: Vec<(str, u64)> = [("SELECT lower.id FROM Lower", 1), ("SELECT lower.id FROM tab AS Lower", 0)]
+    for (sql, count) in examples {
+        let issues = rf_test(sql, "bigquery", options)?
+        assert rf_test_count(issues, "LINT_RF_001") == count
+        assert rf_test_count(issues, "LINT_RF_003") == 1 && rf_test_fix(sql, issues, "LINT_RF_003") == sql
+    }
+    for (sql, at) in [
+        ("SELECT bad.obj.id FROM t", Span { start: 11, end: 14 }),
+        ("SELECT a.b.* FROM t", Span { start: 9, end: 10 }),
+    ] {
+        let issues = lint_test_findings(sql, "bigquery", "LINT_RF_001", options)?
+        assert issues.len() == 1 && issues[0].span == .Some(at)
+    }
+}
+
+test "Databricks marker aliases are explicit and supply no static table qualifier" {
+    let implicit = r#"{"AL01":{"aliasing":"implicit"},"AL02":{"aliasing":"implicit"}}"#
+    let sql = "SELECT k AS :`a b` FROM tab AS :name"
+    for (rule, at) in [("LINT_AL_001", Span { start: 28, end: 30 }), ("LINT_AL_002", Span { start: 9, end: 11 })] {
+        let findings = lint_test_findings(sql, "databricks", rule, implicit)?
+        assert findings.len() == 1 && findings[0].span == .Some(at) && findings[0].autofix.is_none()
+    }
+    let special = lint_test_findings(sql, "databricks", "LINT_RF_005")?
+    assert special.len() == 1 && special[0].span == .Some(Span { start: 13, end: 18 })
+    let options = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let rule = "LINT_RF_003"
+    assert lint_test_findings("SELECT k FROM tab AS :name", "databricks", rule, options)?.is_empty()
+    let projection = "SELECT k AS :name FROM tab"
+    let refs = lint_test_findings(projection, "databricks", rule, options)?
+    assert rf_test_fix(projection, refs, rule) == "SELECT tab.k AS :name FROM tab"
+}
+
+test "Snowflake stage paths never become table qualifiers" {
+    let options = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    let rule = "LINT_RF_003"
+    let source = r"SELECT $1, $2:name, field FROM @stage/path/file.ndjson"
+    let issues = lint_test_findings(source, "snowflake", rule, options)?
+    assert issues.len() == 3 && rf_test_fix(source, issues, rule) == source
+    let alias = "$source AS s"
+    let expected = r"SELECT s.$1, s.$2:name, s.field FROM @stage/path/file.ndjson AS s"
+    assert rf_test_fix(alias, lint_test_findings(alias, "snowflake", rule, options)?, rule) == expected
+    let format = r"SELECT $1 FROM @stage (FILE_FORMAT => fmt) AS s"
+    let fields = lint_test_findings(format, "snowflake", rule, options)?
+    assert fields.len() == 2 && rf_test_fix(format, fields, rule) == r"SELECT s.$1 FROM @stage (FILE_FORMAT => fmt) AS s"
+    let quoted = "SELECT s.x FROM '@stage/file.csv' s"
+    let forbid = r#"{"AL07":{"force_enable":true}}"#
+    let refs = lint_test_findings(quoted, "snowflake", "LINT_AL_007", forbid)?
+    assert refs.len() == 1 && refs[0].autofix.is_none()
+    assert lint_test_findings(quoted, "snowflake", "LINT_RF_005")?.is_empty()
+}

@@ -1,0 +1,44 @@
+namespace flowscope
+
+// A style edit must bind against the source that survives the alias edits.
+// A syntax-only reparse accepts t.x even after AS t is removed.
+priv fn rf_combined_aliases(rule: str) -> std.json.Value fails { std.json.Bad } {
+    let cfg = std.json.object()
+    cfg.push("enabled", .Bool(true))
+    cfg.push("disabledRules", fix_config(["LINT_RF_003", rule.clone()]).get("disabledRules") ?? .Null)
+    cfg.push("ruleConfigs", std.json.Value.parse(r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"},"AL07":{"force_enable":true}}"#)?)
+    cfg.finish()
+}
+
+priv fn rf_stable_alias_fix(sql: str, dialect: str, cfg: std.json.Value, expected: str) {
+    let fixed = fix_sql(sql, dialect, cfg, FixOptions {})
+    assert fixed.sql == expected
+    assert (try parse_sql_with_dialect(fixed.sql, dialect)).is_ok()
+    assert !fix_sql(fixed.sql, dialect, cfg, FixOptions {}).changed
+}
+
+test "RF03 qualifies against the relation that remains after AL05 or AL07" {
+    for rule in ["LINT_AL_005", "LINT_AL_007"] {
+        let cfg = rf_combined_aliases(rule)?
+        for dialect in ["ansi", "mysql", "postgres", "bigquery", "redshift", "mssql", "sqlite"] {
+            rf_stable_alias_fix("SELECT x FROM tab AS t", dialect, cfg, "SELECT tab.x FROM tab")
+        }
+        rf_stable_alias_fix("SELECT y FROM (SELECT x AS y FROM tab AS t) AS d", "ansi", cfg,
+            "SELECT d.y FROM (SELECT tab.x AS y FROM tab) AS d")
+        rf_stable_alias_fix("SELECT x FROM tab AS t WHERE EXISTS (SELECT 1 FROM other AS t WHERE flag=1)", "ansi", cfg,
+            "SELECT tab.x FROM tab WHERE EXISTS (SELECT 1 FROM other WHERE flag=1)")
+    }
+}
+
+test "RF03 and alias removal resolve each correlated clause and batch statement independently" {
+    let unused = rf_combined_aliases("LINT_AL_005")?
+    let forbid = rf_combined_aliases("LINT_AL_007")?
+    let batch = "SELECT x FROM tab AS t; SELECT t.id, other FROM other_tab AS t;"
+    rf_stable_alias_fix(batch, "ansi", unused, "SELECT tab.x FROM tab; SELECT t.id, t.other FROM other_tab AS t;")
+    rf_stable_alias_fix(batch, "ansi", forbid, "SELECT tab.x FROM tab; SELECT other_tab.id, other_tab.other FROM other_tab;")
+    let sql = "SELECT x FROM tab AS t WHERE y = (SELECT max(z) FROM other AS q WHERE q.id=t.id)"
+    rf_stable_alias_fix(sql, "ansi", unused,
+        "SELECT t.x FROM tab AS t WHERE t.y = (SELECT max(z) FROM other AS q WHERE q.id=t.id)")
+    rf_stable_alias_fix(sql, "ansi", forbid,
+        "SELECT tab.x FROM tab WHERE tab.y = (SELECT max(z) FROM other WHERE other.id=tab.id)")
+}

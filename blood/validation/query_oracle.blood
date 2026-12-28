@@ -1,0 +1,195 @@
+namespace flowscope
+
+// A count may be a bind, a computation or a parenthesized query. Keep
+// the closing keywords from filling a missing count in these positions.
+priv fn val_oracle_count(mut p: ValParser) fails { ValError } {
+    if !val_next_is(p, ".") && (val_key(p) is "ROW" | "ROWS" | "ONLY" | "WITH" | "TIES" |
+        "FOR" | "TO" | "BY" | "FETCH" | "OFFSET" | "LIMIT" | "EACH" | "PARTITIONS" |
+        "PARTITION" | "SELECT" | "ALL") { fail val_expected(p, "a row count") }
+    val_expr(mut p)?
+}
+
+// Multiple levels may precede the final row specification. A partition
+// limit ends with an expression and a comma. A row count ends in ROW(S),
+// TO or PERCENT. Neither EACH WITH nor PARTITION BY is mandatory.
+priv fn val_oracle_row_spec(mut p: ValParser) -> (bool, bool) fails { ValError } {
+    let partitioned = false
+    let percent = false
+    while !(val_key(p) is "ROW" | "ROWS") || val_next_is(p, ".") {
+        let all = val_take(mut p, "ALL")
+        if !all {
+            val_oracle_count(mut p)?
+            if val_take(mut p, "TO") { val_oracle_count(mut p)?; break }
+            percent = val_take(mut p, "PERCENT")
+            if percent || (val_key(p) is "ROW" | "ROWS") { break }
+        }
+        if val_take(mut p, "PARTITION") || val_take(mut p, "PARTITIONS") {
+            val_need(mut p, "BY")?
+        }
+        let context = p.expression_context
+        p.expression_context = .NoSubquery
+        defer { p.expression_context = context }
+        val_oracle_count(mut p)?
+        val_need(mut p, ",")?
+        partitioned = true
+        if val_take(mut p, "EACH") { val_need(mut p, "WITH")? }
+    }
+    if !val_take(mut p, "ROW") { val_need(mut p, "ROWS")? }
+    let ties = !val_take(mut p, "ONLY")
+    if ties {
+        val_need(mut p, "WITH")?
+        val_need(mut p, "TIES")?
+    }
+    if partitioned && (percent || ties) {
+        fail val_expected(p, "a row count and ONLY with a partitioned FETCH")
+    }
+    (partitioned, percent || ties)
+}
+
+priv fn val_oracle_accuracy_parameters(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    let efsearch = false
+    let probes = false
+    loop {
+        if !efsearch && val_take(mut p, "EFSEARCH") { efsearch = true }
+        else if !probes && val_triple(mut p, "NEIGHBOR", "PARTITION", "PROBES") { probes = true }
+        else { fail val_expected(p, "EFSEARCH or NEIGHBOR PARTITION PROBES") }
+        val_oracle_count(mut p)?
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+// Accuracy can be a full expression. Check the exact decimal bounds
+// only for a standalone signed or unsigned literal, never a term of
+// an expression such as 101 - :adjustment.
+priv fn val_oracle_accuracy(mut p: ValParser) fails { ValError } {
+    if val_matches(p, "WITH") && (val_next(p) is "TARGET" | "ACCURACY") { p.i += 1 }
+    if val_take(mut p, "TARGET") { val_need(mut p, "ACCURACY")? }
+    else if !val_take(mut p, "ACCURACY") { return }
+    if val_take(mut p, "PARAMETERS") { val_oracle_accuracy_parameters(mut p)?; return }
+    if val_matches(p, "PERCENT") && !val_next_is(p, ".") { fail val_expected(p, "a target accuracy") }
+    let first = p.i
+    val_oracle_count(mut p)?
+    let number = first
+    if p.t[number].upper is "-" | "+" { number += 1 }
+    if number + 1 == p.i && p.t[number].kind == "number" {
+        let at = ValParser { t: p.t, sql: p.sql, dialect: p.dialect, i: number }
+        let expected = "an accuracy from 1 to 100"
+        let value = val_decimal_magnitude(at, expected)?
+        if p.t[first].text == "-" || value.digits.is_empty() || value.power < 1 ||
+            value.power > 3 || value.power == 3 && value.digits != "1" {
+            fail val_expected(at, expected)
+        }
+    }
+    let _ = val_take(mut p, "PERCENT")
+}
+
+// A lock applies to one top-level SELECT. Nested query blocks have
+// independent grouping, aggregates and flashback snapshots.
+priv fn val_oracle_lockable(p: ValParser, first: u64) fails { ValError } {
+    if p.oracle_as_of { fail val_expected(p, "a query without FOR UPDATE after AS OF") }
+    if p.t[first].depth != 0 || !p.t[first].word("SELECT") {
+        fail val_expected(p, "a top-level SELECT for FOR UPDATE")
+    }
+    if val_at(p.t, first + 1) is "DISTINCT" | "UNIQUE" {
+        fail val_expected(p, "a SELECT without DISTINCT for FOR UPDATE")
+    }
+    let i = first + 1
+    while i < p.i {
+        let key = p.t[i].upper
+        let next = val_at(p.t, i + 1)
+        if key == "(" && (next is "WITH" | "SELECT") {
+            let depth = p.t[i].depth
+            i += 1
+            while i < p.i && p.t[i].depth > depth { i += 1 }
+            continue
+        }
+        if p.t[i].depth == 0 && key == "GROUP" && next == "BY" ||
+            next == "(" && p.t[i - 1].text != "." && (key == "CURSOR" || aggregate_function(key, p.dialect)) {
+            fail val_expected(p, "a query without grouping, aggregates or CURSOR for FOR UPDATE")
+        }
+        i += 1
+    }
+}
+
+priv fn val_oracle_query_tail(mut p: ValParser, root: Option<u64> = .None) fails { ValError } {
+    let order = val_hinted_by(mut p, "ORDER")? || val_triple(mut p, "ORDER", "SIBLINGS", "BY")
+    if order { val_query_order(mut p)? }
+    let offset = val_take(mut p, "OFFSET")
+    if offset {
+        val_oracle_count(mut p)?
+        if !val_take(mut p, "ROW") { val_need(mut p, "ROWS")? }
+    }
+    let partitioned = false
+    let lockable = !offset
+    if val_take(mut p, "FETCH") {
+        if !val_take(mut p, "EXACT") && !val_take(mut p, "APPROX") { let _ = val_take(mut p, "APPROXIMATE") }
+        if !val_take(mut p, "FIRST") { val_need(mut p, "NEXT")? }
+        let (parts, percent_or_ties) = val_oracle_row_spec(mut p)?
+        if parts && offset { fail val_expected(p, "a partitioned FETCH without OFFSET") }
+        partitioned = parts
+        lockable = lockable && !percent_or_ties
+        val_oracle_accuracy(mut p)?
+    } else if !offset && p.lint_extensions && val_take(mut p, "LIMIT") { val_lint_query_limit(mut p)? }
+    if val_has_pair(p, "FOR", "UPDATE") {
+        if !p.lint_extensions {
+            if !lockable { fail val_expected(p, "a row count with ONLY before FOR UPDATE") }
+            if root is .Some(first) { val_oracle_lockable(p, first)? }
+        }
+        let skip = val_query_for(mut p)?
+        if partitioned && skip { fail val_expected(p, "a partitioned FETCH without SKIP LOCKED") }
+        // A cursor may place FOR UPDATE OF before its ORDER BY.
+        if !order && val_pair(mut p, "ORDER", "BY") { val_query_order(mut p)? }
+    }
+    if val_matches(p, "WITH") && (val_next(p) is "READ" | "CHECK") {
+        p.i += 1
+        if val_take(mut p, "READ") { val_need(mut p, "ONLY")? }
+        else {
+            val_need(mut p, "CHECK")?
+            val_need(mut p, "OPTION")?
+        }
+        if val_take(mut p, "CONSTRAINT") { val_ident(mut p)? }
+        if val_matches(p, "WITH") { fail val_expected(p, "a single query restriction") }
+    }
+}
+
+// SQLFluff attaches INTO to a SELECT even inside a query that must
+// return rows. Do not extend that grammar into native-only constructs
+// such as a MODEL subquery or a partitioned INSERT target.
+priv fn val_lint_oracle_into(p: ValParser, projection: u64, bulk: bool) -> bool {
+    if !p.lint_extensions || projection == 0 || p.i <= projection || !val_matches(p, "INTO") ||
+        !bulk && p.t[p.i - 1].word("BULK") { return false }
+    let i = projection - 1
+    let depth = p.t[i].depth
+    while i > 0 {
+        i -= 1
+        if p.t[i].depth > depth { continue }
+        if p.t[i].upper is ";" | "BEGIN" | "SELECT" { break }
+        if p.t[i].word("MODEL") && val_oracle_model_start(ValParser { t: p.t, i, dialect: "oracle", sql: p.sql }) ||
+            p.t[i].word("IS") && p.t[i + 1].word("WITH") ||
+            (p.t[i].upper is "PARTITION" | "SUBPARTITION") && (p.t[i + 1].upper is "(" | "FOR") ||
+            p.t[i].word("INSERT") && ((p.t[i + 1].upper is "WHEN" | "FIRST") ||
+                p.t[i + 1].word("ALL") && val_at(p.t, i + 2) == "WHEN") { return false }
+    }
+    true
+}
+
+// Scalar INTO also accepts an object reference. BULK COLLECT takes a
+// list of simple variables. A bind can name one field in either form.
+priv fn val_lint_oracle_targets(mut p: ValParser, bulk: bool, projection: u64) fails { ValError } {
+    let cursor = projection >= 3 && p.t[projection - 2].text == "(" && p.t[projection - 3].word("CURSOR")
+    loop {
+        let bind = val_take(mut p, ":")
+        let field = false
+        loop {
+            if p.i >= p.t.len() || !val_lint_row_name(p.t[p.i], "oracle") ||
+                val_kind(p, "word") && p.t[p.i].text.contains("@") { fail val_expected(p, "an INTO target") }
+            p.i += 1
+            if !val_take(mut p, ".") { break }
+            if bind && field || !bind && bulk { fail val_expected(p, "a simple INTO target") }
+            field = true
+        }
+        if cursor || !val_take(mut p, ",") { break }
+    }
+}

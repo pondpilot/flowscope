@@ -1,0 +1,78 @@
+namespace flowscope
+
+priv fn val_snow_metric_options(mut p: ValParser) fails { ValError } {
+    let start = p.i
+    while val_key(p) is "ANOMALY_DETECTION" | "SENSITIVITY" | "DATA_QUALITY_NOTIFICATION" {
+        let sensitivity = val_matches(p, "SENSITIVITY")
+        p.i += 1
+        val_need(mut p, "=")?
+        if sensitivity {
+            if !(unquote(val_key(p).to_owned()) is "LOW" | "MEDIUM" | "HIGH") {
+                fail val_expected(p, "sensitivity level")
+            }
+            p.i += 1
+        } else { val_snow_boolean(mut p)? }
+    }
+    if p.i == start { fail val_expected(p, "data metric option") }
+}
+
+priv fn val_snow_metric_inputs(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "ON")?
+    val_need(mut p, "(")?
+    if !val_take(mut p, ")") {
+        loop {
+            if val_take(mut p, "TABLE") {
+                val_name(mut p)?
+                val_names(mut p)?
+            } else { val_ident(mut p)? }
+            if !val_take(mut p, ",") { break }
+        }
+        val_need(mut p, ")")?
+    }
+}
+
+priv fn val_snow_metric_expectations(mut p: ValParser, drop: bool) fails { ValError } {
+    val_need(mut p, "EXPECTATION")?
+    loop {
+        val_ident(mut p)?
+        if !drop { val_check_expr(mut p)? }
+        if !val_matches(p, ",") || (!drop && val_at(p.t, p.i + 2) != "(") { break }
+        p.i += 1
+    }
+}
+
+priv fn val_snow_metric_action(mut p: ValParser, action: str) fails { ValError } {
+    val_need(mut p, "DATA")?
+    val_need(mut p, "METRIC")?
+    val_need(mut p, "FUNCTION")?
+    loop {
+        val_name(mut p)?
+        if action == "MODIFY" && val_take(mut p, "SET") { val_snow_metric_options(mut p)? }
+        else {
+            val_snow_metric_inputs(mut p)?
+            if action == "MODIFY" {
+                if val_take(mut p, "FILTER") {
+                    if !val_pair(mut p, "(", ")") { val_check_expr(mut p)? }
+                } else if val_key(p) is "ADD" | "MODIFY" | "DROP" {
+                    let drop = val_matches(p, "DROP")
+                    p.i += 1
+                    val_snow_metric_expectations(mut p, drop)?
+                } else if !val_take(mut p, "SUSPEND") && !val_take(mut p, "RESUME") {
+                    fail val_expected(p, "data metric action")
+                }
+            } else if action == "ADD" {
+                if val_take(mut p, "FILTER") { val_check_expr(mut p)? }
+                if val_pair(mut p, "WITHIN", "GROUP") {
+                    val_names(mut p)?
+                    if val_pair(mut p, "GROUP", "LIMIT") { val_uint(mut p)? }
+                }
+                if val_matches(p, "EXPECTATION") { val_snow_metric_expectations(mut p, false)? }
+                if val_key(p) is "ANOMALY_DETECTION" | "SENSITIVITY" | "DATA_QUALITY_NOTIFICATION" {
+                    val_snow_metric_options(mut p)?
+                }
+                if val_triple(mut p, "EXECUTE", "AS", "ROLE") { val_ident(mut p)? }
+            }
+        }
+        if !val_snow_column_comma(mut p) { break }
+    }
+}

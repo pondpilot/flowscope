@@ -3,12 +3,42 @@ namespace flowscope
 /// Non-query statement handlers receive one validated, semicolon-free statement.
 /// Administrative statements (including TRUNCATE) do not contribute lineage.
 pub fn analyze_dml(mut ctx: Context, tokens: Vec<Token>, kind: str) {
+    dml_statement(mut ctx, tokens, kind, .None)
+}
+
+priv fn dml_statement(mut ctx: Context, tokens: Vec<Token>, kind: str, returning: Option<str>) {
     if tokens.is_empty() { return }
+    if kind == "UNKNOWN" && ctx.reg.dialect == "bigquery" && val_at(tokens.view_of(), 1) == ":" { return }
+    let start = query_body_start(tokens, 0, tokens.len(), ctx.reg.dialect)
+    if start > 0 {
+        if ctx.reg.dialect == "bigquery" {
+            query_clause_queries(mut ctx, tokens, QueryRange { end: start }, returning)
+        }
+        if start < tokens.len() { analyze_dml(mut ctx, tokens.slice(start, tokens.len()), kind) }
+        return
+    }
     match kind {
-        "INSERT" => dml_insert(mut ctx, tokens),
-        "UPDATE" => dml_update(mut ctx, tokens),
-        "DELETE" => dml_delete(mut ctx, tokens),
-        "MERGE" => dml_merge(mut ctx, tokens),
+        "UNKNOWN" if dialect_family(ctx.reg.dialect) == "mssql" &&
+            (tokens[0].upper is "RECEIVE" | "GET" | "WAITFOR") => dml_mssql_queue(mut ctx, tokens),
+        "UNKNOWN" if dialect_family(ctx.reg.dialect) == "mssql" &&
+            (tokens[0].upper is "READTEXT" | "WRITETEXT" | "UPDATETEXT") => dml_mssql_text(mut ctx, tokens),
+        "INSERT" => dml_insert(mut ctx, tokens, returning),
+        "UNKNOWN" if tokens[0].word("INSERT") && (dialect_family(ctx.reg.dialect) is "databricks" | "hive") =>
+            dml_insert(mut ctx, tokens, returning),
+        "UNKNOWN" if tokens[0].word("IMPORT") && ctx.reg.dialect == "exasol" =>
+            dml_exasol_import(mut ctx, tokens, 0, tokens.len(), .None),
+        "UNKNOWN" if tokens[0].word("EXPORT") && ctx.reg.dialect == "bigquery" =>
+            dml_export(mut ctx, tokens),
+        "CALL" if ctx.reg.dialect == "bigquery" =>
+            rel_bigquery_call_sources(mut ctx, tokens, Span { start: 0, end: tokens.len() }, .None),
+        "UNKNOWN" if tokens[0].word("SUBSCRIBE") && ctx.reg.dialect == "materialize" ||
+            tokens[0].word("LOAD") && ctx.reg.dialect == "hive" => dml_copy(mut ctx, tokens),
+        "UPDATE" => dml_update(mut ctx, tokens, returning),
+        "DELETE" => dml_delete(mut ctx, tokens, returning),
+        "MERGE" => dml_merge(mut ctx, tokens, returning),
+        "EXPLAIN" if tokens[0].upper is "SUMMARIZE" | "DESCRIBE" | "DESC" || ctx.reg.dialect is "exasol" | "clickhouse" ||
+            dialect_family(ctx.reg.dialect) == "mysql" =>
+            query_description(mut ctx, tokens, 0, tokens.len(), .None),
         "DROP" => dml_drop(mut ctx, tokens),
         "ALTER_TABLE" => dml_alter(mut ctx, tokens),
         "COPY" => dml_copy(mut ctx, tokens),
@@ -23,8 +53,8 @@ priv fn dml_at(t: Vec<Token>, i: u64) -> view str {
 
 // CASE may be an ordinary table or column name. Only skip a complete
 // expression, so its internal commas and WHEN arms stay in the same item.
-priv fn dml_step(t: Vec<Token>, i: u64, end: u64) -> u64 {
-    let next = infer_step(t, i, end)
+priv fn dml_step(t: Vec<Token>, i: u64, end: u64, dialect: str = "") -> u64 {
+    let next = if dialect == "duckdb" { infer_expr_step(t, i, end, dialect) } else { infer_step(t, i, end) }
     if t[i].word("CASE") && !t[next - 1].word("END") { return i + 1 }
     next
 }
@@ -55,15 +85,21 @@ priv fn dml_list(t: Vec<Token>, start: u64, end: u64) -> Vec<(u64, u64)> {
 
 // INSERT, COPY and RENAME use the declared spelling directly, without
 // search-path resolution or schema expansion.
-priv fn dml_table(mut ctx: Context, t: Vec<Token>, raw: str, canonical: str, produced: bool) -> str {
-    let label = simple_name(raw)
+priv fn dml_table(mut ctx: Context, t: Vec<Token>, start: u64, end: u64, raw: str, canonical: str,
+                  produced: bool, remote: bool = false) -> str {
+    let canonical_name: Option<CanonicalName> = if ctx.reg.dialect == "oracle" && canonical.contains("@") {
+        .Some(rel_oracle_canonical(canonical))
+    } else { .None }
+    let label = if canonical_name is .Some(table) { table.name.clone() } else { simple_name(raw) }
     let id = add_node(mut ctx, Node {
         id: node_id("table", canonical)
         node_type: "table"
-        label
+        label, canonical_name
         qualified_name: .Some(canonical.clone())
     })
-    rel_source_span(mut ctx, t, raw, id)
+    let occurrence = rel_named_occurrence(t, start, end, ctx.reg.dialect, remote)
+    rel_source_span(mut ctx, t, raw, id, occurrence)
+    if occurrence.is_none() { dml_extended_span(mut ctx, t, start, end, raw, id) }
     if produced {
         let kind = relation_kind(ctx.tracker, canonical)
         record_produced(mut ctx, canonical, kind)
@@ -91,57 +127,90 @@ priv fn dml_extended_span(mut ctx: Context, t: Vec<Token>, start: u64, end: u64,
     add_name_span(mut ctx, id, Span { start: last - simple_name(raw).len(), end: last })
 }
 
-priv fn dml_conflict(t: Vec<Token>) -> u64 {
-    if dml_at(t, 1) == "OR" && (dml_at(t, 2) is "ABORT" | "ROLLBACK" | "FAIL" | "IGNORE" | "REPLACE") {
-        return 3
+priv fn dml_write_target(mut ctx: Context, t: Vec<Token>, span: Span, remote: bool = false) -> Option<str> {
+    if span.start >= span.end || span.end > t.len() { return .None }
+    let first = span.start
+    let end = span.end
+    if t[first].text == "(" {
+        let .Some(source) = dml_inline_source(t, first, end, ctx.reg.dialect) else {
+            let _ = analyze_query(mut ctx, t, first + 1, end - 1, .None)
+            return .None
+        }
+        first = source.start
+        end = rel_name_end(t, first, source.end, ctx.reg.dialect)
     }
-    if dml_at(t, 1) == "REPLACE" { 2 } else { 1 }
+    let raw = if ctx.reg.dialect == "clickhouse" && t[first].word("FUNCTION") {
+        "FUNCTION ${format_sql(t, first + 1, end, ctx.reg.dialect)}"
+    } else { ddl_object_name(t, first, end, ctx.reg.dialect) ?? return .None }
+    let canonical = normalize_table(ctx.reg, raw)
+    let target = dml_table(mut ctx, t, first, end, raw, canonical, true, remote)
+    .Some(target)
 }
 
-priv fn dml_insert(mut ctx: Context, t: Vec<Token>) {
-    let i = dml_conflict(t)
-    if ctx.reg.dialect is "generic" | "mysql" {
-        if dml_at(t, i) is "LOW_PRIORITY" | "HIGH_PRIORITY" | "DELAYED" { i += 1 }
-        if dml_at(t, i) == "IGNORE" { i += 1 }
+// TOP can use a scalar query to choose the number of affected rows.
+// The query is a dependency of the write, not a field of its input.
+priv fn dml_mssql_clauses(mut ctx: Context, t: Vec<Token>, output: Option<Span>, target: Option<str>) {
+    if dialect_family(ctx.reg.dialect) != "mssql" { return }
+    if t.len() > 4 && t[1].word("TOP") && t[2].text == "(" {
+        query_clause_queries(mut ctx, t, QueryRange { start: 2, end: infer_step(t, 2, t.len()) }, target)
     }
-    if dml_at(t, i) == "OVERWRITE" { i += 1 }
-    if dml_at(t, i) == "INTO" { i += 1 }
-    if dml_at(t, i) == "LOCAL" { i += 1 }
-    if dml_at(t, i) == "DIRECTORY" { return }
-    if dml_at(t, i) == "TABLE" { i += 1 }
-    let end = ddl_name_end(t, i, ctx.reg.dialect)
-    if i >= end { return }
-    let raw = if ctx.reg.dialect == "clickhouse" && t[i].word("FUNCTION") {
-        let open = ddl_name_end(t, i + 1, ctx.reg.dialect)
-        if open >= t.len() || t[open].text != "(" { return }
-        end = infer_step(t, open, t.len())
-        "FUNCTION ${format_sql(t, i + 1, end, ctx.reg.dialect)}"
-    } else { ddl_name(t, i, end, ctx.reg.dialect) }
-    let canonical = normalize_table(ctx.reg, raw)
-    let target = dml_table(mut ctx, t, raw, canonical, true)
-    dml_extended_span(mut ctx, t, i, end, raw, target)
+    let .Some(span) = output else { return }
+    let .Some(id) = dml_write_target(mut ctx, t, span) else { return }
+    if target is .Some(source) {
+        add_edge(mut ctx, Edge { source: source.clone(), target: id, edge_type: "data_flow" })
+    }
+}
 
-    // Skip target columns, aliases and partition specs. A parenthesized
-    // SELECT is a source query, distinct from a target column list.
-    i = end
-    if dml_at(t, i) == "AS" { i += 2 }
-    while i < t.len() {
-        match t[i].upper {
-            "SELECT" | "WITH" | "VALUES" | "VALUE" | "FROM" | "TABLE" => break,
-            "DEFAULT" | "RETURNING" | "SET" | "FORMAT" | "SETTINGS" => return,
-            "(" if dml_at(t, i + 1) is "SELECT" | "WITH" | "VALUES" | "(" => break,
-            _ => i = infer_step(t, i, t.len()),
+// DEFAULT has no input. A scalar subquery within a row supplies a value
+// to the write, without projecting its own column names onto the target.
+priv fn dml_mssql_values(mut ctx: Context, t: Vec<Token>, first: u64, end: u64, target: Option<str>) {
+    for (open, stop) in dml_list(t, first, end) {
+        for (start, last) in dml_list(t, open + 1, stop - 1) {
+            if t[start].word("DEFAULT") { continue }
+            query_clause_queries(mut ctx, t, QueryRange { start, end: last }, target)
+            expr_validate(mut ctx, t, start, last, "")
         }
     }
-    if i >= t.len() { return }
-    let source_end = t.len()
-    for j in i + 1..t.len() {
-        if t[j].depth != t[i].depth || !query_after_value(t, j, i + 1) { continue }
-        if t[j].word("RETURNING") || (t[j].word("ON") &&
-            (dml_at(t, j + 1) is "CONFLICT" | "DUPLICATE")) {
-            source_end = j
-            break
-        }
+}
+
+priv fn dml_insert(mut ctx: Context, t: Vec<Token>, returning: Option<str>) {
+    let first: u64 = if t[0].word("EXECUTE") { 2 } else { 1 }
+    let .Ok(ranges) = try dml_insert_ranges(t, first, t.len(), ctx.reg.dialect) else { return }
+    let source = ranges.source
+    if ranges.multiple {
+        dml_insert_multiple(mut ctx, t, ranges.targets, source)
+        return
     }
-    let _ = analyze_query(mut ctx, t, i, source_end, .Some(target))
+    let target: Option<str> = if ranges.targets.is_empty() { .None }
+        else { dml_write_target(mut ctx, t, ranges.targets[0], ranges.remote) }
+    if ranges.arguments.start < ranges.arguments.end {
+        query_clause_queries(mut ctx, t, ranges.arguments, target)
+    }
+    if ctx.reg.dialect == "bigquery" && !ranges.targets.is_empty() {
+        let first = ranges.targets[0].end
+        let stop = rel_bigquery_alias_start(t, first, t.len())
+        query_clause_queries(mut ctx, t, QueryRange { start: first, end: stop }, target)
+    }
+    dml_mssql_clauses(mut ctx, t, ranges.output, target)
+    let outputs = if source.start < source.end && dialect_family(ctx.reg.dialect) == "mssql" &&
+        t[source.start].word("VALUES") {
+        dml_mssql_values(mut ctx, t, source.start + 1, source.end, target)
+        []
+    } else if source.start < source.end {
+        analyze_query(mut ctx, t, source.start, source.end, target)
+    } else { [] }
+    for list in ranges.assignments { let _ = dml_mysql_assignments(mut ctx, t, list, target) }
+    if returning.is_some() && !ranges.targets.is_empty() {
+        let open = ranges.targets[0].end
+        let alias: Option<str> = .None
+        if open + 1 < t.len() && t[open].word("AS") {
+            alias = rel_alias_name(t, .Some(open + 1), ctx.reg.dialect)
+            open += 2
+        }
+        let names = rel_alias_columns(t, open, source.start, ctx.reg.dialect)
+        if target is .Some(id) && names.len() == outputs.len() {
+            rel_name_outputs(mut ctx, id, names, mut outputs)
+        }
+        dml_returning(mut ctx, t, std.num.max(open, source.end), target, returning, ranges.result, alias, outputs)
+    }
 }

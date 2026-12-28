@@ -1,0 +1,70 @@
+namespace flowscope
+
+test "ClickHouse RENAME and EXCHANGE validate individual relation pairs and clusters" {
+    for sql in [
+        "USE {db:Identifier}", "RENAME DATABASE IF EXISTS db1 TO db2 ON CLUSTER prod",
+        "RENAME TABLE IF EXISTS db.t TO db.u, IF EXISTS t2 TO t3 SETTINGS x=1",
+        "RENAME {db:Identifier}.t TO {db:Identifier}.new", "RENAME DICTIONARY d.a TO d.b",
+        "EXCHANGE TABLES t AND u, v AND w ON CLUSTER 'west' FORMAT Null",
+        "EXCHANGE DICTIONARIES {db:Identifier}.a AND {db:Identifier}.b",
+        "UNDROP TABLE {db:Identifier}.t", "UNDROP TABLE t UUID 'fa6ddcd7-5c3b-42d1-ad0f-deadbeef0000' ON CLUSTER prod",
+    ] { check_utility(sql, "clickhouse")? }
+    check_val_error("USE db.t", "clickhouse", "end of statement, found: .")
+    check_val_error("USE {db:String}", "clickhouse", "IDENTIFIER, found: String")
+    let batch = "RENAME DATABASE d TO x, e TO y"
+    check_val_error(batch, "clickhouse", "end of statement, found: ,")
+    let ranges: Vec<Span> = []
+    let _ = val_parse_ranges_with_dialect(batch, lex(batch, "clickhouse"), "clickhouse", mut ranges, true)?
+    assert ranges.len() == 1
+    check_val_error("RENAME TABLE t TO", "clickhouse", "identifier, found: EOF")
+    check_val_error("EXCHANGE TABLES IF EXISTS t AND u", "clickhouse", "AND, found: EXISTS")
+    check_val_error("UNDROP TABLE x UUID 'bad'", "clickhouse", "a UUID string")
+    check_val_error("UNDROP DATABASE d", "clickhouse", "TABLE, found: DATABASE")
+    check_val_error("UNDROP TABLE t", "postgres", "an SQL statement")
+}
+
+test "ClickHouse TRUNCATE handles optional TABLE and the plural TABLES FROM scope" {
+    for sql in [
+        "TRUNCATE tables", "TRUNCATE t", "TRUNCATE TEMPORARY TABLE t", "TRUNCATE DATABASE IF EXISTS db",
+        "TRUNCATE TABLE IF EXISTS IF EMPTY db.t", "TRUNCATE TABLE t NO DELAY",
+        "TRUNCATE TABLES FROM db LIKE 'tmp%'", "TRUNCATE ALL TABLES FROM IF EXISTS {db:Identifier} NOT ILIKE 'keep%' ON CLUSTER c SYNC",
+        "TRUNCATE TABLE t SYNC FORMAT Null SETTINGS log_queries=1",
+        "TRUNCATE TABLES FROM db NOT", "TRUNCATE TABLES FROM db LIKE 'x' ILIKE 'y'",
+    ] { check_utility(sql, "clickhouse")? }
+    check_val_error("TRUNCATE TABLE", "clickhouse", "identifier, found: EOF")
+    check_val_error("TRUNCATE DATABASE d.t", "clickhouse", "end of statement, found: .")
+    check_val_error("TRUNCATE TABLES FROM db LIKE 1", "clickhouse", "table pattern, found: 1")
+    check_val_error("TRUNCATE TABLE t1,t2", "clickhouse", "end of statement, found: ,")
+    check_val_error("TRUNCATE TABLE t PERMANENTLY", "clickhouse", "end of statement, found: PERMANENTLY")
+}
+
+test "ClickHouse KILL requires a predicate and one optional mode" {
+    for sql in [
+        "KILL QUERY ON CLUSTER 'prod' WHERE query_id='q' SYNC FORMAT TSV",
+        "KILL TRANSACTION WHERE transaction_id='x' ASYNC", "KILL PART_MOVE_TO_SHARD WHERE id=1 TEST",
+        "KILL MUTATION WHERE database=currentDatabase() AND table='orders' SETTINGS kill_throw_if_noop=0",
+    ] { check_utility(sql, "clickhouse")? }
+    check_val_error("KILL QUERY 1", "clickhouse", "WHERE, found: 1")
+    check_val_error("KILL QUERY WHERE", "clickhouse", "an expression, found: EOF")
+    check_val_error("KILL 42", "clickhouse", "a ClickHouse KILL target")
+    check_val_error("KILL QUERY WHERE x=1 SYNC ASYNC", "clickhouse", "end of statement, found: ASYNC")
+    check_val_error("KILL QUERY WHERE x=1 ON CLUSTER c", "clickhouse", "end of statement, found: ON")
+}
+
+test "ClickHouse OPTIMIZE restricts dry-run parts and deduplication columns" {
+    for sql in [
+        "OPTIMIZE TABLE t FINAL CLEANUP SETTINGS optimize_throw_if_noop=1",
+        "OPTIMIZE TABLE t PARTITION tuple() DRY RUN PARTS 'part1', 'part2' FINAL",
+        "OPTIMIZE TABLE {db:Identifier}.t ON CLUSTER prod PARTITION 1 FORCE DEDUPLICATE BY k, n",
+        "OPTIMIZE TABLE t DEDUPLICATE BY * EXCEPT(k, n)",
+        "OPTIMIZE TABLE t DEDUPLICATE BY COLUMNS('foo') EXCEPT k",
+        "OPTIMIZE TABLE t DEDUPLICATE BY COLUMNS(k, n) EXCEPT (k)",
+        "OPTIMIZE TABLE t MANIFEST FORMAT Null SETTINGS log_queries=1",
+    ] { check_utility(sql, "clickhouse")? }
+    check_val_error("OPTIMIZE TABLE t DRY RUN", "clickhouse", "PARTS, found: EOF")
+    check_val_error("OPTIMIZE TABLE t DRY RUN PARTS 'p', 1", "clickhouse", "a string literal, found: 1")
+    check_val_error("OPTIMIZE TABLE t FINAL PARTITION 1", "clickhouse", "end of statement, found: PARTITION")
+    for columns in ["k EXCEPT k", "t.k", "a+1", "k,", "* APPLY abs", "* REPLACE(1 AS a)", "COLUMNS()"] {
+        assert (try check_utility("OPTIMIZE TABLE t DEDUPLICATE BY $columns", "clickhouse")).is_err()
+    }
+}

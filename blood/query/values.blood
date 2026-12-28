@@ -1,0 +1,45 @@
+namespace flowscope
+
+// DuckDB names VALUES fields col0, col1, ... before applying a table
+// alias list. Fold expressions by position across every row. A constant
+// must not acquire a dependency on a preceding comma-joined relation.
+priv fn query_duck_values(mut ctx: Context, t: Vec<Token>, start: u64, end: u64,
+                          target: Option<str>) -> bool {
+    if !ctx.column_lineage { return false }
+    let sink = if target.is_some() { target.clone() } else { ctx.sink.clone() }
+    let .Some(owner) = sink else { return false }
+    let .Some(index) = ctx.node_index.lookup(owner) else { return false }
+    if !(ctx.nodes[index].node_type is "cte" | "output") { return false }
+    let fields: Vec<Vec<ColumnRef>> = []
+    let root = ctx.scopes.is_empty()
+    if root { push_scope(mut ctx) }
+    let i = start + 1
+    while i < end {
+        if t[i].word("ROW") { i += 1 }
+        if i >= end || t[i].text != "(" { break }
+        let close = matching_paren(t, i)
+        if close >= end { break }
+        i += 1
+        let position: u64 = 0
+        while i < close {
+            let next = projection_item_end(t, i, close, "duckdb")
+            if position == fields.len() { fields.push([]) }
+            let refs = rel_expansion_sources(mut ctx, t, i, next, false)
+            fields[position].append_move(move refs)
+            position += 1
+            i = next + 1
+        }
+        if close + 1 >= end || t[close + 1].text != "," { break }
+        i = close + 2
+    }
+    // The input expressions have already been qualified in their
+    // enclosing scope. Publish the row set as its own query.
+    if !root { push_scope(mut ctx) }
+    for n in 0..fields.len() {
+        if add_output(mut ctx, sink, "col$n", fields[n], .None, .None, .None, false) is .Some(column) {
+            ctx.query_columns.push(move column)
+        }
+    }
+    pop_scope(mut ctx)
+    true
+}

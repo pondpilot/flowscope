@@ -1,0 +1,67 @@
+namespace flowscope
+
+test "Direct sort and grouping keys take precedence over unreserved expression literals" {
+    let sql = "select current_timestamp, true, null from t group by true, current_timestamp order by false, current_date desc"
+    let issues = cp_object_issues(sql, "ansi")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select current_timestamp, true, null from T group by TRUE, CURRENT_TIMESTAMP order by FALSE, CURRENT_DATE desc"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("select current_timestamp", "select CURRENT_TIMESTAMP")
+    assert cp_test_fixed(sql, issues, "LINT_CP_004") == sql.replace("true, null", "TRUE, NULL")
+    let expression = "select x from t order by x, true desc, current_date + 1, false + 1, current_date"
+    assert cp_test_upper(expression, "ansi")? ==
+        "select X from T order by X, TRUE desc, current_date + 1, false + 1, CURRENT_DATE"
+}
+
+test "Rollup key lists use direct columns but ordinary argument lists use expressions" {
+    let sql = "select x from t group by rollup(true, current_date, current_timestamp + 1)"
+    assert cp_test_upper(sql, "ansi")? == "select X from T group by rollup(TRUE, CURRENT_DATE, current_timestamp + 1)"
+    let snow = "select x from t group by rollup(true, current_user) order by rollup(true)"
+    let issues = cp_object_issues(snow, "snowflake")?
+    assert cp_test_fixed(snow, issues, "LINT_CP_002") ==
+        "select X from T group by rollup(TRUE, CURRENT_USER) order by rollup(true)"
+    assert cp_test_fixed(snow, issues, "LINT_CP_003") == snow.replace("order by rollup", "order by ROLLUP")
+    let flags = "select x from t group by true, false order by true, false"
+    assert cp_test_fixed(flags, cp_object_issues(flags, "snowflake")?, "LINT_CP_004") ==
+        "select x from t group by true, false order by TRUE, FALSE"
+}
+
+test "GROUP BY ALL uses a clause keyword distinct from an ordinary key named ALL" {
+    let sql = "select x from t group by all order by all"
+    for dialect in ["ansi", "databricks", "trino"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") == "SELECT x FROM t GROUP BY ALL ORDER BY all"
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") == "select X from T group by all order by ALL"
+    }
+}
+
+test "Window sort keys and partition expressions have distinct precedence" {
+    let sql = "select row_number() over (partition by null order by null, current_timestamp) from t"
+    let issues = cp_object_issues(sql, "databricks")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select row_number() over (partition by null order by NULL, CURRENT_TIMESTAMP) from T"
+    assert cp_test_fixed(sql, issues, "LINT_CP_004") == sql.replace("partition by null", "partition by NULL")
+    let pg = "select row_number() over (partition by (null)) from t"
+    let window = cp_object_issues(pg, "postgres")?
+    assert cp_test_fixed(pg, window, "LINT_CP_001") == "SELECT row_number() OVER (PARTITION BY (null)) FROM t"
+    assert cp_test_fixed(pg, window, "LINT_CP_004") == pg.replace("null", "NULL")
+    assert !window.any { issue => issue.code == "LINT_CP_005" }
+}
+
+test "Spark sort keys and Db2 registers respect each dialect's reserved words" {
+    let spark = "select true, false from t sort by true, false"
+    assert cp_test_upper(spark, "sparksql")? == "select true, false from T sort by TRUE, false"
+    let db2 = "select current_timestamp, current_user from t group by current_timestamp order by current_user"
+    assert cp_test_upper(db2, "db2")? ==
+        "select current_timestamp, current_user from T group by CURRENT_TIMESTAMP order by CURRENT_USER"
+    let temporal = "select date from t order by date, time + 1, timestamp desc"
+    assert cp_test_fixed(temporal, cp_object_issues(temporal, "vertica")?, "LINT_CP_001") ==
+        "SELECT DATE FROM t ORDER BY date, TIME + 1, timestamp DESC"
+}
+
+test "Bare functions can follow FROM in a query or a function argument" {
+    let sql = "select extract(year from current_timestamp), extract(year from t.current_date) from current_date t"
+    assert cp_test_fixed(sql, cp_object_issues(sql, "ansi")?, "LINT_CP_003") ==
+        "select EXTRACT(year from CURRENT_TIMESTAMP), EXTRACT(year from t.current_date) from CURRENT_DATE t"
+    let date = "select extract(day from date '2020-01-01') from t"
+    assert cp_test_fixed(date, cp_object_issues(date, "teradata")?, "LINT_CP_003") == date.replace("extract", "EXTRACT")
+}

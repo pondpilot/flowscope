@@ -1,0 +1,294 @@
+namespace flowscope
+
+test "AM04 and AM07 resolve repeated alias paths without expanding result columns" {
+    // Each SELECT doubles the number of projected columns. Only the
+    // widths and wildcard dependencies are needed by these rules.
+    let sql = "WITH q0 AS (SELECT 1 AS x, 2 AS y)"
+    for i in 1..48 {
+        let input = i - 1
+        sql.push(", q$i AS (SELECT l.*, r.* FROM q$input l JOIN q$input r ON l.x=r.x)")
+    }
+    let body = "SELECT * FROM q47 UNION ALL SELECT 1"
+    sql.push(" $body")
+    let config = fix_config(["LINT_AM_004", "LINT_AM_007"])
+    let found = lint_document(sql, "postgres", config, statement_spans(sql, "postgres"), 0, .None)
+    assert found.len() == 1 && found[0].code == "LINT_AM_007"
+    assert found[0].span == .Some(Span { start: sql.find(body)?, end: sql.len() })
+    let unknown = sql.replace("1 AS x, 2 AS y", "* FROM ext")
+    let hits = lint_document(unknown, "postgres", config, statement_spans(unknown, "postgres"), 0, .None)
+    let star = unknown.rfind("*")?
+    assert hits.len() == 1 && hits[0].code == "LINT_AM_004"
+    assert hits[0].span == .Some(Span { start: star, end: star + 1 })
+}
+
+test "AM07 memoizes repeated reads of a recursive path within its active WITH scope" {
+    let sql = "WITH q0 AS (SELECT 1 AS x, 2 AS y), s AS (WITH "
+    for i in 0..47 {
+        let input = i + 1
+        sql.push("q$i AS (SELECT l.*, r.* FROM q$input l JOIN q$input r ON l.x=r.x), ")
+    }
+    let body = "SELECT * FROM s UNION ALL SELECT 1"
+    sql.push("q47 AS (SELECT * FROM q0) SELECT * FROM q0) $body")
+    // AM07 restores the outer q0 after each path. AM04 consumes it.
+    let sets = lint_test_findings(sql, "postgres", "LINT_AM_007")?
+    assert sets.len() == 1 && sets[0].span == .Some(Span { start: sql.find(body)?, end: sql.len() })
+    let hits = lint_test_findings(sql, "postgres", "LINT_AM_004")?
+    let star = sql.rfind("*")?
+    assert hits.len() == 1 && hits[0].span == .Some(Span { start: star, end: star + 1 })
+}
+
+test "AM04 and AM07 resolve forward references without changing AM06 source order" {
+    let head = "WITH RECURSIVE q AS (SELECT * FROM r ORDER BY 1), r AS (SELECT * FROM s ORDER BY x), s AS (SELECT x,y FROM t)"
+    let body = "SELECT * FROM q UNION ALL SELECT 1"
+    let sql = "$head $body"
+    let start = sql.find(body)?
+    assert lint_test_findings(sql, "postgres", "LINT_AM_004")?.is_empty()
+    let sets = lint_test_findings(sql, "postgres", "LINT_AM_007")?
+    assert sets.len() == 1 && sets[0].span == .Some(Span { start, end: sql.len() })
+    assert lint_test_findings("$sql,2", "postgres", "LINT_AM_007")?.is_empty()
+    let refs = lint_test_findings(sql, "postgres", "LINT_AM_006")?
+    let order = sql.find("ORDER BY x")?
+    assert refs.len() == 1 && refs[0].span == .Some(Span { start: order, end: order + 10 })
+    let repeated = "$head SELECT * FROM q UNION ALL SELECT * FROM s"
+    let last = repeated.rfind("*")?
+    let hits = lint_test_findings(repeated, "postgres", "LINT_AM_004")?
+    assert hits.len() == 1 && hits[0].span == .Some(Span { start: last, end: last + 1 })
+    let cycle = "WITH RECURSIVE q AS (SELECT * FROM r), r AS (SELECT * FROM q) $body"
+    assert lint_test_findings(cycle, "postgres", "LINT_AM_004")?.len() == 1
+    assert lint_test_findings(cycle, "postgres", "LINT_AM_007")?.is_empty()
+    for expr in ["n * 2", "count(*)"] {
+        let typed = "WITH RECURSIVE q AS (SELECT $expr FROM r), r AS (SELECT * FROM q) SELECT * FROM r"
+        assert lint_test_findings(typed, "postgres", "LINT_AM_004")?.is_empty()
+    }
+}
+
+test "AM04 and AM07 follow projected sources, excluding join conditions and scalar reads" {
+    let head = "WITH seed AS (SELECT k,v FROM ext), q AS"
+    let body = "SELECT * FROM r UNION ALL SELECT 1"
+    for (query, same) in [
+        ("SELECT x.* FROM seed x JOIN r ON x.k=r.k", false),
+        ("SELECT * FROM (SELECT k FROM r) s", true),
+        ("SELECT count(*) FROM r", true),
+        ("SELECT 1+1, * FROM seed WHERE k IN (SELECT k FROM r)", false),
+    ] {
+        let sql = "$head ($query), r AS (SELECT * FROM q) $body"
+        let hits = lint_source(sql, "postgres", fix_config(["LINT_AM_004", "LINT_AM_007"]), .None)
+        if same { assert hits.is_empty() }
+        else {
+            assert hits.len() == 1 && hits[0].code == "LINT_AM_007"
+            assert hits[0].span == .Some(Span { start: sql.find(body)?, end: sql.len() })
+        }
+    }
+}
+
+test "AM04 consumes each visible declaration once while AM07 restores it for sibling references" {
+    let head = "WITH q AS (SELECT k,v FROM t), s AS (WITH q AS (SELECT 1,2) SELECT * FROM"
+    let body = "SELECT * FROM s UNION ALL SELECT 1"
+    for source in ["q", "q, q", "q a, q b", "q, q b", "q, q, q"] {
+        let sql = "$head $source) $body"
+        let stars = lint_test_findings(sql, "postgres", "LINT_AM_004")?
+        if source == "q, q, q" {
+            let anchor = sql.rfind("*")?
+            assert stars.len() == 1 && stars[0].span == .Some(Span { start: anchor, end: anchor + 1 })
+        } else { assert stars.is_empty() }
+        let sets = lint_test_findings(sql, "postgres", "LINT_AM_007")?
+        assert sets.len() == 1 && sets[0].span == .Some(Span { start: sql.find(body)?, end: sql.len() })
+    }
+    let cycle = "WITH q AS (SELECT 1,2), s AS (WITH q AS (SELECT * FROM r), r AS (SELECT * FROM q)"
+    for (source, resolved) in [("q", true), ("q a", false), ("r", false), ("r a", true)] {
+        let sql = "$cycle SELECT * FROM $source) $body"
+        let hits = lint_source(sql, "postgres", fix_config(["LINT_AM_004", "LINT_AM_007"]), .None)
+        let code = if resolved { "LINT_AM_007" } else { "LINT_AM_004" }
+        assert hits.len() == 1 && hits[0].code == code
+        assert hits[0].autofix.is_none()
+    }
+}
+
+test "AM04 and AM07 keep derived WITH declarations private to that query" {
+    let sql = "WITH q AS (SELECT 1,2) SELECT * FROM (WITH q AS (SELECT * FROM q r) SELECT * FROM q) s"
+    let config = fix_config(["LINT_AM_004", "LINT_AM_007"])
+    assert lint_source("$sql UNION ALL SELECT 1,2", "postgres", config, .None).is_empty()
+    let body = "SELECT * FROM (WITH q AS (SELECT * FROM (SELECT * FROM r v) z), r AS (SELECT 1,2,3) SELECT 1) s"
+    let unknown = lint_source("$body UNION ALL SELECT 1", "postgres", config, .None)
+    assert unknown.len() == 1 && unknown[0].code == "LINT_AM_004"
+    assert unknown[0].span == .Some(Span { start: 7, end: 8 })
+    let known = "WITH r AS (SELECT 1,2) $body UNION ALL SELECT 1,2"
+    assert lint_source(known, "postgres", config, .None).is_empty()
+    let inner = "(WITH q AS (SELECT 1), r AS (SELECT * FROM other), s AS (SELECT 1,2,3) SELECT * FROM z) UNION ALL SELECT 1"
+    let outer = "SELECT * FROM ($inner) b UNION ALL SELECT 1,2"
+    let grouped = "WITH z AS (SELECT 1,2) $outer"
+    let stars = lint_test_findings(grouped, "postgres", "LINT_AM_004")?
+    let at = grouped.find(outer)? + 7
+    assert stars.len() == 1 && stars[0].span == .Some(Span { start: at, end: at + 1 })
+    let sets = lint_test_findings(grouped, "postgres", "LINT_AM_007")?
+    assert sets.len() == 2
+    for query in [outer.clone(), inner.clone()] {
+        let start = grouped.find(query)?
+        assert sets.any { issue => issue.span == .Some(Span { start, end: start + query.len() }) }
+    }
+}
+
+test "AM04 follows wildcard reads across grouped sets and mutation expressions" {
+    let head = "WITH q AS (SELECT x,y FROM t)"
+    for body in [
+        "(SELECT * FROM q) UNION ALL SELECT * FROM q",
+        "INSERT INTO dst ((SELECT * FROM q)) UNION ALL SELECT * FROM q",
+        "UPDATE dst SET k=(SELECT * FROM q) WHERE x IN (SELECT * FROM q)",
+        "SELECT * FROM (SELECT * FROM q) AS s UNION ALL SELECT * FROM q",
+    ] {
+        let sql = "$head $body"
+        let issues = lint_test_findings(sql, "postgres", "LINT_AM_004")?
+        let star = sql.rfind("*")?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: star, end: star + 1 })
+        assert issues[0].autofix.is_none()
+        let aliased = sql.replace("FROM q)", "FROM q AS src)")
+        assert lint_test_findings(aliased, "postgres", "LINT_AM_004")?.is_empty()
+        assert lint_test_findings(sql, "postgres", "LINT_AM_007")?.is_empty()
+    }
+    let source = "SELECT * FROM (SELECT 1)"
+    let tail = "UNION ALL SELECT * FROM ext"
+    assert lint_test_findings("$source $tail", "postgres", "LINT_AM_004")?.is_empty()
+    assert lint_test_findings("$source AS s $tail", "postgres", "LINT_AM_004")?.len() == 1
+}
+
+test "AM04 consumes transitive CTE reads only along projected paths" {
+    let head = "WITH q AS (SELECT x FROM t), r AS (SELECT * FROM q)"
+    for body in [
+        "SELECT * FROM r UNION ALL SELECT * FROM q",
+        "SELECT * FROM q UNION ALL SELECT * FROM r",
+        "SELECT a.*, b.* FROM r a JOIN r b ON a.x=b.x",
+    ] {
+        let sql = "$head $body"
+        let star = sql.rfind("*")?
+        let hits = lint_test_findings(sql, "postgres", "LINT_AM_004")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start: star, end: star + 1 })
+        assert lint_test_findings(sql.replace("SELECT * FROM q)", "SELECT x FROM q)"),
+            "postgres", "LINT_AM_004")?.is_empty()
+        assert lint_test_findings(sql, "postgres", "LINT_AM_007")?.is_empty()
+    }
+    let projected = "SELECT a.*, b.* FROM r a JOIN r b ON a.x=b.x"
+    let alias = head.replace("FROM q)", "FROM q src)")
+    assert lint_test_findings("$alias $projected", "postgres", "LINT_AM_004")?.is_empty()
+    let nested = "$head SELECT * FROM (SELECT * FROM r) a, (SELECT * FROM q) b"
+    let anchor = nested.find("SELECT * FROM (")? + 7
+    let hits = lint_test_findings(nested, "postgres", "LINT_AM_004")?
+    assert hits.len() == 1 && hits[0].span == .Some(Span { start: anchor, end: anchor + 1 })
+}
+
+test "AM04 and AM07 distinguish the first source of a derived WITH from its projected CTE width" {
+    let inner = "WITH c AS (SELECT * FROM ext) SELECT x,y FROM c"
+    let derived = "SELECT * FROM ($inner) s"
+    let reference = "WITH q AS ($inner) SELECT * FROM q"
+    let stars = lint_test_findings(derived, "postgres", "LINT_AM_004")?
+    assert stars.len() == 1 && stars[0].span == .Some(Span { start: 7, end: 8 })
+    assert lint_test_findings(reference, "postgres", "LINT_AM_004")?.is_empty()
+    assert lint_test_findings("$derived UNION ALL SELECT 1", "postgres", "LINT_AM_007")?.is_empty()
+    assert lint_test_findings("$reference UNION ALL SELECT 1", "postgres", "LINT_AM_007")?.len() == 1
+    let outer = "WITH q AS (SELECT x,y FROM t)"
+    let shadow = "SELECT * FROM (WITH q AS (SELECT * FROM q) SELECT x FROM q) s"
+    assert lint_test_findings("$outer $shadow", "postgres", "LINT_AM_004")?.is_empty()
+    assert lint_test_findings("$outer $shadow UNION ALL SELECT 1", "postgres", "LINT_AM_007")?.len() == 1
+}
+
+test "AM04 and AM07 resolve TABLE names only through the appropriate source" {
+    let head = "WITH q AS (SELECT x,y FROM t) SELECT * FROM"
+    for source in ["(TABLE q) AS t", "((TABLE q))"] {
+        let sql = "$head $source"
+        assert lint_test_findings(sql, "postgres", "LINT_AM_004")?.is_empty()
+        assert lint_test_findings("$sql UNION ALL SELECT 1", "postgres", "LINT_AM_007")?.len() == 1
+        assert lint_test_findings("$sql UNION ALL SELECT 1,2", "postgres", "LINT_AM_007")?.is_empty()
+    }
+    for sql in ["$head (TABLE q)", "$head (TABLE other) AS t",
+        "WITH q AS (SELECT x,y FROM t), s AS (TABLE q) SELECT * FROM s"] {
+        assert lint_test_findings(sql, "postgres", "LINT_AM_004")?.len() == 1
+        assert lint_test_findings("$sql UNION ALL SELECT 1", "postgres", "LINT_AM_007")?.is_empty()
+    }
+    // Here TABLE is an ordinary relation and q is its alias.
+    assert lint_test_findings("$head ((TABLE q))", "ansi", "LINT_AM_004")?.len() == 1
+}
+
+test "AM07 preserves the complete set anchor for grouped and non-SELECT operands" {
+    let head = "WITH q AS (SELECT x,y FROM u)"
+    let body = "(SELECT * FROM q) UNION ALL SELECT x FROM u"
+    for command in ["INSERT INTO dst $body", "UPDATE dst SET k=($body)",
+        "DELETE FROM dst WHERE x IN ($body)", "MERGE INTO dst USING ($body) s ON dst.id=s.id WHEN MATCHED THEN DELETE"] {
+        let sql = "$head $command"
+        let start = sql.find(body)?
+        let hits = lint_test_findings(sql, "postgres", "LINT_AM_007")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + body.len() })
+        assert hits[0].autofix.is_none()
+        assert lint_test_findings(sql.replace("x,y", "x"), "postgres", "LINT_AM_007")?.is_empty()
+    }
+    for arm in ["TABLE q", "(TABLE q)", "VALUES (1)", "(VALUES (1,2))"] {
+        let sql = "INSERT INTO dst $arm UNION ALL SELECT x FROM u UNION ALL SELECT 1,2"
+        let start = sql.find(arm)?
+        let hits = lint_test_findings(sql, "postgres", "LINT_AM_007")?
+        assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: sql.len() })
+        assert lint_test_findings(sql.replace("SELECT 1,2", "SELECT 1"), "postgres", "LINT_AM_007")?.is_empty()
+    }
+}
+
+test "AM07 counts SELECTs inside VALUES rows but skips plain TABLE and VALUES arms" {
+    for operand in ["TABLE ext", "VALUES (1,2)", "VALUES (1)"] {
+        let query = "SELECT * FROM ($operand UNION ALL SELECT x,y FROM u) s"
+        assert lint_test_findings(query, "postgres", "LINT_AM_004")?.is_empty()
+        assert lint_test_findings("$query UNION ALL SELECT 1", "postgres", "LINT_AM_007")?.len() == 1
+        assert lint_test_findings("$query UNION ALL SELECT 1,2", "postgres", "LINT_AM_007")?.is_empty()
+    }
+    let body = "VALUES ((SELECT x FROM u)) UNION ALL SELECT a,b FROM t"
+    let sql = "SELECT * FROM ($body) x"
+    let start = sql.find(body)?
+    let hits = lint_test_findings(sql, "postgres", "LINT_AM_007")?
+    assert hits.len() == 1 && hits[0].span == .Some(Span { start, end: start + body.len() })
+    assert lint_test_findings(sql.replace("a,b", "a"), "postgres", "LINT_AM_007")?.is_empty()
+    for row in ["(VALUES ((SELECT a,b FROM t)))", "((VALUES ((SELECT a,b FROM t))))"] {
+        for set_sql in ["$row UNION ALL SELECT 1", "SELECT 1 UNION ALL $row"] {
+            let set_hits = lint_test_findings(set_sql, "postgres", "LINT_AM_007")?
+            assert set_hits.len() == 1 && set_hits[0].span == .Some(Span { start: 0, end: set_sql.len() })
+            assert lint_test_findings(set_sql.replace("a,b", "a"), "postgres", "LINT_AM_007")?.is_empty()
+        }
+    }
+    // When the row list is itself the source, the nested SELECT is
+    // not one of the enclosing WITH statement's output SELECTs.
+    let source = "VALUES ((SELECT * FROM ext))"
+    for head in ["WITH q AS (SELECT 1) SELECT * FROM ($source) v", "WITH v AS ($source) SELECT * FROM v"] {
+        let query = "$head UNION ALL SELECT 1"
+        assert lint_test_findings(query, "postgres", "LINT_AM_004")?.is_empty()
+        assert lint_test_findings(query, "postgres", "LINT_AM_007")?.len() == 1
+    }
+}
+
+test "AM07 uses the nearest WITH bindings separately for each set" {
+    let inner = "SELECT * FROM q UNION ALL SELECT 1"
+    let outer = "SELECT 1 UNION ALL (WITH q AS (SELECT x FROM t) $inner)"
+    let sql = "WITH q AS (SELECT 1,2) $outer"
+    let hits = lint_test_findings(sql, "postgres", "LINT_AM_007")?
+    assert hits.len() == 1 && hits[0].span == .Some(Span { start: sql.find(outer)?, end: sql.len() })
+    let swapped = sql.replace("SELECT 1,2", "SELECT 1").replace("SELECT x", "SELECT x,y")
+    let local = lint_test_findings(swapped, "postgres", "LINT_AM_007")?
+    assert local.len() == 1 && local[0].span == .Some(Span { start: swapped.find(inner)?, end: swapped.len() - 1 })
+    let private = "WITH s AS (SELECT * FROM q) SELECT * FROM s UNION ALL SELECT 1"
+    assert lint_test_findings("WITH q AS (SELECT 1,2) SELECT 1 UNION ALL ($private)", "postgres", "LINT_AM_007")?.is_empty()
+    let nested = "WITH x AS (SELECT a FROM r) SELECT 1 UNION ALL (WITH q AS (SELECT a FROM u) SELECT * FROM q)"
+    let deep = "WITH q AS (SELECT a,b FROM t) SELECT 1 UNION ALL ($nested)"
+    let found = lint_test_findings(deep, "postgres", "LINT_AM_007")?
+    assert found.len() == 1 && found[0].span == .Some(Span { start: deep.find("SELECT 1 UNION")?, end: deep.len() })
+}
+
+test "AM04 and AM07 walk WITH mutation bodies and DuckDB FROM-first INSERT sources" {
+    let head = "WITH q AS (SELECT x,y FROM u)"
+    let other = "SELECT a FROM t UNION ALL SELECT b FROM u"
+    let sql = "$head UPDATE dst SET k=(WITH q AS (SELECT * FROM ext) SELECT * FROM q) WHERE x IN ($other)"
+    assert lint_test_findings(sql, "postgres", "LINT_AM_004")?.is_empty()
+    let sets = lint_test_findings(sql, "postgres", "LINT_AM_007")?
+    assert sets.len() == 1 && sets[0].span == .Some(Span { start: sql.find(other)?, end: sql.len() - 1 })
+    assert lint_test_findings(sql.replace("x,y", "x"), "postgres", "LINT_AM_007")?.is_empty()
+    let command = "$head INSERT INTO dst WITH s AS (SELECT a FROM t) SELECT * FROM s"
+    assert lint_test_findings(command, "postgres", "LINT_AM_004")?.len() == 1
+    assert lint_test_findings(command.replace("FROM s", "FROM q"), "postgres", "LINT_AM_004")?.is_empty()
+    let insert = "$head INSERT INTO dst FROM q SELECT *"
+    assert lint_test_findings(insert, "duckdb", "LINT_AM_004")?.is_empty()
+    let unknown = insert.replace("FROM q", "FROM ext")
+    let stars = lint_test_findings(unknown, "duckdb", "LINT_AM_004")?
+    assert stars.len() == 1 && stars[0].span == .Some(Span { start: unknown.len() - 1, end: unknown.len() })
+}

@@ -1,0 +1,195 @@
+namespace flowscope
+
+// DuckDB 2.0.1 has dedicated expressions for these unqualified
+// keywords. Quoted and schema-qualified names still use routine syntax.
+priv fn val_duck_invocation(mut p: ValParser, name: u64) -> bool fails { ValError } {
+    if p.t[name].kind != "word" || name > 0 && p.t[name - 1].text == "." { return true }
+    let key = p.t[name].upper
+    match key {
+        "ARRAY" => {
+            p.i += 1
+            val_derived(mut p)?
+            return false
+        },
+        "CAST" => {
+            p.i += 1
+            val_expr(mut p)?
+            val_need(mut p, "AS")?
+            val_cast_target(mut p)?
+        },
+        "EXTRACT" => {
+            p.i += 1
+            val_duck_command_name(mut p, true)?
+            val_need(mut p, "FROM")?
+            val_expr(mut p)?
+        },
+        "POSITION" => {
+            p.i += 1
+            val_subexpr(mut p, 20)?
+            val_need(mut p, "IN")?
+            val_expr(mut p)?
+        },
+        "NULLIF" => {
+            p.i += 1
+            val_expr(mut p)?
+            val_need(mut p, ",")?
+            val_expr(mut p)?
+        },
+        "ROW" | "GROUPING" | "GROUPING_ID" | "COALESCE" => {
+            p.i += 1
+            if !p.t[name].word("COALESCE") && val_take(mut p, ")") { return false }
+            val_expr_list(mut p)?
+        },
+        "TRIM" | "SUBSTRING" | "OVERLAY" => val_duck_string_call(mut p, name)?,
+        "TRY" | "UNPACK" | "COLUMNS" | "TRY_CAST" => {
+            // Parse the first expression once, including any commas in
+            // list and struct literals. A longer list is a regular call.
+            if (val_next(p) is ")" | "ALL" | "DISTINCT" | "ORDER") || val_at(p.t, p.i + 2) == ":=" { return true }
+            p.i += 1
+            // LEFT is a legal argument label but cannot stand for a
+            // column in the single-expression form of TRY or COLUMNS.
+            if val_next_is(p, "=>") && val_duck_colid_reserved(p) && !val_duck_reserved(p) {
+                p.i -= 1
+                return true
+            }
+            let first = p.i
+            val_expr(mut p)?
+            if p.t[name].word("TRY_CAST") {
+                if val_take(mut p, "AS") {
+                    val_cast_target(mut p)?
+                    val_need(mut p, ")")?
+                    return false
+                }
+            } else if val_take(mut p, ")") { return false }
+            let (nulls, more) = val_argument_clauses(mut p)?
+            val_call_suffix(mut p, nulls, first, more + 1)?
+            return true
+        },
+        _ => return true,
+    }
+    val_need(mut p, ")")?
+    false
+}
+
+// Each of the three expressions accepts a nonempty expression list
+// or a keyword-delimited form. Only TRIM takes a list after FROM.
+priv fn val_duck_string_call(mut p: ValParser, name: u64) fails { ValError } {
+    p.i += 1
+    let trim = p.t[name].word("TRIM")
+    if trim {
+        if val_key(p) is "LEADING" | "TRAILING" | "BOTH" { p.i += 1 }
+        if val_take(mut p, "FROM") { val_expr_list(mut p)?; return }
+    }
+    val_expr(mut p)?
+    if val_take(mut p, ",") {
+        if !val_matches(p, ")") { val_expr_list(mut p)? }
+    } else if trim {
+        if val_take(mut p, "FROM") { val_expr_list(mut p)? }
+    } else {
+        if p.t[name].word("OVERLAY") {
+            if !val_take(mut p, "PLACING") { return }
+            val_expr(mut p)?
+            val_need(mut p, "FROM")?
+            val_expr(mut p)?
+        } else if val_take(mut p, "FROM") { val_expr(mut p)? }
+        if val_take(mut p, "FOR") { val_expr(mut p)? }
+    }
+}
+
+// A field access may intervene between the expression and method.
+// Only the first component distinguishes s.null.f() from NULL.x.f().
+priv fn val_duck_method(t: [Token], name: u64) -> bool {
+    let i = name
+    while i >= 2 && t[i - 1].text == "." {
+        i -= 2
+        if !t[i].ident() { return true }
+    }
+    i < name && (t[i].upper is "TRUE" | "FALSE" | "NULL" | "DEFAULT")
+}
+
+// Some ordinary calls are rewritten to scalar expressions, even for
+// quoted and qualified names. Window calls bypass these rewrites, and
+// only an expression receiver supplies an implicit first argument.
+priv fn val_duck_scalar_call(p: ValParser, first: u64, count: u64, after: u64, nulls: bool) -> bool fails { ValError } {
+    if first < 2 { return false }
+    let method = val_duck_method(p.t, first - 2)
+    if method && (p.i != after || (val_key(p) is "EXPORT_STATE" | "OVER")) {
+        fail val_expected(p, "a method without aggregate suffixes")
+    }
+    if val_matches(p, "OVER") { return false }
+    let token = p.t[first - 2]
+    let quoted = if token.kind == "quoted" { upper(unquote(token.text)) } else { "" }
+    let scalar: view str = if token.kind == "quoted" { quoted } else { token.upper }
+    let unary = scalar is "DATE" | "TRY" | "UNPACK"
+    let pair = scalar == "IFNULL"
+    if !unary && !pair && scalar != "CONSTRUCT_ARRAY" && !(method && scalar == "COALESCE") {
+        if nulls { fail val_expected(p, "OVER after IGNORE NULLS or RESPECT NULLS") }
+        return false
+    }
+    let start = first
+    if p.t[start].word("ALL") { start += 1 }
+    let distinct = p.t[start].word("DISTINCT")
+    if distinct { start += 1 }
+    if method && (distinct || nulls) { fail val_expected(p, "a positional expression") }
+    // Token depth tracks parentheses. Commas inside list and map
+    // literals cannot introduce another named argument either.
+    let brackets: u64 = 0
+    for i in start..after - 1 {
+        if p.t[i].depth != p.t[start].depth { continue }
+        if p.t[i].text is "[" | "{" { brackets += 1 }
+        if brackets > 0 {
+            if p.t[i].text is "]" | "}" { brackets -= 1 }
+            continue
+        }
+        if method && p.t[i].word("ORDER") && val_at(p.t, i + 1) == "BY" ||
+            scalar != "DATE" && (i == start || p.t[i - 1].text == ",") && p.t[i].ident() &&
+            (val_at(p.t, i + 1) is ":=" | "=>") && !val_duck_reserved_token(p.t[i]) {
+            fail val_expected(p, "a positional expression")
+        }
+    }
+    // A lone star is the empty argument list, unlike t.* or *COLUMNS.
+    let arity = count
+    if !distinct && val_at(p.t, after) != "WITHIN" && count == 1 && p.t[start].text == "*" &&
+        (start + 2 == after || start + 3 == after && p.t[start + 1].text == ",") { arity = 0 }
+    if method { arity += 1 }
+    if pair && arity != 2 { fail val_error(p, "IFNULL requires two operands") }
+    if unary && arity != 1 { fail val_error(p, "$scalar requires one operand") }
+    true
+}
+
+// DuckDB treats a complete wildcard sort key as ORDER BY ALL. Inspect
+// the already parsed key so grouped modifiers and COLUMNS(*) retain that
+// restriction without re-parsing expressions in a REPLACE list.
+priv fn val_duck_window_star(t: [Token], start: u64, end: u64) -> bool {
+    let i = start
+    let stop = end
+    let columns = false
+    while i + 2 < stop && t[stop - 1].text == ")" {
+        if !columns && t[i].word("COLUMNS") { i += 1; columns = true }
+        if t[i].text != "(" || val_group_end(t, i) != stop { break }
+        i += 1
+        stop -= 1
+    }
+    if i + 2 < stop && t[i].ident() && t[i + 1].text == "." { i += 2 }
+    if i >= stop || t[i].text != "*" { return false }
+    i += 1
+    while i + 1 < stop {
+        let key = t[i].upper
+        if !(key is "EXCLUDE" | "EXCEPT" | "RENAME" | "REPLACE") { return false }
+        i += 1
+        if t[i].text == "(" {
+            let after = val_group_end(t, i)
+            if key != "REPLACE" || val_duck_replace_list(t, i, after) { i = after; continue }
+        }
+        if key is "EXCLUDE" | "EXCEPT" {
+            i += 1
+            while i + 1 < stop && t[i].text == "." { i += 2 }
+        } else {
+            // An ungrouped RENAME or REPLACE ends with AS column.
+            let depth = t[i].depth
+            while i < stop && (t[i].depth != depth || !t[i].word("AS") || t[i - 1].text == ".") { i += 1 }
+            i += 2
+        }
+    }
+    i == stop
+}

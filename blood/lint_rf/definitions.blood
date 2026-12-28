@@ -1,0 +1,225 @@
+namespace flowscope
+
+priv fn rf_reference_name(tokens: Vec<Token>, start: u64, end: u64, rules: RfOptions, mut out: RfFindings) {
+    let stop = rf_relation_path(tokens, start, end, rules, mut out)
+    let _ = rf_name_list(tokens, stop, end, rules, mut out)
+}
+
+priv fn rf_table_key(tokens: Vec<Token>, start: u64, end: u64, rules: RfOptions, mut block: RfBlock, mut out: RfFindings) {
+    if start >= end { return }
+    let first = start
+    if tokens[first].word("CONSTRAINT") {
+        first += 1
+        if first < end && tokens[first].ident() && !(tokens[first].upper is "CHECK" | "UNIQUE" | "PRIMARY" | "FOREIGN") {
+            rf_candidate(tokens[first], .Other, rules, mut out)
+            first += 1
+        }
+    }
+    if first >= end { return }
+    if tokens[first].word("LIKE") {
+        let _ = rf_relation_path(tokens, first + 1, end, rules, mut out)
+        return
+    }
+    let open = first + 1
+    while open < end && tokens[open].text != "(" { open += 1 }
+    if open >= end { return }
+    if open > first + 1 && tokens[open - 1].ident() && !(tokens[open - 1].upper is
+        "KEY" | "INDEX" | "DISTINCT" | "CLUSTERED" | "NONCLUSTERED") {
+        rf_candidate(tokens[open - 1], .Other, rules, mut out)
+    }
+    let close = rf_close(tokens, open, end)
+    rf_add(mut block, open + 1, close, .Expressions)
+    if close + 1 < end && tokens[close + 1].word("REFERENCES") {
+        rf_reference_name(tokens, close + 2, end, rules, mut out)
+    }
+}
+
+// MariaDB names its period. T-SQL uses a fixed SYSTEM_TIME keyword.
+// Neither form defines a column called PERIOD.
+priv fn rf_period_names(tokens: Vec<Token>, first: u64, end: u64, rules: RfOptions, mut out: RfFindings) -> bool {
+    if !(rules.dialect is "mssql" | "mariadb") || first >= end || !tokens[first].word("PERIOD") { return false }
+    let at = rf_exists_name(tokens, first + 1, end)
+    if at + 1 >= end || !tokens[at].word("FOR") || !tokens[at + 1].ident() { return false }
+    if rules.dialect == "mariadb" { rf_candidate(tokens[at + 1], .Other, rules, mut out) }
+    let _ = rf_name_list(tokens, at + 2, end, rules, mut out)
+    true
+}
+
+// Let the column grammar establish option boundaries. For example, a
+// default string or a masking policy may contain the word REFERENCES.
+priv fn rf_definition(
+    tokens: Vec<Token>, start: u64, end: u64, rules: RfOptions, mut block: RfBlock, mut out: RfFindings, alter: bool = false
+) {
+    if start >= end || !tokens[start].ident() && !(rules.dialect == "mariadb" && tokens[start].text == ".") { return }
+    let p = ValParser { t: tokens.view_of()[..end], sql: "", dialect: rules.dialect, i: start }
+    if rf_period_names(tokens, start, end, rules, mut out) { return }
+    if rules.dialect == "clickhouse" && tokens[start].word("PROJECTION") &&
+        start + 2 < end && (tokens[start + 2].upper is "(" | "INDEX") {
+        rf_candidate(tokens[start + 1], .Other, rules, mut out)
+        return
+    }
+    if rules.dialect == "flink" {
+        if tokens[start].word("WATERMARK") && start + 2 < end && tokens[start + 1].word("FOR") {
+            let after = rf_relation_path(tokens, start + 2, end, rules, mut out)
+            if after < end && tokens[after].word("AS") { rf_add(mut block, after + 1, end, .Expressions) }
+            return
+        }
+        if (tokens[start].upper is "INCLUDING" | "EXCLUDING" | "OVERWRITING") && start + 1 < end &&
+            (tokens[start + 1].upper is "ALL" | "CONSTRAINTS" | "DISTRIBUTION" | "GENERATED" |
+                "METADATA" | "OPTIONS" | "PARTITIONS" | "WATERMARKS") { return }
+    }
+    if (tokens[start].upper is "CONSTRAINT" | "CHECK" | "PRIMARY" | "FOREIGN" | "UNIQUE" | "KEY" | "INDEX" |
+        "FULLTEXT" | "SPATIAL" | "LIKE" | "EXCLUDE") && (val_table_constraint(mut p) ?? true) {
+        // The ANSI reference grammar reads a named CHECK as a column
+        // definition (name, type, CHECK). Keep the keyword diagnostic
+        // without treating ordinary key declarations as column names.
+        if rules.dialect == "ansi" && start + 2 < end && tokens[start].word("CONSTRAINT") &&
+            tokens[start + 1].ident() && tokens[start + 2].word("CHECK") {
+            rf_candidate(tokens[start], .ColumnAlias, rules, mut out)
+        }
+        rf_table_key(tokens, start, end, rules, mut block, mut out)
+        return
+    }
+    // A column_reference nested inside the definition is not an alias.
+    let reference = (rules.dialect is "greenplum" | "vertica" | "databricks" | "sparksql" | "duckdb" |
+        "redshift" | "exasol" | "teradata") ||
+        (alter && (rules.dialect is "clickhouse" | "postgres" | "materialize" | "snowflake")) ||
+        (rules.dialect == "snowflake" && (start + 1 == end ||
+            (tokens[start + 1].upper is "WITH" | "COMMENT" | "TAG" | "MASKING" | "PROJECTION")))
+    let kind: RfKind = if reference { .Other } else { .ColumnAlias }
+    let name = start
+    if rules.dialect == "mariadb" && (tokens[start].text == "." || start + 1 < end && tokens[start + 1].text == ".") {
+        // MariaDB's field_ident permits .column and [db.]table.column.
+        // Only the final component is the declaration. The type follows it.
+        p.i = start
+        if (try val_mysql_field_name(mut p)).is_err() { return }
+        name = p.i - 1
+        rf_relation_parts(tokens, start, name, rules, mut out)
+    }
+    rf_candidate(tokens[name], kind, rules, mut out)
+    let typ = name + 1
+    if typ >= end { return }
+    p.i = typ
+    ddl_read_column_type(mut p, tokens)
+    if p.i > typ {
+        rf_function_or_type_path(tokens, typ, p.i, true, rules, mut out)
+    }
+    while p.i < end {
+        if val_take(mut p, "CONSTRAINT") && p.i < end && tokens[p.i].ident() && !tokens[p.i].word("CHECK") {
+            rf_candidate(tokens[p.i], .Other, rules, mut out)
+            p.i += 1
+        }
+        if dialect_family(rules.dialect) == "mysql" && val_mysql_charset(mut p) {
+            if p.i >= end { break }
+            rf_mysql_charset_name(tokens[p.i], rules, mut out)
+            p.i += 1
+            continue
+        }
+        let at = p.i
+        if !(val_column_option(mut p) ?? false) || p.i <= at { break }
+        match tokens[at].upper {
+            "REFERENCES" => rf_reference_name(tokens, at + 1, p.i, rules, mut out),
+            "PRIMARY" | "UNIQUE" | "INDEX" if rules.dialect == "mssql" =>
+                rf_table_key(tokens, at, p.i, rules, mut block, mut out),
+            "COLLATE" => { let _ = rf_relation_path(tokens, at + 1, p.i, rules, mut out) },
+            "DEFAULT" | "MATERIALIZED" | "ALIAS" => rf_add(mut block, at + 1, p.i, .Expressions),
+            "CHECK" | "GENERATED" | "AS" => {
+                let open = at + 1
+                while open < p.i && tokens[open].text != "(" { open += 1 }
+                if open < p.i && (tokens[open - 1].upper is "CHECK" | "AS") {
+                    rf_add(mut block, open + 1, rf_close(tokens, open, p.i), .Expressions)
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn rf_table_layout(doc: LintInput, start: u64, open: u64, end: u64, rules: RfOptions, mut out: RfFindings) {
+    if start >= end { return }
+    let tokens = doc.tokens
+    let depth = tokens[start].depth
+    let block = RfBlock {}
+    if open < end && rf_close(tokens, open, end) < end {
+        for (item, stop) in ddl_items(tokens, open, rules.dialect) {
+            if stop > end { break }
+            rf_definition(tokens, item, stop, rules, mut block, mut out)
+        }
+    }
+    let i = start
+    while i < end {
+        let at = i
+        i += 1
+        if tokens[at].depth != depth { continue }
+        if tokens[at].word("AS") || lint_select_keyword(tokens[at], rules.dialect) {
+            if rules.dialect == "teradata" && tokens[at].word("AS") && i < end &&
+                !rf_query_at(tokens, i, end, rules.dialect) {
+                let _ = rf_relation_path(tokens, i, end, rules, mut out)
+            }
+            break
+        }
+        if rules.dialect == "clickhouse" && tokens[at].word("COMMENT") && i < end && tokens[i].kind == "string" {
+            rf_candidate(tokens[i], .LiteralName, rules, mut out)
+        }
+        if rules.dialect == "athena" && tokens[at].word("PARTITIONED") && i + 1 < end &&
+            tokens[i].word("BY") && tokens[i + 1].text == "(" {
+            i = rf_name_list(tokens, i + 1, end, rules, mut out)
+            continue
+        }
+        if rules.dialect is "mysql" | "mariadb" {
+            if tokens[at].word("UNION") {
+                let after = rf_mysql_union(tokens, at, end, rules, mut out)
+                if after > at { i = after; continue }
+            }
+            if i + 1 < end && tokens[at].word("PARTITION") && tokens[i].word("BY") {
+                i = rf_mysql_partitions(tokens, at, end, rules, mut block, mut out)
+                continue
+            }
+        }
+        if rules.dialect == "starrocks" && i < end {
+            if (tokens[at].upper is "PRIMARY" | "UNIQUE" | "AGGREGATE" | "DUPLICATE") && tokens[i].word("KEY") ||
+                tokens[at].word("ORDER") && tokens[i].word("BY") {
+                i = rf_name_list(tokens, i + 1, end, rules, mut out)
+                continue
+            }
+            if tokens[at].word("DISTRIBUTED") && tokens[i].word("BY") && i + 1 < end && tokens[i + 1].word("HASH") {
+                i = rf_name_list(tokens, i + 2, end, rules, mut out)
+                continue
+            }
+        }
+        if rules.dialect is "db2" | "greenplum" | "vertica" {
+            let next = rf_storage_clause(doc, at, end, rules, mut block, mut out)
+            if next > at { i = next; continue }
+        }
+        if rules.dialect == "mssql" && tokens[at].word("WITH") {
+            i = rf_mssql_table_options(tokens, i, end, rules, mut out)
+        } else if tokens[at].text == "(" {
+            i = rf_close(tokens, at, end) + 1
+        } else if tokens[at].upper is "LIKE" | "CLONE" {
+            i = rf_relation_path(tokens, i, end, rules, mut out)
+        } else if i < end && tokens[at].word("PARTITION") && tokens[i].word("OF") {
+            i = rf_relation_path(tokens, i + 1, end, rules, mut out)
+        } else if rules.dialect == "snowflake" && tokens[at].word("WAREHOUSE") && i < end && tokens[i].text == "=" {
+            i = rf_relation_path(tokens, i + 1, end, rules, mut out)
+        } else if i < end && tokens[at].word("INHERITS") && tokens[i].text == "(" {
+            let close = rf_close(tokens, i, end)
+            for (item, stop) in ddl_items(tokens, i, rules.dialect) {
+                if stop > close { break }
+                let _ = rf_relation_path(tokens, item, stop, rules, mut out)
+            }
+            i = close + 1
+        } else if i + 1 < end && (tokens[at].upper is "CLUSTER" | "PARTITION") && tokens[i].word("BY") {
+            i += 1
+            if tokens[i].text == "(" {
+                let close = rf_close(tokens, i, end)
+                rf_add(mut block, i + 1, close, .Expressions)
+                i = close + 1
+            } else if rules.dialect == "bigquery" {
+                let first = i
+                while i < end && (tokens[i].depth != depth || !(tokens[i].upper is "CLUSTER" | "OPTIONS" | "AS")) { i += 1 }
+                rf_add(mut block, first, i, .Expressions)
+            }
+        }
+    }
+    rf_visit_block(doc, rules, start, end, block, mut out)
+}

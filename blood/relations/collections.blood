@@ -1,0 +1,50 @@
+namespace flowscope
+
+// A constructed map yields separate key and value columns. Spark and
+// Hive alternate keys and values, while Trino and MAP_FROM_ARRAYS supply
+// one array for each. Bind each expression before registering any alias.
+priv fn rel_map_columns(mut ctx: Context, t: Vec<Token>, first: u64, end: u64,
+                        unnest: bool) -> Vec<Vec<ColumnRef>> {
+    if first + 2 >= end || !(t[first].word("MAP") ||
+        !unnest && t[first].word("MAP_FROM_ARRAYS")) || t[first + 1].text != "(" ||
+        matching_paren(t, first + 1) != end - 1 { return [] }
+    let fields: Vec<Vec<ColumnRef>> = [[], []]
+    let index: u64 = 0
+    let i = first + 2
+    while i < end - 1 {
+        let stop = projection_item_end(t, i, end - 1, ctx.reg.dialect)
+        let refs = rel_expansion_sources(mut ctx, t, i, stop, unnest)
+        fields[index].append_move(move refs)
+        index = 1 - index
+        i = stop + 1
+    }
+    move fields
+}
+
+// Trino UNNEST expands each ROW into one column per field. Validate
+// the shape first so a mixed array falls back to one collection input
+// without visiting any scalar subqueries twice.
+priv fn rel_unnest_columns(mut ctx: Context, t: Vec<Token>, first: u64, end: u64) -> Vec<Vec<ColumnRef>> {
+    if dialect_family(ctx.reg.dialect) != "trino" || first + 2 >= end { return [] }
+    if t[first].word("MAP") { return rel_map_columns(mut ctx, t, first, end, true) }
+    if !t[first].word("ARRAY") || t[first + 1].text != "[" || infer_step(t, first + 1, end) != end ||
+        t[end - 1].text != "]" { return [] }
+    let rows: Vec<Vec<(u64, u64)>> = []
+    for (a, b) in dml_list(t, first + 2, end - 1) {
+        if a + 2 >= b || !t[a].word("ROW") || t[a + 1].text != "(" ||
+            matching_paren(t, a + 1) != b - 1 { return [] }
+        let row = dml_list(t, a + 2, b - 1)
+        if !rows.is_empty() && rows[0].len() != row.len() { return [] }
+        rows.push(move row)
+    }
+    let fields: Vec<Vec<ColumnRef>> = []
+    for row in rows {
+        for i in 0..row.len() {
+            if i == fields.len() { fields.push([]) }
+            let (a, b) = row[i]
+            let refs = rel_expansion_sources(mut ctx, t, a, b, true)
+            fields[i].append_move(move refs)
+        }
+    }
+    move fields
+}

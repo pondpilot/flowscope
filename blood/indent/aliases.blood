@@ -1,0 +1,411 @@
+namespace flowscope
+
+// Template expressions are opaque operands in the source visitor. Their
+// masked text cannot establish an implicit alias or a table boundary.
+priv fn indent_implicit_alias(plan: IndentLayout, i: u64, relations: bool = false) -> bool {
+    let t = plan.t[i]
+    // ANSI and Vertica accept a single-quoted alias. PostgreSQL,
+    // Redshift and MySQL instead concatenate adjacent string literals.
+    if !relations && (plan.dialect is "ansi" | "vertica") && i > 0 && t.kind == "string" &&
+        t.text.starts_with("'") && (i + 1 == plan.t.len() || lt_target_boundary(plan.t[i + 1]) ||
+            (plan.t[i + 1].text is "," | ")")) {
+        let prev = plan.t[i - 1]
+        return prev.kind == "string" || prev.kind == "number" || prev.text == ")" || prev.word("END")
+    }
+    if t.word("WITHIN") && i + 1 < plan.t.len() && plan.t[i + 1].word("GROUP") { return false }
+    if plan.dialect == "oracle" && t.word("MULTISET") && i + 1 < plan.t.len() &&
+        (plan.t[i + 1].upper is "UNION" | "EXCEPT" | "INTERSECT") { return false }
+    lt_implicit_alias(plan.t, i, relations) && t.text == plan.sql[t.start..t.end]
+}
+
+priv fn indent_relation_alias(plan: IndentLayout, body: u64, end: u64) -> u64 {
+    // The name may be followed by a column list, e.g. f(x) AS t(k).
+    // Only consider a list following the complete relation, so the
+    // arguments of a qualified table function cannot become an alias.
+    if body + 3 < end && plan.t[end - 1].text == ")" {
+        let i = indent_after(plan, body, end)
+        while i + 1 < end {
+            if plan.t[i].word("AS") && plan.t[i + 1].text == "(" && plan.points[i + 1].close == end - 1 {
+                return i
+            }
+            if plan.t[i].ident() && plan.t[i + 1].text == "(" && plan.points[i + 1].close == end - 1 {
+                if i > body + 1 && plan.t[i - 1].word("AS") { return i - 1 }
+                let source = plan.t[i - 1].text == ")" ||
+                    (plan.t[body].ident() && indent_after_name(plan, body, end) == i)
+                if source && !(plan.t[i].upper is "WITH" | "TABLESAMPLE" | "SAMPLE" | "PARTITION") &&
+                    plan.t[i].text == plan.sql[plan.t[i].start..plan.t[i].end] && i + 3 < end {
+                    // An implicit name must introduce only columns, not
+                    // table-sampling options or time travel arguments.
+                    let column = true
+                    for k in i + 2..end - 1 {
+                        if (column && !plan.t[k].ident()) || (!column && plan.t[k].text != ",") { return end }
+                        column = !column
+                    }
+                    return if column { end } else { i }
+                }
+                break
+            }
+            i = indent_after(plan, i, end)
+        }
+    }
+    let alias = lt_relation_alias(plan.t, body, end)
+    if alias == end || plan.t[alias].word("AS") || indent_implicit_alias(plan, alias, true) { alias } else { end }
+}
+
+priv fn indent_split_name(plan: IndentLayout, i: u64, end: u64) -> bool {
+    i + 1 < end && plan.t[i].word("AS") && indent_broken(plan, i + 1)
+}
+
+// Both AS and the optional column list belong to the table alias.
+// A break before either its name or its list can open that level.
+priv fn indent_alias_tail(plan: IndentLayout, alias: u64, end: u64) -> u64 {
+    if alias + 1 >= end { return end }
+    if indent_broken(plan, alias + 1) { return alias + 1 }
+    if alias + 2 < end && plan.t[alias].word("AS") && plan.t[alias + 2].text == "(" &&
+        indent_broken(plan, alias + 2) { return alias + 2 }
+    end
+}
+
+// A split alias followed by more targets can share the line that
+// closes the projection. That closing indent survives the first pass.
+priv fn indent_alias_closing(mut plan: IndentLayout, alias: u64, end: u64, level: u64) {
+    if alias + 2 < end && plan.t[alias + 2].text == "," && end < plan.t.len() &&
+        plan.points[end].mode == .Split && plan.points[end].row == plan.points[alias + 1].row {
+        plan.source.insert(end, IndentSource { level, trigger: end })
+    }
+}
+
+// On a line beginning inside an alias, another alias at the same depth
+// can use the existing opening until the line closes.
+priv fn indent_shared_alias(mut plan: IndentLayout, body: u64, open: u64, alias: u64, end: u64, level: u64) -> bool {
+    if indent_broken(plan, alias) { return false }
+    if plan.source.lookup(body) is .Some(source) && !source.visible {
+        indent_line_break(mut plan, alias, .Split)
+        indent_alias_margin(mut plan, alias, end, level)
+        plan.source.insert(alias, IndentSource { level: 0, trigger: source.trigger, visible: false })
+        plan.source.insert(alias + 1, IndentSource { level, trigger: source.trigger })
+    } else if plan.points[body].mode == .Split { return false }
+    else if !indent_broken(plan, open) && !indent_broken(plan, open + 1) {
+        indent_line_break(mut plan, open, .Split)
+        if plan.points[open].mode != .Split { return false }
+        indent_alias_margin(mut plan, open, end, level)
+        plan.source.insert(alias + 1, IndentSource { level: level + 1, trigger: open })
+    } else if plan.points[open].mode == .Split || plan.source.contains(open + 1) {
+        let trigger = if plan.source.lookup(open + 1) is .Some(prior) { prior.trigger } else { open }
+        plan.source.insert(alias + 1, IndentSource { level: level + 1, trigger })
+        indent_alias_closing(mut plan, alias, end, level)
+    }
+    true
+}
+
+// A continuation inside a nested call or after a standalone
+// comment need not open the surrounding argument list.
+priv fn indent_alias_continues_argument(plan: IndentLayout, open: u64, close: u64) -> bool {
+    open + 1 < close && plan.t[open].text == "(" && plan.points[open].row != plan.points[close].row &&
+        !indent_broken(plan, open + 1) && !indent_broken(plan, close) &&
+        (indent_interrupted(plan, open + 1, close) || indent_argument_break(plan, open + 1, close) == .Hanging)
+}
+
+// The first opening at alias depth owns a break between AS and its
+// name. An argument list, CASE branch or window may already supply
+// that opening. The closing line then hands its margin to the name.
+priv fn indent_alias_opening(mut plan: IndentLayout, body: u64, open: u64, alias: u64,
+                             name: u64, end: u64, level: u64) -> bool {
+    if open >= alias { return false }
+    if plan.t[open].word("AS") { return indent_shared_alias(mut plan, body, open, alias, end, level) }
+    let over = plan.t[open].word("OVER")
+    let close = if over { indent_after(plan, open + 1, alias) - 1 } else { plan.points[open].close }
+    if close <= open || close >= alias || plan.points[close].row != plan.points[alias - 1].row { return false }
+    if over && close + 1 < alias && !indent_broken(plan, alias) && plan.points[open].row != plan.points[close].row &&
+        (!indent_window_tail(plan, open, close + 1) || plan.points[body].mode != .Split) {
+        // A wrapped window can also lend its indent to a later
+        // target unless a closing line reopens the whole list.
+        return plan.points[body].mode != .Split || end == plan.t.len() || !indent_broken(plan, end)
+    }
+    if indent_broken(plan, close) { return over && indent_broken(plan, open) && !indent_broken(plan, alias) }
+    let child = if over { open } else if plan.t[open].word("CASE") {
+        indent_next_word(plan, open + 1, close, ["WHEN"])
+    } else { open + 1 }
+    if child >= close { return false }
+    if !over && !indent_broken(plan, alias) && indent_alias_continues_argument(plan, open, close) &&
+        (plan.points[body].mode != .Split || name + 1 < end || end == plan.t.len() || !indent_broken(plan, end)) {
+        return true
+    }
+    if !over && indent_broken(plan, child) && plan.points[close].mode == .Split { plan.points[close].mode = .Keep }
+    if indent_broken(plan, alias) { return false }
+    let forced = plan.points[body].mode == .Split
+    let deferred = plan.source.lookup(body) is .Some(source) && !source.visible
+    let bracket = !indent_broken(plan, body) && plan.t[body].text == "("
+    let more = name + 1 < end && plan.t[name + 1].text == ","
+    let first = plan.points[alias].row == plan.points[body].row
+    if forced && !deferred && !more && (first || (end < plan.t.len() && indent_broken(plan, end))) {
+        if over || (plan.t[alias].word("AS") && !indent_alias_break(plan, open, alias)) {
+            plan.source.insert(alias, IndentSource { level, trigger: alias })
+        }
+        return false
+    }
+    if bracket && end < plan.t.len() && indent_broken(plan, end) { return false }
+    indent_line_break(mut plan, child, .Split)
+    if !indent_broken(plan, child) && plan.points[child].mode != .Split { return false }
+    plan.points[child].level = level + 1
+    if !over && plan.points[close].mode == .Split { plan.points[close].mode = .Keep }
+    // When more targets follow, a newly opened projection owns the
+    // argument break. Only its next pass exposes the argument margin.
+    if forced && more && first && !deferred {
+        plan.source.insert(child, IndentSource { level: 0, trigger: body, visible: false })
+    } else if deferred && more {
+        // An existing argument break gives its margin back to the
+        // following name. Both move with the deferred projection.
+        if indent_broken(plan, child) && level > 0 {
+            plan.source.insert(child, IndentSource { level, trigger: body })
+            plan.source.insert(name, IndentSource { level: level - 1, trigger: body })
+        } else { plan.source.insert(child, IndentSource { level, trigger: child }) }
+    } else if deferred || (bracket && end < plan.t.len() && plan.points[end].mode == .Split) {
+        indent_line_break(mut plan, alias, .Split)
+        indent_alias_margin(mut plan, alias, end, level)
+        let source = if forced { level } else { level + 1 }
+        plan.source.insert(child, IndentSource { level: source, trigger: child })
+        plan.source.insert(alias, IndentSource { level: 0, trigger: child, visible: false })
+        plan.source.insert(name, IndentSource { level: source, trigger: child })
+    } else if plan.points[child].mode == .Split {
+        if forced { plan.source.insert(child, IndentSource { level, trigger: child }) }
+        plan.source.insert(name, IndentSource { level: level + 1, trigger: child })
+        indent_alias_closing(mut plan, alias, end, level)
+    }
+    true
+}
+
+// Parenthesized column aliases keep the same extra level as their
+// introductory AS, including the closing bracket of the column list.
+priv fn indent_alias_margin(mut plan: IndentLayout, alias: u64, end: u64, level: u64) {
+    plan.points[alias].level = level + 1
+    let open = alias + 1
+    if plan.t[alias].word("AS") && open < end && (plan.t[open].ident() || plan.t[open].kind == "string") {
+        plan.points[open].level = level + 1
+        open += 1
+    }
+    if open >= end || plan.t[open].text != "(" { return }
+    let close = plan.points[open].close
+    if close <= open || close >= end { return }
+    for i in open..close + 1 { plan.points[i].level += 1 }
+}
+
+// A broken alias normally opens its own level. An OVER clause closing
+// at that same point already releases one, leaving the projection open.
+priv fn indent_alias_break(plan: IndentLayout, body: u64, alias: u64) -> bool {
+    if alias <= body || !(plan.t[alias].word("AS") || indent_implicit_alias(plan, alias)) { return false }
+    let i = body
+    while i < alias {
+        let after = indent_after(plan, i, alias)
+        if after == alias && i > body && plan.t[i - 1].word("OVER") { return false }
+        i = after
+    }
+    true
+}
+
+priv fn indent_projection_aliases(mut plan: IndentLayout, body: u64, end: u64, level: u64) {
+    if plan.points[body].row == plan.points[end - 1].row { return }
+    let i = body
+    let open = end
+    while i < end {
+        let split_name = i > body && indent_split_name(plan, i, end)
+        // A window closing on its own line can pass its margin to
+        // the alias without an extra break before AS. A projection
+        // opening on this pass still has to close the window first.
+        let closing = i > body && plan.t[i - 1].text == ")" && (split_name || indent_broken(plan, i))
+        let bracket = if closing { lt_group_start(plan.t, i - 1) } else { i }
+        let window_close = bracket < i && indent_window_call(plan, body, bracket) &&
+            plan.points[bracket].row != plan.points[i - 1].row
+        let window = false
+        if window_close && split_name && !indent_broken(plan, i) {
+            let tail = indent_window_tail(plan, bracket - 1, i)
+            let carried = tail && i + 2 == end && plan.points[body].row == plan.points[bracket].row
+            if plan.points[body].mode != .Split || (!carried && (i + 2 < end || end == plan.t.len() ||
+                !indent_broken(plan, end))) {
+                if indent_broken(plan, i - 1) && plan.source.lookup(i - 1) is .Some(source) {
+                    plan.source.insert(i + 1, source)
+                }
+                i += 1
+                continue
+            }
+            window = !indent_broken(plan, bracket - 1)
+        }
+        if split_name && !indent_broken(plan, i) && indent_comment_break(plan, i + 1) &&
+            ((i + 2 < end && plan.t[i + 2].text == ",") || (plan.points[body].mode != .Split &&
+                (indent_broken(plan, body) || end == plan.t.len() || !indent_broken(plan, end)))) {
+            // A standalone comment interrupts the alias. It can inherit
+            // a previously opened margin but cannot force a new one.
+            if plan.points[i - 1].mode == .Split && (plan.t[i - 1].upper is ")" | "END") {
+                plan.points[i - 1].mode = .Keep
+            }
+            i += 1
+            continue
+        }
+        if split_name && !window_close && indent_alias_opening(mut plan, body, open, i, i + 1, end, level) {
+            // When a prior list carries the alias, the intervening
+            // inline calls share that line through their closing brackets.
+            if closing && bracket < i && plan.points[bracket].row == plan.points[i - 1].row &&
+                plan.points[i - 1].mode == .Split { plan.points[i - 1].mode = .Keep }
+            i += 1
+            continue
+        }
+        let after = indent_after(plan, i, end)
+        if indent_broken(plan, i) {
+            open = if i > body && plan.t[i - 1].word("AS") { i - 1 } else { end }
+            if i > body && plan.t[i - 1].text == "," && level > 0 &&
+                plan.source.lookup(body) is .Some(source) && !source.visible {
+                plan.source.insert(i, IndentSource { level: level - 1, trigger: source.trigger })
+            }
+        }
+        if i > body && plan.t[i].word("AS") && !split_name && plan.t[i - 1].text == ")" &&
+            indent_broken(plan, i - 1) && plan.points[body].mode != .Split &&
+            !(open < end && plan.t[open].word("OVER")) { open = i }
+        if after > i + 2 && indent_window_call(plan, body, i) &&
+            plan.points[i].row != plan.points[after - 1].row { open = i - 1 }
+        if i > body && after > i + 2 && plan.t[i].text == "(" && !plan.t[i - 1].word("OVER") &&
+            ((indent_broken(plan, i + 1) && !indent_broken(plan, after - 1) &&
+                (indent_split_name(plan, after, end) || plan.points[body].mode != .Split ||
+                    end == plan.t.len() || !indent_broken(plan, end))) ||
+                indent_alias_continues_argument(plan, i, after - 1)) { open = i }
+        if open == end && ((after > i + 2 && (plan.t[i].text == "(" || plan.t[i].word("CASE"))) ||
+            (i > body && plan.t[i].word("OVER") && plan.t[i - 1].text == ")" && i + 1 < end)) { open = i }
+        if split_name { indent_line_break(mut plan, i, .Split) }
+        if split_name || (i > body && indent_broken(plan, i) &&
+            (plan.t[i].word("AS") || indent_implicit_alias(plan, i))) {
+            indent_alias_margin(mut plan, i, end, level)
+            if split_name && plan.points[body].mode == .Split {
+                if plan.points[i].mode == .Split && plan.points[i].row != plan.points[body].row {
+                    let margin = if window && level > 0 { level - 1 } else { level }
+                    plan.source.insert(i, IndentSource { level: margin, trigger: i })
+                }
+                if plan.source.lookup(body) is .Some(source) && !source.visible {
+                    if window { plan.source.insert(i, source) }
+                    let forced = closing && bracket + 1 < i && plan.points[bracket + 1].mode == .Split
+                    if (!window_close && !forced) || !indent_broken(plan, i) {
+                        plan.source.insert(i + 1, IndentSource { level, trigger: source.trigger })
+                    }
+                } else if plan.points[i].mode == .Split && i + 2 < end && plan.t[i + 2].text == "," &&
+                    plan.points[i].row == plan.points[body].row {
+                    plan.source.insert(i, IndentSource { level: 0, trigger: body, visible: false })
+                    plan.source.insert(i + 1, IndentSource { level, trigger: body })
+                }
+            }
+            if split_name && plan.points[i].mode == .Split { indent_alias_closing(mut plan, i, end, level) }
+            // A separately hanging alias closes the expression. Do
+            // not also force a break before its attached bracket.
+            if closing && !window_close && plan.points[i - 1].mode == .Split { plan.points[i - 1].mode = .Keep }
+        }
+        i = after
+    }
+}
+
+// An inline subquery with its own open operand can carry a trailing
+// AS name on the closing line. Moving SELECT after planning the inner
+// clauses would leave those clauses at the wrong indentation.
+priv fn indent_alias_continues_query(plan: IndentLayout, body: u64, alias: u64, end: u64) -> bool {
+    body + 2 < alias && plan.t[body].text == "(" && plan.points[body].close == alias - 1 &&
+        plan.t[body + 1].word("SELECT") && !indent_broken(plan, alias) && indent_split_name(plan, alias, end) &&
+        indent_query_break(plan, body + 1, alias - 1) == .Hanging
+}
+
+// BigQuery's WITH OFFSET has its own optional alias. The item alias
+// closes before WITH, even if the offset itself is left unnamed.
+priv fn indent_offset_aliases(mut plan: IndentLayout, body: u64, end: u64, level: u64) {
+    let first = body
+    let i = body
+    while i + 1 < end {
+        if plan.t[i].text == "," { first = i + 1 }
+        if plan.t[i].word("WITH") && plan.t[i + 1].word("OFFSET") {
+            let alias = lt_relation_alias(plan.t[..i], first, i)
+            if alias < i && (indent_broken(plan, alias) || indent_split_name(plan, alias, i)) &&
+                plan.t[alias].text == plan.sql[plan.t[alias].start..plan.t[alias].end] {
+                // The alias can close the argument's indentation. Keep
+                // the same margin on the next pass once AS has moved.
+                if (indent_broken(plan, alias) || !indent_broken(plan, i)) &&
+                    first + 2 < alias && plan.t[first].word("UNNEST") &&
+                    plan.t[first + 1].text == "(" && plan.points[first + 1].close == alias - 1 {
+                    let name = if plan.t[alias].word("AS") { alias + 1 } else { alias }
+                    let _ = indent_alias_opening(mut plan, first, first + 1, alias, name, i, level)
+                }
+                indent_line_break(mut plan, alias, .Split)
+                indent_alias_margin(mut plan, alias, i, level)
+                indent_line_break(mut plan, i, .Split)
+                plan.points[i].level = level
+            }
+        }
+        i = indent_after(plan, i, end)
+    }
+}
+
+priv fn indent_relation_margin(mut plan: IndentLayout, body: u64, end: u64, level: u64) {
+    if plan.dialect == "bigquery" { indent_offset_aliases(mut plan, body, end, level) }
+    let alias = indent_relation_alias(plan, body, end)
+    let name = indent_alias_tail(plan, alias, end)
+    // Alias columns are nested one level deeper than the arguments
+    // of the table function. They do not close as sibling lists.
+    if alias < end && plan.t[end - 1].text == ")" && plan.points[end - 1].mode == .Split &&
+        plan.points[alias].row == plan.points[end - 1].row { plan.points[end - 1].mode = .Keep }
+    // A final operand inside a subquery can expose its opening only
+    // after the closing bracket has moved. The alias cannot consume
+    // that bracket. Its own break is dependent on the same correction.
+    if alias < end && plan.t[body].text == "(" && plan.points[body].close == alias - 1 &&
+        plan.points[alias - 1].mode == .Split && plan.source.lookup(body + 1) is .Some(source) &&
+        !source.visible && source.trigger == alias - 1 &&
+        (name < end || indent_broken(plan, alias) || plan.points[alias].mode == .Split) {
+        if plan.points[alias].mode == .Split { plan.source.insert(alias, source) }
+        if name < end {
+            indent_line_break(mut plan, alias, .Split)
+            if !indent_broken(plan, alias) && (indent_broken(plan, body) || end == plan.t.len() ||
+                !indent_broken(plan, end)) {
+                plan.source.insert(alias, source)
+                plan.source.insert(name, IndentSource { level, trigger: alias - 1 })
+                if !indent_broken(plan, body) && end < plan.t.len() && plan.points[end].mode == .Split {
+                    plan.source.insert(end, source)
+                }
+            }
+        }
+        indent_alias_margin(mut plan, alias, end, level)
+        return
+    }
+    if name < end && plan.points[alias].mode != .Split {
+        if (indent_broken(plan, body) || end == plan.t.len() || !indent_broken(plan, end)) &&
+            indent_alias_continues_query(plan, body, alias, end) { return }
+        let open = body
+        while open < alias {
+            let after = indent_after(plan, open, alias)
+            if plan.t[open].text == "(" && after > open + 2 { break }
+            open = after
+        }
+        if indent_alias_opening(mut plan, body, open, alias, name, end, level) { return }
+        indent_line_break(mut plan, alias, .Split)
+    }
+    if alias < end && (indent_broken(plan, alias) || plan.points[alias].mode == .Split) {
+        indent_alias_margin(mut plan, alias, end, level)
+        // A template close already on the alias's preceding line
+        // can take the bracket without releasing the newly opened
+        // subquery's source margin until the alias itself.
+        if plan.t[alias - 1].text == ")" && plan.points[alias - 1].mode == .Keep &&
+            indent_broken(plan, alias) && plan.t[body].text == "(" && body + 1 < alias &&
+            plan.points[body + 1].mode == .Split && plan.conditions.get_view(alias - 1) is .Some(block) &&
+            block.layout.is_some() && block.final_break {
+            plan.source.insert(alias, IndentSource { level: level + 2, trigger: body + 1 })
+        }
+        if plan.t[alias - 1].text == ")" && plan.points[alias - 1].mode == .Split &&
+            (indent_broken(plan, alias) || plan.t[body].text == "(") {
+            // A hanging alias can share the query's closing margin,
+            // but cannot also close an active inner list or predicate.
+            let last = alias - 2
+            let child = plan.t[last].text == ")" && (indent_broken(plan, last) || plan.points[last].mode == .Split)
+            let condition = plan.conditions.get_view(alias - 1) is .Some(block) && block.layout.is_some()
+            if !child && !condition && plan.points[last].level <= level + 1 {
+                plan.points[alias - 1].mode = .Keep
+            }
+            let trigger = if plan.points[body].mode == .Split { body } else { body + 1 }
+            if trigger < alias && plan.points[trigger].mode == .Split {
+                let source = IndentSource { level: level + 2, trigger }
+                if indent_broken(plan, alias) { plan.source.insert(alias, source) }
+                if name < end { plan.source.insert(name, source) }
+            }
+        }
+    }
+}

@@ -15,26 +15,91 @@ priv struct AlQuery {
     priv unused: bool = true
     priv unique_columns: bool = true
     priv set_rhs: bool = false
+    priv binding_end: u64 = 0
     priv visits: u64 = 1
 }
 
 priv fn al_walk(doc: LintInput, options: AlOptions, stmt: AlStatement, mut found: AlFindings) {
-    // Keep the editable range unchanged when the AST includes a final GO.
+    // A recovered source span may include the batch terminator.
     let end = stmt.end
-    if !stmt.reparsed && end + 1 == doc.tokens.len() && al_batch_go(doc, end) { end += 1 }
-    let pending: Vec<AlQuery> = [AlQuery { start: stmt.first, end, allow_scalar: options.allow_scalar }]
+    while end > stmt.first && doc.tokens[end - 1].kind == "batch" { end -= 1 }
+    let bodies = lint_script_queries(doc, stmt.first, end, true)
+    if bodies.is_empty() {
+        bodies.push(lint_embedded_query(doc, stmt.first, end) ?? Span { start: stmt.first, end })
+    }
+    let pending: Vec<AlQuery> = []
+    for body in bodies {
+        // The storage layout following a Vertica projection can still
+        // refer to table aliases in its defining query.
+        let binding_end = if doc.dialect == "vertica" && body.end < end { end } else { 0 }
+        pending.push(AlQuery { start: body.start, end: body.end, allow_scalar: options.allow_scalar, binding_end })
+    }
+    if doc.dialect == "clickhouse" {
+        for inner in lint_clickhouse_queries(doc, stmt.first, end) {
+            pending.push(AlQuery { start: inner.start, end: inner.end, allow_scalar: options.allow_scalar })
+        }
+    }
     while pending.try_pop() is .Some(query) {
         al_visit(doc, options, stmt, move query, mut pending, mut found)
     }
 }
 
-priv fn al_query_start(t: Token) -> bool {
-    al_select(t) || t.word("WITH") || t.word("VALUES")
+// Teradata allows SEL wherever a SELECT can start. In other dialects
+// the same word can be a regular identifier, including inside parentheses.
+priv fn lint_select_keyword(t: Token, dialect: str) -> bool {
+    t.word("SELECT") || (dialect == "teradata" && t.word("SEL"))
+}
+
+priv fn al_query_start(t: Token, dialect: str) -> bool {
+    al_select(t, dialect) || t.word("WITH") || t.word("VALUES")
 }
 
 // DuckDB also accepts FROM t [SELECT ...].
-priv fn al_select(t: Token) -> bool {
-    t.word("SELECT") || t.word("FROM")
+priv fn al_select(t: Token, dialect: str) -> bool {
+    lint_select_keyword(t, dialect) || t.word("FROM") && val_from_first(dialect)
+}
+
+// A set operator needs a right query operand. MINUS can be a column,
+// EXCEPT may exclude output columns and Oracle MULTISET operators act
+// inside individual expressions. Let the grammar skip BY NAME and
+// CORRESPONDING lists so those names never enter the projection.
+priv fn lint_set_rhs(tokens: Vec<Token>, i: u64, end: u64, dialect: str) -> Option<u64> {
+    if !lint_set_operator(tokens[i]) || (i > 0 && ((tokens[i - 1].upper is "." | ":" | "AS") ||
+        dialect == "oracle" && tokens[i - 1].word("MULTISET"))) { return .None }
+    let p = ValParser { t: tokens.view_of()[..end], sql: "", dialect, i,
+        lint_extensions: dialect is "duckdb" | "mysql" | "mariadb" | "clickhouse" | "postgres" }
+    // In a wildcard exclusion list, VALUES or TABLE can be the
+    // name of a column. A parenthesized query is a set operand.
+    if i > 0 && tokens[i - 1].text == "*" && tokens[i].word("EXCEPT") &&
+        val_next(p) == "(" && !val_except_query(p) { return .None }
+    if (val_set_operator(mut p) ?? .None).is_none() || p.i >= end { return .None }
+    let start = p.i
+    while start < end && tokens[start].text == "(" { start += 1 }
+    if start >= end { return .None }
+    let first = tokens[start]
+    if lint_select_keyword(first, dialect) || (first.upper is "WITH" | "TABLE") ||
+        lint_values_keyword(tokens, start, end, dialect) ||
+        (first.word("FROM") && val_from_first(dialect)) { return .Some(p.i) }
+    .None
+}
+
+// A leading FROM may contain tables named MINUS, an OVER suffix,
+// or a SELECT inside a table function. Always consume the source
+// grammar before looking for a following projection or set operator.
+priv fn al_rf_leading_end(doc: LintInput, start: u64, end: u64) -> u64 {
+    if doc.dialect != "duckdb" || start >= end || !doc.tokens[start].word("FROM") { return start }
+    st_leading_end(doc.tokens, start, end, doc.dialect, doc.sql) ?? start
+}
+
+// DuckDB allows a SELECT or FROM-first query as a paging or filter
+// operand. The clause keyword belongs to the parent and the inner
+// query has its own references. LIMIT can still take a comma offset.
+priv fn al_rf_duck_argument(t: Vec<Token>, start: u64, at: u64, end: u64) -> Option<Span> {
+    if at + 2 >= end || !(t[start].upper is "SELECT" | "FROM") ||
+        !(t[at + 1].upper is "SELECT" | "FROM") ||
+        at > start + 1 && !(t[at - 1].text is "," | "*") && am_operand_position(t, at) ||
+        !am_duck_from(t, at, end, "duckdb") { return .None }
+    .Some(Span { start: at + 1, end: am_duck_argument_end(t, at + 1, end, "duckdb") })
 }
 
 priv fn al_visit(doc: LintInput, options: AlOptions, stmt: AlStatement, move query: AlQuery,
@@ -51,18 +116,52 @@ priv fn al_visit(doc: LintInput, options: AlOptions, stmt: AlStatement, move que
             i = al_ctes(doc, i, end, query, mut pending)
             if i < end && (tokens[i].upper is "INSERT" | "DELETE") { query.unused = false }
         } else if tokens[i].word("CREATE") || tokens[i].word("INSERT") || tokens[i].word("REPLACE") {
+            if lint_special_insert(doc, i, end) is .Some(insert) {
+                i = insert.source.start
+                end = insert.source.end
+                continue
+            }
             let depth = tokens[i].depth
-            let source = !tokens[i].word("CREATE")
-            i = if source { lint_after_insert_target(tokens, i, end) } else { i + 1 }
+            let source = !lint_create_start(tokens, i, end, doc.dialect)
+            if source && doc.dialect != "generic" {
+                let input = lint_insert_source(doc, i, end)
+                // Predicates on a write target and the following actions
+                // own scalar queries separately from the row-producing query.
+                let child = query.clone()
+                child.start = i
+                child.end = input.start
+                let skip: Map<u64, u64> = []
+                al_children(doc, child, [], mut skip, mut pending)
+                child.start = input.end
+                child.end = end
+                if child.start < end { al_children(doc, child, [], mut skip, mut pending) }
+                i = input.start
+                end = input.end
+                if i < end && doc.dialect == "duckdb" && (tokens[i].upper is "DESCRIBE" | "DESC") &&
+                    lint_utility_query(doc, i, end) is .Some(body) {
+                    i = body.start
+                    end = body.end
+                }
+                if i < end && tokens[i].word("SET") {
+                    child.start = i
+                    child.end = end
+                    al_children(doc, child, [], mut skip, mut pending)
+                    return
+                }
+                continue
+            }
+            i = if source { lint_after_insert_target(tokens, i, end, doc.dialect) } else { i + 1 }
             while i < end {
                 if tokens[i].depth == depth {
                     // CREATE POLICY ... FOR SELECT has no query output, and
                     // WITH (...) on a table is an option list, not a CTE.
                     if !source && (tokens[i].upper is "MACRO" | "FUNCTION" | "PROCEDURE" | "TRIGGER") { return }
                     if tokens[i].word("TABLE") || tokens[i].word("VIEW") { source = true }
-                    if source && (tokens[i].word("SELECT") || tokens[i].word("VALUES") ||
-                        (tokens[i].word("WITH") && i + 1 < end && tokens[i + 1].ident()) ||
-                        (tokens[i].text == "(" && i + 1 < end && al_query_start(tokens[i + 1]))) { break }
+                    if source && (lint_select_keyword(tokens[i], doc.dialect) || tokens[i].word("VALUES") ||
+                        (tokens[i].word("WITH") && i + 1 < end && tokens[i + 1].ident() &&
+                            !(doc.dialect == "bigquery" && tokens[i + 1].word("CONNECTION"))) ||
+                        (tokens[i].text == "(" && i + 1 < end && (al_query_start(tokens[i + 1], doc.dialect) ||
+                            lint_grouped_query(tokens, i + 1, std.num.min(matching_paren(tokens, i), end), doc.dialect)))) { break }
                 }
                 i += 1
             }
@@ -72,30 +171,50 @@ priv fn al_visit(doc: LintInput, options: AlOptions, stmt: AlStatement, move que
     }
     if i >= end { return }
     let first = tokens[i]
-    let select = al_select(first)
+    if dml_from_ranges(tokens, i, end, doc.dialect) is .Some(body) {
+        for branch in body.inserts {
+            let child = query.clone()
+            child.start = branch.start - 1
+            child.end = branch.end
+            pending.push(move child)
+        }
+        end = body.laterals.end
+    }
+    let select = al_select(first, doc.dialect)
     let dml = first.word("DELETE") || first.word("UPDATE") || first.word("MERGE")
-    if !select && !dml && !first.word("VALUES") && first.text != "(" { return }
+    if !select && !dml && !lint_values_keyword(tokens, i, end, doc.dialect) && first.text != "(" &&
+        !al_table_operand(tokens, i, end, doc.dialect) { return }
 
+    let argument: Option<Span> = .None
+    let leading = al_rf_leading_end(doc, i, end)
     if !dml {
         for k in i + 1..end {
-            if tokens[k].depth != first.depth { continue }
-            if doc.dialect == "bigquery" && (tokens[k].text == "|>" ||
-                (tokens[k].text == "|" && k + 1 < end && tokens[k + 1].text == ">")) {
+            if k < leading || tokens[k].depth != first.depth { continue }
+            if doc.dialect == "bigquery" && tokens[k].text == "|>" {
+                al_pipe_queries(doc, options, stmt, k, end, mut pending, mut found)
+                query.binding_end = end
                 end = k
                 break
             }
-            if !lint_set_operator(tokens[k]) { continue }
-            let next = k + 1
-            while next < end && (tokens[next].word("ALL") || tokens[next].word("DISTINCT") ||
-                tokens[next].word("BY") || tokens[next].word("NAME")) { next += 1 }
-            if next == end { break }
-            // EXCEPT (...) on a wildcard is a projection modifier.
-            if tokens[k].word("EXCEPT") && tokens[next].text == "(" &&
-                (next + 1 == end || !al_query_start(tokens[next + 1])) { continue }
+            if doc.dialect == "duckdb" && al_rf_duck_argument(tokens, i, k, end) is .Some(arg) {
+                argument = .Some(arg)
+                // A set after a filter still belongs to the outer query.
+                if arg.end < end && lint_set_rhs(tokens, arg.end, end, doc.dialect) is .Some(next) {
+                    let right = query.clone()
+                    right.start = next
+                    right.end = end
+                    right.set_rhs = true
+                    pending.push(move right)
+                }
+                query.binding_end = arg.end
+                end = k
+                break
+            }
+            let .Some(next) = lint_set_rhs(tokens, k, end, doc.dialect) else { continue }
             let right = query.clone()
             right.start = next
             right.end = end
-            right.allow_scalar = false
+            if doc.dialect == "generic" { right.allow_scalar = false }
             right.set_rhs = true
             pending.push(move right)
             end = k
@@ -114,41 +233,87 @@ priv fn al_visit(doc: LintInput, options: AlOptions, stmt: AlStatement, move que
         return
     }
     if !select && !dml {
+        if doc.dialect != "generic" {
+            let skip: Map<u64, u64> = []
+            al_children(doc, query, [], mut skip, mut pending)
+            return
+        }
         // INSERT ... VALUES visits RETURNING expressions separately from
         // the VALUES query. Only the shared SELECT visitor reaches them.
         for k in i + 1..end {
             if tokens[k].depth == first.depth && tokens[k].word("RETURNING") {
                 query.start = k
                 query.unique_tables = false
-                let skip = al_expression_skips(tokens, query)
+                let skip = al_expression_skips(tokens, query, doc.dialect)
                 al_children(doc, query, [], mut skip, mut pending)
                 break
             }
         }
         return
     }
-    let expressions = AlExpressions { skip: al_expression_skips(tokens, query) }
+    let expressions = AlExpressions { skip: al_expression_skips(tokens, query, doc.dialect) }
     if dml {
         query.unique_tables = false
         query.unique_columns = false
         query.computed = false
-        query.unused = query.unused && first.word("DELETE")
+        // SQLFluff visits unused aliases on SELECT scopes only. A
+        // DELETE target or USING list need not be a FROM expression.
+        query.unused = query.unused && first.word("DELETE") && doc.dialect == "generic"
+        if first.word("DELETE") && (doc.dialect is "bigquery" | "snowflake" | "exasol") { query.style = false }
+    } else if doc.dialect == "bigquery" && first.word("FROM") {
+        // A BigQuery FROM-only expression has table declarations but
+        // no SELECT scope for uniqueness, length or usage checks.
+        query.unused = false
+        query.unique_tables = false
     } else if !query.table_style_only {
-        al_projection(doc, options, stmt, query, mut expressions, mut found)
+        // DuckDB permits a FROM-only query. AL01 still sees its table
+        // aliases, but there is no SELECT scope to trigger AL05.
+        if doc.dialect == "duckdb" && first.word("FROM") &&
+            (leading >= end || !tokens[leading].word("SELECT")) {
+            query.unused = false
+            query.unique_tables = false
+        } else {
+            al_projection(doc, options, stmt, query, mut expressions, mut found)
+        }
+        if doc.dialect == "clickhouse" {
+            al_array_aliases(doc, stmt, query, options.implicit_column, mut found.issues)
+        }
     }
     let factors = al_factors(tokens, query, doc.dialect)
-    al_tables(doc, options, stmt, query, factors, mut found)
-    al_children(doc, query, factors, mut expressions.skip, mut pending)
+    let names = al_tables(doc, options, stmt, query, factors, mut found)
+    if argument is .Some(arg) {
+        let child = AlQuery { start: arg.start, end: arg.end, allow_scalar: query.allow_scalar }
+        if tokens[arg.start].word("SELECT") || rf_next_keyword(tokens, arg.start + 1, arg.end, first.depth, "SELECT") < arg.end {
+            for (_, name) in names { child.parents.push(name) }
+        }
+        pending.push(move child)
+    }
+    al_children(doc, query, factors, mut expressions.skip, mut pending, names)
     if query.unused {
-        al_unused(doc, options, query, factors, move expressions, mut found.unused)
+        al_unused(doc, options, query, factors, move expressions, mut found)
     }
 }
 
 priv fn al_ctes(doc: LintInput, start: u64, end: u64, query: AlQuery, mut pending: Vec<AlQuery>) -> u64 {
-    let (body, declarations) = query_with_ranges(doc.tokens, start, end, doc.dialect)
+    let scalars: Vec<Span> = []
+    let (body, declarations) = query_with_items(doc.tokens, start, end, doc.dialect, mut scalars, true)
+    for item in scalars {
+        let i = item.start
+        while i + 1 < item.end {
+            if doc.tokens[i].text == "(" && al_query_start(doc.tokens[i + 1], doc.dialect) {
+                let close = matching_paren(doc.tokens, i)
+                if close >= item.end { break }
+                pending.push(AlQuery { start: i + 1, end: close, allow_scalar: query.allow_scalar })
+                i = close
+            }
+            i += 1
+        }
+    }
     for decl in declarations {
         let cte = query.clone()
-        cte.parents.clear()
+        // A WITH item nested inside a correlated query can shadow
+        // the enclosing SELECT's aliases. Its own main query is separate.
+        if doc.dialect == "generic" { cte.parents.clear() }
         cte.start = decl.query.start
         cte.end = decl.query.end
         cte.columns_bound = decl.columns.start < decl.columns.end
@@ -158,35 +323,96 @@ priv fn al_ctes(doc: LintInput, start: u64, end: u64, query: AlQuery, mut pendin
     body
 }
 
+// Predicate parentheses can also match the lint grammar for a
+// function taking several arguments. If the entire argument is a
+// native query, keep its tables and columns inside that query. In
+// particular b in IN (SELECT id FROM a, b) cannot be qualified.
+priv fn al_rf_call_limit(t: Vec<Token>, at: u64, open: u64, end: u64, dialect: str) -> u64 {
+    let stop = st_call_limit(t, at, open, end, dialect)
+    if stop == end || open == 0 || at != open + 1 || open > 1 && t[open - 2].text == "." ||
+        !(t[open - 1].upper is "IN" | "EXISTS" | "ALL" | "ANY" | "SOME") { return stop }
+    // A projection without a source introduces no local table names.
+    // Keep SQLFluff's argument boundaries for EXISTS(SELECT 1, x).
+    if t[at].word("SELECT") {
+        let from = for i in at + 1..end {
+            if t[i].depth == t[at].depth && al_table_from(t, at, i, dialect) { break true }
+        } else { false }
+        if !from { return stop }
+    }
+    let p = ValParser { t: t.view_of()[..end], i: at, sql: "", dialect }
+    if rel_parsed_query(mut p, end) { end } else { stop }
+}
+
+// A SELECT in a call can occupy just one of several arguments.
+// Its FROM list must not absorb an independent expression or query.
+priv fn al_rf_query_argument(t: Vec<Token>, at: u64, end: u64, dialect: str) -> bool {
+    if at == 0 || at + 1 >= end || dialect == "generic" || !(t[at - 1].text is "(" | ",") ||
+        (t[at + 1].text is "." | ")" | ",") { return false }
+    t[at].word("SELECT") || t[at].word("WITH") && t[at + 1].text != "(" ||
+        dialect == "duckdb" && t[at].word("FROM")
+}
+
 priv fn al_children(doc: LintInput, query: AlQuery, factors: Vec<AlFactor>,
-                    mut skip: Map<u64, u64>, mut pending: Vec<AlQuery>) {
+                    mut skip: Map<u64, u64>, mut pending: Vec<AlQuery>, names: Vec<(u64, AlTableName)> = []) {
     let tokens = doc.tokens
     let start = query.start
-    let is_select = al_select(tokens[start])
+    let is_select = al_select(tokens[start], doc.dialect)
     let i = start + 1
-    let clause = tokens[start].upper.clone()
+    let clause = if lint_select_keyword(tokens[start], doc.dialect) { "SELECT" } else { tokens[start].upper.clone() }
     let style_after = start
     while i + 1 < query.end {
         if skip.lookup(i) is .Some(next) {
             i = next
             continue
         }
-        if tokens[i].depth == tokens[start].depth {
-            if al_clause(tokens[i]) || tokens[i].word("SELECT") { clause = tokens[i].upper.clone() }
+        if tokens[i].depth == tokens[start].depth && !(tokens[i - 1].text is "." | ":") {
+            if al_clause(tokens[i]) || lint_select_keyword(tokens[i], doc.dialect) { clause = tokens[i].upper.clone() }
             if tokens[i].word("ON") && clause == "FROM" { clause = "ON" }
             if tokens[i].word("JOIN") { clause = "FROM" }
         }
         if tokens[i].text == "(" && (tokens[i - 1].upper is "ANY" | "ALL" | "OVER" | "FILTER") {
             style_after = std.num.max(style_after, matching_paren(tokens, i) + 1)
         }
-        if tokens[i].text != "(" || (tokens[i + 1].text != "(" && !al_query_start(tokens[i + 1]) &&
-            !lint_merge_query(tokens, i + 1, query.end)) {
+        if al_rf_query_argument(tokens, i, query.end, doc.dialect) && tokens[i - 1].text == "," {
+            let stop = st_argument_query_end(tokens, i, query.end, doc.dialect)
+            if stop > i {
+                let child = AlQuery { start: i, end: stop, allow_scalar: query.allow_scalar }
+                if is_select { for (_, name) in names { child.parents.push(name) } }
+                pending.push(move child)
+                i = stop
+                continue
+            }
+        }
+        let inner = if doc.dialect == "exasol" && am_pair(tokens, i + 1, query.end, "EXPLAIN", "VIRTUAL") {
+            i + 3
+        } else { i + 1 }
+        if tokens[i].text == "(" && doc.dialect == "duckdb" &&
+            lint_metadata_query(tokens, inner, query.end, doc.dialect) {
+            let close = matching_paren(tokens, i)
+            if close < query.end && lint_utility_query(doc, inner, close) is .Some(body) {
+                pending.push(AlQuery { start: body.start, end: body.end, allow_scalar: query.allow_scalar })
+                i = close + 1
+                continue
+            }
+        }
+        if tokens[i].text != "(" || inner >= query.end ||
+            (tokens[inner].text != "(" && !al_query_start(tokens[inner], doc.dialect) &&
+                !(clause == "FROM" && (lint_values_keyword(tokens, inner, query.end, doc.dialect) ||
+                    tokens[inner].word("TABLE"))) &&
+                !lint_merge_query(tokens, inner, query.end)) {
             i += 1
             continue
         }
         let close = matching_paren(tokens, i)
         if close >= query.end { break }
-        if tokens[i + 1].text == "(" && !lint_grouped_query(tokens, i + 1, close, doc.dialect) {
+        if al_rf_query_argument(tokens, inner, close, doc.dialect) {
+            close = al_rf_call_limit(tokens, inner, i, close, doc.dialect)
+        }
+        if clause == "FROM" && (tokens[inner].upper is "VALUE" | "VALUES") &&
+            !al_rf_values_group(tokens, inner, close, doc.dialect) ||
+            tokens[inner].word("TABLE") && !al_table_operand(tokens, inner, close, doc.dialect) ||
+            tokens[inner].text == "(" && !(if clause == "FROM" { al_rf_derived_query(doc, inner, close) }
+                else { lint_grouped_query(tokens, inner, close, doc.dialect) }) {
             i += 1
             continue
         }
@@ -198,7 +424,7 @@ priv fn al_children(doc: LintInput, query: AlQuery, factors: Vec<AlFactor>,
             if factor.start > i || factor.end <= close { continue }
             if factor.kind == .Nested {
                 nested_join = true
-            } else if factor.kind == .Derived {
+            } else if factor.kind == .Derived || doc.dialect != "generic" && factor.kind == .Values {
                 derived = true
                 own_alias = factor.alias
                 break
@@ -206,41 +432,54 @@ priv fn al_children(doc: LintInput, query: AlQuery, factors: Vec<AlFactor>,
                 // The shared SELECT visitor does not visit the arguments of
                 // a table function. AL05 collects their references separately.
                 argument = true
+                // The call's result alias is unavailable inside its own
+                // arguments. Sibling sources remain visible to AL04.
+                if doc.dialect != "generic" { own_alias = factor.alias }
                 break
             }
         }
         // ORDER BY and LIMIT belong to the Query rather than the Select node.
         let excluded = is_select && !derived && (clause == "ORDER" || clause == "LIMIT" ||
             clause == "OFFSET" || clause == "WINDOW" || clause == "FETCH")
-        if !argument && !excluded {
-            // Only AL01 descends into a function's query argument. AL05
-            // must not use prefixes from it to mark outer aliases as used.
+        let named = doc.dialect != "generic"
+        if named || (!argument && !excluded) {
+            // In the generic visitor only AL01 descends into a direct
+            // function subquery. Named dialects visit every SELECT.
             let open = i
             while open > start + 1 && tokens[open - 1].text == "(" { open -= 1 }
-            let subquery_arg = !derived && lint_query_argument(doc, open)
+            let subquery_arg = !named && !derived && lint_query_argument(doc, open)
             if subquery_arg { skip.insert(i, close + 1) }
             let child = AlQuery {
-                start: i + 1, end: close,
-                style: query.style && i >= style_after && (derived || clause == "WHERE" ||
-                    (is_select && !nested_join && (clause is "SELECT" | "HAVING" | "QUALIFY" | "ON"))),
+                start: inner, end: close,
+                style: named || (query.style && (i >= style_after && (derived || clause == "WHERE" ||
+                    (is_select && !nested_join && (clause is "SELECT" | "HAVING" | "QUALIFY" | "ON"))))),
                 table_style_only: query.table_style_only || subquery_arg,
-                computed: false,
-                unique_tables: query.unique_tables && !subquery_arg && clause != "RETURNING",
-                unused: query.unused && derived,
-                unique_columns: query.unique_columns && derived,
+                computed: named,
+                allow_scalar: query.allow_scalar,
+                columns_bound: !named && query.columns_bound,
+                unique_tables: named || (query.unique_tables && !subquery_arg && clause != "RETURNING"),
+                unused: named || (query.unused && derived),
+                unique_columns: named || (query.unique_columns && derived),
                 visits: query.visits,
             }
-            if is_select && !derived && clause == "ON" {
+            if doc.dialect == "generic" && is_select && !derived && clause == "ON" {
                 // The Rust visitor follows both join and expression paths.
                 // Bound duplicate spanless output on pathological nesting.
                 child.visits = std.num.min(query.visits * 2, tokens.len())
             }
-            if child.unique_tables {
+            // A non-SELECT mutation has no parent table aliases for AL04.
+            // Reusing its target in a child SELECT is common, e.g. a
+            // self-update filtered by an aggregate on the same table.
+            if child.unique_tables && named && lint_values_keyword(tokens, start, query.end, doc.dialect) {
+                // VALUES introduces no new SELECT scope. Its scalar
+                // queries can shadow names in the enclosing FROM list.
                 child.parents = query.parents.clone()
-                for factor in factors {
-                    if al_table_name(factor) is .Some(name) && own_alias != .Some(name.index) {
-                        child.parents.push(name)
-                    }
+            } else if child.unique_tables && (is_select || !named) {
+                if doc.dialect == "generic" { child.parents = query.parents.clone() }
+                // A child sees the same ordering as the parent. Changing
+                // it could report both declarations of a duplicate.
+                for (_, name) in names {
+                    if own_alias != .Some(name.index) { child.parents.push(name) }
                 }
             }
             pending.push(move child)

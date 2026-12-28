@@ -1,0 +1,364 @@
+namespace flowscope
+
+test "DuckDB suffix keywords require AS or quoting when used as output labels" {
+    for label in ["export_state", "filter", "over", "within", "respect", "ignore", "precision",
+        "varying", "without", "day", "quarters", "decades", "centuries", "millennia", "microseconds"] {
+        check_val_accept("SELECT 1 AS $label, 2 \"$label\" FROM t", "duckdb")
+        check_val_error("SELECT 1 $label FROM t", "duckdb", "end of statement")
+    }
+    check_val_accept("SELECT id, year, name, value, export_state FROM t export_state", "duckdb")
+    check_val_accept("SELECT a name, b value, c type, d rows, e range, f first, g last FROM t", "duckdb")
+    check_val_accept("SELECT 1 export_state FROM t", "generic")
+    check_val_error("SELECT DATE '2020-01-01' + 1 month", "duckdb", "end of statement")
+}
+
+test "DuckDB wildcard expressions accept regex modifiers and unpacked COLUMNS" {
+    check_val_accept("SELECT *COLUMNS(* EXCLUDE (id)), *COLUMNS('^value_') FROM t", "duckdb")
+    check_val_accept("SELECT t.* ~ '^abc' AS a, * ~* 'b', * !~ 'x', t.* !~* 'y' FROM t", "duckdb")
+    check_val_accept("SELECT * EXCLUDE (id) AS rest, * name FROM t", "duckdb")
+    check_val_error("SELECT * ~ FROM t", "duckdb", "a wildcard pattern")
+    check_val_error("SELECT *COLUMNS() FROM t", "duckdb", "an expression")
+    check_val_error("SELECT * ~ 'x' FROM t", "postgres", "end of statement")
+}
+
+test "DuckDB wildcard column overlap accounts for partial qualification" {
+    check_val_accept("SELECT * EXCLUDE (t.a,u.a) RENAME (s.a AS x) FROM t, u, s", "duckdb")
+    check_val_accept("SELECT * EXCLUDE (\"t.a\", t.a) REPLACE (v+1 AS v) FROM t", "duckdb")
+    for sql in [
+        "SELECT * EXCLUDE (i, I) FROM t",
+        "SELECT * EXCLUDE (i, t.i) FROM t",
+        "SELECT * EXCEPT (t.i, i) FROM t",
+        "SELECT * EXCLUDE (schema_name.t.i, t.i) FROM t",
+        "SELECT * EXCLUDE (t.i) REPLACE (0 AS i) FROM t",
+        "SELECT * REPLACE (0 AS i, 1 AS i) FROM t",
+        "SELECT * REPLACE (0 AS i) RENAME (t.i AS z) FROM t",
+        "SELECT * EXCLUDE (i) RENAME (i AS j) FROM t",
+    ] { check_val_error(sql, "duckdb", "Duplicate or conflicting column") }
+    check_val_error("SELECT * EXCLUDE (a.b.c.d.e) FROM t", "duckdb", "at most four")
+    check_val_error("SELECT * EXCLUDE FROM t", "duckdb", "a wildcard column")
+}
+
+test "DuckDB keyed recursive CTEs use target lists and constrain only the outer UNION" {
+    check_val_accept("WITH RECURSIVE q(k,v) USING KEY(k,max(v) AS v) AS (VALUES (1,2) UNION SELECT k,v+1 FROM q WHERE v<4) TABLE q", "duckdb")
+    check_val_accept("WITH RECURSIVE q AS (SELECT 1 UNION (SELECT 2 LIMIT 1)) FROM q", "duckdb")
+    check_val_accept("WITH RECURSIVE q AS (SELECT 1 EXCEPT SELECT 2 ORDER BY 1) FROM q", "duckdb")
+    check_val_accept("WITH q AS (SELECT 1 UNION SELECT 2 ORDER BY 1) FROM q", "duckdb")
+    check_val_accept("WITH q AS (WITH q AS (SELECT 1) TABLE q) TABLE q", "duckdb")
+    check_val_accept("WITH q AS (DELETE FROM t RETURNING a) TABLE q", "duckdb")
+    for tail in ["ORDER BY 1", "LIMIT 1", "OFFSET 1", "FETCH FIRST ROW ONLY"] {
+        check_val_error("WITH RECURSIVE q AS (SELECT 1 UNION ALL SELECT 2 $tail) TABLE q", "duckdb", "a recursive UNION")
+    }
+    check_val_error("WITH RECURSIVE q AS (DELETE FROM t RETURNING a) TABLE q", "duckdb", "a SELECT in a recursive CTE")
+    check_val_error("WITH q AS (SELECT 1), \"Q\" AS (SELECT 2) FROM q", "duckdb", "Duplicate CTE name")
+    check_val_error("WITH RECURSIVE q(k) USING KEY(max(k) AS) AS (VALUES (1)) FROM q", "duckdb", "an identifier after AS")
+}
+
+test "DuckDB VALUES rows and FROM lists have independent comma boundaries" {
+    check_val_accept("SELECT * FROM VALUES (1,'a'), (2,'b') AS data(id,name), labels l WHERE l.id=data.id", "duckdb")
+    check_val_accept("SELECT * FROM VALUES (1,),(2,), AS v(i) TABLESAMPLE 1 ROWS", "duckdb")
+    check_val_accept("SELECT * FROM VALUES(1), t", "duckdb")
+    check_val_accept("SELECT * FROM VALUES(1), t(x), others o", "duckdb")
+    check_val_accept("SELECT * FROM VALUES(1) t, VALUES(2) u", "duckdb")
+    check_val_error("SELECT * FROM VALUES(1), t.x", "duckdb", "end of statement")
+    check_val_error("SELECT * FROM VALUES(1), t x", "duckdb", "end of statement")
+    check_val_error("SELECT * FROM VALUES(1), VALUES(2)", "duckdb", "identifier")
+    check_val_accept("FROM 'v': VALUES(1),(2) SELECT v.col0", "duckdb")
+    check_val_accept("FROM 'v': (VALUES(1),(2))", "duckdb")
+    check_val_accept("SELECT * FROM t, u, WHERE t.id=u.id", "duckdb")
+    check_val_accept("FROM t, SELECT id", "duckdb")
+    check_val_accept("SELECT * FROM (SELECT 1) q,", "duckdb")
+    check_val_error("SELECT 'alias': 1", "duckdb", "end of statement")
+    check_val_error("SELECT * FROM t,, u", "duckdb", "identifier")
+    check_val_error("SELECT * FROM t, JOIN u ON true", "duckdb", "a relation name")
+    check_val_error("VALUES (1,2),(3)", "duckdb", "matching VALUES row widths")
+    check_val_error("SELECT * FROM VALUES (1),(2,3)", "duckdb", "matching VALUES row widths")
+    check_val_error("SELECT * FROM t c(id INT)", "duckdb", "Expected: )")
+    check_val_error("SELECT * FROM t,", "postgres", "identifier")
+}
+
+test "DuckDB ordinality belongs to functions and sampling excludes lateral sources" {
+    check_val_accept("FROM t, LATERAL range(t.a) WITH ORDINALITY AS r(x,n)", "duckdb")
+    check_val_accept("FROM t, LATERAL unnest(t.xs) WITH ORDINALITY AS u(x,n)", "duckdb")
+    check_val_accept("FROM range(3) WITH ORDINALITY AS r(x,n) TABLESAMPLE 2 ROWS", "duckdb")
+    check_val_accept("FROM unnest([1]) TABLESAMPLE 1", "duckdb")
+    check_val_accept("FROM (a JOIN b USING (k)) TABLESAMPLE 2 ROWS", "duckdb")
+    check_val_error("FROM t WITH ORDINALITY", "duckdb", "end of statement")
+    check_val_error("FROM LATERAL (SELECT 1) q TABLESAMPLE 1 ROWS", "duckdb", "end of statement")
+    check_val_error("FROM LATERAL range(3) q TABLESAMPLE 1 ROWS", "duckdb", "end of statement")
+    check_val_error("FROM range(3) AT (VERSION => 1)", "duckdb", "end of statement")
+}
+
+test "DuckDB nested joins close each pending ordinary or ASOF condition" {
+    check_val_accept("FROM a JOIN b JOIN c ON b.x=c.x ON a.k=b.k", "duckdb")
+    check_val_accept("FROM a ASOF JOIN b JOIN c USING (id) USING (id,ts)", "duckdb")
+    check_val_accept("FROM a JOIN b CROSS JOIN c ON a.id=c.id", "duckdb")
+    check_val_accept("FROM a JOIN b USING ('x',)", "duckdb")
+    check_val_accept("FROM a JOIN b nearest ON true", "duckdb")
+    check_val_error("FROM a JOIN b", "duckdb", "a JOIN condition")
+    check_val_error("FROM a JOIN b JOIN c USING (k)", "duckdb", "a JOIN condition")
+    check_val_error("FROM a ASOF JOIN b JOIN c ON true", "duckdb", "ON or USING after ASOF JOIN")
+    check_val_error("FROM a JOIN b ON true ON true", "duckdb", "end of statement")
+    check_val_error("FROM a JOIN b USING (a.id)", "duckdb", "Expected: )")
+    check_val_error("FROM a JOIN b USING (table)", "duckdb", "a join column")
+    check_val_error("FROM a CROSS APPLY f(x)", "duckdb", "JOIN after CROSS")
+    check_val_error("FROM a OUTER APPLY f(x)", "duckdb", "before OUTER")
+    // SQLGlot normalizes these to SEMI JOIN and JOIN BY (TYPE RIGHT_ANTI).
+    check_val_accept("SELECT a.x FROM a LEFT SEMI JOIN b ON a.x = b.x", "duckdb")
+    check_val_accept("FROM a RIGHT ANTI JOIN b ON true", "duckdb")
+    check_val_error("FROM a LEFT JOIN BY (TYPE LEFT) b ON true", "duckdb", "a plain JOIN")
+    let sql = "SELECT * FROM t"
+    for i in 0..120 { sql.push(" LEFT JOIN t a$i") }
+    check_val_error(sql, "duckdb", "a JOIN condition")
+}
+
+test "DuckDB NEAREST permits an omitted count but only on inner and left joins" {
+    check_val_accept("FROM users u JOIN products p NEAREST BY DISTANCE array_distance(u.e,p.e)", "duckdb")
+    check_val_accept("FROM a LEFT OUTER JOIN b EXACT NEAREST 3 BY SIMILARITY f(a,b)", "duckdb")
+    check_val_accept("FROM a JOIN b JOIN c ON b.k=c.k APPROX NEAREST BY DISTANCE f(a,b)", "duckdb")
+    for kind in ["RIGHT", "FULL OUTER", "SEMI", "ANTI", "ASOF"] {
+        check_val_error("FROM a $kind JOIN b NEAREST 1 BY DISTANCE f(a,b)", "duckdb", "an INNER or LEFT JOIN")
+    }
+    for count in ["0", "1.5", "9223372036854775808"] {
+        check_val_error("FROM a JOIN b NEAREST $count BY DISTANCE f(a,b)", "duckdb", "a positive NEAREST count")
+    }
+}
+
+test "DuckDB PIVOT keys, labels and groupings retain their own boundaries" {
+    for sql in [
+        "PIVOT cities ON year USING sum(population) GROUP BY (country,name)",
+        "PIVOT a JOIN b USING (id) ON year USING total:sum(v) GROUP BY (city,)",
+        "PIVOT t ON 'FY' || year IN ('FY2024' old, 'FY2025' AS next) USING sum(v) AS filter",
+        "PIVOT t ON k IN (SELECT x FROM ref) USING count(*)",
+        "PIVOT t ON k IN (VALUES (1), (2)) USING count(*)",
+    ] {
+        let statements = parse_sql_with_dialect(sql, "duckdb")?
+        assert statements.len() == 1 && statements[0].kind == "SELECT"
+    }
+    check_val_accept("SELECT * FROM sales PIVOT (sum(amount) FOR month IN (*) GROUP BY (id)) p", "duckdb")
+    check_val_accept("SELECT * FROM a JOIN b ON a.k=b.k PIVOT (sum(v) FOR k IN (1))", "duckdb")
+    check_val_error("PIVOT t ON NULL USING sum(v)", "duckdb", "a nonconstant pivot key")
+    check_val_error("PIVOT t ON 1::INTEGER USING sum(v)", "duckdb", "a nonconstant pivot key")
+    check_val_error("PIVOT t ON 'literal' USING sum(v)", "duckdb", "a nonconstant pivot key")
+    check_val_error("PIVOT t ON (SELECT x FROM y) USING sum(v)", "duckdb", "a pivot key without a subquery")
+    check_val_error("PIVOT t ON k IN (ANY ORDER BY k) USING sum(v)", "duckdb", "a pivot value")
+    check_val_error("PIVOT t ON k USING sum(v) day", "duckdb", "end of statement")
+    check_val_error("PIVOT t ON k USING sum(v) GROUP BY ()", "duckdb", "identifier")
+    check_val_error("FROM t PIVOT (sum(v) FOR k IN (SELECT x FROM r))", "duckdb", "a pivot value list")
+}
+
+test "DuckDB UNPIVOT supports wildcard targets and both spellings of VALUE" {
+    for sql in [
+        "UNPIVOT t ON * EXCLUDE(id) INTO NAME metric VALUES (v)",
+        "UNPIVOT a JOIN b USING (id) ON x,y INTO NAME n VALUE v",
+        "UNPIVOT t ON (jan,feb) AS first, (mar,apr) AS second INTO NAME label VALUES (v,w)",
+        "UNPIVOT t ON jan, feb, mar april INTO NAME month VALUE sales",
+    ] {
+        let statements = parse_sql_with_dialect(sql, "duckdb")?
+        assert statements.len() == 1 && statements[0].kind == "SELECT"
+    }
+    check_val_error("UNPIVOT t ON a day, b INTO NAME label VALUE n", "duckdb", "end of statement")
+    check_val_error("UNPIVOT t ON a INTO NAME label VALUES ()", "duckdb", "identifier")
+    check_val_error("UNPIVOT t ON a INTO NAME label VALUES t.n", "duckdb", "end of statement")
+}
+
+test "DuckDB paging supports scalar counts, optional offsets and strict FETCH syntax" {
+    check_val_accept("SELECT * FROM t ORDER BY * DESC NULLS LAST FETCH NEXT 1+2 ROWS ONLY OFFSET 1 ROW", "duckdb")
+    check_val_accept("SELECT * FROM t ORDER BY t.* EXCLUDE (id) ASCENDING, id DESCENDING", "duckdb")
+    check_val_accept("SELECT * FROM t ORDER BY ALL DESCENDING NULLS FIRST LIMIT 2", "duckdb")
+    check_val_accept("SELECT * FROM t OFFSET 1 ROWS FETCH FIRST ROW ONLY", "duckdb")
+    check_val_accept("SELECT * FROM t OFFSET 1 LIMIT (1+2)%", "duckdb")
+    check_val_error("SELECT * FROM t FETCH 1 ROW", "duckdb", "Expected: NEXT")
+    check_val_error("SELECT * FROM t FETCH NEXT 1 ONLY", "duckdb", "Expected: ROWS")
+    check_val_error("SELECT * FROM t FETCH FIRST 1 ROW", "duckdb", "Expected: ONLY")
+    check_val_error("SELECT * FROM t FETCH FIRST ROWS WITH TIES", "duckdb", "Expected: ONLY")
+    check_val_error("SELECT * FROM t LIMIT 1 FETCH NEXT ROW ONLY", "duckdb", "end of statement")
+    check_val_error("SELECT * FROM t LIMIT 1 + 2 PERCENT", "duckdb", "end of statement")
+    check_val_error("SELECT * FROM t FOR UPDATE", "duckdb", "end of statement")
+    check_val_error("SELECT * INTO dest FROM t", "duckdb", "a SELECT without INTO")
+    check_val_error("SELECT * FROM t ORDER BY *", "postgres", "an expression")
+}
+
+test "DuckDB sampling validates units and the two locations of a random seed" {
+    check_val_accept("FROM t TABLESAMPLE reservoir(1000000000 ROWS) REPEATABLE(9223372036854775807)", "duckdb")
+    check_val_accept("FROM t TABLESAMPLE 100% (system, 9223372036854775807)", "duckdb")
+    check_val_accept("FROM t USING SAMPLE 5 ROWS (reservoir, 3.5)", "duckdb")
+    check_val_accept("FROM t USING SAMPLE (1 ROWS) REPEATABLE (0)", "duckdb")
+    check_val_error("FROM t USING SAMPLE SYSTEM(101%)", "duckdb", "a sample from 0 to 100 percent")
+    check_val_error("FROM t USING SAMPLE 1000000001 ROWS", "duckdb", "one billion rows")
+    check_val_error("FROM t USING SAMPLE (1) REPEATABLE(9223372036854775808)", "duckdb", "a signed 64-bit seed")
+    check_val_error("FROM t USING SAMPLE 10% (system, 18446744073709551615)", "duckdb", "a signed 64-bit seed")
+    check_val_error("FROM t USING SAMPLE 10% REPEATABLE(42)", "duckdb", "end of statement")
+    check_val_error("FROM t USING SAMPLE ?", "duckdb", "a constant sample size")
+    check_val_error("FROM t SAMPLE 5 ROWS", "duckdb", "Expected: PERCENT")
+    check_val_error("FROM t SAMPLE(5)", "duckdb", "identifier")
+}
+
+test "DuckDB clauses enforce ordering and local name uniqueness" {
+    check_val_accept("SELECT * FROM t WINDOW w AS () QUALIFY row_number() OVER w = 1", "duckdb")
+    check_val_accept("SELECT 1 AS a UNION ALL BY NAME SELECT 2 AS b", "duckdb")
+    check_val_error("SELECT * FROM t WINDOW w AS (), \"W\" AS ()", "duckdb", "Duplicate window name")
+    check_val_error("SELECT * FROM t QUALIFY row_number() OVER w = 1 WINDOW w AS ()", "duckdb", "does not exist")
+    check_val_error("SELECT * FROM t QUALIFY row_number() OVER () = 1 WINDOW w AS ()", "duckdb", "end of statement")
+    check_val_error("SELECT DISTINCT ON () a FROM t", "duckdb", "an expression")
+    check_val_error("SELECT 1 INTERSECT BY NAME SELECT 1", "duckdb", "UNION before BY NAME")
+    check_val_error("SELECT 1 EXCEPT BY NAME SELECT 1", "duckdb", "UNION before BY NAME")
+}
+
+test "DuckDB identifiers distinguish output labels, names and qualified suffixes" {
+    check_val_accept("SELECT a AS select, b AS true, c AS asc FROM s.table AS sample", "duckdb")
+    check_val_accept("SELECT * FROM t sample(x)", "duckdb")
+    check_val_accept("SELECT * EXCLUDE (t.select, t.from) RENAME (t.table AS \"where\") FROM t", "duckdb")
+    check_val_accept("SELECT * REPLACE (0 AS \"select\") FROM t", "duckdb")
+    check_val_error("SELECT 1 ASC FROM t", "duckdb", "end of statement")
+    check_val_error("SELECT 1 TRUE FROM t", "duckdb", "end of statement")
+    check_val_error("SELECT * FROM t AS only", "duckdb", "an identifier after AS")
+    check_val_error("SELECT * FROM t AS at", "duckdb", "an identifier after AS")
+    check_val_error("SELECT * FROM t AS s(i, table)", "duckdb", "a column alias")
+    check_val_error("WITH table AS (SELECT 1) SELECT 2", "duckdb", "a CTE name")
+    check_val_error("SELECT * EXCLUDE (table) FROM t", "duckdb", "a wildcard column")
+    check_val_accept("SELECT * EXCLUDE ('id') RENAME ('value' AS v) FROM t", "duckdb")
+    check_val_error("SELECT * EXCLUDE (t.'id') FROM t", "duckdb", "a wildcard column")
+    check_val_error("SELECT * REPLACE (0 AS 'x') FROM t", "duckdb", "a wildcard column")
+    check_val_error("SELECT * RENAME (a AS 'x') FROM t", "duckdb", "a column name after AS")
+    check_val_error("SELECT * RENAME (a AS select) FROM t", "duckdb", "a column name after AS")
+}
+
+test "DuckDB writable CTE bodies allow COPY TO and nonrecursive DML only" {
+    check_val_accept("WITH stats AS (COPY t TO 'x' (RETURN_STATS)) SELECT * FROM stats", "duckdb")
+    check_val_accept("WITH q AS (COPY (SELECT id FROM t) TO 'x' (RETURN_FILES)) TABLE q", "duckdb")
+    check_val_accept("WITH q AS (WITH x AS (SELECT 1) UPDATE t SET x=2 RETURNING *) TABLE q", "duckdb")
+    check_val_accept("COPY (WITH stats AS (COPY t TO 'x' (RETURN_STATS)) SELECT * FROM stats) TO 'out'", "duckdb")
+    check_val_accept("COPY (SELECT * FROM VALUES (42), (NULL) tbl(i)) TO 'x'", "duckdb")
+    check_val_accept("COPY (SELECT count(*) EXPORT_STATE AS cnt FROM t) TO 'x'", "duckdb")
+    check_val_error("WITH RECURSIVE stats AS (COPY t TO 'x') TABLE stats", "duckdb", "a SELECT in a recursive CTE")
+    check_val_error("WITH q AS (COPY t FROM 'x') TABLE q", "duckdb", "Expected: TO")
+    check_val_error("WITH q AS (COPY FROM DATABASE a TO b) TABLE q", "duckdb", "table name")
+    check_val_error("WITH q AS (MERGE INTO dest d USING src s ON d.id=s.id WHEN MATCHED THEN DELETE RETURNING *) TABLE q",
+        "duckdb", "COPY TO in a CTE")
+    check_val_error("SELECT * FROM (COPY t TO 'x') q", "duckdb", "joined table")
+    check_val_error("SELECT * FROM (DELETE FROM t RETURNING *) q", "duckdb", "joined table")
+    check_val_error("SELECT * FROM (WITH x AS (SELECT 1) UPDATE t SET x=2 RETURNING *) q", "duckdb", "a SELECT query")
+}
+
+test "DuckDB metadata statements compose as query operands and preserve their WITH scope" {
+    check_val_accept("SELECT * FROM (SHOW EXTERNAL RESOURCE TYPES)", "duckdb")
+    check_val_accept("SELECT * FROM (SHOW ALL EXTERNAL RESOURCES WITH TYPE aws.s3tables.bucket)", "duckdb")
+    check_val_accept("SELECT * FROM (SHOW EXTERNAL RESOURCES) AS resources", "duckdb")
+    check_val_accept("SELECT * FROM (SHOW TABLES FROM main) AS t", "duckdb")
+    check_val_accept("SELECT * FROM (SHOW ALL)", "duckdb")
+    check_val_accept("WITH c AS (SELECT 1) SELECT * FROM (DESCRIBE c)", "duckdb")
+    check_val_accept("WITH c AS (SELECT 1) ((DESCRIBE c) UNION ALL SELECT 1)", "duckdb")
+    check_val_error("SELECT * FROM (SHOW ALL EXTERNAL RESOURCE TYPES)", "duckdb", "Expected: RESOURCES, found: RESOURCE")
+    check_val_error("SELECT * FROM (DESCRIBE EXTERNAL RESOURCES)", "duckdb", "Expected: ), found: RESOURCES")
+    check_val_error("WITH c AS (SELECT 1) SHOW TABLES", "duckdb", "a metadata query")
+    check_val_error("WITH c AS (SELECT 1) (DESCRIBE TABLE c)", "duckdb", "a metadata query")
+    check_val_error("WITH c AS (SELECT 1) SUMMARIZE c", "duckdb", "a metadata query")
+}
+
+test "DuckDB GROUP BY counts grouping alternatives without materializing combinations" {
+    let keys = "a,b,c,d,e,f,g,h,i,j,k,l,m,n,o"
+    check_val_accept("SELECT count(*) FROM t GROUP BY CUBE($keys)", "duckdb")
+    check_val_accept("SELECT count(*) FROM t GROUP BY ROLLUP($keys,p)", "duckdb")
+    check_val_accept("SELECT count(*) FROM t GROUP BY CUBE((a+b)*2, (a,b), c)", "duckdb")
+    check_val_accept("SELECT count(*) FROM t GROUP BY cube, rollup, GROUPING SETS ((a+b)*2,(), CUBE(a))", "duckdb")
+    check_val_error("SELECT count(*) FROM t GROUP BY CUBE($keys,p)", "duckdb", "Maximum grouping set count")
+    check_val_error("SELECT count(*) FROM t GROUP BY CUBE($keys), ROLLUP(p)", "duckdb", "Maximum grouping set count")
+    check_val_error("SELECT count(*) FROM t GROUP BY GROUPING SETS (CUBE($keys), CUBE($keys))", "duckdb",
+        "Maximum grouping set count")
+    check_val_error("SELECT count(*) FROM t GROUP BY GROUPING SETS ()", "duckdb", "an expression")
+    check_val_error("SELECT count(*) FROM t GROUP BY CUBE()", "duckdb", "an expression")
+    check_val_accept("SELECT count(*) FROM t GROUP BY CUBE($keys,p)", "generic")
+}
+
+test "DuckDB named windows are local to a single SELECT, including QUALIFY" {
+    check_val_accept("SELECT sum(i) OVER w, (SELECT sum(j) OVER w FROM u WINDOW w AS ()) FROM t WINDOW w AS ()", "duckdb")
+    check_val_accept("SELECT (SELECT 1), row_number() OVER w FROM t WINDOW \"W\" AS (ORDER BY i)", "duckdb")
+    check_val_accept("SELECT a FROM t WINDOW w AS (ORDER BY i) QUALIFY rank() OVER w = 1", "duckdb")
+    check_val_accept("SELECT sum(i) OVER w FROM t WINDOW w AS () UNION ALL SELECT sum(j) OVER w FROM u WINDOW w AS ()", "duckdb")
+    check_val_accept("SELECT over, a.over, row_number() OVER () FROM t a", "duckdb")
+    for sql in [
+        "SELECT sum(i) OVER missing FROM t",
+        "SELECT sum(i) OVER \"has\"\"quote\" FROM t",
+        "SELECT sum(i) OVER (missing ORDER BY i) FROM t",
+        "SELECT (SELECT sum(1) OVER w) WINDOW w AS ()",
+        "SELECT * FROM (SELECT sum(1) OVER w) WINDOW w AS ()",
+        "SELECT (SELECT sum(1) OVER w WINDOW w AS ()), sum(1) OVER w",
+        "WITH q AS (SELECT sum(1) OVER w) SELECT * FROM q WINDOW w AS ()",
+        "SELECT 1 WINDOW w AS () UNION ALL SELECT sum(1) OVER w",
+        "SELECT 1 WINDOW w AS () ORDER BY sum(1) OVER w",
+        "SELECT a FROM t WINDOW w AS () QUALIFY rank() OVER missing = 1",
+    ] { check_val_error(sql, "duckdb", "does not exist") }
+    check_val_accept("SELECT sum(i) OVER w FROM t", "generic")
+}
+
+test "DuckDB window copies inherit clauses in definition order" {
+    check_val_accept("SELECT sum(x) OVER (w ORDER BY i) FROM t WINDOW w AS (PARTITION BY k)", "duckdb")
+    check_val_accept("SELECT sum(x) OVER w FROM t WINDOW b AS (ORDER BY i), w AS (b ROWS CURRENT ROW)", "duckdb")
+    check_val_accept("SELECT sum(i) OVER w FROM t WINDOW base AS (ORDER BY rows), w AS (base)", "duckdb")
+    check_val_accept("SELECT sum(i) OVER (w) FROM t WINDOW w AS (PARTITION BY groups)", "duckdb")
+    check_val_accept("SELECT sum(i) OVER w FROM t WINDOW w AS (ORDER BY i ROWS CURRENT ROW)", "duckdb")
+    check_val_error("SELECT 1 WINDOW w AS (w)", "duckdb", "does not exist")
+    check_val_error("SELECT 1 WINDOW w AS (b), b AS ()", "duckdb", "does not exist")
+    check_val_error("SELECT 1 WINDOW b AS (ORDER BY n), w AS (b ORDER BY n)", "duckdb", "Cannot override ORDER BY")
+    check_val_error("SELECT 1 WINDOW b AS (PARTITION BY n), z AS (b), w AS (z PARTITION BY v)", "duckdb",
+        "Cannot override PARTITION BY")
+    check_val_error("SELECT sum(i) OVER (w ORDER BY i) FROM t WINDOW w AS (ORDER BY k)", "duckdb", "Cannot override ORDER BY")
+    check_val_error("SELECT sum(i) OVER (w) FROM t WINDOW w AS (ORDER BY i ROWS CURRENT ROW)", "duckdb", "frame clause")
+    check_val_error("SELECT 1 WINDOW b AS (RANGE CURRENT ROW), w AS (b)", "duckdb", "frame clause")
+    check_val_error("SELECT avg(42) OVER (PARTITION BY row_number() OVER ())", "duckdb", "not allowed in window definitions")
+    check_val_error("SELECT avg(42) OVER (ORDER BY (SELECT rank() OVER ()))", "duckdb", "not allowed in window definitions")
+    check_val_error("SELECT 1 WINDOW w AS (ORDER BY rank() OVER ())", "duckdb", "not allowed in window definitions")
+}
+
+test "DuckDB lint checks window syntax independently of name resolution and nesting" {
+    for sql in [
+        "SELECT sum(x) OVER missing FROM t",
+        "SELECT sum(x) OVER w FROM t WINDOW w AS (w)",
+        "SELECT sum(x) OVER w FROM t WINDOW w AS (ORDER BY i), w AS (PARTITION BY id)",
+        "SELECT sum(x) OVER (PARTITION BY f((FROM t SELECT row_number() OVER ())))",
+        "SELECT sum(x) OVER (ORDER BY (SELECT row_number() OVER () FROM t ORDER BY x,y))",
+        "SELECT sum(x) OVER (w ROWS 2 PRECEDING)",
+        "SELECT sum(x) OVER (w RANGE INTERVAL '1' DAY PRECEDING)",
+        "SELECT sum(x) OVER (w ROWS t.i PRECEDING)",
+        "SELECT sum(x) OVER (PARTITION BY (FROM t SELECT a, row_number() OVER ()))",
+    ] { check_query_lint_only(sql, "duckdb") }
+    let config = fix_config(["LINT_LT_001"])
+    for sql in [
+        "SELECT sum(x) OVER (ROWS row_number() OVER () PRECEDING)",
+        "SELECT sum(x) OVER (w ORDER BY)",
+        "SELECT sum(x) OVER (w + w)",
+        "SELECT sum(x) OVER (PARTITION BY f((FROM t SELECT id, row_number() OVER ())))",
+        "SELECT sum(x) OVER missing FROM t WINDOW w AS ()",
+    ] {
+        assert (try parse_sql_with_dialect(sql, "duckdb")).is_err()
+        assert fix_errors(lint_source(sql, "duckdb", config, .None), "PARSE_ERROR")
+    }
+}
+
+test "DuckDB failed query alternatives discard window references before retrying" {
+    for sql in [
+        "SELECT sum(i) OVER missing FROM t",
+        "SELECT sum(i) OVER (ORDER BY x ROWS CURRENT ROW) FROM t WINDOW bad AS (",
+        "SELECT 1 WINDOW w AS (ORDER BY n), q AS (w ORDER BY v)",
+    ] {
+        let t = lex(sql, "duckdb")
+        let p = ValParser { t: t.view_of(), sql, dialect: "duckdb" }
+        for _ in 0..2 {
+            assert (try val_query_alternative(mut p, false)).is_err()
+            assert p.i == 0 && p.level == 0 && p.duck_windows.is_empty()
+        }
+    }
+    for sql in ["SELECT CASE WHEN", "SELECT 1 AS prev, CASE WHEN", "SELECT CASE WHEN row_number() OVER",
+        "SELECT CASE WHEN row_number() OVER (", "SELECT CASE WHEN rank() OVER (ORDER BY n ROWS"] {
+        assert (try parse_sql_with_dialect(sql, "duckdb")).is_err()
+    }
+}
+
+test "DuckDB window grammar distinguishes bare parent names from frame clauses" {
+    check_val_accept("SELECT sum(i) OVER (rank ORDER BY i) FROM t WINDOW rank AS ()", "duckdb")
+    check_val_accept("SELECT sum(i) OVER w FROM t WINDOW year AS (), w AS (year ORDER BY i)", "duckdb")
+    check_val_accept("SELECT sum(i) OVER (rows), sum(i) OVER (ROWS CURRENT ROW) FROM t WINDOW rows AS ()", "duckdb")
+    check_val_accept("SELECT sum(i) OVER (partition), sum(i) OVER (PARTITION BY i) FROM t WINDOW partition AS ()", "duckdb")
+    check_val_error("SELECT sum(i) OVER (rank ORDER BY i) FROM t", "duckdb", "does not exist")
+    check_val_error("SELECT 1 WINDOW rows AS (), w AS (\"rows\" ORDER BY i)", "duckdb", "Invalid window name")
+}

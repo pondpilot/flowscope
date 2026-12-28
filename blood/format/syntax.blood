@@ -16,12 +16,13 @@ priv fn fmt_name_part(tokens: Vec<Token>, at: u64, end: u64) -> bool {
 // A delimiter such as THEN, AND or AS may itself be an operand. Walk
 // adjacent infix words back to their starting value, so a + and AND b
 // and a AND and THEN b both preserve the column named "and".
-priv fn fmt_after_operand(tokens: Vec<Token>, start: u64, at: u64, end: u64) -> bool {
+priv fn fmt_after_operand(tokens: Vec<Token>, start: u64, at: u64, end: u64, dialect: str = "") -> bool {
     let i = at
     let infix = false
     while i > start {
         i -= 1
         let token = tokens[i]
+        if dialect == "duckdb" && i > start && val_duck_named_marker(tokens.view_of(), i - 1) { return !infix }
         if token.text is "." | "::" | "," | "(" { return infix }
         if token.kind == "operator" {
             let value = token.text == "!" || token.text.starts_with("?") ||
@@ -43,38 +44,43 @@ priv fn fmt_after_operand(tokens: Vec<Token>, start: u64, at: u64, end: u64) -> 
 
 // An arm's first token is a value even when it is spelled WHEN or THEN.
 // The first WHEN may follow CASE directly, with no optional operand.
-priv fn fmt_case_marker(tokens: Vec<Token>, start: u64, part: u64, at: u64, end: u64) -> bool {
+priv fn fmt_case_marker(tokens: Vec<Token>, start: u64, part: u64, at: u64, end: u64, dialect: str = "") -> bool {
     if !(tokens[at].upper is "WHEN" | "THEN" | "ELSE") || fmt_name_part(tokens, at, end) { return false }
-    if at == part { return at == start && tokens[at].word("WHEN") }
-    fmt_after_operand(tokens, part, at, end)
+    if at == part { return at == start && (tokens[at].word("WHEN") || (dialect == "ansi" && tokens[at].word("ELSE"))) }
+    if dialect == "duckdb" && at > part && val_duck_named_marker(tokens.view_of(), at - 1) { return false }
+    fmt_after_operand(tokens, part, at, end, dialect)
 }
 
 // At an arm boundary a bare case or case(x) can itself be the result.
-priv fn fmt_case_start(tokens: Vec<Token>, at: u64, end: u64) -> bool {
+priv fn fmt_case_start(tokens: Vec<Token>, at: u64, end: u64, dialect: str) -> bool {
     if fmt_name_part(tokens, at, end) { return false }
     let next = at + 1
+    if dialect == "ansi" && next < end && tokens[next].word("ELSE") { return true }
     if next < end && tokens[next].text == "(" { next = matching_paren(tokens, next) + 1 }
     next < end && !(tokens[next].upper is "," | "THEN" | "ELSE" | "END")
 }
 
-// A CASE group needs a WHEN at its own level. A candidate without
-// one is an ordinary identifier, even when followed by a nested CASE.
-priv fn fmt_case_end(tokens: Vec<Token>, at: u64, end: u64) -> u64 {
-    if !fmt_case_start(tokens, at, end) { return at + 1 }
+// A CASE group needs a WHEN at its own level, apart from the ANSI
+// grammar's single ELSE arm. Bare identifiers do not open a group.
+priv fn fmt_case_end(tokens: Vec<Token>, at: u64, end: u64, dialect: str = "") -> u64 {
+    if !fmt_case_start(tokens, at, end, dialect) { return at + 1 }
     let level: u64 = 1
-    let group = false
+    let group = dialect == "ansi" && tokens[at + 1].word("ELSE")
     for i in at + 1..end {
         let current = tokens[i]
         if current.depth < tokens[at].depth { break }
         if current.depth != tokens[at].depth { continue }
-        if current.word("CASE") && fmt_case_start(tokens, i, end) {
+        // A split parameter can be named CASE, WHEN, or END.
+        if dialect == "duckdb" && val_duck_named_marker(tokens.view_of(), i - 1) { continue }
+        if current.word("CASE") && fmt_case_start(tokens, i, end, dialect) {
             level += 1
         } else if current.word("END") {
             // END can also be an operand. A dot following a closing END
             // instead starts field access on the entire CASE.
             let after_marker = i >= at + 2 && fmt_case_marker(tokens, at + 1, at + 1, i - 1, end) &&
                 !(tokens[i - 2].upper is "WHEN" | "THEN" | "ELSE")
-            if !fmt_after_operand(tokens, at + 1, i, end) || after_marker { continue }
+            let parameter = dialect == "duckdb" && i >= at + 3 && val_duck_named_marker(tokens.view_of(), i - 2)
+            if !parameter && (!fmt_after_operand(tokens, at + 1, i, end) || after_marker) { continue }
             level -= 1
             if level == 0 { return if group { i + 1 } else { at + 1 } }
         } else if level == 1 && current.word("WHEN") && !fmt_name_part(tokens, i, end) {
@@ -109,7 +115,7 @@ priv fn fmt_argument_start(tokens: Vec<Token>, i: u64, scope: FmtScope) -> bool 
 priv fn fmt_starts_value(tokens: Vec<Token>, i: u64, end: u64, dialect: str) -> bool {
     if i >= end { return false }
     let token = tokens[i]
-    if token.text == ":" || (token.text == "@" && dialect != "postgres") {
+    if token.text == ":" || (token.text == "@" && !(dialect_family(dialect) is "postgres" | "redshift" | "duckdb")) {
         return i + 1 < end && tokens[i + 1].start == token.end &&
             (tokens[i + 1].ident() || tokens[i + 1].kind == "number")
     }

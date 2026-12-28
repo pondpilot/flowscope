@@ -1,0 +1,124 @@
+namespace flowscope
+
+// One or more Teradata locking modifiers precede a single statement.
+// Leave the cursor at the statement, including a leading WITH if present.
+priv fn val_teradata_locking(mut p: ValParser) fails { ValError } {
+    while val_take(mut p, "LOCKING") || val_take(mut p, "LOCK") {
+        if !val_take(mut p, "ROW") {
+            if !(val_key(p) is "DATABASE" | "TABLE" | "VIEW") { fail val_expected(p, "locking target") }
+            p.i += 1
+            val_name(mut p)?
+        }
+        if !val_take(mut p, "IN") { val_need(mut p, "FOR")? }
+        if val_take(mut p, "READ") { let _ = val_take(mut p, "OVERRIDE") }
+        else if val_key(p) is "ACCESS" | "SHARE" | "WRITE" | "EXCLUSIVE" { p.i += 1 }
+        else { fail val_expected(p, "lock mode") }
+        let _ = val_take(mut p, "MODE")
+        let _ = val_take(mut p, "NOWAIT")
+    }
+}
+
+priv fn val_teradata_stats(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    let _ = val_take(mut p, "SUMMARY")
+    if !(val_take(mut p, "STAT") || val_take(mut p, "STATS")) { val_need(mut p, "STATISTICS")? }
+    if val_take(mut p, "USING") {
+        loop {
+            let system = val_take(mut p, "SYSTEM")
+            let disabled = !system && val_take(mut p, "NO")
+            if val_take(mut p, "THRESHOLD") {
+                if !system && !disabled {
+                    val_uint(mut p)?
+                    if !val_take(mut p, "PERCENT") { val_need(mut p, "DAYS")? }
+                } else if !val_take(mut p, "PERCENT") { let _ = val_take(mut p, "DAYS") }
+            } else if !disabled && (val_take(mut p, "MAXINTERVALS") || val_take(mut p, "MAXVALUELENGTH")) {
+                if !system { val_uint(mut p)? }
+            } else {
+                val_need(mut p, "SAMPLE")?
+                if !system && !disabled && val_kind(p, "number") {
+                    val_uint(mut p)?
+                    val_need(mut p, "PERCENT")?
+                }
+            }
+            let _ = val_pair(mut p, "FOR", "CURRENT")
+            if !val_take(mut p, "AND") { break }
+        }
+    }
+    if !val_matches(p, "ON") {
+        loop {
+            if val_matches(p, "COLUMN") { val_teradata_stats_column(mut p)? }
+            else {
+                let _ = val_take(mut p, "UNIQUE")
+                val_need(mut p, "INDEX")?
+                if val_matches(p, "ON") { fail val_expected(p, "an index name or a column list") }
+                let named = !(val_key(p) is "(" | "ALL")
+                if named { val_name(mut p)? }
+                let all = val_take(mut p, "ALL")
+                if all || !named || val_matches(p, "(") {
+                    val_names(mut p)?
+                    if val_pair(mut p, "ORDER", "BY") {
+                        if !val_take(mut p, "VALUES") { val_need(mut p, "HASH")? }
+                        val_need(mut p, "(")?
+                        val_ident(mut p)?
+                        val_need(mut p, ")")?
+                    }
+                }
+            }
+            if !val_take(mut p, ",") { break }
+        }
+    }
+    val_need(mut p, "ON")?
+    let _ = val_take(mut p, "TEMPORARY")
+    val_name(mut p)?
+    if val_matches(p, "COLUMN") { val_teradata_stats_column(mut p)? }
+}
+
+priv fn val_teradata_stats_column(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    if val_matches(p, "(") { val_ddl_exprs(mut p)? }
+    else {
+        if val_matches(p, "ON") { fail val_expected(p, "a column name") }
+        val_name(mut p)?
+        while val_matches(p, ",") && !(val_next(p) is "COLUMN" | "INDEX" | "UNIQUE") {
+            p.i += 1
+            val_name(mut p)?
+        }
+    }
+    if val_take(mut p, "AS") { val_ident(mut p)? }
+}
+
+// A BTEQ conditional introduces another dot command. Never resolve a file
+// name or treat its contents as part of this document.
+priv fn val_teradata_bteq(mut p: ValParser) fails { ValError } {
+    p.i += 1
+    if val_take(mut p, "IF") {
+        if !(val_key(p) is "ERRORCODE" | "ACTIVITYCOUNT" | "ERRORLEVEL" | "SYSTEMRETURNCODE") {
+            fail val_expected(p, "a BTEQ status variable")
+        }
+        p.i += 1
+        if !(val_key(p) is "=" | "<>" | "!=" | ">" | "<" | ">=" | "<=") {
+            fail val_expected(p, "a comparison operator")
+        }
+        p.i += 1
+        val_uint(mut p)?
+        val_need(mut p, "THEN")?
+        val_need(mut p, ".")?
+    }
+    if val_take(mut p, "RUN") {
+        val_need(mut p, "FILE")?
+        val_need(mut p, "=")?
+        if val_kind(p, "string") { p.i += 1 }
+        else {
+            let _ = val_take(mut p, "/")
+            val_name(mut p)?
+            while val_key(p) is "/" | "-" {
+                p.i += 1
+                val_name(mut p)?
+            }
+        }
+    } else if val_take(mut p, "QUIT") || val_take(mut p, "EXIT") {
+        if val_kind(p, "number") { val_uint(mut p)? }
+        else { let _ = val_take(mut p, "ERRORCODE") }
+    } else if val_take(mut p, "GOTO") || val_take(mut p, "LABEL") { val_ident(mut p)? }
+    else if !val_take(mut p, "LOGOFF") { fail val_expected(p, "a BTEQ command") }
+}

@@ -1,0 +1,93 @@
+namespace flowscope
+
+// PostgreSQL's ColId accepts unreserved and column-name keywords. Type
+// and function names form a separate category, usable as calls but not
+// as unquoted relation, CTE, window or column names.
+priv fn val_pg_type_function_word(p: ValParser) -> bool {
+    val_kind(p, "word") && (val_key(p) is "AUTHORIZATION" | "BINARY" | "COLLATION" |
+        "CONCURRENTLY" | "CROSS" | "CURRENT_SCHEMA" | "FREEZE" | "FULL" | "ILIKE" |
+        "INNER" | "IS" | "ISNULL" | "JOIN" | "LEFT" | "LIKE" | "NATURAL" | "NOTNULL" |
+        "OUTER" | "OVERLAPS" | "RIGHT" | "SIMILAR" | "TABLESAMPLE" | "VERBOSE")
+}
+
+// PostgreSQL splits column-name keywords into ordinary names (e.g.
+// INTEGER) and names with special built-in productions (e.g. EXTRACT).
+// Both are legal columns. Only the latter can be unqualified calls.
+priv fn val_pg_column_only_word(p: ValParser) -> bool {
+    val_kind(p, "word") && (val_key(p) is
+        "BETWEEN" | "BIGINT" | "BIT" | "BOOLEAN" | "CHAR" | "CHARACTER" | "DEC" | "DECIMAL" |
+        "EXISTS" | "FLOAT" | "GROUPING" | "INOUT" | "INT" | "INTEGER" | "INTERVAL" | "NATIONAL" |
+        "NCHAR" | "NONE" | "NUMERIC" | "OUT" | "PRECISION" | "REAL" | "ROW" | "SETOF" |
+        "SMALLINT" | "TIME" | "TIMESTAMP" | "VALUES" | "VARCHAR" | "XMLATTRIBUTES" | "XMLNAMESPACES")
+}
+
+priv fn val_pg_column_word(p: ValParser) -> bool {
+    val_pg_column_only_word(p) || val_kind(p, "word") && (val_key(p) is
+        "COALESCE" | "EXTRACT" | "GREATEST" | "JSON" | "JSON_ARRAY" | "JSON_ARRAYAGG" |
+        "JSON_EXISTS" | "JSON_OBJECT" | "JSON_OBJECTAGG" | "JSON_QUERY" | "JSON_SCALAR" |
+        "JSON_SERIALIZE" | "JSON_TABLE" | "JSON_VALUE" | "LEAST" | "MERGE_ACTION" | "NORMALIZE" |
+        "NULLIF" | "OVERLAY" | "POSITION" | "SUBSTRING" | "TREAT" | "TRIM" | "XMLCONCAT" |
+        "XMLELEMENT" | "XMLEXISTS" | "XMLFOREST" | "XMLPARSE" | "XMLPI" | "XMLROOT" |
+        "XMLSERIALIZE" | "XMLTABLE")
+}
+
+// SQLFluff permits a function named for a clause in scalar positions.
+// Only reconsider a bare word at the start of a projected expression.
+// A row count following a complete projection keeps its normal grammar.
+priv fn val_pg_lint_clause_name(p: ValParser) -> bool {
+    if !p.lint_extensions || p.dialect != "postgres" || p.i == 0 ||
+        !(val_key(p) is "OFFSET" | "FETCH" | "WINDOW") { return false }
+    let prior = p.t[p.i - 1].upper
+    if prior is "SELECT" | "ALL" | "DISTINCT" | "," { return val_next(p) is "(" | "+" | "-" }
+    val_next_is(p, "(") && ((prior is "(" | "+" | "-" | "*" | "/" | "WHERE") ||
+        prior == "BY" && p.i >= 2 && p.t[p.i - 2].word("ORDER"))
+}
+
+// Test the unqualified function name before consuming it. Scalar-only
+// constructs such as ROW(...), ARRAY(...) and EXISTS(...) have their
+// own productions outside the function grammar.
+priv fn val_pg_call_name(p: ValParser) -> bool {
+    if val_kind(p, "quoted") { return p.t[p.i].text.len() > 2 }
+    if !val_kind(p, "word") || val_pg_column_only_word(p) { return false }
+    !val_pg_reserved(p) || val_pg_lint_clause_name(p) || (val_key(p) is "CAST" | "CURRENT_TIME" | "CURRENT_TIMESTAMP" |
+        "LOCALTIME" | "LOCALTIMESTAMP")
+}
+
+priv fn val_pg_colid(mut p: ValParser) fails { ValError } {
+    if val_pg_type_function_word(p) { fail val_expected(p, "identifier") }
+    val_pg_ident(mut p)?
+}
+
+// BareColLabel has a different exclusion list. These keywords can
+// introduce another clause, complete a type, or qualify an interval.
+// An explicit AS permits a keyword label, including any of these.
+priv fn val_pg_label_reserved(p: ValParser) -> bool {
+    // Preserve document boundaries for a following SELECT or block END.
+    if (val_key(p) is "SELECT" | "END") && !(val_next(p) is "FROM" | ",") { return true }
+    val_kind(p, "word") && (val_key(p) is "ARRAY" | "AS" | "CHAR" | "CHARACTER" |
+        "CREATE" | "DAY" | "EXCEPT" | "FETCH" | "FILTER" | "FOR" | "FROM" | "GRANT" |
+        "GROUP" | "HAVING" | "HOUR" | "INTERSECT" | "INTO" | "LIMIT" | "MINUTE" |
+        "MONTH" | "OFFSET" | "ON" | "ORDER" | "OVER" | "OVERLAPS" | "PRECISION" |
+        "RETURNING" | "SECOND" | "TO" | "UNION" | "VARYING" | "WHERE" | "WINDOW" |
+        "WITH" | "WITHIN" | "WITHOUT" | "YEAR")
+}
+
+// PostgreSQL calls in FROM can use function keywords and the scalar
+// CAST and current-time syntax. A plain name uses ColId instead.
+priv fn val_pg_source_name(mut p: ValParser, only: bool = false) fails { ValError } {
+    let call = !only && val_next_is(p, "(")
+    if call {
+        if !val_pg_call_name(p) { fail val_expected(p, "a table function") }
+    } else if !(val_matches(p, "TABLE") && !only && !val_next_is(p, ".")) && val_reserved_relation(p) {
+        // SQLGlot and SQLFluff also use an unqualified TABLE as a
+        // placeholder relation in otherwise ordinary SELECT statements.
+        fail val_expected(p, "a relation name")
+    }
+    val_pg_ident(mut p, true)?
+    let parts: u64 = 1
+    while val_take(mut p, ".") {
+        val_pg_ident(mut p, true)?
+        parts += 1
+    }
+    if parts > 3 && (only || !val_matches(p, "(")) { fail val_expected(p, "at most three relation name components") }
+}

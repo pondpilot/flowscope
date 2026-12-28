@@ -1,0 +1,50 @@
+namespace flowscope
+
+test "PG01 excludes concurrent and unique index operations and spans each DDL command" {
+    let code = "LINT_PG_001"
+    let options = r#"{"postgres.excessive_locks":{"force_enable":true}}"#
+    for command in [
+        "CREATE INDEX IF NOT EXISTS idx ON t (id, (payload ->> 'CONCURRENTLY'))",
+        "DROP INDEX IF EXISTS s.idx",
+        "REINDEX (VERBOSE) TABLE t",
+        "REFRESH MATERIALIZED VIEW s.mv",
+    ] {
+        let prefix = "-- λ\n"
+        let sql = "$prefix$command; -- trailing\n"
+        let issues = lint_test_findings(sql, "postgres", code, options)?
+        assert issues.len() == 1 && issues[0].autofix.is_none()
+        assert issues[0].span == .Some(Span { start: prefix.len(), end: prefix.len() + command.len() })
+        assert lint_test_findings(sql, "redshift", code, options)?.is_empty()
+    }
+    for sql in [
+        "CREATE UNIQUE INDEX idx ON t (x)",
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx ON t (x)",
+        "DROP INDEX CONCURRENTLY idx",
+        "REINDEX TABLE CONCURRENTLY t",
+        "REFRESH MATERIALIZED VIEW CONCURRENTLY v",
+        "SELECT 'DROP INDEX idx'; -- REINDEX TABLE t",
+    ] {
+        assert lint_test_findings(sql, "postgres", code, options)?.is_empty()
+    }
+}
+
+test "PG02 distinguishes direct foreign keys from column, uniqueness and validation actions" {
+    let code = "LINT_PG_002"
+    let options = r#"{"postgres.not_valid_foreign_key":{"force_enable":true}}"#
+    let start = "ALTER TABLE s.t ADD CONSTRAINT fk FOREIGN KEY (k) REFERENCES b (id)"
+    let second = ", ADD FOREIGN KEY (other) REFERENCES c (id) NOT VALID"
+    for sql in [start.clone(), "$start$second", "ALTER TABLE s.t ADD FOREIGN KEY (k) REFERENCES b(id)",
+        "ALTER TABLE s.t * ADD FOREIGN KEY (k) REFERENCES b(id)"] {
+        let issues = lint_test_findings("$sql;", "postgres", code, options)?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: 0, end: sql.len() })
+        assert issues[0].autofix.is_none()
+    }
+    for sql in [
+        "$start NOT VALID; ALTER TABLE s.t VALIDATE CONSTRAINT fk;",
+        "ALTER TABLE s.t ADD COLUMN k INT REFERENCES b(id)",
+        "ALTER TABLE s.t ADD CONSTRAINT fk UNIQUE (k)",
+        "ALTER TABLE s.t ADD COLUMN k INT, ADD FOREIGN KEY (k) REFERENCES b(id)",
+    ] {
+        assert lint_test_findings(sql, "postgres", code, options)?.is_empty()
+    }
+}

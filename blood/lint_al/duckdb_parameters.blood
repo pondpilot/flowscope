@@ -1,0 +1,39 @@
+namespace flowscope
+
+// A comment or whitespace can separate a DuckDB marker from its
+// name or positional index. Treat it as one value while walking
+// aliases and references, just like a compact parameter. A name such
+// as FROM can otherwise split a projection or become an alias. Keep
+// the source span, including the gap, so adjacent edits stay literal.
+priv fn al_rf_duck_parameters(doc: LintInput) -> Option<LintInput> {
+    if doc.dialect != "duckdb" { return .None }
+    let t = doc.tokens
+    let first = t.len()
+    for i in 0..t.len() {
+        if i + 1 < t.len() && (val_duck_named_marker(t.view_of(), i) ||
+            (t[i].text is "$" | "?") && t[i + 1].kind == "number") { first = i; break }
+    }
+    if first >= t.len() { return .None }
+    let input = doc.clone()
+    let index: u64 = 0
+    let skip = false
+    for token in move std.mem.take(mut input.tokens) {
+        let i = index
+        index += 1
+        if skip { skip = false; continue }
+        if i >= first && i + 1 < t.len() && (token.text is "$" | "?") {
+            let p = ValParser { t: t.view_of(), i, sql: doc.sql, dialect: "duckdb" }
+            if val_duck_split_parameter(p) && val_duck_parameter_valid(p) && token.end <= t[i + 1].start &&
+                t[i + 1].end <= doc.sql.len() && doc.sql.is_char_boundary(token.start) &&
+                doc.sql.is_char_boundary(t[i + 1].end) {
+                token.end = t[i + 1].end
+                token.text = doc.sql[token.start..token.end].clone()
+                token.upper = upper(token.text)
+                token.kind = "string"
+                skip = true
+            }
+        }
+        input.tokens.push(move token)
+    }
+    .Some(move input)
+}

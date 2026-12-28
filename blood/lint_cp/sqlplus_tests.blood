@@ -1,0 +1,12 @@
+namespace flowscope
+
+test "Oracle distinguishes a typed declaration from an untyped assignment" {
+    let typed = "declare n number := 1; begin null; end;\n/"
+    let assignment = "declare acc := 1; begin null; end;\n/"
+    assert cp_test_upper(typed, "oracle")? == "declare N number := 1; begin null; end;\n/"
+    assert cp_test_upper(assignment, "oracle")? == "DECLARE ACC := 1; begin null; end;\n/"
+    assert cp_test_fixed(typed, cp_object_issues(typed, "oracle")?, "LINT_CP_001") ==
+        "DECLARE n number := 1; BEGIN NULL; END;\n/"
+    assert cp_test_fixed(assignment, cp_object_issues(assignment, "oracle")?, "LINT_CP_001") ==
+        "declare acc := 1; BEGIN NULL; END;\n/"
+}

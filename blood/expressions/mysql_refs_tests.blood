@@ -1,0 +1,46 @@
+namespace flowscope
+
+test "MySQL variable reads and assignment targets do not refer to physical columns" {
+    for dialect in ["mysql", "mariadb"] {
+        for variable in ["@v", "@@session.sql_mode", "@@global.max_connections", "@@version", "@'東'", "@`col`"] {
+            assert expr_test_refs(variable, dialect).is_empty()
+            assert expr_test_refs("COALESCE($variable, s.a)", dialect) == ["s.a"]
+        }
+        assert expr_test_refs("@v := s.a + @other", dialect) == ["s.a"]
+        assert expr_test_refs("`@v` + s.`@other`", dialect) == ["@v","s.@other"]
+        let sql = "SELECT @v := s.a AS x, @@session.sql_mode AS y, s.`@real` AS z FROM src s"
+        assert extract_tables(parse_sql_with_dialect(sql, dialect)?) == ["src"]
+        let ctx = query_test_context(dialect)
+        let _ = query_test_sql(mut ctx, sql)
+        assert query_source_flow(ctx, "src", "a", "x") && query_source_flow(ctx, "src", "@real", "z")
+        assert !(ctx.nodes.any { n => n.qualified_name == .Some("src.@v") || n.qualified_name == .Some("@@session.sql_mode") })
+        let scalar = query_test_context(dialect)
+        let _ = query_test_sql(mut scalar, "SELECT @v := (SELECT a FROM src)")
+        assert scalar.tracker.consumed.map { r => r.canonical.clone() } == ["src"]
+    }
+}
+
+test "MariaDB omitted database in column references preserves the source and field" {
+    for expr in [".s.a", ".s . a", ".s.`a`", "(.s.a)"] {
+        let sql = "SELECT $expr FROM .src s"
+        assert extract_tables(parse_sql_with_dialect(sql, "mariadb")?) == [".src"]
+        let ctx = query_test_context("mariadb")
+        let columns = query_test_sql(mut ctx, sql)
+        assert columns.len() == 1 && columns[0].name == "a"
+        assert query_source_flow(ctx, "src", "a", "a")
+    }
+    for name in ["1","select","current_date","true","null"] {
+        let sql = "SELECT .s.$name FROM src s"
+        check_val_accept(sql, "mariadb")
+        assert expr_test_refs(".s.$name", "mariadb") == ["s.$name"]
+    }
+    assert expr_test_refs(".t.a + .t.b", "mariadb") == ["t.a","t.b"]
+    for prefix in ["-", "+", "!", "~", "NOT ", "BINARY "] {
+        check_val_accept("SELECT $prefix.s.a FROM .src s", "mariadb")
+        assert expr_test_refs("$prefix.s.a", "mariadb") == ["s.a"]
+    }
+    for field in [".t", ".t.*", ".t.a.b", ".t.a()", ".t. SELECT"] {
+        check_val_error("SELECT $field FROM t", "mariadb", "sql parser error")
+    }
+    check_val_error("SELECT .t.a FROM t", "mysql", "sql parser error")
+}

@@ -1,0 +1,241 @@
+namespace flowscope
+
+// SQL/JSON takes expressions separated by keywords. Dialects with
+// ordinary positional JSON functions keep the normal call parser.
+priv fn val_sql_json_dialect(dialect: str) -> bool {
+    dialect_family(dialect) is "postgres" | "oracle" | "trino" | "ansi" | "db2" | "flink" | "exasol"
+}
+
+// JSON is an ordinary Trino routine name unless FORMAT JSON occurs
+// in its own argument, outside any nested calls.
+priv fn val_trino_json_routine(t: [Token], open: u64, name: str) -> bool {
+    if name is "JSON_ARRAYAGG" | "JSON_OBJECTAGG" { return true }
+    if name != "JSON" { return false }
+    let depth = t[open].depth + 1
+    for i in open + 1..t.len() {
+        if t[i].depth < depth { break }
+        if t[i].depth == depth && t[i].word("FORMAT") && val_at(t, i + 1) == "JSON" { return false }
+    }
+    true
+}
+
+priv fn val_json_format(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "FORMAT") { return }
+    val_need(mut p, "JSON")?
+    if val_take(mut p, "ENCODING") {
+        if !(val_key(p) is "UTF8" | "UTF16" | "UTF32") {
+            fail val_expected(p, "UTF8, UTF16 or UTF32")
+        }
+        p.i += 1
+    }
+}
+
+priv fn val_json_passing(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "PASSING") { return }
+    loop {
+        val_expr(mut p)?
+        val_json_format(mut p)?
+        val_need(mut p, "AS")?
+        if p.dialect == "trino" { val_trino_ident(mut p)? }
+        else { val_ident(mut p)? }
+        if !val_take(mut p, ",") { break }
+    }
+}
+
+priv fn val_json_wrapper(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "WITH") || val_take(mut p, "WITHOUT") {
+        if (p.dialect != "trino" || p.t[p.i - 1].word("WITH")) &&
+            (val_key(p) is "CONDITIONAL" | "UNCONDITIONAL") { p.i += 1 }
+        let _ = val_take(mut p, "ARRAY")
+        val_need(mut p, "WRAPPER")?
+    }
+    if val_take(mut p, "KEEP") || val_take(mut p, "OMIT") {
+        val_need(mut p, "QUOTES")?
+        if val_take(mut p, "ON") {
+            val_need(mut p, "SCALAR")?
+            val_need(mut p, "STRING")?
+        }
+    }
+}
+
+priv fn val_json_returning(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "RETURNING") { return }
+    if p.dialect == "mysql" && !p.lint_extensions { val_mysql_cast_target(mut p)?; return }
+    let start = p.i
+    val_type(mut p)?
+    if val_in_family(p, "mysql") {
+        if p.t[start].upper is "CHAR" | "CHARACTER" { val_character_set(mut p)? }
+    } else { val_json_format(mut p)? }
+}
+
+priv fn val_json_lookup(mut p: ValParser, name: u64) fails { ValError } {
+    let exists = p.t[name].word("JSON_EXISTS")
+    let query = p.t[name].word("JSON_QUERY")
+    let mysql = val_in_family(p, "mysql")
+    val_need(mut p, "(")?
+    val_expr(mut p)?
+    // SQLFluff also treats RETURNING as an identifier in a single
+    // argument. Leave the native two-argument path and handlers intact.
+    if p.lint_extensions && (p.dialect is "mysql" | "doris") && p.t[name].word("JSON_VALUE") {
+        if p.t[p.i - 1].word("RETURNING") && val_take(mut p, ")") { return }
+        if val_take(mut p, "RETURNING") {
+            if val_kind(p, "word") && val_next_is(p, "(") && val_builtin_type(p.t, p.i, p.dialect) {
+                val_type(mut p)?
+            } else {
+                let mask = rf_dialect_bit(p.dialect) << 32
+                if !val_kind(p, "word") || val_matches(p, "RETURNING") || (rf_keyword_mask(RF_KEYWORDS, val_key(p)) & mask) != 0 {
+                    fail val_expected(p, "a result type")
+                }
+                p.i += 1
+            }
+            val_need(mut p, ")")?
+            return
+        }
+    }
+    if val_in_family(p, "mssql") {
+        // JSON_QUERY can return the whole document without a path. Only
+        // an explicit path accepts the SQL Server array wrapper.
+        if query && val_take(mut p, ")") { return }
+        val_need(mut p, ",")?
+        val_expr(mut p)?
+        if query && val_take(mut p, "WITH") {
+            val_need(mut p, "ARRAY")?
+            val_need(mut p, "WRAPPER")?
+        } else if !query && val_take(mut p, "RETURNING") { val_type(mut p)? }
+        val_need(mut p, ")")?
+        return
+    }
+    if !mysql { val_json_format(mut p)? }
+    val_need(mut p, ",")?
+    if p.dialect == "mysql" && !p.lint_extensions { val_mysql_json_path(mut p)? }
+    else if p.dialect == "trino" {
+        if !val_plain_literal(p) && !(val_kind(p, "string") && val_key(p).starts_with("U&'")) {
+            fail val_expected(p, "a string literal")
+        }
+        p.i += 1
+        val_uescape(mut p)?
+        if val_take(mut p, "AS") { val_trino_ident(mut p)? }
+    } else { val_expr(mut p)? }
+    if !mysql { val_json_passing(mut p)? }
+    if p.dialect == "trino" && !query && !exists {
+        if val_take(mut p, "RETURNING") { val_type(mut p)? }
+    } else if !exists { val_json_returning(mut p)? }
+    if query { val_json_wrapper(mut p)? }
+    // Oracle allows ON ERROR followed by ON EMPTY. Track the two
+    // independently so a repeated clause still fails at its target.
+    let empty = false
+    let error = false
+    let value_handler = !exists || p.dialect == "oracle"
+    loop {
+        match val_key(p) {
+            "ERROR" => p.i += 1,
+            "TRUE" | "FALSE" | "UNKNOWN" if exists => p.i += 1,
+            "NULL" if value_handler => p.i += 1,
+            "DEFAULT" if value_handler && !(p.dialect == "trino" && query) => {
+                p.i += 1
+                if p.dialect == "mysql" && !p.lint_extensions { val_mysql_json_default(mut p)? }
+                else { val_expr(mut p)? }
+            },
+            "EMPTY" if query => {
+                p.i += 1
+                if val_key(p) is "ARRAY" | "OBJECT" { p.i += 1 }
+                else if p.dialect == "trino" { fail val_expected(p, "ARRAY or OBJECT") }
+            },
+            _ => break,
+        }
+        val_need(mut p, "ON")?
+        if value_handler && !empty && (!error || !(p.dialect is "trino" | "mysql") || p.lint_extensions) &&
+            val_take(mut p, "EMPTY") { empty = true }
+        else if !error && val_take(mut p, "ERROR") { error = true }
+        else { fail val_expected(p, "a valid ON EMPTY or ON ERROR clause") }
+    }
+    val_need(mut p, ")")?
+}
+
+// In Trino an empty constructor allows RETURNING type but no null
+// policy. RETURNING and ABSENT can also be input column names.
+priv fn val_json_constructor_end(p: ValParser) -> bool {
+    if val_matches(p, ")") { return true }
+    if p.dialect == "trino" {
+        return val_matches(p, "RETURNING") && p.i + 1 < p.t.len() && p.t[p.i + 1].ident() &&
+            !(val_next(p) is "VALUE" | "ABSENT" | "NULL" | "FORMAT" | "RETURNING")
+    }
+    (val_key(p) is "RETURNING" | "ABSENT") || val_has_pair(p, "NULL", "ON")
+}
+
+priv fn val_json_constructor(mut p: ValParser, name: u64) fails { ValError } {
+    let object = p.t[name].upper is "JSON_OBJECT" | "JSON_OBJECTAGG"
+    let aggregate = p.t[name].upper is "JSON_ARRAYAGG" | "JSON_OBJECTAGG"
+    let mssql = val_in_family(p, "mssql")
+    val_need(mut p, "(")?
+    // SQL Server allows a null policy without a key-value pair. An
+    // empty array call instead follows the ordinary routine grammar.
+    let empty_object = object && aggregate && mssql &&
+        (val_matches(p, ")") || p.dialect == "mssql" && (val_key(p) is "NULL" | "ABSENT") && val_next_is(p, "ON"))
+    if !aggregate && !object && !mssql && p.dialect != "trino" && (val_key(p) is "SELECT" | "WITH") {
+        val_query(mut p)?
+    } else if !empty_object && (aggregate || !val_json_constructor_end(p)) {
+        loop {
+            if object { val_json_member(mut p, aggregate)? }
+            else if mssql { val_mssql_scalar(mut p)? }
+            else { val_expr(mut p)? }
+            if !mssql { val_json_format(mut p)? }
+            if aggregate || !val_take(mut p, ",") { break }
+            if mssql && !object && (val_key(p) is "ABSENT" | "NULL") && val_next_is(p, "ON") { break }
+        }
+    }
+    if aggregate && !object && val_pair(mut p, "ORDER", "BY") { val_order_list(mut p)? }
+    if val_take(mut p, "NULL") || val_take(mut p, "ABSENT") {
+        val_need(mut p, "ON")?
+        val_need(mut p, "NULL")?
+    }
+    if mssql {
+        if val_take(mut p, "RETURNING") { val_need(mut p, "JSON")? }
+    } else {
+        if object && p.dialect != "oracle" && (p.dialect != "trino" || (val_key(p) is "WITH" | "WITHOUT")) {
+            val_unique_keys(mut p)?
+        }
+        val_json_returning(mut p)?
+    }
+    if p.dialect == "oracle" {
+        let _ = val_take(mut p, "STRICT")
+        if object { val_unique_keys(mut p)? }
+    }
+    val_need(mut p, ")")?
+    if !aggregate { return }
+    if !mssql || p.lint_extensions { val_call_suffix(mut p, false)? }
+    else if val_take(mut p, "OVER") {
+        // The ordering of JSON_ARRAYAGG belongs inside the call.
+        val_need(mut p, "(")?
+        if val_pair(mut p, "PARTITION", "BY") {
+            val_mssql_scalar(mut p)?
+            while val_take(mut p, ",") { val_mssql_scalar(mut p)? }
+        }
+        val_need(mut p, ")")?
+    }
+}
+
+priv fn val_json_member(mut p: ValParser, aggregate: bool) fails { ValError } {
+    if val_in_family(p, "mssql") {
+        val_mssql_scalar(mut p)?
+        val_need(mut p, ":")?
+        val_mssql_scalar(mut p)?
+        return
+    }
+    if p.dialect == "oracle" && (val_matches(p, "*") ||
+        (val_next_is(p, ".") && val_at(p.t, p.i + 2) == "*")) {
+        let _ = val_argument_expr(mut p)?
+        return
+    }
+    let key = !(val_next(p) is ":" | "VALUE" | "IS" | "," | ")") && val_take(mut p, "KEY")
+    // Stop above the JSON path operator so key:value cannot swallow
+    // the value's identifier before the member separator is checked.
+    if p.dialect == "trino" { val_expr(mut p)? }
+    else { val_subexpr(mut p, 21)? }
+    if val_take(mut p, ":") || val_take(mut p, "VALUE") || (p.dialect == "oracle" && val_take(mut p, "IS")) {
+        val_expr(mut p)?
+    } else if key || (aggregate && p.dialect == "postgres") ||
+        (!val_in_family(p, "postgres") && p.dialect != "oracle") {
+        fail val_expected(p, "VALUE or :")
+    }
+}

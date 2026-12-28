@@ -1,0 +1,116 @@
+namespace flowscope
+
+// A one-column table function can use its relation alias as a field
+// name. WITH ORDINALITY adds a generated counter, independent of the
+// argument expression and of other tables in the FROM list.
+priv fn rel_single_value(mut ctx: Context, t: Vec<Token>, first: u64, close: u64, end: u64, alias: Option<u64>) {
+    let refs = if first == close { [] } else { rel_expansion_sources(mut ctx, t, first, close + 1, false) }
+    let ordered = close + 2 < end && t[close + 1].word("WITH") && t[close + 2].word("ORDINALITY")
+    let name = if t[first].word("COLLATION") { "pg_collation_for" } else { lower(t[first].text) }
+    let table = name.clone()
+    let fields: Vec<str> = []
+    if alias is .Some(index) {
+        rel_subquery_alias(mut ctx, t, alias)
+        table = projection_alias_name(t[index], ctx.reg.dialect)
+        if ctx.reg.dialect == "postgres" { name = table.clone() }
+        fields = rel_alias_columns(t, index + 1, end, ctx.reg.dialect)
+    } else if t[first].word("CAST") {
+        // PostgreSQL can derive a CAST label from the expression or
+        // target type. There is no column named after the CAST keyword.
+        return
+    }
+    if !fields.is_empty() { name = fields[0].clone() }
+    column_bind_alias(mut ctx, .Some(table.clone()), name, refs.clone())
+    column_bind_alias(mut ctx, .None, name, move refs)
+    if ordered {
+        let index = if fields.len() > 1 { fields[1].clone() } else { "ordinality" }
+        column_bind_alias(mut ctx, .Some(table), index, [])
+        column_bind_alias(mut ctx, .None, index, [])
+    }
+}
+
+// Spark permits the same generator as a table function or a LATERAL
+// VIEW. Both forms expose generated position fields separately from the
+// elements supplied by the input expression.
+priv fn rel_generator_fields(mut ctx: Context, t: Vec<Token>, first: u64, end: u64, alias: Option<u64>,
+                             move columns: Vec<str>) {
+    let position = t[first].upper is "POSEXPLODE" | "POSEXPLODE_OUTER"
+    let explode = position || t[first].upper is "EXPLODE" | "EXPLODE_OUTER"
+    let fields = if explode && first + 2 < end {
+        rel_map_columns(mut ctx, t, first + 2, end - 1, false)
+    } else { [] }
+    let refs = if fields.is_empty() { rel_expansion_sources(mut ctx, t, first, end, false) } else { [] }
+    if columns.is_empty() && explode {
+        if position { columns.push("pos") }
+        let map = !fields.is_empty()
+        if !map && refs.len() == 1 && resolve_column(ctx, refs[0]) is .Some(owner) &&
+            schema_lookup_column_type(ctx.reg, owner.canonical, refs[0].column) is .Some(kind) {
+            map = upper(kind).starts_with("MAP")
+        }
+        if map { columns.push("key"); columns.push("value") }
+        else if position && ctx.reg.dialect == "hive" { columns.push("val") }
+        else { columns.push("col") }
+    }
+    let qualifier: Option<str> = if alias is .Some(at) {
+        rel_subquery_alias(mut ctx, t, alias)
+        .Some(expr_identifier_name(t, at, ctx.reg.dialect))
+    } else { .None }
+    let index: u64 = 0
+    for name in columns {
+        let sources = if position { [] } else if index < fields.len() { fields[index].clone() }
+            else { refs.clone() }
+        if qualifier.is_some() { column_bind_alias(mut ctx, qualifier, name, sources.clone()) }
+        column_bind_alias(mut ctx, .None, name, move sources)
+        if position { position = false } else { index += 1 }
+    }
+}
+
+// PostgreSQL's record readers can declare an anonymous typed field list
+// after AS. Those fields come from the JSON argument even when a second
+// table in this scope could supply an unqualified name.
+priv fn rel_expanding_call(mut ctx: Context, t: Vec<Token>, first: u64, close: u64,
+                           after: u64, end: u64, alias: Option<u64>) -> bool {
+    let family = dialect_family(ctx.reg.dialect)
+    let function = t[first].upper
+    let spark = (family is "databricks" | "hive") &&
+        function is "EXPLODE" | "EXPLODE_OUTER" | "POSEXPLODE" | "POSEXPLODE_OUTER"
+    let record = family == "postgres" &&
+        function is "JSON_TO_RECORD" | "JSON_TO_RECORDSET" | "JSONB_TO_RECORD" | "JSONB_TO_RECORDSET"
+    if !spark && !record { return false }
+    let open = if alias is .Some(index) { expr_identifier_end(t, index, end, ctx.reg.dialect, true) }
+        else if after < end && t[after].word("AS") { after + 1 } else { after }
+    let columns = rel_alias_columns(t, open, end, ctx.reg.dialect)
+    if record && columns.is_empty() { return false }
+    rel_generator_fields(mut ctx, t, first, close + 1, alias, move columns)
+    true
+}
+
+// A Hive or Spark LATERAL VIEW binds the columns of one generator to
+// its argument. Later views can use those columns in declaration order.
+priv fn rel_lateral_views(mut ctx: Context, t: Vec<Token>, start: u64, end: u64) {
+    let dialect = ctx.reg.dialect.clone()
+    if !(dialect_family(dialect) is "hive" | "databricks") { return }
+    let p = ValParser { t: t.view_of()[..end], i: start, sql: "", dialect }
+    while val_pair(mut p, "LATERAL", "VIEW") {
+        let _ = val_take(mut p, "OUTER")
+        let first = p.i
+        if (try val_expr(mut p)).is_err() { return }
+        let stop = p.i
+        let alias: Option<u64> = .None
+        if val_key(p) != "AS" && p.i < end {
+            let index = p.i
+            if dialect == "sparksql" {
+                if (try val_spark_static_identifier(mut p)).is_err() { return }
+            } else if (try val_name(mut p)).is_err() { return }
+            alias = .Some(index)
+        }
+        let _ = val_take(mut p, "AS")
+        let columns: Vec<str> = []
+        while p.i < end && !(val_key(p) == "LATERAL" && val_next(p) == "VIEW") {
+            columns.push(expr_identifier_name(t, p.i, dialect))
+            p.i = expr_identifier_end(t, p.i, end, dialect, true)
+            if !val_take(mut p, ",") { break }
+        }
+        rel_generator_fields(mut ctx, t, first, stop, alias, move columns)
+    }
+}

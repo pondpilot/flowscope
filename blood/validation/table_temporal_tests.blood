@@ -1,0 +1,98 @@
+namespace flowscope
+
+test "system time versions stay attached to the correct table and alias" {
+    check_val_accept("SELECT id FROM t AS a FOR SYSTEM_TIME AS OF CAST('2019-01-01' AS TIMESTAMP)", "bigquery")
+    check_val_accept("SELECT id FROM t FOR SYSTEM TIME AS OF CURRENT_TIMESTAMP AS a", "bigquery")
+    check_val_accept("SELECT * FROM orders o JOIN products FOR SYSTEM_TIME AS OF o.ts AS p ON o.pid=p.id", "flink")
+    for dialect in ["mssql", "fabric", "mariadb"] {
+        check_val_accept("SELECT * FROM t FOR SYSTEM_TIME BETWEEN '2020' AND '2025' AS a JOIN u FOR SYSTEM_TIME ALL AS b ON a.id=b.id", dialect)
+        check_val_accept("SELECT * FROM t FOR SYSTEM_TIME FROM '2020' TO '2023'", dialect)
+        check_val_error("SELECT * FROM t FOR SYSTEM_TIME FROM '2020' TO WHERE", dialect, "Expected: a time travel value")
+        check_val_error("SELECT * FROM t FOR SYSTEM_TIME BETWEEN '2020' AND", dialect, "Expected: an expression")
+    }
+    check_val_accept("SELECT * FROM t FOR SYSTEM_TIME AS OF pivot(now) JOIN u USING (id)", "mssql")
+    check_val_accept("SELECT * FROM t FOR SYSTEM_TIME CONTAINED IN (@start,@end)", "mssql")
+    check_val_error("SELECT * FROM t FOR SYSTEM_TIME CONTAINED IN (@start)", "mssql", "Expected: ,")
+    check_val_error("SELECT * FROM t FOR SYSTEM_TIME ALL", "bigquery", "Expected: AS")
+    check_val_error("SELECT * FROM t FOR SYSTEM_TIME AS OF 1 a FOR SYSTEM_TIME AS OF 2", "bigquery", "Expected: UPDATE, found: SYSTEM_TIME")
+}
+
+test "time travel anchors and Delta version suffixes are dialect-specific" {
+    for dialect in ["trino", "presto", "athena", "dune"] {
+        check_val_accept("SELECT id FROM a FOR VERSION AS OF 'tag' AS x JOIN b FOR TIMESTAMP AS OF CURRENT_TIMESTAMP - INTERVAL '1' DAY AS y ON x.id=y.id", dialect)
+        check_val_error("SELECT * FROM t FOR VERSION OF 1", dialect, "Expected: AS")
+    }
+    check_val_accept("SELECT * FROM sales SUBPARTITION(p) SAMPLE (10) AS OF SCN :n s", "oracle")
+    check_val_accept("SELECT * FROM sales AS OF TIMESTAMP SYSTIMESTAMP - INTERVAL '1' HOUR s", "oracle")
+    check_val_accept("SELECT * FROM t VERSION AS OF date_add(current_date, -1)", "hive")
+    check_val_accept("SELECT * FROM t@v123 a JOIN db.t@20190101000000000 b ON a.id=b.id", "sparksql")
+    check_val_accept("SELECT * FROM t VERSION AS OF '123' AS old", "sparksql")
+    check_val_accept("SELECT * FROM t VERSION AS OF '1.2'", "sparksql")
+    check_val_accept("SELECT * FROM t VERSION AS OF 'tag'", "sparksql")
+    check_val_accept("SELECT * FROM t VERSION AS OF ''", "sparksql")
+    check_val_error("SELECT * FROM t VERSION AS OF 1.2", "sparksql", "Expected: a version number or string")
+    check_val_error("SELECT * FROM t VERSION AS OF '1.2'", "databricks", "Expected: a numeric Delta version")
+    check_val_error("SELECT * FROM t VERSION AS OF 1.2", "databricks", "invalid digit found in string")
+    check_val_error("SELECT * FROM t VERSION AS OF ''", "databricks", "Expected: a numeric Delta version")
+    check_val_accept("SELECT * FROM t TIMESTAMP AS OF current_date() TABLESAMPLE (10 PERCENT) AS s", "databricks")
+    check_val_error("SELECT * FROM sales AS OF 12", "oracle", "Expected: TIMESTAMP")
+    check_val_error("SELECT * FROM t@vABC", "sparksql", "Expected: a Delta version or timestamp")
+    check_val_error("SELECT * FROM t@123", "databricks", "Expected: a Delta version or timestamp")
+}
+
+test "Snowflake CHANGES, time points and semantic fields have bounded options" {
+    check_val_accept(r"SELECT * FROM t CHANGES (INFORMATION => APPEND_ONLY) BEFORE (STATEMENT => 'id') END (TIMESTAMP => $endtime)", "snowflake")
+    check_val_accept("SELECT * FROM t CHANGES (INFORMATION => DEFAULT) AT (OFFSET => -60*5)", "snowflake")
+    check_val_accept("SELECT * FROM SEMANTIC_VIEW(s METRICS sum(t.x)+t.y AS amount, t.count n DIMENSIONS t.d dt WHERE t.x > 0)", "snowflake")
+    check_val_error("SELECT * FROM t CHANGES (INFORMATION => DEFAULT)", "snowflake", "Expected: AT or BEFORE")
+    check_val_error("SELECT * FROM t CHANGES (INFORMATION => ALL) AT (OFFSET => 1)", "snowflake", "Expected: APPEND_ONLY")
+    check_val_error("SELECT * FROM t AT (UNKNOWN => 1)", "snowflake", "Expected: a time travel parameter")
+    check_val_error("SELECT * FROM t AT (OFFSET => )", "snowflake", "Expected: an expression")
+}
+
+test "historical prefixes also name Snowflake table aliases" {
+    for name in ["AT", "BEFORE", "END", "CHANGES"] {
+        check_val_accept("SELECT * FROM foo $name", "snowflake")
+        check_val_accept("SELECT * FROM foo $name(col)", "snowflake")
+        check_val_accept("SELECT * FROM foo $name(x,y) JOIN bar ON bar.id = $name.x", "snowflake")
+    }
+    check_val_accept("SELECT * FROM t AT (timestamp)", "snowflake")
+    check_val_error("SELECT * FROM t BEFORE ()", "snowflake", "Expected: a time travel parameter")
+    check_val_error("SELECT * FROM t BEFORE (STATEMENT => )", "snowflake", "Expected: an expression")
+    check_val_error("SELECT * FROM t AT (col,)", "snowflake", "Expected: identifier")
+}
+
+test "Snowflake stage paths, file options and positional fields coexist" {
+    check_val_accept(r"SELECT t.$1, t.$2 FROM @catalog.mystage/file.csv(FILE_FORMAT=>fmt, PATTERN=>'.*') AS t", "snowflake")
+    check_val_accept("SELECT * FROM @~/dir/events.gz (PATTERN => 'x', FILE_FORMAT => db.s.fmt) t", "snowflake")
+    check_val_accept("SELECT * FROM @ns.%t/path", "snowflake")
+    check_val_accept("SELECT * FROM '@ext/location' (FILE_FORMAT => 'csv')", "snowflake")
+    check_val_accept("SELECT * FROM TABLE('t') TABLESAMPLE BERNOULLI (20.3)", "snowflake")
+    check_val_error("SELECT * FROM @stage(PATTERN => 'a', PATTERN => 'b')", "snowflake", "Expected: a unique FILE_FORMAT or PATTERN")
+    check_val_error("SELECT * FROM @stage(PATTERN => name)", "snowflake", "Expected: a string literal")
+    check_val_error("SELECT * FROM @stage(FILE_FORMAT = 'csv')", "snowflake", "Expected: =>")
+}
+
+test "DuckDB time travel follows the alias and takes exactly one argument" {
+    check_val_accept("SELECT * FROM t AT (VERSION => 2)", "duckdb")
+    check_val_accept("SELECT * FROM t AS a AT (VERSION => 3) JOIN s AS b AT (TIMESTAMP => now() - INTERVAL '1' WEEK) ON a.id=b.id", "duckdb")
+    check_val_error("SELECT * FROM t AT (VERSION = 1)", "duckdb", "Expected: =>")
+    check_val_error("SELECT * FROM t AT (UNKNOWN => 1)", "duckdb", "Expected: TIMESTAMP")
+    check_val_error("SELECT * FROM t AT (VERSION => 3) AS a", "duckdb", "end of statement, found: AS")
+    check_val_error("SELECT * FROM t AT (VERSION => 1) AT (VERSION => 2)", "duckdb", "end of statement, found: AT")
+}
+
+test "Dremio snapshot and timestamp selectors precede aliases" {
+    check_val_accept("SELECT * FROM t AT SNAPSHOT '123' AS a", "dremio")
+    check_val_accept("SELECT * FROM t AT TIMESTAMP '2024-01-01 12:00:00'", "dremio")
+    check_val_error("SELECT * FROM t AT SNAPSHOT", "dremio", "Expected: a string literal")
+    check_val_error("SELECT * FROM t AT SNAPSHOT '123'", "postgres", "end of statement, found: SNAPSHOT")
+}
+
+test "Snowflake implicit change intervals are scoped to REFRESH USING" {
+    check_val_accept("CREATE DYNAMIC TABLE dt (id NUMBER) REFRESH_MODE=CUSTOM_INCREMENTAL REFRESH USING (INSERT INTO SELF SELECT id FROM src CHANGES())", "snowflake")
+    check_val_accept("CREATE DYNAMIC TABLE dt (id NUMBER) REFRESH_MODE=CUSTOM_INCREMENTAL REFRESH USING (MERGE INTO SELF t USING (SELECT id FROM src CHANGES(INFORMATION=>DEFAULT)) s ON t.id=s.id WHEN MATCHED THEN DELETE)", "snowflake")
+    check_val_error("SELECT * FROM src CHANGES()", "snowflake", "Expected: INFORMATION")
+    check_val_error("INSERT INTO dst SELECT * FROM src CHANGES(INFORMATION=>DEFAULT)", "snowflake", "Expected: AT or BEFORE")
+    check_val_error("CREATE DYNAMIC TABLE dt (id NUMBER) REFRESH_MODE=CUSTOM_INCREMENTAL REFRESH USING (INSERT INTO SELF SELECT id FROM src CHANGES()); SELECT * FROM src CHANGES()", "snowflake", "Expected: INFORMATION")
+}

@@ -1,0 +1,301 @@
+namespace flowscope
+
+test "ClickHouse operator spellings do not change as operands or quoted labels" {
+    let sql = "select like x, regexp 'label' from t where x regexp 'pattern' and x like 'v'"
+    let issues = cp_object_issues(sql, "clickhouse")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT like x, regexp 'label' FROM t WHERE x REGEXP 'pattern' AND x LIKE 'v'"
+}
+
+test "Digit-leading identifier findings never rewrite native numbers" {
+    let trino = "select int 0x409, date 0o77, f(date 0b11), int 1e2 from t"
+    let issues = cp_object_issues(trino, "trino")?
+    for n in ["0x409", "0o77", "0b11"] {
+        let start = trino.find(n)?
+        assert issues.any { issue => issue.code == "LINT_CP_002" && issue.autofix.is_none() &&
+            issue.span == .Some(Span { start, end: start + n.len() }) }
+    }
+    assert cp_test_fixed(trino, issues, "LINT_CP_002") ==
+        "select INT 0x409, DATE 0o77, f(DATE 0b11), int 1e2 from T"
+    assert cp_test_fixed(trino, issues, "LINT_CP_005") == trino.replace("int 1e2", "INT 1e2")
+    assert cp_test_upper_aliases(trino, "trino")?.len() == 2
+    let mysql = "select int 1e2, date 1e2, char 0x10 from t"
+    let aliases = cp_test_upper_aliases(mysql, "mysql")?
+    assert aliases.len() == 2
+    assert !aliases.any { issue => issue.autofix.is_some() }
+    assert aliases[0].span == .Some(Span { start: 11, end: 14 })
+}
+
+test "PostgreSQL XML and JSON expression heads accept catalog literal types" {
+    let sql = "select xmlparse(content user 'q'), json_object('k' value custom 123), user from t"
+    let issues = cp_object_issues(sql, "postgres")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("user 'q'", "USER 'q'").replace("custom", "CUSTOM")
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") ==
+        "select XMLPARSE(content user 'q'), JSON_OBJECT('k' value custom 123), USER from t"
+}
+
+test "Flink interval casts split the first precision call from the unit range" {
+    let sql = "select cast(x as interval day(5) to second(6)), cast(y as interval year(4) to month) from t"
+    let issues = cp_object_issues(sql, "flink")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT cast(x AS interval day(5) TO SECOND(6)), cast(y AS interval year(4) TO MONTH) FROM t"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") ==
+        "select CAST(x as interval DAY(5) to second(6)), CAST(y as interval YEAR(4) to month) from t"
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("interval", "INTERVAL")
+}
+
+test "Databricks raw and binary strings do not supply values to an earlier literal type" {
+    let sql = "select f(date r'abc'), f(int X'AB'), f(varchar 3), f(varchar(3) 's') from t"
+    let issues = cp_object_issues(sql, "databricks")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select f(DATE r'abc'), f(INT X'AB'), f(VARCHAR 3), f(varchar(3) 's') from T"
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("varchar(3)", "VARCHAR(3)")
+}
+
+test "T-SQL resolves whole select items as typed constants and nested operands as expressions" {
+    let sql = "select int 1, f(int 1), numeric(6,2) 1, f(numeric(6,2) 1) from t"
+    let issues = cp_object_issues(sql, "mssql")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") == "select int 1, f(INT 1), numeric(6,2) 1, f(numeric(6,2) 1) from T"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == "select int 1, F(int 1), numeric(6,2) 1, F(NUMERIC(6,2) 1) from t"
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") == "select INT 1, f(int 1), NUMERIC(6,2) 1, f(numeric(6,2) 1) from t"
+}
+
+test "T-SQL typed literals preserve bracketed schema qualifiers and parameters after TOP" {
+    let sql = "select [kind] 1, z.[name] true, [z].kind 1 from t"
+    let issues = cp_object_issues(sql, "mssql")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") == "select [KIND] 1, z.[NAME] true, [z].KIND 1 from t"
+    assert cp_test_fixed(sql, issues, "LINT_CP_004") == sql.replace("true", "TRUE")
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") == sql.replace("from t", "from T")
+    let params = "select distinct top (2) int @v, custom @p, x + int true from t"
+    let typed = cp_object_issues(params, "mssql")?
+    assert cp_test_fixed(params, typed, "LINT_CP_005") == "select distinct top (2) INT @v, CUSTOM @p, x + int true from t"
+    assert cp_test_alias_scope(params, "mssql", "column_aliases")? == params.replace("true", "TRUE")
+}
+
+test "User-defined literal types can occur in function arguments" {
+    let sql = "select f(custom 1), f(t.kind true), f(genre(8,2) 1) from t"
+    for dialect in ["ansi", "postgres", "duckdb"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_005") == "select f(CUSTOM 1), f(t.KIND true), f(GENRE(8,2) 1) from t"
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") == sql.replace("from t", "from T")
+    }
+}
+
+test "Nested composite and spatial types preserve the dialect's type segments" {
+    let trino = "select f(row 123), f(map 123), f(row true) from t"
+    assert cp_test_fixed(trino, cp_object_issues(trino, "trino")?, "LINT_CP_001") ==
+        "SELECT f(ROW 123), f(MAP 123), f(ROW true) FROM t"
+    let athena = "select f(row(2) 123), f(row(3) 'v'), row() 'alias' from t"
+    assert cp_test_fixed(athena, cp_object_issues(athena, "athena")?, "LINT_CP_005") ==
+        "select f(ROW(2) 123), f(ROW(3) 'v'), row() 'alias' from t"
+    let spark = "select f(geometry(any) 123), f(geography(4326) true) from t"
+    let issues = cp_object_issues(spark, "databricks")?
+    assert cp_test_fixed(spark, issues, "LINT_CP_005") ==
+        "select f(GEOMETRY(any) 123), f(GEOGRAPHY(4326) true) from t"
+    assert cp_test_fixed(spark, issues, "LINT_CP_001") ==
+        "SELECT f(geometry(ANY) 123), f(geography(4326) true) FROM t"
+}
+
+test "An independent string prefix owns its payload in a function" {
+    let sql = "select f(int n'Q'), f(numeric(8,2) n'X') from t"
+    for dialect in ["ansi", "postgres", "duckdb"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") == "select f(INT n'Q'), f(numeric(8,2) n'X') from T"
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") == "select F(int n'Q'), F(NUMERIC(8,2) n'X') from t"
+        assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("n'", "N'")
+    }
+}
+
+test "MySQL date constructors distinguish numeric bit strings from bare prefix names" {
+    let sql = "select date 123, time 0x10, timestamp b'10', date x'F0' from t"
+    for dialect in ["mysql", "mariadb", "doris", "starrocks"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_001") == "SELECT DATE 123, TIME 0x10, TIMESTAMP b'10', DATE x'F0' FROM t"
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") == sql.replace("from t", "from T")
+    }
+    let prefix = "select f(date x'1'), f(time b'2'), f(time x'AB') from t"
+    assert cp_test_upper(prefix, "mysql")? == "select f(DATE X'1'), f(TIME B'2'), f(time x'AB') from T"
+}
+
+test "An infix at sign leaves identifiers on both sides of the operator" {
+    let sql = "select int @v, f(date @v), t.kind @ v from t"
+    for dialect in ["postgres", "redshift"] {
+        assert cp_test_upper(sql, dialect)? == "select INT @V, f(DATE @V), T.KIND @ V from T"
+    }
+}
+
+test "Frame words in a projection are independent of window frame clauses" {
+    let sql = "select row + 2, x range, sum(x) over (order by y rows between 1 preceding and current row) from t"
+    let issues = cp_object_issues(sql, "ansi")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT row + 2, x range, sum(x) OVER (ORDER BY y ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select ROW + 2, X RANGE, sum(X) over (order by Y rows between 1 preceding and current row) from T"
+    assert cp_test_alias_scope(sql, "ansi", "column_aliases")? == sql.replace("range", "RANGE")
+    let labels = "select row true, range false from t"
+    assert cp_test_alias_scope(labels, "databricks", "column_aliases")? == "select row TRUE, range FALSE from t"
+    let duck = "select struct(x), struct_pack(a:=1), s.struct(x) from t"
+    assert cp_test_upper(duck, "duckdb")? == "select STRUCT(X), struct_pack(A:=1), s.struct(X) from T"
+}
+
+test "Literal type parameters follow each dialect's datatype grammar" {
+    let sql = "select int(5) 's', decimal(5) 's', varchar(5) 's' from t"
+    for dialect in ["databricks", "sparksql", "exasol"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("int", "INT")
+        assert cp_test_fixed(sql, issues, "LINT_CP_005") ==
+            "select int(5) 's', DECIMAL(5) 's', VARCHAR(5) 's' from t"
+    }
+    let soql = "select money(3) 's', name false from tbl"
+    let typed = cp_object_issues(soql, "soql")?
+    assert cp_test_fixed(soql, typed, "LINT_CP_005") == "select MONEY(3) 's', NAME false from tbl"
+    assert cp_test_fixed(soql, typed, "LINT_CP_004") == soql.replace("false", "FALSE")
+}
+
+test "Unsupported type parameters leave the preceding name as a function" {
+    let sql = "select int(3) 'v', json(2) 'v', decimal(8,2) 'v' from t"
+    for dialect in ["trino", "athena"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("int", "INT").replace("json", "JSON")
+        assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("decimal", "DECIMAL")
+    }
+    let nested = "select f(int(3) 'v'), f(json(2) 'v'), f(decimal(8,2) 'v') from t"
+    let hive = cp_object_issues(nested, "hive")?
+    assert cp_test_fixed(nested, hive, "LINT_CP_003") ==
+        "select F(INT(3) 'v'), F(JSON(2) 'v'), F(decimal(8,2) 'v') from t"
+    assert cp_test_fixed(nested, hive, "LINT_CP_005") == nested.replace("decimal", "DECIMAL")
+    let row = "select row(5) 'label' from t"
+    assert cp_test_fixed(row, cp_object_issues(row, "athena")?, "LINT_CP_005") == row.replace("row", "ROW")
+    let empty = "select row() 'label' from t"
+    assert cp_test_fixed(empty, cp_object_issues(empty, "athena")?, "LINT_CP_003") == empty.replace("row", "ROW")
+    let spatial = "select geography(any) 'point', geometry(4326) 'line', geometry(x) 'label' from t"
+    let issues = cp_object_issues(spatial, "databricks")?
+    assert cp_test_fixed(spatial, issues, "LINT_CP_001") ==
+        "SELECT geography(ANY) 'point', geometry(4326) 'line', geometry(x) 'label' FROM t"
+    assert cp_test_fixed(spatial, issues, "LINT_CP_005") ==
+        "select GEOGRAPHY(any) 'point', GEOMETRY(4326) 'line', geometry(x) 'label' from t"
+    assert cp_test_fixed(spatial, issues, "LINT_CP_003") == spatial.replace("geometry(x)", "GEOMETRY(x)")
+}
+
+test "Signed typed literals do not change arithmetic after ordinary functions" {
+    let bq = "select array(3)+2, numeric(3) + 2, range(4) 's' from t"
+    let issues = cp_object_issues(bq, "bigquery")?
+    assert cp_test_fixed(bq, issues, "LINT_CP_005") == "select ARRAY(3)+2, numeric(3) + 2, RANGE(4) 's' from t"
+    assert cp_test_fixed(bq, issues, "LINT_CP_003") == bq.replace("numeric", "NUMERIC")
+    let exasol = "select int + 2, int(3) - 2, x + 2 from t"
+    assert cp_test_fixed(exasol, cp_object_issues(exasol, "exasol")?, "LINT_CP_005") ==
+        "select INT + 2, int(3) - 2, x + 2 from t"
+}
+
+test "Typed constants use the datatype policy while ordinary identifiers and constructor functions stay separate" {
+    let sql = "select int, int '3', int(col), date, date '2021-03-05', x as date from t"
+    let issues = cp_object_issues(sql, "ansi")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT int, int '3', int(col), date, DATE '2021-03-05', x AS date FROM t"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select INT, int '3', int(COL), DATE, date '2021-03-05', X as DATE from T"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("int(col)", "INT(col)")
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("int '3'", "INT '3'")
+    let values = "select foo 'v', f(x) 'a', int 1, boolean true, text null"
+    let typed = cp_object_issues(values, "ansi")?
+    assert cp_test_fixed(values, typed, "LINT_CP_005") == "select FOO 'v', f(x) 'a', INT 1, BOOLEAN true, TEXT null"
+    assert cp_test_fixed(values, typed, "LINT_CP_004") == values.replace("true", "TRUE").replace("null", "NULL")
+}
+
+test "Qualified datatype literals protect the schema and report UTF-8 spans for only the type name" {
+    let sql = "select 'é', app.foo 'Value', sch.custom(3) 'AbCd', x as foo from t\r\n"
+    let issues = cp_object_issues(sql, "ansi")?
+    let types = issues.filter { issue => issue.code == "LINT_CP_005" }
+    assert types.len() == 2
+    for i in 0..types.len() {
+        let key = if i == 0 { "foo" } else { "custom" }
+        let start = sql.find(key)?
+        let span = Span { start, end: start + key.len() }
+        assert types[i].span == .Some(span)
+        let .Some(fix) = types[i].autofix else { fail NotFound {} }
+        assert fix.edits.len() == 1 && fix.edits[0].span == span
+    }
+    assert cp_test_fixed(sql, types, "LINT_CP_005") ==
+        "select 'é', app.FOO 'Value', sch.CUSTOM(3) 'AbCd', x as foo from t\r\n"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select 'é', app.foo 'Value', sch.custom(3) 'AbCd', X as FOO from T\r\n"
+}
+
+test "Dialect literal grammars distinguish quoted aliases from declared type names" {
+    let sql = "select string 'alias', foo 'name', float '1', int '2' from t"
+    let trino = cp_object_issues(sql, "trino")?
+    assert cp_test_fixed(sql, trino, "LINT_CP_002") == "select STRING 'alias', FOO 'name', FLOAT '1', int '2' from T"
+    assert cp_test_fixed(sql, trino, "LINT_CP_005") == sql.replace("int", "INT")
+    let spark = "select int '2', varchar 'alias', varchar(8) 'txt', timestamp_ntz '2020-01-01 00:00:00'"
+    for dialect in ["databricks", "sparksql"] {
+        let issues = cp_object_issues(spark, dialect)?
+        assert cp_test_fixed(spark, issues, "LINT_CP_002") == spark.replace("varchar '", "VARCHAR '")
+        assert cp_test_fixed(spark, issues, "LINT_CP_005") == spark.replace("int", "INT").replace("varchar(", "VARCHAR(")
+        assert cp_test_fixed(spark, issues, "LINT_CP_001") == spark.replace("select", "SELECT").replace("timestamp_ntz", "TIMESTAMP_NTZ")
+    }
+    let mysql = "select x 'alias', date '2020-01-01', datetime 'tag', int 'label' from t"
+    for dialect in ["mysql", "mariadb"] {
+        let issues = cp_object_issues(mysql, dialect)?
+        assert cp_test_fixed(mysql, issues, "LINT_CP_002") == "select X 'alias', date '2020-01-01', DATETIME 'tag', int 'label' from T"
+        assert cp_test_fixed(mysql, issues, "LINT_CP_001") == "SELECT x 'alias', DATE '2020-01-01', datetime 'tag', int 'label' FROM t"
+        assert !issues.any { issue => issue.code == "LINT_CP_005" }
+    }
+}
+
+test "Temporal types use the constructor grammar for each dialect and preserve literal payloads" {
+    let sql = "select date '2023-01-01', time '12:30:00', timestamp '2001-01-01 12:00:00'"
+    let sqlite = cp_object_issues(sql, "sqlite")?
+    assert cp_test_fixed(sql, sqlite, "LINT_CP_005") == "select date '2023-01-01', TIME '12:30:00', TIMESTAMP '2001-01-01 12:00:00'"
+    assert cp_test_fixed(sql, sqlite, "LINT_CP_001") == sql.replace("select date", "SELECT DATE")
+    let oracle = "$sql, json_object(key 'name' value col) from dual"
+    assert cp_test_fixed(oracle, cp_object_issues(oracle, "oracle")?, "LINT_CP_005") ==
+        "select DATE '2023-01-01', TIME '12:30:00', TIMESTAMP '2001-01-01 12:00:00', json_object(key 'name' value col) from dual"
+    let zones = "select timestamp with time zone '2020-01-01 12:30:00+00', double precision '3.4', char 'A'"
+    assert cp_test_fixed(zones, cp_object_issues(zones, "ansi")?, "LINT_CP_005") ==
+        "select TIMESTAMP WITH TIME ZONE '2020-01-01 12:30:00+00', DOUBLE PRECISION '3.4', CHAR 'A'"
+    let bq = "select int64 '2', date '2021-01-01', date \"2021-01-01\""
+    assert cp_test_fixed(bq, cp_object_issues(bq, "bigquery")?, "LINT_CP_005") ==
+        "select INT64 '2', date '2021-01-01', DATE \"2021-01-01\""
+}
+
+test "Boolean alias spellings stay distinct from typed values and predicate literals" {
+    let sql = "select x as true, bool false, boolean true, x is false from t"
+    for dialect in ["databricks", "snowflake"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_002") == "select X as TRUE, BOOL FALSE, boolean true, X is false from T"
+        assert cp_test_fixed(sql, issues, "LINT_CP_004") == "select x as true, bool false, boolean TRUE, x is FALSE from t"
+        assert cp_test_fixed(sql, cp_test_upper_aliases(sql, dialect)?, "LINT_CP_002") ==
+            "select x as TRUE, bool FALSE, boolean true, x is false from t"
+    }
+}
+
+test "Vertica temporal expressions and direct sort keys have different roles" {
+    let sql = "select date, t.time, timestamp, x as date from t where time > current_time order by date, timestamp desc"
+    assert cp_test_upper(sql, "vertica")? ==
+        "select date, T.TIME, timestamp, X as DATE from T where time > current_time order by DATE, TIMESTAMP desc"
+    let operands = "select position(varbinary 'a' in varbinary 'abc'), extract(date from t.ts) from t"
+    let issues = cp_object_issues(operands, "vertica")?
+    assert cp_test_fixed(operands, issues, "LINT_CP_005") == operands.replace("varbinary", "VARBINARY")
+    assert cp_test_fixed(operands, issues, "LINT_CP_001") ==
+        "SELECT position(varbinary 'a' IN varbinary 'abc'), extract(DATE FROM t.ts) FROM t"
+}
+
+test "Type parameters accept expressions only in grammars that allow them" {
+    let sql = "select f(x) 'tag', f(3) 'tag', count(*) as total from t"
+    for dialect in ["mssql", "teradata"] {
+        let issues = cp_object_issues(sql, dialect)?
+        assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("f(", "F(")
+        assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("count", "COUNT")
+    }
+    let ansi = cp_object_issues(sql, "ansi")?
+    assert cp_test_fixed(sql, ansi, "LINT_CP_005") == sql.replace("f(3)", "F(3)")
+    assert cp_test_fixed(sql, ansi, "LINT_CP_003") == sql.replace("f(x)", "F(x)").replace("count", "COUNT")
+}
+
+test "Boolean operators and SELECT modifiers do not introduce alias positions" {
+    let xor = "select true xor false, false or true"
+    assert cp_test_fixed(xor, cp_object_issues(xor, "mysql")?, "LINT_CP_004") == "select TRUE xor FALSE, FALSE or TRUE"
+    let top = "select top (1) null, flag is true from events"
+    assert cp_test_fixed(top, cp_object_issues(top, "mssql")?, "LINT_CP_004") ==
+        "select top (1) NULL, flag is TRUE from events"
+}

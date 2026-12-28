@@ -1,0 +1,42 @@
+namespace flowscope
+
+test "SQLFluff accepts a terminal ClickHouse override without its definition only for lint" {
+    let config = fix_config(["LINT_LT_001"])
+    let prefix = "CREATE DATABASE db TABLE OVERRIDE t (id UInt32)"
+    check_val_accept("CREATE DATABASE db TABLE OVERRIDE t (COLUMNS (id UInt32,))", "clickhouse")
+    for marker in ["TABLE OVERRIDE", "TABLE OVERRIDE tbl"] {
+        for end in ["", ";"] {
+            let sql = "$prefix  $marker$end"
+            assert (try parse_sql_with_dialect(sql, "clickhouse")).is_err()
+            let issues = lint_source(sql, "clickhouse", config, .None)
+            assert !fix_errors(issues, "PARSE_ERROR")
+            let fixed = fix_sql(sql, "clickhouse", config, FixOptions {})
+            assert fixed.sql == "$prefix $marker$end"
+            assert (try parse_sql_with_dialect(fixed.sql, "clickhouse")).is_err()
+            assert !fix_sql(fixed.sql, "clickhouse", config, FixOptions {}).changed
+        }
+    }
+    for suffix in ["TABLE", "TABLE OVERRIDE t (", "TABLE OVERRIDE t (id UInt32,)", "TABLE OVERRIDE t invalid"] {
+        assert fix_errors(lint_source("$prefix $suffix;", "clickhouse", config, .None), "PARSE_ERROR")
+    }
+}
+
+test "MySQL lint keeps a source-less INSERT inside its trigger and rejects partial sources" {
+    let config = fix_config(["LINT_LT_001"])
+    let prefix = "CREATE TRIGGER tr AFTER DELETE ON src FOR EACH ROW BEGIN DELETE FROM dst; "
+    for dialect in ["mysql", "mariadb"] {
+        for (before, tail) in [("", ""), ("", ";"), (prefix.clone(), "; END;")] {
+            let sql = "${before}INSERT  INTO dst$tail"
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+            assert !fix_errors(lint_source(sql, dialect, config, .None), "PARSE_ERROR")
+            let fixed = fix_sql(sql, dialect, config, FixOptions {})
+            assert fixed.sql == "${before}INSERT INTO dst$tail"
+            assert (try parse_sql_with_dialect(fixed.sql, dialect)).is_err()
+            assert !fix_sql(fixed.sql, dialect, config, FixOptions {}).changed
+        }
+        for bad in ["INSERT INTO", "INSERT INTO dst VALUES", "INSERT INTO dst SET", "REPLACE INTO dst"] {
+            assert fix_errors(lint_source("$bad;", dialect, config, .None), "PARSE_ERROR")
+            assert fix_errors(lint_source("$prefix$bad; END;", dialect, config, .None), "PARSE_ERROR")
+        }
+    }
+}

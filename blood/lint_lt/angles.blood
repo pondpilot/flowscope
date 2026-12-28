@@ -1,0 +1,298 @@
+namespace flowscope
+
+// In an expression, the shape of the literal matters. In particular
+// "array < array < x >> (y)" compares two columns to a shifted value.
+priv fn lt_angle_literal(t: [Token], open: u64, end: u64, dialect: str) -> bool {
+    if end >= t.len() { return false }
+    let kind = t[open - 1].upper
+    if t[end].text == "(" { return kind == "STRUCT" }
+    if t[end].text != "[" && t[end].kind != "string" { return false }
+    if kind != "ARRAY" || dialect == "bigquery" { return true }
+    if dialect == "starrocks" { return t[end].text == "[" }
+    if dialect == "flink" {
+        // With a bracketed value a bare column on the right of <
+        // wins over the type interpretation. Reserved type names cannot
+        // be columns, while NULL and booleans can be scalar operands.
+        if t[end].kind == "string" || end != open + 3 { return true }
+        let word = t[open + 1].upper
+        return !(word is "NULL" | "TRUE" | "FALSE" | "CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_TIMESTAMP") &&
+            (rf_keyword_mask(RF_KEYWORDS, word) & (rf_dialect_bit(dialect) << 32)) != 0
+    }
+    if !(dialect_family(dialect) is "databricks" | "hive" | "trino") { return false }
+    // In these dialects an array literal requires a recognized element
+    // type. A declaration or cast can still use a catalog type.
+    let item = open + 1
+    while item + 1 < end && t[item].word("ARRAY") && t[item + 1].text == "<" { item += 2 }
+    item < end && val_builtin_type(t, item, dialect)
+}
+
+// Layout also scans individual lines. Recognize a declaration by the
+// column name (including ADD COLUMN IF NOT EXISTS) or SET DATA TYPE,
+// so ARRAY element constraints never become part of a cast or literal.
+priv fn lt_bigquery_schema(t: [Token], at: u64) -> bool {
+    if at >= 3 && t[at - 3].word("SET") && t[at - 2].word("DATA") && t[at - 1].word("TYPE") {
+        return true
+    }
+    if at == 0 || !t[at - 1].ident() || bigquery_reserved_word(t[at - 1].upper) { return false }
+    let start = lt_decl_prefix(t, at - 1)
+    start == 0 || (t[start - 1].upper is "(" | "," | "COLUMN")
+}
+
+// Validate the outer type once. An ARRAY or MAP column in a predicate
+// can be followed by a real comparison, even by a matching > later in
+// the same projection. A shared >> token can close two nested types.
+priv fn lt_angle(sql: str, tokens: [Token], i: u64, dialect: str, mut limit: u64, compact: bool = false) -> bool {
+    // BigQuery also accepts STRUCT<>. Only visitors that can consume
+    // both brackets at once opt in. The same spelling after a qualified
+    // column, as in t.struct<>x, remains a comparison.
+    let empty = compact && dialect == "bigquery" && tokens[i].text == "<>" && i > 0 && tokens[i - 1].word("STRUCT")
+    if !empty && !(tokens[i].text is "<" | ">" | ">>") { return false }
+    if i < limit { return true }
+    if i == 0 || (!empty && tokens[i].text != "<") || dialect == "generic" { return false }
+    if i > 1 && tokens[i - 2].text == "." { return false }
+    let kind = tokens[i - 1].upper
+    let table = kind == "TABLE" && dialect == "bigquery"
+    if !table && !val_angle_type(kind) { return false }
+    let p = ValParser { t: tokens, i: i - 1, sql, dialect }
+    let schema = dialect == "bigquery" && !table && lt_bigquery_schema(tokens, i - 1)
+    if table {
+        if (try val_bigquery_table_type(mut p)).is_err() { return false }
+    } else if dialect == "bigquery" {
+        // STRUCT fields may carry options even in SQLFluff's casts.
+        // Stop before constructor arguments, including numeric literals
+        // which can also be valid type parameters in declarations.
+        p.lint_extensions = true
+        if val_bigquery_angle_type(mut p, schema) ?? true { return false }
+    } else if (try val_type(mut p)).is_err() || p.i <= i + 1 { return false }
+    if !table && !schema && lt_operand_position(tokens, i - 1) && !(tokens[i - 2].upper is "::" | "RETURNING") &&
+        !lt_angle_literal(tokens, i, p.i, dialect) {
+        return false
+    }
+    limit = p.i
+    true
+}
+
+priv struct LtAngleRange {
+    priv end: u64 = 0
+    priv next: u64 = 0
+    priv parents: Vec<u64> = []
+}
+
+// An OPTIONS expression inside a field is ordinary SQL. Suspend the
+// enclosing schema until its matching parenthesis, so comparisons and
+// shifts stay operators and a cast can introduce an independent type.
+priv fn lt_angle_step(sql: str, t: [Token], i: u64, dialect: str, mut range: LtAngleRange) -> bool {
+    if dialect == "bigquery" {
+        if i < range.end && i > 0 && t[i].text == "(" && t[i - 1].word("OPTIONS") {
+            range.parents.push(range.end)
+            range.end = 0
+        } else if t[i].text == ")" && !range.parents.is_empty() {
+            let parent = range.parents[range.parents.len() - 1]
+            if t[i].depth == t[parent - 1].depth { range.end = range.parents.try_pop() ?? 0 }
+        }
+    }
+    lt_angle(sql, t, i, dialect, mut range.end, true)
+}
+
+// Compare a whole run of type closers by symbol count, independent of
+// whether the lexer returned > or >>. The two versions of the statement
+// are parsed independently. Cache the validated boundary on each side so
+// a type with many fields and a file with many casts both scan forwards.
+priv fn lt_angle_merge(sql: str, t: [Token], i: u64, dialect: str, mut range: LtAngleRange) -> Option<(u64, u64)> {
+    while range.next < i {
+        let at = range.next
+        range.next += 1
+        if lt_angle_step(sql, t, at, dialect, mut range) && dialect != "bigquery" {
+            range.next = range.end
+        }
+    }
+    if i >= range.end || t[i].depth != t[range.end - 1].depth { return .None }
+    let end = i
+    let symbols: u64 = 0
+    while end < range.end && (t[end].text is ">" | ">>") {
+        if end != i && !lt_whitespace(sql[t[end - 1].end..t[end].start]) { break }
+        symbols += t[end].text.len()
+        end += 1
+    }
+    // A trailing comparison after a cast is outside the validated type.
+    if symbols < 2 || (end < t.len() && t[end - 1].end == t[end].start &&
+        (t[end].text is ">" | ">>")) { return .None }
+    .Some((end, symbols))
+}
+
+// ARRAY contains its elements directly. STRUCT has a separate field
+// list, so spacing_within on the type applies to STRUCT and the opening
+// angle while its fields can stay multiline.
+@derive(Copy)
+priv struct LtAngleScope {
+    priv depth: u64 = 0
+    priv primitive_key: bool = false
+    priv typed: bool = false
+    priv structure: bool = false
+    priv body: LtSpace = .Single
+    priv after: LtSpace = .Single
+}
+
+priv struct LtAngles {
+    priv scopes: Vec<LtAngleScope> = []
+    priv after: LtSpace = .Single
+    priv split: bool = false
+    priv typed: bool = false
+    priv structure: bool = false
+    priv values: Vec<LtLiteralScope> = []
+    priv literal_start: u64 = 0
+    priv literal_end: u64 = 0
+    priv literal: LtSpace = .Tight
+}
+
+priv fn lt_angle_role(name: str, dialect: str) -> view str {
+    match name {
+        "ARRAY" if dialect != "flink" => "array_type",
+        "STRUCT" if dialect != "starrocks" => "struct_type",
+        "MAP" if dialect is "trino" | "athena" => "map_type",
+        "ROW" if dialect == "flink" => "row_data_type",
+        _ => "data_type",
+    }
+}
+
+priv fn lt_angle_style(name: str, dialect: str, styles: Map<str, LtStyle>) -> LtStyle {
+    let role = lt_angle_role(name, dialect)
+    let style = styles.lookup(role) ?? LtStyle {}
+    if role != "data_type" && styles.lookup("data_type") is .Some(parent) {
+        if style.before.is_none() { style.before = parent.before }
+        if style.after.is_none() { style.after = parent.after }
+        if lt_any_space(parent.within) || (dialect == "bigquery" && style.within.is_none()) {
+            style.within = parent.within
+        }
+    }
+    style
+}
+
+// Hive's x::ARRAY<T>[n] has an array accessor inside a sized type.
+// ARRAY<T>[n] in operand position instead constructs a typed literal.
+priv fn lt_typed_array(t: [Token], at: u64, limit: u64, dialect: str) -> bool {
+    dialect != "flink" && t[at].word("ARRAY") && limit < t.len() && t[limit].text == "[" &&
+        lt_operand_position(t, at) && t[at - 1].text != "::"
+}
+
+priv fn lt_angle_open(t: [Token], i: u64, limit: u64, dialect: str, styles: Map<str, LtStyle>,
+                      mut angles: LtAngles) -> LtSpace {
+    let a = t[i - 1]
+    let outer = angles.scopes.is_empty() || a.depth != angles.scopes[angles.scopes.len() - 1].depth
+    let inherited: LtSpace = if outer { .Single } else { angles.scopes[angles.scopes.len() - 1].body }
+    let typed = outer && lt_typed_array(t, i - 1, limit, dialect)
+    if outer {
+        angles.typed = typed
+        angles.structure = a.word("STRUCT") && limit < t.len() && t[limit].text == "(" &&
+            lt_operand_position(t, i - 1) && t[i - 2].text != "::"
+    }
+    let type_style = if typed { styles.lookup("array_type") ?? LtStyle {} } else {
+        lt_angle_style(a.upper, dialect, styles)
+    }
+    if typed && dialect == "bigquery" && type_style.after.is_none() {
+        type_style.after = (styles.lookup("data_type") ?? LtStyle {}).after
+    } else if outer && !typed && a.word("ARRAY") && limit < t.len() && t[limit].text == "[" &&
+        (dialect is "hive" | "impala") {
+        type_style.after = (styles.lookup("array_type") ?? LtStyle {}).after
+    }
+    if outer && (typed || angles.structure) && i > angles.literal_end {
+        let name = if typed { "typed_array_literal" } else { "typed_struct_literal" }
+        let literal = (styles.lookup(name) ?? LtStyle {}).within ?? .Tight
+        if literal is .Skip | .KeepInline {
+            lt_literal_inherit(t, limit, literal, mut angles)
+            inherited = literal
+        }
+    }
+    let role = lt_angle_role(a.upper, dialect)
+    let normal: LtSpace = if role is "array_type" | "struct_type" { .Join }
+        else if a.word("MAP") || dialect == "flink" || (a.word("TABLE") && dialect == "bigquery") ||
+            (a.word("UNIONTYPE") && (dialect is "hive" | "impala")) ||
+            (a.word("STRUCT") && dialect == "starrocks") { .Single } else { .Tight }
+    let within = if inherited is .Skip | .KeepInline { inherited } else { type_style.within ?? normal }
+    let schema = match role {
+        "struct_type" => styles.lookup("struct_type_schema") ?? LtStyle {},
+        "map_type" => styles.lookup("map_type_schema") ?? LtStyle {},
+        "array_type" if dialect is "trino" | "athena" => styles.lookup("array_type_schema") ?? LtStyle {},
+        _ => LtStyle {},
+    }
+    let content: LtSpace = if role == "array_type" { within }
+        else if role is "struct_type" | "map_type" { .Single } else { type_style.within ?? .Single }
+    let body = if within is .Skip | .KeepInline { within } else { schema.within ?? content }
+    let finish = styles.lookup("end_angle_bracket") ?? LtStyle {}
+    angles.scopes.push(LtAngleScope {
+        depth: a.depth, typed: angles.typed, structure: angles.structure,
+        body, after: finish.after ?? (schema.after ?? (type_style.after ?? .Single))
+        primitive_key: a.word("MAP") && (dialect is "hive" | "impala" | "trino" | "athena")
+    })
+    let before = (styles.lookup("start_angle_bracket") ?? LtStyle {}).before
+    if before.is_none() { before = schema.before }
+    if before.is_none() && role == "array_type" && (dialect is "trino" | "athena") {
+        before = (styles.lookup("array_type") ?? LtStyle {}).before
+    }
+    let after = (styles.lookup("keyword") ?? LtStyle {}).after ?? .Single
+    lt_combine_space(within, lt_combine_space(after, before ?? .Single))
+}
+
+// A single >> token closes two scopes. The gap between its characters
+// belongs to the outer scope just as it does for two separate > tokens.
+priv fn lt_angle_gap(t: [Token], i: u64, limit: u64, dialect: str, right: bool,
+                     styles: Map<str, LtStyle>, mut angles: LtAngles) -> LtSpace {
+    let a = t[i - 1]
+    let b = t[i]
+    angles.split = false
+    if right && (b.text is "<" | "<>") {
+        let gap = lt_angle_open(t, i, limit, dialect, styles, mut angles)
+        if b.text == "<>" {
+            let scope = angles.scopes.try_pop() ?? LtAngleScope {}
+            angles.after = scope.after
+        }
+        return gap
+    }
+    if right {
+        let inner = angles.scopes.try_pop() ?? LtAngleScope {}
+        angles.typed = inner.typed
+        angles.structure = inner.structure
+        let before = (styles.lookup("end_angle_bracket") ?? LtStyle {}).before ?? .Tight
+        let after = if a.text is ">" | ">>" | "<>" { angles.after }
+            else { lt_angle_scalar(a, dialect, styles, false, false) }
+        angles.after = inner.after
+        if b.text == ">>" && !angles.scopes.is_empty() {
+            let outer = angles.scopes.try_pop() ?? LtAngleScope {}
+            let inside = lt_combine_space(lt_combine_space(inner.after, before), outer.body)
+            angles.split = inside is .Single | .Inline
+            angles.after = outer.after
+        }
+        // Preserve the original token boundary of an empty field list.
+        // Joining < and > here would create a comparison token.
+        if dialect == "bigquery" && a.text == "<" { return .Skip }
+        return lt_combine_space(lt_combine_space(after, before), inner.body)
+    }
+    if a.text == "<" {
+        let scope = if angles.scopes.is_empty() { LtAngleScope {} } else { angles.scopes[angles.scopes.len() - 1] }
+        let body = scope.body
+        if !styles.is_empty() && lt_angle_element(t, i, dialect) {
+            body = lt_combine_space(body, lt_angle_scalar(b, dialect, styles, true, scope.primitive_key))
+        }
+        return lt_combine_space(body, (styles.lookup("start_angle_bracket") ?? LtStyle {}).after ?? .Tight)
+    }
+    let suffix: LtSpace = match b.text {
+        "[" if dialect == "flink" => .Single,
+        "[" if angles.typed => (styles.lookup("typed_array_literal") ?? LtStyle {}).within ?? .Tight,
+        "[" => (styles.lookup("sized_array_type") ?? LtStyle {}).within ?? .Tight,
+        "(" if angles.structure => (styles.lookup("typed_struct_literal") ?? LtStyle {}).within ?? .Tight,
+        "," | "(" | ")" | "]" => .Tight,
+        _ => .Single,
+    }
+    if b.text == "[" && !styles.is_empty() {
+        let before = (styles.lookup("start_square_bracket") ?? LtStyle {}).before
+        if !angles.typed && dialect != "flink" && before.is_none() {
+            before = (styles.lookup("array_accessor") ?? LtStyle {}).before
+        }
+        suffix = lt_combine_space(suffix, before ?? .Single)
+    } else if b.text == "(" && angles.structure && !styles.is_empty() {
+        suffix = lt_combine_space(suffix, (styles.lookup("start_bracket") ?? LtStyle {}).before ?? .Single)
+    } else if b.text == "," && !styles.is_empty() {
+        suffix = (styles.lookup("comma") ?? LtStyle {}).before ?? suffix
+    }
+    lt_combine_space(angles.after, suffix)
+}

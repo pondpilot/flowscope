@@ -1,0 +1,55 @@
+namespace flowscope
+
+// SEARCH and CYCLE declare output names outside the SELECT. Their
+// keys bind to the recursive result, never to the outer FROM clause.
+// Follow the validated CTE grammar so that names like "path" or "depth"
+// are visited even when an adjacent keyword has the same spelling.
+priv fn rf_cte_options(doc: LintInput, cte: CteRange, body: u64, rules: RfOptions, mut out: RfFindings) {
+    let t = doc.tokens
+    if rules.dialect is "duckdb" | "clickhouse" {
+        let key = cte.columns.end
+        if cte.columns.start < key { key += 1 }
+        if !am_pair(t, key, cte.query.start, "USING", "KEY") { return }
+        let open = key + 2
+        if open >= cte.query.start || t[open].text != "(" { return }
+        // DuckDB accepts aggregate state expressions, including aliases.
+        let block = RfBlock { scope: RfScope {
+            standalone: true, check_from: false, check_qualification: false, check_style: false,
+        } }
+        for (item, stop) in ddl_items(t, open, doc.dialect) {
+            if item < stop && stop < cte.query.start { rf_projection_item(doc, item, stop, rules, mut block, mut out) }
+        }
+        rf_visit_block(doc, rules, key, cte.query.start, block, mut out)
+        return
+    }
+    if dialect_family(rules.dialect) != "postgres" && !(rules.dialect is "oracle" | "mariadb") { return }
+    let p = ValParser { t: t.view_of()[..body], i: cte.query.end + 1, sql: doc.sql, dialect: rules.dialect }
+    if val_take(mut p, "SEARCH") {
+        p.i += 3 // DEPTH/BREADTH FIRST BY
+        while p.i < body && t[p.i].ident() {
+            rf_candidate(t[p.i], .Other, rules, mut out)
+            p.i += 1
+            if rules.dialect == "oracle" { val_order_options(mut p) }
+            if !val_take(mut p, ",") { break }
+        }
+        if val_take(mut p, "SET") && p.i < body {
+            rf_candidate(t[p.i], .Other, rules, mut out)
+            p.i += 1
+        }
+    }
+    if !val_take(mut p, "CYCLE") { return }
+    while p.i < body && t[p.i].ident() {
+        rf_candidate(t[p.i], .Other, rules, mut out)
+        p.i += 1
+        if !val_take(mut p, ",") { break }
+    }
+    // MariaDB CYCLE ends in RESTRICT with no flag or path.
+    if !val_take(mut p, "SET") || p.i >= body { return }
+    rf_candidate(t[p.i], .Other, rules, mut out)
+    p.i += 1
+    if val_take(mut p, "TO") {
+        if (try val_cycle_value(mut p)).is_err() || !val_take(mut p, "DEFAULT") ||
+            (try val_cycle_value(mut p)).is_err() { return }
+    }
+    if val_take(mut p, "USING") && p.i < body { rf_candidate(t[p.i], .Other, rules, mut out) }
+}

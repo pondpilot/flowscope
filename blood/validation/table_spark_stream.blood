@@ -1,0 +1,120 @@
+namespace flowscope
+
+// Look through a single group without speculatively parsing arguments.
+// Only the selected production parses its expressions and subqueries.
+priv fn val_spark_group_end(t: [Token], open: u64) -> u64 {
+    let i = open + 1
+    while i < t.len() && t[i].depth > t[open].depth { i += 1 }
+    if val_at(t, i) == ")" { i + 1 } else { t.len() }
+}
+
+// STREAM(t) and STREAM(f(...)) are streaming sources. STREAM(1),
+// STREAM(x, y) and STREAM((x)) call an ordinary function named STREAM.
+priv fn val_spark_wrapped_stream(p: ValParser) -> bool {
+    if p.dialect != "sparksql" || !val_matches(p, "STREAM") || !val_next_is(p, "(") { return false }
+    let i = p.i + 2
+    loop {
+        if i >= p.t.len() || !p.t[i].ident() { return false }
+        let clause = p.t[i].word("IDENTIFIER")
+        i += 1
+        if val_at(p.t, i) == "(" {
+            i = val_spark_group_end(p.t, i)
+            if !clause { return val_at(p.t, i) == ")" }
+            if val_at(p.t, i) == "(" { i = val_spark_group_end(p.t, i) }
+        }
+        if val_at(p.t, i) != "." { return val_at(p.t, i) == ")" }
+        i += 1
+    }
+}
+
+// A stream's multipart table name is static. A table-valued function
+// can have a computed name, or be named identifier itself.
+priv fn val_spark_stream_name(mut p: ValParser) fails { ValError } {
+    let first = p.i
+    loop {
+        if p.i >= p.t.len() || !p.t[p.i].ident() { fail val_expected(p, "a streaming source") }
+        if val_has_pair(p, "IDENTIFIER", "(") {
+            if p.i == first && val_at(p.t, val_spark_group_end(p.t, p.i + 1)) == "(" {
+                p.i += 1
+                val_spark_identifier_clause(mut p)?
+                return
+            }
+            if p.i == first && val_spark_literal_end(p.t, p.i) == p.t.len() &&
+                !(val_at(p.t, p.i + 2) is "?" | ":") {
+                p.i += 1
+                return
+            }
+        }
+        val_spark_static_part(mut p, true)?
+        if !val_take(mut p, ".") { return }
+    }
+}
+
+// Both FROM and AUTO CDC use this production. The caller owns the
+// alias, which in a CDC statement may be followed by a KEYS clause.
+priv fn val_spark_stream(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "STREAM")?
+    let grouped = val_take(mut p, "(")
+    val_spark_stream_name(mut p)?
+    let function = val_matches(p, "(")
+    if function { val_table_arguments(mut p, true)? }
+    if grouped { val_need(mut p, ")")? }
+    val_spark_source_suffix(mut p, true, function, grouped)?
+    p.spark_streaming = true
+}
+
+// WATERMARK and WATERMARK(x) can also be ordinary aliases. A DELAY OF
+// at the same depth distinguishes the clause from those names.
+priv fn val_spark_watermark_start(p: ValParser) -> bool {
+    if !val_matches(p, "WATERMARK") { return false }
+    let depth = p.t[p.i].depth
+    for i in p.i + 1..p.t.len() {
+        if p.t[i].depth < depth { return false }
+        if p.t[i].depth > depth { continue }
+        if p.t[i].word("DELAY") && val_at(p.t, i + 1) == "OF" { return true }
+        if p.t[i].upper is "," | ";" | "|>" | "JOIN" | "WHERE" | "UNION" | "INTERSECT" | "EXCEPT" { return false }
+    }
+    false
+}
+
+priv fn val_spark_watermark(mut p: ValParser, visit: Span -> ()) fails { ValError } {
+    p.i += 1
+    let start = p.i
+    val_spark_named_expr(mut p)?
+    visit(Span { start, end: p.i })
+    if !val_matches(p, "DELAY") || !val_next_is(p, "OF") {
+        // AS can itself be the implicit alias immediately before DELAY OF.
+        if val_matches(p, "AS") && !(val_next_is(p, "DELAY") && val_at(p.t, p.i + 2) == "OF") { p.i += 1 }
+        val_spark_static_identifier(mut p)?
+    }
+    val_need(mut p, "DELAY")?
+    val_need(mut p, "OF")?
+    if !val_matches(p, "INTERVAL") || !val_spark_interval(mut p, false, true)? {
+        fail val_expected(p, "a watermark delay interval")
+    }
+}
+
+// The cursor starts after the source name, call or parenthesized
+// relation and stops before the alias. Only expressions are visited,
+// never a property, source identifier or watermark label.
+priv fn val_spark_visit_suffix(mut p: ValParser, stream: bool, function: bool, grouped: bool,
+                               visit: Span -> ()) fails { ValError } {
+    if !function && (!grouped || stream) {
+        let changes = !grouped && val_matches(p, "CHANGES") && (stream || val_next_is(p, "FROM"))
+        if changes { val_spark_changes(mut p, stream, visit)? }
+        else if !stream { val_spark_temporal(mut p, visit)? }
+        if val_has_pair(p, "WITH", "(") {
+            p.i += 1
+            val_spark_property_list(mut p)?
+        }
+        if changes && !stream { return }
+    }
+    if stream {
+        if val_pair(mut p, "IDENTIFIED", "BY") { val_spark_raw_identifier(mut p)? }
+    } else if !function { val_table_sample(mut p)? }
+    if val_spark_watermark_start(p) { val_spark_watermark(mut p, visit)? }
+}
+
+priv fn val_spark_source_suffix(mut p: ValParser, stream: bool, function: bool, grouped: bool) fails { ValError } {
+    val_spark_visit_suffix(mut p, stream, function, grouped, { _ => () })?
+}

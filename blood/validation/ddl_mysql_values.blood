@@ -1,0 +1,124 @@
+namespace flowscope
+
+// opt_equal accepts the assignment operator too in the server grammars.
+priv fn val_mysql_equal(mut p: ValParser) {
+    if !val_take(mut p, "=") && (p.dialect is "mysql" | "mariadb") { let _ = val_take(mut p, ":=") }
+}
+
+// Prefix lengths and resource CPU ids use NUM, a decimal token with
+// a signed 32-bit upper bound. This excludes the wider ulong_num forms.
+priv fn val_mysql_num(mut p: ValParser, positive: bool = false) fails { ValError } {
+    if val_mysql_hex_literal(p) { fail val_expected(p, "decimal integer") }
+    val_mysql_bounded_uint(mut p, 2147483647, positive)?
+}
+
+// NOW and its aliases take an optional, possibly empty precision.
+// MySQL expects NUM here, MariaDB accepts the wider real_ulong_num.
+priv fn val_mysql_time_precision(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "(") || val_take(mut p, ")") { return }
+    if p.dialect == "mysql" { val_mysql_num(mut p)? }
+    else if val_kind(p, "number") && val_mysql_hex_literal(p) { p.i += 1 }
+    else { val_mysql_bounded_uint(mut p, std.u64.MAX)? }
+    val_need(mut p, ")")?
+}
+
+// IDENT_sys allows a backtick identifier or an ordinary word, excluding
+// even the unreserved keywords accepted by the broader ident production.
+priv fn val_mysql_plain_name(p: ValParser) -> bool {
+    if val_kind(p, "quoted") { return val_mysql_identifier_at(p) }
+    val_kind(p, "word") && mysql_word_component(p.t[p.i]) && !mysql_charset_introducer(p.t[p.i], p.dialect) &&
+        (mysql_word_flags(val_key(p), p.dialect) & 3) == 0
+}
+
+// MariaDB storage engines can define options on a table, key or column.
+// Only two unquoted keywords may be used as option names.
+priv fn val_mariadb_engine_option(mut p: ValParser) -> bool fails { ValError } {
+    if p.dialect != "mariadb" || !(val_next(p) is "=" | ":=") ||
+        (!(val_key(p) is "READ_ONLY" | "WRAPPER") && !val_mysql_plain_name(p)) { return false }
+    p.i += 2
+    if val_kind(p, "number") {
+        if val_mysql_hex_literal(p) { p.i += 1 }
+        else { val_mysql_bounded_uint(mut p, std.u64.MAX)? }
+    } else if !val_take(mut p, "DEFAULT") { val_mysql_ident_or_text(mut p)? }
+    true
+}
+
+priv fn val_mysql_ident_or_text(mut p: ValParser) fails { ValError } {
+    if val_plain_literal(p) { p.i += 1 }
+    else { val_mysql_identifier(mut p)? }
+}
+
+priv fn val_mysql_charset_value(mut p: ValParser, allow_default: bool = false) fails { ValError } {
+    if !val_take(mut p, "BINARY") && !(allow_default && val_take(mut p, "DEFAULT")) {
+        val_mysql_ident_or_text(mut p)?
+    }
+}
+
+// A quoted hex literal contains pairs of digits. A numeric 0x literal
+// can have an odd number of digits, and the x must be lowercase.
+priv fn val_mysql_hex_literal(p: ValParser) -> bool {
+    if val_kind(p, "number") { return p.t[p.i].text.starts_with("0x") }
+    if !val_kind(p, "string") { return false }
+    let raw = p.t[p.i].text
+    if !(raw.starts_with("X'") || raw.starts_with("x'")) || raw.len() % 2 == 0 { return false }
+    lex_digits(raw, 2, 16, false) == raw.len() - 1
+}
+
+priv fn val_mysql_hex_number(p: ValParser) -> u64 {
+    let raw = p.t[p.i].text
+    let end = if val_kind(p, "string") { raw.len() - 1 } else { raw.len() }
+    if end == 2 { return 0 }
+    std.num.parse_u64_radix(raw[2..end], 16) ?? std.u64.MAX
+}
+
+// real_ulong_num additionally allows numeric 0x forms in MariaDB.
+// Quoted hex strings are integer tokens only in MySQL.
+priv fn val_mysql_integer(p: ValParser, real_ulong: bool = false) -> u64 fails { ValError } {
+    if (p.dialect == "mysql" || (real_ulong && val_kind(p, "number"))) && val_mysql_hex_literal(p) {
+        return val_mysql_hex_number(p)
+    }
+    if !val_kind(p, "number") { fail val_expected(p, "literal int") }
+    let parsed: Option<u64> = try std.num.parse_u64(p.t[p.i].text)
+    let .Some(n) = parsed else { fail val_expected(p, "literal int") }
+    n
+}
+
+priv fn val_mysql_bounded_uint(mut p: ValParser, maximum: u64, positive: bool = false) fails { ValError } {
+    let value = val_mysql_integer(p)?
+    if value > maximum || positive && value == 0 { fail val_expected(p, "integer within limits") }
+    p.i += 1
+}
+
+// The servers' ulong_num production accepts decimals and exponents but
+// converts only the initial integer digits. Hex strings are MySQL-only.
+priv fn val_mysql_ulong(mut p: ValParser, expected: str = "number") -> u64 fails { ValError } {
+    if (p.dialect == "mysql" || val_kind(p, "number")) && val_mysql_hex_literal(p) {
+        let value = val_mysql_hex_number(p)
+        p.i += 1
+        return value
+    }
+    if p.dialect == "mariadb" { let _ = val_take(mut p, "+") }
+    if !val_kind(p, "number") || val_key(p).starts_with("0X") || val_key(p).starts_with("0B") {
+        fail val_expected(p, expected)
+    }
+    let raw = p.t[p.i].text
+    let end = lex_digits(raw, 0, 10, false)
+    p.i += 1
+    if end == 0 { return 0 }
+    std.num.parse_u64(raw[..end]) ?? std.u64.MAX
+}
+
+priv fn val_mariadb_lock_wait(mut p: ValParser) fails { ValError } {
+    if p.dialect == "mariadb" && !val_take(mut p, "NOWAIT") && val_take(mut p, "WAIT") {
+        let _ = val_mysql_ulong(mut p, "lock wait timeout")?
+    }
+}
+
+priv fn val_mysql_string_value(mut p: ValParser) -> str fails { ValError } {
+    if !val_plain_literal(p) || p.t[p.i].text.len() < 2 || p.t[p.i].unterminated("mysql") {
+        fail val_expected(p, "string literal")
+    }
+    let decoded = val_display_literal(p.t[p.i], "mysql")
+    p.i += 1
+    decoded[1..decoded.len() - 1].clone()
+}

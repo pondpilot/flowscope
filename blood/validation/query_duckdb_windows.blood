@@ -1,0 +1,120 @@
+namespace flowscope
+
+// DuckDB resolves named windows in its parser, before any table binding.
+// Keep only the properties that restrict inheritance, not the expressions.
+@derive(Copy)
+priv struct ValDuckWindow {
+    priv partition: bool = false
+    priv order: bool = false
+    priv frame: bool = false
+}
+
+// A bare identifier in OVER (name) can itself be a frame keyword.
+// In a definition with more clauses it instead starts the frame.
+priv fn val_duck_window_base(t: [Token], at: u64) -> bool {
+    if at >= t.len() { return false }
+    if t[at].kind == "quoted" { return true }
+    if t[at].kind != "word" || t[at].word("ORDER") { return false }
+    !(t[at].upper is "PARTITION" | "ROWS" | "GROUPS" | "RANGE") || val_at(t, at + 1) == ")"
+}
+
+priv fn val_duck_frame_marker(p: ValParser, index: u64) -> bool {
+    p.t[p.duck_windows[index] - 1].upper is "ROWS" | "RANGE" | "GROUPS"
+}
+
+priv fn val_duck_window_error(p: ValParser, token: u64, move text: str) -> ValError {
+    ValError { text, offset: .Some(p.t[token].start) }
+}
+
+// A window used in a partition, ordering or frame is illegal, even in
+// a scalar subquery there. A completed sibling at the same depth is fine.
+priv fn val_duck_nested_window(p: ValParser, index: u64) -> bool {
+    if index == 0 { return false }
+    let prior = index - 1
+    if prior > 0 && val_duck_frame_marker(p, prior) { prior -= 1 }
+    let outer = p.duck_windows[prior]
+    let inner = p.duck_windows[index]
+    if outer >= inner || p.t[outer].text != "(" || p.t[outer].depth >= p.t[inner].depth { return false }
+    for i in outer + 1..inner {
+        if p.t[i].depth <= p.t[outer].depth { return false }
+    }
+    true
+}
+
+priv fn val_duck_window_spec(
+    p: ValParser, index: u64, definitions: Map<str, ValDuckWindow>,
+) -> ValDuckWindow fails { ValError } {
+    let open = p.duck_windows[index]
+    let direct = p.t[open].text != "("
+    let name = if direct { open } else { open + 1 }
+    let inherited = direct || val_duck_window_base(p.t, name)
+    let spec = ValDuckWindow {}
+    if inherited {
+        let key = upper(unquote(p.t[name].text))
+        if !direct && (key is "ROWS" | "GROUPS" | "RANGE" | "PARTITION") &&
+            (p.t[open - 1].word("AS") || val_at(p.t, name + 1) != ")") {
+            fail val_duck_window_error(p, name, "Invalid window name")
+        }
+        let .Some(base) = definitions.get_cloned(key) else {
+            fail val_duck_window_error(p, name, "Window ${p.t[name].text} does not exist")
+        }
+        // OVER w references the window as-is. OVER (w) copies it.
+        if direct { return base }
+        if base.frame { fail val_duck_window_error(p, name, "Cannot copy a window with a frame clause") }
+        spec = base
+    } else if p.t[open - 1].word("OVER") { return spec }
+
+    let depth = p.t[open].depth + 1
+    let i = if inherited { name + 1 } else { name }
+    while i < p.i && p.t[i].depth >= depth {
+        if p.t[i].depth == depth && val_at(p.t, i + 1) == "BY" {
+            if p.t[i].word("PARTITION") {
+                if spec.partition { fail val_duck_window_error(p, i, "Cannot override PARTITION BY of a window") }
+                spec.partition = true
+            } else if p.t[i].word("ORDER") {
+                if spec.order { fail val_duck_window_error(p, i, "Cannot override ORDER BY of a window") }
+                spec.order = true
+            }
+        }
+        i += 1
+    }
+    spec.frame = index + 1 < p.duck_windows.len() && val_duck_frame_marker(p, index + 1)
+    spec
+}
+
+// Each SELECT owns the markers appended since its entry. Resolve
+// definitions in order, then the OVER references that may precede them.
+// Nested queries consume their own markers before returning to this one.
+priv fn val_duck_windows(mut p: ValParser, start: u64) fails { ValError } {
+    // SQLFluff parses the specification without binding names, checking
+    // inheritance or resolving window calls in partition and order keys.
+    if p.lint_extensions { p.duck_windows.truncate(start); return }
+    // A failed expression probe can rewind past an incomplete OVER.
+    // Only inspect markers inside the successfully consumed operand.
+    for i in start..p.duck_windows.len() {
+        if p.duck_windows[i] >= p.i { p.duck_windows.truncate(i); break }
+    }
+    let definitions: Map<str, ValDuckWindow> = Map.new()
+    for i in start..p.duck_windows.len() {
+        if val_duck_frame_marker(p, i) { continue }
+        let token = p.duck_windows[i]
+        if val_duck_nested_window(p, i) {
+            fail val_duck_window_error(p, token - 1, "Window functions are not allowed in window definitions")
+        }
+        if p.t[token - 1].word("AS") {
+            let name = token - 2
+            let key = upper(unquote(p.t[name].text))
+            if definitions.contains(key) {
+                fail val_duck_window_error(p, name, "Duplicate window name ${p.t[name].text}")
+            }
+            let spec = val_duck_window_spec(p, i, definitions)?
+            definitions.insert(move key, spec)
+        }
+    }
+    for i in start..p.duck_windows.len() {
+        if p.t[p.duck_windows[i] - 1].word("OVER") {
+            let _ = val_duck_window_spec(p, i, definitions)?
+        }
+    }
+    p.duck_windows.truncate(start)
+}

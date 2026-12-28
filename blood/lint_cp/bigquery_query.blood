@@ -1,0 +1,185 @@
+namespace flowscope
+
+priv fn cp_bigquery_expression(t: [Token], i: u64, groups: Vec<CpCall>, mut words: Map<u64, CpWord>) -> bool {
+    let key = t[i].upper
+    let next = val_at(t, i + 1)
+    let prev = if i > 0 { t[i - 1].upper } else { "" }
+    if (key == "STRUCT" && next == "(") || (key == "ARRAY" && next == "[") {
+        words.insert(t[i].start, .Type)
+        return true
+    }
+    if key == "OFFSET" && prev == "[" {
+        words.insert(t[i].start, if next == "(" { .Function } else { .Identifier })
+        return true
+    }
+    if groups.is_empty() { return false }
+    let open = groups[groups.len() - 1].open
+    // TABLE in a table-valued function argument uses the same segment
+    // as the unquoted operand in e.g. ABS(table + 1).
+    if key == "TABLE" && open > 0 && t[open - 1].ident() && (prev is "(" | "," | "=>") &&
+        ((open > 1 && t[open - 2].text == ".") || cp_function(t, open - 1, "bigquery")) {
+        words.insert(t[i].start, .Identifier)
+        return true
+    }
+    if open == 0 || (open > 1 && t[open - 2].text == ".") { return false }
+    let call = t[open - 1].upper
+    if (call == "ANY_VALUE" && prev == "HAVING" && (key is "MIN" | "MAX")) ||
+        ((call is "CAST" | "SAFE_CAST") && key == "FORMAT" && i + 1 < t.len() && t[i + 1].kind == "string") {
+        words.insert(t[i].start, .Keyword)
+        return true
+    }
+    if call == "STRUCT" && prev == "AS" {
+        words.insert(t[i].start, .ColumnAlias)
+        return true
+    }
+    if call == "WITH" && prev == "AS" && next == "(" && key != "WITH" && !cp_syntax_word(t, i) {
+        words.insert(t[i].start, .Function)
+        return true
+    }
+    false
+}
+
+// Project and table components may contain hyphens, including numeric
+// suffixes where the qualification dot is part of a number token.
+priv fn cp_bigquery_name_end(t: [Token], at: u64) -> u64 {
+    let p = ValParser { t, i: at, sql: "", dialect: "bigquery", lint_extensions: true }
+    if (try val_table_name(mut p)).is_err() { return at }
+    p.i
+}
+
+// In a hyphenated name the lexer splits "23orders" into a number and
+// a word. CP02 checks the whole component, including the leading digits.
+// Preserve both token boundaries for a numeric suffix and a spaced alias.
+priv fn cp_bigquery_suffix(t: [Token], i: u64) -> bool {
+    i >= 2 && i + 1 < t.len() && t[i].kind == "number" && t[i - 1].text == "-" &&
+        t[i - 2].end == t[i - 1].start && t[i - 1].end == t[i].start && t[i].end == t[i + 1].start &&
+        t[i + 1].kind == "word" && val_number_suffix(t[i].text, "")
+}
+
+priv fn cp_bigquery_joined_path(t: [Token], roles: Vec<CpRole>) -> bool {
+    for i in 2..t.len() {
+        if cp_bigquery_suffix(t, i) && roles[i + 1] == .Name { return true }
+    }
+    false
+}
+
+priv fn cp_bigquery_names(t: [Token], roles: Vec<CpRole>) -> (Vec<Token>, Vec<CpRole>) {
+    let names: Vec<Token> = []
+    let joined: Vec<CpRole> = []
+    let i: u64 = 0
+    while i < t.len() {
+        if cp_bigquery_suffix(t, i) {
+            let token = t[i + 1].clone()
+            token.start = t[i].start
+            token.text = "${t[i].text}${token.text}"
+            token.upper = upper(token.text)
+            names.push(move token)
+            i += 1
+        } else { names.push(t[i].clone()) }
+        if i < roles.len() { joined.push(roles[i]) }
+        i += 1
+    }
+    (move names, move joined)
+}
+
+priv fn cp_bigquery_name(t: [Token], at: u64, mut words: Map<u64, CpWord>) -> u64 {
+    let end = cp_bigquery_name_end(t, at)
+    if end > at { cp_mark_words(t[at..end], .Identifier, mut words) }
+    end
+}
+
+// ML.fn(MODEL name [, (query)]) has a distinct table-expression
+// grammar. Other ML.fn calls use ordinary qualified function names.
+priv fn cp_bigquery_ml(t: [Token], at: u64, mut words: Map<u64, CpWord>) {
+    if val_at(t, at + 3) != "(" || val_at(t, at + 4) != "MODEL" || at + 5 >= t.len() ||
+        !t[at + 5].ident() { return }
+    let end = cp_path_end(t, at + 5)
+    if val_at(t, end) == ")" || (val_at(t, end) == "," && val_at(t, end + 1) == "(" &&
+        (val_at(t, end + 2) is "SELECT" | "WITH" | "FROM") && val_at(t, cp_group_end(t, end + 1)) == ")") {
+        words.insert(t[at].start, .Keyword)
+        words.insert(t[at + 2].start, .Identifier)
+        words.insert(t[at + 4].start, .Keyword)
+    }
+}
+
+priv fn cp_bigquery_call(t: [Token], at: u64, mut words: Map<u64, CpWord>) {
+    words.insert(t[at].start, .Keyword)
+    let open = cp_object_name(t, at + 1, .Identifier, mut words)
+    if open <= at + 1 || val_at(t, open) != "(" { return }
+    words.insert(t[open - 1].start, .Protected)
+    cp_expression_names(t, open + 1, cp_group_end(t, open), "bigquery", mut words)
+}
+
+priv fn cp_bigquery_statement(t: [Token], mut words: Map<u64, CpWord>) {
+    let head = t[0].upper
+    if (head is "CREATE" | "ALTER" | "DROP") || (head == "LOAD" && val_at(t, 1) == "DATA") {
+        cp_bigquery_ddl(t, mut words)
+    }
+    if head is "BEGIN" | "CREATE" | "EXECUTE" | "SET" | "FOR" | "DECLARE" | "ASSERT" |
+        "LOOP" | "REPEAT" | "IF" | "WHILE" { cp_bigquery_script(t, mut words) }
+    let owner = CpWord.ColumnAlias
+    let groups: Vec<CpWord> = []
+    if head == "(" {
+        let after = cp_group_end(t, 0)
+        if val_at(t, after) == "AS" && (val_at(t, after + 2) is "|>" | "|") && t[after + 1].ident() {
+            words.insert(t[after + 1].start, .ColumnAlias)
+        }
+    }
+    let brackets: u64 = 0
+    for i in 0..t.len() {
+        let key = t[i].upper
+        let next = val_at(t, i + 1)
+        let prev = if i > 0 { t[i - 1].upper } else { "" }
+        if key == "[" { brackets += 1; continue }
+        if key == "]" && brackets > 0 { brackets -= 1; continue }
+        if key == "(" { groups.push(owner); continue }
+        if key == ")" { owner = groups.pop() ?? .ColumnAlias; continue }
+        if key == ";" { owner = .ColumnAlias; continue }
+        if t[i].kind == "quoted" && next == "(" && !words.contains(t[i].start) &&
+            !(prev is "CALL" | "PROCEDURE" | "EXISTS" | "INSERT" | "USING" | "ON") &&
+            cp_function(t, i, "bigquery") {
+            words.insert(t[i].start, .Function)
+        }
+        if t[i].kind != "word" { continue }
+        if prev == "." {
+            // BigQuery tokenizes digit-leading field names as words.
+            // Never change the exponent marker of a numeric component.
+            if !key.is_empty() && std.text.is_ascii_digit(key.byte(0)) {
+                let (end, kind) = lex_numeric(key, 0, "bigquery", '.')
+                if end == key.len() && kind == "number" { words.insert(t[i].start, .Protected) }
+            }
+            continue
+        }
+        let stage = cp_bigquery_pipe_start(t, i)
+        if stage || (key is "WHERE" | "HAVING" | "QUALIFY" | "ORDER" | "GROUP") {
+            owner = if groups.is_empty() { .ColumnAlias } else { groups[groups.len() - 1] }
+            if stage { cp_bigquery_pipe(t, i, owner, mut words) }
+        }
+        if key == "SELECT" { owner = .ColumnAlias }
+        if key == "FROM" { owner = .TableAlias }
+        if owner == .TableAlias && words.lookup(t[i].start) == .Some(CpWord.ColumnAlias) {
+            words.insert(t[i].start, .TableAlias)
+        }
+        if key == "CALL" && (stage || i == 0 || (prev is "BEGIN" | ";" | "THEN" | "DO" | "ELSE")) {
+            cp_bigquery_call(t, i, mut words)
+        } else if key == "ML" && next == "." && (prev is "FROM" | "JOIN" | ",") {
+            cp_bigquery_ml(t, i, mut words)
+        } else if next == "-" && (prev is "FROM" | "JOIN" | "INTO" | "UPDATE" | "TABLE" | "CLONE" | "COPY") {
+            let _ = cp_bigquery_name(t, i, mut words)
+        } else if key == "FOR" && next == "SYSTEM" && val_at(t, i + 2) == "TIME" &&
+            val_at(t, i + 3) == "AS" && val_at(t, i + 4) == "OF" {
+            cp_mark_words(t[i..i + 5], .Keyword, mut words)
+        } else if ((key == "BY" && next == "NAME") || (key == "STRICT" && next == "CORRESPONDING")) && i > 0 {
+            let op = if i >= 2 && (prev is "DISTINCT" | "ALL") { i - 2 } else { i - 1 }
+            if lint_set_operator(t[op]) { cp_mark_words(t[i..i + 2], .Keyword, mut words) }
+        } else if key == "MATCHED" && next == "BY" && (val_at(t, i + 2) is "SOURCE" | "TARGET") {
+            cp_mark_words(t[i..i + 3], .Keyword, mut words)
+        } else if key == "WINDOW" {
+            cp_window_definitions(t, i + 1, "bigquery", mut words)
+        } else if brackets > 0 && next == "." {
+            cp_qualified_word(t, i, "bigquery", mut words)
+        } else if brackets > 0 {
+            cp_expression_names(t, i, i + 1, "bigquery", mut words)
+        }
+    }
+}

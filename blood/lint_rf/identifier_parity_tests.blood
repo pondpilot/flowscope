@@ -1,0 +1,206 @@
+namespace flowscope
+
+test "RF04 uses the dialect keyword sets and reports aliases without renaming them" {
+    for dialect in SQL_DIALECTS {
+        if dialect != "generic" { assert rf_dialect_bit(dialect) != 0 }
+    }
+    let sql = "SELECT amount AS provider, amount AS ascii, amount AS sum FROM t"
+    let checks: Vec<(str, u64)> = [("postgres", 0), ("ansi", 1), ("mysql", 2), ("mssql", 1), ("snowflake", 0)]
+    for (dialect, count) in checks {
+        let issues = rf_test(sql, dialect, "{}")?
+        assert rf_test_count(issues, "LINT_RF_004") == count
+        assert rf_test_fix(sql, issues, "LINT_RF_004") == sql
+    }
+    let future = "SELECT a AS [parameter], b AS [numeric], c AS [returns] FROM t"
+    let config = r#"{"RF04":{"quoted_identifiers_policy":"aliases"}}"#
+    assert rf_test_count(rf_test(future, "mssql", config)?, "LINT_RF_004") == 3
+    assert rf_test_count(rf_test(future, "mssql", "{}")?, "LINT_RF_004") == 0
+}
+
+test "RF04 applies exact-spelling regexes independently of case-insensitive ignore words" {
+    let sql = "SELECT a AS sum, b AS SUM, c AS ascii FROM t"
+    let config = r#"{"RF04":{"ignore_words_regex":"^sum$","ignore_words":"ASCII"}}"#
+    let issues = rf_test(sql, "mysql", config)?
+    assert issues.len() == 1 && issues[0].code == "LINT_RF_004"
+    let start = sql.find("SUM")?
+    assert issues[0].span == .Some(Span { start, end: start + 3 })
+    assert issues[0].autofix.is_none()
+}
+
+test "RF05 distinguishes paths from identifiers and honors allowed characters" {
+    let sql = r#"SELECT a AS "x-y", b AS "x y", c AS "x@y" FROM foo"#
+    let config = r#"{"RF05":{"allow_space_in_identifier":true,"additional_allowed_characters":"-"}}"#
+    let issues = rf_test(sql, "ansi", config)?
+    assert issues.len() == 1 && issues[0].code == "LINT_RF_005"
+    let start = sql.find("\"x@y\"")?
+    assert issues[0].span == .Some(Span { start, end: start + 5 })
+    assert rf_test_count(rf_test(sql, "ansi", "{}")?, "LINT_RF_005") == 3
+    for (dialect, path) in [("bigquery", "`prj-1.data.t_*`"), ("sparksql", "parquet.`/dir/file.parquet`")] {
+        assert rf_test("SELECT * FROM $path", dialect, "{}")?.is_empty()
+    }
+}
+
+test "RF06 allows ClickHouse underscore names while retaining digit prefixes" {
+    let sql = "SELECT `_`, `_2`, `1x`, `1e2` FROM t"
+    let found = rf_test(sql, "clickhouse", "{}")?
+    assert rf_test_fix(sql, found, "LINT_RF_006") == "SELECT _, _2, `1x`, `1e2` FROM t"
+}
+
+test "RF06 fixes quoted keywords only where the dialect supports the configured style" {
+    let sql = r#"SELECT test AS key, test AS "index", test AS `column` FROM items"#
+    let quotes = r#"{"RF06":{"prefer_quoted_keywords":true}}"#
+    let ticks = r#"{"RF06":{"prefer_quoted_keywords":true,"prefer_quoted_keyword_style":"backticks"}}"#
+    let code = "LINT_RF_006"
+    let double = rf_test_fix(sql, rf_test(sql, "sqlite", quotes)?, code)
+    assert double == r#"SELECT test AS "key", test AS "index", test AS "column" FROM items"#
+    assert rf_test_count(rf_test(double, "sqlite", quotes)?, code) == 0
+    let backticks = rf_test_fix(sql, rf_test(sql, "sqlite", ticks)?, code)
+    assert backticks == "SELECT test AS `key`, test AS `index`, test AS `column` FROM items"
+    assert rf_test_count(rf_test(backticks, "sqlite", ticks)?, code) == 0
+    let pg = "SELECT name, type, value FROM items"
+    let findings = rf_test(pg, "postgres", quotes)?
+    assert rf_test_count(findings, code) == 3 && rf_test_fix(pg, findings, code) == pg
+}
+
+test "RF06 inserts word boundaries and preserves quotes in strings, escaped names and comments" {
+    let sql = r#"SELECT"id"AS event_id, "été"AS summer, '"x"' AS "text", "a""b" FROM "t" /* "z" */"#
+    let code = "LINT_RF_006"
+    let issues = rf_test(sql, "postgres", "{}")?
+    assert rf_test_count(issues, code) == 4
+    assert rf_test_count(issues, "LINT_RF_005") == 1
+    let fixed = rf_test_fix(sql, issues, code)
+    assert fixed == r#"SELECT id AS event_id, été AS summer, '"x"' AS text, "a""b" FROM t /* "z" */"#
+    assert rf_test_count(rf_test(fixed, "postgres", "{}")?, code) == 0
+    let brackets = "SELECT [ID], [a]]b] FROM [USERS]"
+    assert rf_test_fix(brackets, rf_test(brackets, "mssql", "{}")?, code) == "SELECT ID, [a]]b] FROM USERS"
+}
+
+test "RF06 keeps bare PostgreSQL keywords where the grammar needs a type or function name" {
+    let sql = r#"SELECT "coalesce"(1), fn."coalesce"(x), x::"char", x::pg_catalog."char" FROM t"#
+    let issues = rf_test(sql, "postgres", "{}")?
+    assert rf_test_count(issues, "LINT_RF_006") == 2
+    assert rf_test_fix(sql, issues, "LINT_RF_006") ==
+        r#"SELECT "coalesce"(1), fn.coalesce(x), x::"char", x::pg_catalog.char FROM t"#
+}
+
+test "RF06 preserves numeric-looking MySQL names and security principal syntax" {
+    let sql = "SELECT `1e5`, `0x1F`, `0b010`, `1a`, `t2` FROM `foo`"
+    let code = "LINT_RF_006"
+    assert rf_test_fix(sql, rf_test(sql, "mysql", "{}")?, code) ==
+        "SELECT `1e5`, `0x1F`, `0b010`, 1a, t2 FROM foo"
+    let grant = "GRANT SELECT ON `app`.`records` TO 'prj_svc'@'localhost';"
+    assert rf_test_fix(grant, rf_test(grant, "mysql", "{}")?, code) ==
+        "GRANT SELECT ON app.records TO 'prj_svc'@'localhost';"
+    let user = r#"CREATE USER "APP" IDENTIFIED BY "PASSWORD""#
+    assert rf_test_fix(user, rf_test(user, "exasol", "{}")?, code) == r#"CREATE USER APP IDENTIFIED BY "PASSWORD""#
+}
+
+test "RF06 visits object names and constraints without treating data or comments as names" {
+    let code = "LINT_RF_006"
+    let create = r#"CREATE TABLE "s"."t" ("id" int PRIMARY KEY, "v" text DEFAULT '"literal"', CONSTRAINT "k" FOREIGN KEY ("id") REFERENCES "p" ("id"))"#
+    let result = r#"CREATE TABLE s.t (id int PRIMARY KEY, v text DEFAULT '"literal"', CONSTRAINT k FOREIGN KEY (id) REFERENCES p (id))"#
+    assert rf_test_fix(create, rf_test(create, "postgres", "{}")?, code) == result
+    for (sql, fixed) in [
+        (r#"CREATE VIEW "v" ("x", "y") AS SELECT "a", "b" FROM "t""#, "CREATE VIEW v (x, y) AS SELECT a, b FROM t"),
+        (r#"ALTER TABLE "t" ADD COLUMN "a" INT CHECK ("a" > 0)"#, "ALTER TABLE t ADD COLUMN a INT CHECK (a > 0)"),
+        (r#"ALTER TABLE "t" RENAME COLUMN "x" TO "y""#, "ALTER TABLE t RENAME COLUMN x TO y"),
+        (r#"DROP TABLE IF EXISTS "s"."t", "b" CASCADE"#, "DROP TABLE IF EXISTS s.t, b CASCADE"),
+        (r#"TRUNCATE TABLE "t" /* "keep" */"#, r#"TRUNCATE TABLE t /* "keep" */"#),
+        (r#"CREATE POLICY "p" ON "t" USING ("id" = 1)"#, "CREATE POLICY p ON t USING (id = 1)"),
+    ] {
+        let issues = rf_test(sql, "postgres", "{}")?
+        assert rf_test_fix(sql, issues, code) == fixed
+        assert rf_test_count(rf_test(fixed, "postgres", "{}")?, code) == 0
+    }
+    let mysql = "CREATE USER `app`@`localhost` IDENTIFIED BY 'abc'"
+    assert rf_test_count(rf_test(mysql, "mysql", "{}")?, code) == 0
+}
+
+test "RF06 checks DML destinations, aliases, conflict keys and statement-local sources" {
+    let code = "LINT_RF_006"
+    for (sql, fixed) in [
+        (r#"UPDATE "t" SET "a" = "b" WHERE "x" = 1"#, "UPDATE t SET a = b WHERE x = 1"),
+        (r#"DELETE FROM "t" WHERE "x" = 1"#, "DELETE FROM t WHERE x = 1"),
+        (r#"INSERT INTO "t" ("id", "x") VALUES (1, '"v"')"#, r#"INSERT INTO t (id, x) VALUES (1, '"v"')"#),
+    ] {
+        assert rf_test_fix(sql, rf_test(sql, "postgres", "{}")?, code) == fixed
+    }
+    let insert = "INSERT INTO abc AS a (id, name) VALUES (1, 'x') ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name RETURNING id"
+    let config = r#"{"RF06":{"prefer_quoted_identifiers":true}}"#
+    let issues = rf_test(insert, "postgres", config)?
+    assert issues.len() == 9 && rf_test_count(issues, code) == 9
+    assert rf_test_fix(insert, issues, code) == insert
+    let index = "CREATE UNIQUE INDEX IF NOT EXISTS ix ON tab USING btree (x, lower(y), z DESC) INCLUDE (note) WHERE z = 1"
+    let keys = rf_test(index, "postgres", config)?
+    assert keys.len() == 8 && rf_test_count(keys, code) == 8
+    let trigger = r#"CREATE TRIGGER "tr" AFTER UPDATE OF "id" ON "t" FOR EACH ROW EXECUTE PROCEDURE "f"()"#
+    assert rf_test_fix(trigger, rf_test(trigger, "postgres", "{}")?, code) ==
+        "CREATE TRIGGER tr AFTER UPDATE OF id ON t FOR EACH ROW EXECUTE PROCEDURE f()"
+}
+
+test "RF05 skips the XML variable in a T-SQL method call while checking aliases" {
+    let sql = "SELECT r.c.value('column[1]', 'varchar(10)') AS 'Value' FROM @xml.nodes('/rows/row') AS r (c)"
+    assert rf_test_count(rf_test(sql, "mssql", "{}")?, "LINT_RF_005") == 0
+    let renamed = sql.replace("'Value'", "'Value!'")
+    assert rf_test_count(rf_test(renamed, "mssql", "{}")?, "LINT_RF_005") == 1
+}
+
+test "RF03 and RF06 never turn a native numeric prefix into a column or vice versa" {
+    let qualify = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let shorten = r#"{"RF03":{"force_enable":true,"single_table_references":"unqualified"}}"#
+    let style = "LINT_RF_003"
+    let quote = "LINT_RF_006"
+    for dialect in ["mysql", "mariadb", "doris", "starrocks"] {
+        let sql = "SELECT 2e2f, a.xyz FROM src AS a"
+        let issues = lint_test_findings(sql, dialect, style, qualify)?
+        assert issues.len() == 1 && issues[0].span == .Some(Span { start: 7, end: 11 })
+        assert issues[0].autofix.is_none()
+        assert lint_test_findings(sql, dialect, "LINT_AL_002")?.is_empty()
+        let input = "SELECT `2e2f`, `1a` FROM src AS a"
+        let names = lint_test_findings(input, dialect, quote)?
+        assert rf_test_fix(input, names, quote) == "SELECT `2e2f`, 1a FROM src AS a"
+        let qualified = "SELECT a.2e2f FROM src AS a"
+        let refs = lint_test_findings(qualified, dialect, style, shorten)?
+        assert rf_test_fix(qualified, refs, style) == qualified
+        let column = "SELECT 1a FROM src AS a"
+        let ordinary = lint_test_findings(column, dialect, style, qualify)?
+        assert rf_test_fix(column, ordinary, style) == "SELECT a.1a FROM src AS a"
+    }
+    for dialect in ["doris", "starrocks"] {
+        let sql = "SELECT 1e_3 FROM src AS a"
+        let issues = lint_test_findings(sql, dialect, style, qualify)?
+        assert issues.len() == 1 && issues[0].autofix.is_none()
+    }
+}
+
+test "RF06 uses each dialect's numeric grammar and keeps incompatible native names quoted" {
+    let code = "LINT_RF_006"
+    for dialect in ["mysql", "mariadb"] {
+        let sql = "SELECT `0XAB`, `0xab`, `0B11`, `0b11` FROM src"
+        let issues = lint_test_findings(sql, dialect, code)?
+        assert issues.len() == 2
+        assert rf_test_fix(sql, issues, code) == "SELECT 0XAB, `0xab`, 0B11, `0b11` FROM src"
+    }
+    let redshift = r#"SELECT "123_4", "1_23e2", "0x41" FROM src"#
+    let issues = lint_test_findings(redshift, "redshift", code)?
+    assert issues.len() == 1 && issues[0].span == .Some(Span { start: 26, end: 32 })
+    assert issues[0].autofix.is_none()
+    let separated = r#"SELECT "1e2_3", "1_2e3_4" FROM src"#
+    let loose = r#"{"RF06":{"case_sensitive":false}}"#
+    assert lint_test_findings(separated, "sqlite", code, loose)?.is_empty()
+    let labels = lint_test_findings(separated, "redshift", code, loose)?
+    assert labels.len() == 2 && rf_test_fix(separated, labels, code) == separated
+    for dialect in ["sparksql", "databricks"] {
+        let sql = "SELECT `2e2f`, `2E2F`, `42L`, `42BD`, `1A` FROM src"
+        let names = lint_test_findings(sql, dialect, code)?
+        assert names.len() == 1 && rf_test_fix(sql, names, code) == sql.replace("`1A`", "1A")
+    }
+}
+
+test "RF03 preserves Databricks numeric field access" {
+    let config = r#"{"RF03":{"force_enable":true,"single_table_references":"unqualified"}}"#
+    let sql = "SELECT a.123_4, a.xyz FROM src AS a"
+    let code = "LINT_RF_003"
+    let issues = lint_test_findings(sql, "databricks", code, config)?
+    assert issues.len() == 1 && rf_test_fix(sql, issues, code) == sql.replace("a.xyz", "xyz")
+}

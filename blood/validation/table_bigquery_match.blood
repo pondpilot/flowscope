@@ -1,0 +1,31 @@
+namespace flowscope
+
+// GoogleSQL permits an empty sequence on either side of |, including
+// between two adjacent pipes. Anchors are factors, but cannot be quantified
+// unless grouped. Only nested parentheses count against the recursion limit.
+priv fn val_bigquery_pattern(mut p: ValParser) fails { ValError } {
+    val_enter(mut p)?
+    while !val_take(mut p, ")") {
+        if val_key(p) is "|" | "||" | "^" | "$" { p.i += 1; continue }
+        if val_take(mut p, "(") { val_bigquery_pattern(mut p)? }
+        else { val_pattern_name(mut p)? }
+        if val_take(mut p, "{") {
+            if !val_matches(p, ",") { val_bigquery_pattern_bound(mut p)? }
+            // An exact count has no reluctant form.
+            if val_take(mut p, "}") { continue }
+            val_need(mut p, ",")?
+            if !val_matches(p, "}") { val_bigquery_pattern_bound(mut p)? }
+            val_need(mut p, "}")?
+        } else if val_take(mut p, "??") { continue }
+        else if val_key(p) is "?" | "+" | "*" { p.i += 1 }
+        else { continue }
+        let _ = val_take(mut p, "?")
+    }
+    p.level -= 1
+}
+
+priv fn val_bigquery_pattern_bound(mut p: ValParser) fails { ValError } {
+    if val_bigquery_integer_at(p.t, p.i) || val_matches(p, "?") { p.i += 1 }
+    else if val_key(p).starts_with("@") { val_bigquery_parameter(mut p)? }
+    else { fail val_expected(p, "an integer or parameter as a pattern bound") }
+}

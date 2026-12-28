@@ -11,17 +11,24 @@ priv struct AmFix {
 priv struct AmChecks {
     join_mode: str
     reference_style: str
-    distinct: u64 = 0
-    unions: Vec<bool> = []
+    distinct: Vec<u64> = []
+    unions: Vec<u64> = []
     mixed_order: u64 = 0
     unknown_width: bool = false
+    wildcard: Option<Span> = .None
+    wildcards: Vec<Span> = []
+    bindings: Map<u64, AmBinding> = Map.new()
+    shadowed: Map<u64, u64> = Map.new()
     plain_joins: u64 = 0
     side_joins: u64 = 0
     full_joins: u64 = 0
-    mixed_refs: u64 = 0
-    set_mismatches: u64 = 0
+    join_fixes: Vec<AmFix> = []
+    missing_conditions: Vec<Span> = []
+    mixed_refs: Vec<Span> = []
+    set_mismatches: Vec<Span> = []
+    cte_sets: Vec<Span> = []
     implicit_cross: u64 = 0
-    unordered_limits: u64 = 0
+    unordered_limits: Vec<Span> = []
 }
 
 priv fn am_option(doc: LintInput, code: str, key: str) -> str {
@@ -30,25 +37,30 @@ priv fn am_option(doc: LintInput, code: str, key: str) -> str {
     lower(value.as_str() ?? "")
 }
 
+/// For DuckDB, lint_names has already combined split parameter tokens.
 pub fn lint_am(doc: LintInput, mut issues: Vec<Issue>) {
     if doc.spans.is_empty() {
-        if am_unknown_cte_chain(doc.sql) {
+        if doc.dialect == "generic" && am_unknown_cte_chain(doc.sql) {
             am_report(mut issues, 0, "LINT_AM_004", "Query produces an unknown number of result columns.", 1, [])
         }
         return
     }
     let mode = am_option(doc, "LINT_AM_005", "fully_qualify_join_types")
     let policy = am_option(doc, "LINT_AM_006", "group_by_and_order_by_style")
+    let precedent = if policy == "implicit" || policy == "explicit" { policy.clone() } else { "" }
     let ranges = lint_query_ranges(doc)
     for index in 0..doc.spans.len() {
         let (start, end) = ranges[index]
         if end > start && doc.tokens[end - 1].end > doc.spans[index].end { end -= 1 }
-        if start >= end { continue }
+        if start >= end || am_opaque_command(doc, start, end) { continue }
         let checks = AmChecks {
             join_mode: mode.clone(),
-            reference_style: if policy == "implicit" || policy == "explicit" { policy.clone() } else { "" },
+            reference_style: precedent.clone(),
         }
         am_statement(doc, start, end, mut checks)
+        if doc.dialect != "generic" { precedent = checks.reference_style.clone() }
+        checks.join_fixes.sort_by_key { fix => fix.span.start }
+        checks.missing_conditions.sort_by_key { span => span.start }
         am_emit(doc, start, end, index, checks, mut issues)
     }
 }
@@ -72,35 +84,67 @@ priv fn am_report(mut issues: Vec<Issue>, index: u64, code: str, message: str, c
         }
         if fixes.len() == count {
             issue.span = .Some(fixes[i].span)
-            issue.autofix = .Some(IssueAutofix { applicability: "safe", edits: fixes[i].edits.clone() })
+            if !fixes[i].edits.is_empty() {
+                issue.autofix = .Some(IssueAutofix { applicability: "safe", edits: fixes[i].edits.clone() })
+            }
         }
         issues.push(move issue)
     }
 }
 
+priv fn am_unfixed(mut issues: Vec<Issue>, index: u64, code: str, message: str,
+                   spans: Vec<Span>, generic: bool) {
+    for span in spans {
+        let issue = Issue { severity: "warning", code: code.clone(), message: message.clone(),
+                            statement_index: .Some(index) }
+        if !generic { issue.span = .Some(span) }
+        issues.push(move issue)
+    }
+}
+
 priv fn am_emit(doc: LintInput, start: u64, end: u64, index: u64, checks: AmChecks, mut issues: Vec<Issue>) {
-    if checks.distinct > 0 {
-        am_report(mut issues, index, "LINT_AM_001", "DISTINCT is redundant when GROUP BY is present.",
-            checks.distinct, am_distinct_fixes(doc.tokens, start, end))
+    let generic = doc.dialect == "generic"
+    if !checks.distinct.is_empty() {
+        // Removing DISTINCT may change cardinality when a grouping key
+        // is missing from the projection. Named dialects only diagnose it.
+        let anchors: Vec<AmFix> = []
+        if doc.dialect == "generic" {
+            anchors = am_distinct_fixes(doc.tokens, start, end)
+        } else {
+            for at in checks.distinct {
+                if doc.tokens[at].word("DISTINCT") { anchors.push(AmFix { span: doc.tokens[at].span(), edits: [] }) }
+            }
+        }
+        let message = if generic { "DISTINCT is redundant when GROUP BY is present." }
+            else { "Ambiguous use of 'DISTINCT' in a 'SELECT' statement with 'GROUP BY'." }
+        am_report(mut issues, index, "LINT_AM_001", message, checks.distinct.len(), anchors)
     }
-    if doc.dialect != "postgres" && !checks.unions.is_empty() {
-        am_unions(doc, start, end, index, checks.unions, mut issues)
-    }
-    if checks.mixed_order > 0 {
+    if !checks.unions.is_empty() { am_unions(doc, index, checks.unions, mut issues) }
+    if !generic || checks.mixed_order > 0 {
+        let fixes = am_order_fixes(doc, start, end)
         am_report(mut issues, index, "LINT_AM_003",
-            "Ambiguous ORDER BY clause. Specify ASC/DESC for all columns or none.",
-            checks.mixed_order, am_order_fixes(doc.tokens, start, end))
+            if generic { "Ambiguous ORDER BY clause. Specify ASC/DESC for all columns or none." }
+            else { "Ambiguous order by clause. Order by clauses should specify order direction for ALL columns or NO columns." },
+            if generic { checks.mixed_order } else { fixes.len() }, fixes)
     }
-    if checks.unknown_width {
-        am_report(mut issues, index, "LINT_AM_004", "Query produces an unknown number of result columns.", 1, [])
+    if !generic {
+        am_unfixed(mut issues, index, "LINT_AM_004", "Query produces an unknown number of result columns.",
+            checks.wildcards, false)
+    } else if checks.unknown_width {
+        let anchors: Vec<AmFix> = []
+        if checks.wildcard is .Some(span) { anchors.push(AmFix { span, edits: [] }) }
+        am_report(mut issues, index, "LINT_AM_004", "Query produces an unknown number of result columns.", 1, anchors)
     }
     am_join_issues(doc, start, end, index, checks, mut issues)
-    am_report(mut issues, index, "LINT_AM_006", "Inconsistent column references in 'GROUP BY/ORDER BY' clauses.",
-        checks.mixed_refs, [])
-    am_report(mut issues, index, "LINT_AM_007", "Set operation branches resolve to different column counts.",
-        checks.set_mismatches, [])
-    am_report(mut issues, index, "LINT_AM_009",
-        "LIMIT/OFFSET used without ORDER BY may lead to non-deterministic results.", checks.unordered_limits, [])
+    am_unfixed(mut issues, index, "LINT_AM_006", "Inconsistent column references in 'GROUP BY/ORDER BY' clauses.",
+        checks.mixed_refs, generic)
+    am_unfixed(mut issues, index, "LINT_AM_007",
+        if generic { "Set operation branches resolve to different column counts." }
+        else { "Queries within set query produce different numbers of columns." }, checks.set_mismatches, generic)
+    am_unfixed(mut issues, index, "LINT_AM_009",
+        if generic { "LIMIT/OFFSET used without ORDER BY may lead to non-deterministic results." }
+        else { "LIMIT and OFFSET are used without ORDER BY, which may lead to non-deterministic results." },
+        checks.unordered_limits, generic)
 }
 
 // DISTINCT ON's complete parenthesized key list belongs to the removal
@@ -121,23 +165,36 @@ priv fn am_distinct_fixes(tokens: Vec<Token>, start: u64, end: u64) -> Vec<AmFix
     move fixes
 }
 
-priv fn am_unions(doc: LintInput, start: u64, end: u64, index: u64, bare: Vec<bool>, mut issues: Vec<Issue>) {
-    let cursor = start
-    for needs_quantifier in bare {
-        while cursor < end && !doc.tokens[cursor].word("UNION") { cursor += 1 }
+// UNION DISTINCT is not legal in every dialect that accepts plain UNION.
+priv fn am_unions(doc: LintInput, index: u64, bare: Vec<u64>, mut issues: Vec<Issue>) {
+    match doc.dialect {
+        "generic" | "ansi" | "bigquery" | "clickhouse" | "databricks" | "db2" |
+        "hive" | "mysql" | "redshift" | "snowflake" | "trino" => (),
+        _ => return,
+    }
+    for at in bare {
+        let span = doc.tokens[at].span()
+        let keyword = doc.tokens[at].text.clone()
+        let uppercase = if doc.dialect == "generic" { keyword != lower(keyword) } else {
+            doc.tokens[at].text == "UNION"
+        }
+        let quantifier = if uppercase { "DISTINCT" } else { "distinct" }
+        // Executable comments may be expanded before tokenization. A token
+        // that no longer points at UNION cannot safely be replaced.
         let fixes: Vec<AmFix> = []
-        if needs_quantifier && cursor < end {
-            // Rust uses the original source at the reported token location,
-            // including locations projected out of MySQL executable comments.
-            let span = doc.tokens[cursor].span()
-            let keyword = doc.sql[span.start..span.end].clone()
-            let quantifier = if keyword == lower(keyword) { "distinct" } else { "DISTINCT" }
-            fixes.push(am_replacement(span, "$keyword $quantifier"))
+        if lint_matches_literal_token(doc, doc.tokens[at]) {
+            // Report the complete set operator, but only replace UNION.
+            // A corresponding column list or BY NAME stays byte-exact.
+            let fix = am_replacement(span, "$keyword $quantifier")
+            if doc.dialect != "generic" {
+                let p = ValParser { t: doc.tokens.view_of(), sql: doc.sql, dialect: doc.dialect, i: at }
+                if (val_set_operator(mut p) ?? .None).is_some() { fix.span.end = doc.tokens[p.i - 1].end }
+            }
+            fixes.push(move fix)
         }
-        if needs_quantifier {
-            am_report(mut issues, index, "LINT_AM_002",
-                "Use UNION DISTINCT or UNION ALL instead of bare UNION.", 1, fixes)
-        }
-        if cursor < end { cursor += 1 }
+        am_report(mut issues, index, "LINT_AM_002",
+            if doc.dialect == "generic" { "Use UNION DISTINCT or UNION ALL instead of bare UNION." }
+            else { "'UNION [DISTINCT|ALL]' is preferred over just 'UNION'." }, 1,
+            fixes)
     }
 }

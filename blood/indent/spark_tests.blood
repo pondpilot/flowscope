@@ -1,0 +1,94 @@
+namespace flowscope
+
+test "LT02 scopes standalone and inline Databricks flows independently from their queries" {
+    let stream = "CREATE OR REFRESH PRIVATE STREAMING TABLE dst\nFLOW"
+    let rows = "INSERT BY NAME"
+    indent_check_reflow("$stream $rows\nSELECT\nid\nFROM src;",
+        "$stream\n    $rows\n    SELECT\n        id\n    FROM src;", "databricks")
+    assert indent_run("$stream $rows SELECT\n    id\nFROM src;", "databricks", .Null).is_empty()
+    let insert = "CREATE FLOW f AS INSERT INTO ONCE t BY NAME"
+    indent_check_reflow("$insert\nSELECT\nid\nFROM src;", "$insert\nSELECT\n    id\nFROM src;", "databricks")
+    assert indent_run("REPLACE TABLE target\nSHALLOW CLONE src;", "databricks", .Null).is_empty()
+}
+
+test "LT02 treats Databricks CDC targets, source, keys and predicate as separate scopes" {
+    for head in ["APPLY CHANGES INTO", "CREATE FLOW f AS AUTO CDC INTO"] {
+        let tail = "APPLY AS DELETE WHEN op = 'd'\nSEQUENCE BY n;"
+        indent_check_reflow("$head\ndst\nFROM\nstream(src)\nKEYS\n(id)\nWHERE\nx = 1\n$tail",
+            "$head\n    dst\nFROM\n    stream(src)\nKEYS\n    (id)\nWHERE\n    x = 1\n$tail", "databricks")
+    }
+    let table = "CREATE OR REFRESH STREAMING TABLE dst"
+    assert indent_run("$table\nFLOW\n    AUTO CDC\n    FROM STREAM src\n    KEYS (id)\n    SEQUENCE BY n;",
+        "databricks", .Null).is_empty()
+}
+
+test "LT02 keeps a Databricks foreign key inside its constraint only" {
+    let sql = "CREATE TABLE child (\nid INT,\nCONSTRAINT fk FOREIGN KEY (id)\nREFERENCES parent (id),\nname STRING\n);"
+    let fixed = "CREATE TABLE child (\n    id INT,\n    CONSTRAINT fk\n        FOREIGN KEY (id)\n        REFERENCES parent (id),\n    name STRING\n);"
+    indent_check_reflow(sql, fixed, "databricks")
+    let check = "ADD CONSTRAINT c CHECK (id > 0)"
+    assert indent_run("ALTER TABLE child\n    $check;", "databricks", .Null).is_empty()
+    indent_check_reflow("ALTER TABLE child\n$check;", "ALTER TABLE child\n        $check;", "sparksql")
+}
+
+test "LT02 distinguishes Spark TRANSFORM script options from a transform function call" {
+    let head = "SELECT TRANSFORM(a,b)"
+    indent_check_reflow("$head\nROW FORMAT DELIMITED\nUSING 'cat' AS (x,y)\nFROM src;",
+        "$head\n    ROW FORMAT DELIMITED\n    USING 'cat' AS (x,y)\nFROM src;", "sparksql")
+    assert indent_run("SELECT\n    transform(xs, x -> x + 1),\n    x\nFROM t;", "sparksql", .Null).is_empty()
+    assert indent_run("INSERT INTO t FROM src\nSELECT\nx,\ny\nWHERE\n    c = 1;", "sparksql", .Null).is_empty()
+    assert indent_run("INSERT INTO t REPLACE WHERE n > 0\nVALUES\n    (1), (2);", "sparksql", .Null).is_empty()
+}
+
+test "LT02 Spark UNPIVOT can open before its bracket and wrap only the IN list" {
+    for dialect in ["sparksql", "databricks"] {
+        let head = "SELECT *\nFROM sales UNPIVOT INCLUDE NULLS"
+        assert indent_run("$head (x FOR k IN (a,b));", dialect, .Null).is_empty()
+        indent_check_reflow("$head\n(x FOR k IN (a,\nb));",
+            "$head\n    (x FOR k IN (\n        a,\n        b\n    )\n);", dialect)
+        let query = "$head\n(x FOR k IN (a AS a1,\nb AS b1))\nWHERE k=1;"
+        let issues = indent_run(query, dialect, .Null)
+        assert issues.len() == 6 && issues[2].message == "Expected line break and indent of 8 spaces before 'a'."
+        assert issues[2].autofix is .Some(fix) && fix.edits[0].replacement == "\n            "
+        assert issues[4].message == "Expected line break and indent of 4 spaces before ')'."
+        assert issues[5].message == issues[4].message
+        let final = indent_run("$head\n(x FOR k IN (a AS a1,\nb AS b1));", dialect, .Null)
+        assert final.len() == 5 && final[3].message == "Expected line break and no indent before ')'."
+        assert final[4].message == final[3].message
+        let sql = "$head (x FOR k IN (a,\nb))\nWHERE k=1;"
+        let fixed = "SELECT *\nFROM sales\n    UNPIVOT INCLUDE NULLS (x FOR k IN (\n        a,\n        b\n    ))\nWHERE k=1;"
+        let inline = indent_run(sql, dialect, .Null)
+        assert inline.len() == 2 && inline[0].autofix is .Some(first) && first.edits.len() == 3
+        assert lt_fixed(sql, inline) == fixed && indent_run(fixed, dialect, .Null).is_empty()
+    }
+}
+
+test "LT02 Spark output columns and IN tuples have separate margins" {
+    let head = "SELECT *\nFROM sales UNPIVOT"
+    for dialect in ["sparksql", "databricks"] {
+        let sql = "$head ((p,q) FOR k IN ((a,b),\n(c,d)));"
+        let issues = indent_run(sql, dialect, .Null)
+        assert issues.len() == 3 && issues[0].message == "Expected line break and indent of 4 spaces before '('."
+        indent_check_reflow(sql, "$head ((p,q) FOR k IN (\n    (a,b),\n    (c,d)\n));", dialect)
+        indent_check_reflow("$head\n((p,q)\nFOR k IN ((a,b),\n(c,d)));",
+            "$head\n    ((p,q)\n        FOR k IN (\n            (a,b),\n            (c,d)\n        )\n    );", dialect)
+        let hanging = "$head ((p,q) FOR k IN ((a,b),\n(c,d))\n);"
+        let fixed = "$head ((p,q)\n    FOR k IN (\n        (a,b),\n        (c,d)\n    )\n);"
+        let nested = indent_run(hanging, dialect, .Null)
+        assert nested.len() == 2 && nested[0].message == "Expected line break and indent of 4 spaces before 'FOR'."
+        assert nested[0].autofix is .Some(moved) && moved.edits.len() == 3
+        assert nested[1].message == "Expected indent of 4 spaces."
+        assert lt_fixed(hanging, nested) == fixed && indent_run(fixed, dialect, .Null).is_empty()
+    }
+}
+
+test "LT02 a multi-column UNPIVOT does not indent later statements" {
+    let head = "SELECT\n    *\nFROM sales UNPIVOT ((p, q) FOR item IN ((a, b), (c, d)));"
+    for dialect in ["sparksql", "databricks"] {
+        let sql = "$head\nSELECT\nid\nFROM sales;"
+        let issues = indent_run(sql, dialect, .Null)
+        assert issues.len() == 1 && issues[0].message == "Expected indent of 4 spaces."
+        let fixed = "$head\nSELECT\n    id\nFROM sales;"
+        assert lt_fixed(sql, issues) == fixed && indent_run(fixed, dialect, .Null).is_empty()
+    }
+}

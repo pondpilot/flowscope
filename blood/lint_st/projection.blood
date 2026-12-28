@@ -1,157 +1,427 @@
 namespace flowscope
 
-priv fn st_item_hint(text: str) -> str {
-    let compact = ""
-    for ch in text.chars() {
-        if !std.text.is_whitespace(ch) { compact.push_scalar(ch) }
+// Other named dialects parse ON(...) as a projection expression.
+priv fn lint_distinct_on(dialect: str) -> bool {
+    dialect_family(dialect) is "postgres" | "redshift" | "duckdb" | "clickhouse"
+}
+
+// A pipe set operator is not a set expression for reporting purposes,
+// but changing the order on only one side can still misalign the rows.
+priv fn st_pipe_positions(doc: LintInput, start: u64, end: u64, query: StSelect) -> bool {
+    if doc.dialect != "bigquery" { return false }
+    let t = doc.tokens
+    if t[query.scope].text == "(" {
+        let i = query.scope
+        while i > start {
+            i -= 1
+            if t[i].depth < t[query.scope].depth { break }
+            if t[i].depth != t[query.scope].depth || t[i].text != "|>" { continue }
+            let .Some(op) = query_pipe_set(t, Span { start: i + 1, end }, doc.dialect) else { break }
+            for body in query_pipe_operands(t, op.end, end) {
+                if body.start == query.scope + 1 { return true }
+            }
+            break
+        }
     }
-    upper(compact)
+    if query.end >= end || t[query.end].text != "|>" { return false }
+    for stage in query_pipe_stages(t, query.end, end, doc.dialect) {
+        if stage.start >= stage.end { continue }
+        if lint_set_operator(t[stage.start]) { return true }
+        if am_pair(t, stage.start, stage.end, "ORDER", "BY") &&
+            st_positional_list(t, stage.start + 2, stage.end, false, doc.dialect) { return true }
+    }
+    false
 }
 
 priv fn st_column_order(
     doc: LintInput, start: u64, end: u64, scopes: StScopes, index: u64, mut issues: Vec<Issue>
 ) {
-    if scopes.selects.is_empty() || (doc.tokens[start].upper is "INSERT" | "MERGE" | "DELETE" | "REPLACE") { return }
+    if !(scopes.selects.any { query => query.items.len() > 1 }) || doc.tokens[start].word("MERGE") ||
+        (doc.dialect == "generic" && (doc.tokens[start].upper is "DELETE" | "UPDATE")) { return }
+    if doc.tokens[start].word("INSERT") {
+        // A Spark directory export has a query but no positional table
+        // target. The Hive grammar treats it as an ordinary INSERT.
+        if dialect_family(doc.dialect) != "databricks" { return }
+        let .Ok(insert) = try dml_insert_ranges(doc.tokens, start + 1, end, doc.dialect) else { return }
+        if !insert.targets.is_empty() || insert.source.start >= insert.source.end { return }
+    }
+    let assigned_output = doc.tokens[start].word("REPLACE")
+    if assigned_output && dialect_family(doc.dialect) != "mysql" { return }
+    let object = st_ddl_object(doc, start, end)
     let last = end
     for i in start + 1..end {
         let token = doc.tokens[i]
         if token.depth != doc.tokens[start].depth { continue }
-        if doc.tokens[start].word("CREATE") && token.word("TABLE") { return }
-        if token.word("SELECT") { break }
-        if doc.tokens[start].word("WITH") && (token.upper is "INSERT" | "MERGE" | "UPDATE" | "DELETE") {
+        if doc.tokens[start].word("CREATE") {
+            if i == object && token.word("TABLE") { return }
+            // A table function can infer its output from the query, but
+            // explicitly declared return columns still bind by position.
+            if token.word("RETURNS") && i + 2 < end && doc.tokens[i + 1].word("TABLE") &&
+                (doc.tokens[i + 2].text is "(" | "<") {
+                assigned_output = true
+            }
+            if i == object && token.word("VIEW") {
+                let pos = i + 1
+                if pos + 2 < end && doc.tokens[pos].word("IF") && doc.tokens[pos + 1].word("NOT") &&
+                    doc.tokens[pos + 2].word("EXISTS") { pos += 3 }
+                let after = qualified_end(doc.tokens, pos)
+                if after < end && doc.tokens[after].text == "(" { return }
+                if after + 1 < end && doc.tokens[after].word("AS") && doc.tokens[after + 1].text == "(" &&
+                    st_view_columns(doc, scopes) { return }
+                break
+            }
+        }
+        if lint_select_keyword(token, doc.dialect) { break }
+        if (doc.tokens[start].upper is "WITH" | "EXPLAIN") && ((token.upper is "INSERT" | "MERGE") ||
+            (doc.dialect == "generic" && (token.upper is "UPDATE" | "DELETE"))) {
             last = i
             break
         }
     }
-    let sensitive = st_sensitive_ctes(doc.tokens, scopes)
+    let direct: Set<u64> = []
+    let declarations = st_cte_declarations(doc.tokens, scopes.ctes)
+    let tables = st_table_projections(doc, start, end, scopes)
+    let sensitive = st_sensitive_ctes(doc.tokens, scopes, declarations, tables, mut direct)
+    let bound = st_bound_projections(doc.tokens, scopes, doc.dialect)
+    let positions = st_positional_outputs(doc, start, end, scopes, declarations, bound, tables)
     let blocked: u64 = 0
-    let violations: Vec<u64> = []
-    let fixable = true
-    for i in 0..scopes.selects.len() {
-        let query = scopes.selects[i]
+    for query in scopes.selects {
         if query.at >= last { break }
         if query.at < blocked { continue }
-        if query.in_set || (query.context is .Projection | .JoinCondition | .Other) {
+        // A data-modifying CTE or a procedural command can itself own
+        // a complete INSERT or MERGE, including source subqueries.
+        for (first, limit) in scopes.dml {
+            if first > start && first < query.at && query.at < limit &&
+                (doc.tokens[first].upper is "INSERT" | "MERGE") { blocked = std.num.max(blocked, limit) }
+        }
+        if query.at < blocked { continue }
+        if query.in_set {
             blocked = query.end
             continue
         }
+        // An apparent call such as MINUS (SELECT ...) can still be
+        // the right operand of a native positional set operation.
+        let positional = positions.contains(query.at) || query.scope > start &&
+            doc.tokens[query.scope].text == "(" && lint_set_operator(doc.tokens[query.scope - 1])
         if !sensitive.is_empty() {
-            if st_enclosing_cte(scopes.ctes, query.at) is .Some(cte) {
-                if sensitive.contains(cte.name) {
+            if st_enclosing_cte(scopes.ctes, query.at) is .Some(cte) && sensitive.contains(cte.name) {
+                if doc.dialect == "generic" || direct.contains(cte.name) {
                     blocked = cte.close
                     continue
                 }
+                // A transitively forwarded wildcard is still positional.
+                // Report the ordering problem but do not move its targets.
+                positional = true
             }
         }
-        // The order visitor enters FROM and WHERE subqueries, but does not
-        // visit scalar subqueries in the projection.
-        blocked = query.from_at
-        if !st_out_of_order(query.items) { continue }
-        if query.from_at >= query.tail || query.items.is_empty() { return }
+        if bound.contains(query.scope) || query.items.len() < 2 { continue }
         let first = query.items[0]
-        // The projection scanner can only align the first AST target after
-        // a plain SELECT, ALL or DISTINCT. It leaves TOP and DISTINCT ON
-        // attached to the first target, so no reliable rewrite is possible.
-        if (doc.tokens[first.start].word("TOP") && first.start + 1 < first.end &&
-            (doc.tokens[first.start + 1].kind == "number" || doc.tokens[first.start + 1].text == "(")) ||
-            doc.tokens[first.start - 1].text == ")" { return }
-        if first.expr_start != first.start || (first.expr_end < first.end && !doc.tokens[first.expr_end].word("AS")) ||
-            st_comments(doc.sql, doc.tokens, first.start, first.end) { return }
-        // The parser can discard syntax such as a trailing argument
-        // comma. Match the displayed first target before reordering a
-        // source segment whose items may differ from the parsed ones.
-        let span = st_span(doc.tokens, first.start, first.end)
-        let rendered = format_sql(doc.tokens, first.start, first.end, doc.dialect)
-        if st_item_hint(doc.sql[span.start..span.end]) != st_item_hint(rendered) { return }
-        violations.push(i)
-        if st_numeric_references(doc.tokens, query) || st_inline_comment(doc, query) { fixable = false }
-    }
-    // Rust only attaches edits when it can resolve the complete batch.
-    for i in violations {
-        let query = scopes.selects[i]
-        let first = query.items[0]
-        let issue = st_issue(index, "LINT_ST_006", "Prefer simple columns before complex expressions in SELECT.")
-        if fixable {
-            let final_item = query.items[query.items.len() - 1]
-            let span = st_span(doc.tokens, first.start, final_item.end)
-            let replacement = st_reorder(doc, query, span)
-            st_fix(mut issue, span, "safe", [st_edit(span, move replacement)])
-        } else {
-            issue.span = .Some(st_span(doc.tokens, first.start, first.end))
-        }
+        let ambiguous = st_ambiguous_projection(doc, query, first)
+        if !st_out_of_order(query.items, ambiguous ?? first.band) { continue }
+        // The generic visitor leaves TOP and DISTINCT ON projections in
+        // their original order.
+        if doc.dialect == "generic" && first.start > query.at + 1 &&
+            !(first.start == query.at + 2 && (doc.tokens[query.at + 1].upper is "DISTINCT" | "ALL")) { continue }
+        // A permissive parser can discard a trailing function argument comma.
+        // Do not move a target containing syntax omitted in recovery.
+        let discarded = for i in first.start + 1..first.end {
+            if doc.tokens[i].text == ")" && doc.tokens[i - 1].text == "," { break true }
+        } else { false }
+        if discarded { continue }
+        let issue = st_issue(doc, index, "LINT_ST_006")
+        let span = st_projection_span(doc, query)
+        // A Snowflake stage reference can absorb a touching comma into
+        // the path. Do not move a token slice of an ambiguous target.
+        let stage = doc.dialect == "snowflake" && query.items.any { item => doc.tokens[item.start].text.starts_with("@") }
+        let edits = if assigned_output || stage || positional || ambiguous.is_some() { [] }
+            else { st_reorder(doc, query) }
+        st_fix(mut issue, span, "safe", move edits)
         issues.push(move issue)
     }
 }
 
-priv fn st_out_of_order(items: Vec<StItem>) -> bool {
-    let previous: u64 = 0
-    for item in items {
-        if item.band < previous { return true }
-        previous = item.band
+// A bracketed view definition containing column references is treated as
+// order-sensitive, including when the entire SELECT is parenthesized.
+priv fn st_view_columns(doc: LintInput, scopes: StScopes) -> bool {
+    for query in scopes.selects {
+        for item in query.items {
+            if !column_refs(doc.tokens, item.expr_start, item.expr_end, doc.dialect).is_empty() { return true }
+        }
+        if query.tail + 1 < query.end &&
+            !column_refs(doc.tokens, query.tail + 1, query.end, doc.dialect).is_empty() { return true }
     }
     false
 }
 
-priv fn st_numeric_references(t: Vec<Token>, query: StSelect) -> bool {
-    let in_list = false
-    let first = false
+priv fn st_projection_span(doc: LintInput, query: StSelect) -> Span {
+    // SELECT-level modifiers belong in the diagnostic but stay in
+    // place when the individual projection targets are reordered.
+    if query.projection_end < query.from_at && ((doc.dialect == "redshift" &&
+        doc.tokens[query.projection_end].word("EXCLUDE")) || (doc.dialect == "exasol" &&
+        (doc.tokens[query.projection_end].upper is "WITH" | "INVALID"))) {
+        return st_span(doc.tokens, query.at, query.from_at)
+    }
+    let last = query.items[query.items.len() - 1]
+    let span = st_span(doc.tokens, query.at, last.end)
+    // Recovery can drop the list's trailing comma. The select clause still
+    // includes it, and any intervening comments, in the original document.
+    let end = if query.projection_end < doc.tokens.len() { doc.tokens[query.projection_end].start } else { doc.sql.len() }
+    let gap = doc.sql[span.end..end]
+    if gap.contains(",") {
+        for token in lex(gap, doc.dialect) {
+            if token.text == "," { span.end += token.end }
+            break
+        }
+    }
+    span
+}
+
+// Explicit column lists bind positions on the immediate query output. A
+// nested CTE or derived table has its own scope and can still be reordered.
+priv fn st_bound_projections(t: Vec<Token>, scopes: StScopes, dialect: str) -> Set<u64> {
+    let bound: Set<u64> = []
+    for cte in scopes.ctes {
+        if cte.name + 1 < cte.open && t[cte.name + 1].text == "(" {
+            st_bind_columns(t, cte.open, cte.close, mut bound)
+        }
+    }
+    // In T-SQL the alias's column list has its own grammar node. ST06
+    // still reports the projection, but its positions remain bound.
+    if dialect_family(dialect) == "mssql" { return move bound }
+    for query in scopes.selects {
+        for source in query.sources {
+            if t[source.start].text == "(" && source.close < source.end &&
+                source.end < source.constraint && t[source.end].text == "(" {
+                st_bind_columns(t, source.start, source.close, mut bound)
+            }
+        }
+    }
+    move bound
+}
+
+// Parentheses enclosing only the query do not introduce a new output.
+priv fn st_bind_columns(t: Vec<Token>, open: u64, close: u64, mut bound: Set<u64>) {
+    let pairs = st_outer_groups(t, open, close + 1)
+    for i in open..open + pairs { let _ = bound.insert(i) }
+}
+
+// When a modifier can also start an expression, use the lint grammar
+// for the first band but leave the SQL untouched. For example, moving
+// ON(x) or TOP(3) across a comma can change the set of rows returned.
+priv fn st_ambiguous_projection(doc: LintInput, query: StSelect, first: StItem) -> Option<u64> {
+    if doc.dialect == "generic" { return .None }
+    let t = doc.tokens
+    // Moving an ON(...) call away from DISTINCT is unsafe when a
+    // native reader can attach it to the quantifier instead.
+    if first.start > query.at + 1 && t[first.start - 1].word("DISTINCT") && t[first.start].word("ON") &&
+        first.start + 1 < first.end && t[first.start + 1].text == "(" && !lint_distinct_on(doc.dialect) {
+        return .Some(first.band)
+    }
+    // SQL_CACHE is a column in MySQL 8, but the lint grammar can
+    // consume it as an option and take AS as a local variable.
+    if doc.dialect == "mysql" && t[first.start].word("SQL_CACHE") &&
+        first.start + 1 < first.end && t[first.start + 1].word("AS") &&
+        st_modifier_prefix(t, query.at + 1, query.projection_end, doc.dialect) > first.start { return .Some(2) }
+    // In TOP(3) -(x) the lint grammar can see a subtraction where
+    // the database sees a row count and a signed target. Only withhold
+    // the move if a whole native target follows the count.
+    if (doc.dialect is "clickhouse" | "snowflake" | "teradata") && t[first.start].word("TOP") {
+        let p = ValParser { t: t.view_of()[..first.end], sql: doc.sql, dialect: doc.dialect, i: first.start }
+        if (try val_top(mut p)).is_ok() && p.i < first.end && !t[p.i].word("AS") &&
+            (try val_projection(mut p, true)).is_ok() && p.i == first.end { return .Some(first.band) }
+    }
+    if first.start == query.at + 1 { return .None }
+    let (start, repeated) = st_modifier_end(t, query.at + 1, query.projection_end, doc.dialect)
+    if repeated { return .Some(first.band) }
+    if start >= first.start || t[start].word("INTO") { return .None }
+    if start + 1 < first.end && t[start + 1].ident() {
+        // A bare name followed by an implicit alias remains one target.
+        // Oracle UNIQUE also has an unambiguous keyword form.
+        if doc.dialect == "oracle" && t[start].word("UNIQUE") { return .None }
+        return .Some(st_item_band(t, start, start + 1, start + 1, doc.dialect))
+    }
+    .Some(2)
+}
+
+priv fn st_out_of_order(items: Vec<StItem>, first: u64) -> bool {
+    let previous = first
+    for i in 1..items.len() {
+        if items[i].band < previous { return true }
+        previous = items[i].band
+    }
+    false
+}
+
+priv fn st_numeric_references(t: Vec<Token>, query: StSelect, dialect: str) -> bool {
+    let start = query.end
+    let grouped = false
     for i in query.tail..query.end {
-        if t[i].depth != t[query.at].depth { continue }
-        if st_tail_word(t, i, query.end) {
-            in_list = t[i].upper is "GROUP" | "SORT"
-            first = false
-        } else if in_list {
-            if first && t[i].kind == "number" && (i + 1 == query.end || t[i + 1].text == "," ||
-                (t[i + 1].upper is "ASC" | "DESC" | "NULLS") || st_tail_word(t, i + 1, query.end)) {
+        if t[i].depth != t[query.at].depth || !st_tail_clause(t, i, query, dialect) { continue }
+        if start < i && st_positional_list(t, start, i, grouped, dialect) { return true }
+        grouped = t[i].word("GROUP")
+        start = if grouped || (t[i].upper is "ORDER" | "SORT") {
+            if t[i + 1].word("SIBLINGS") { i + 3 } else { i + 2 }
+        } else { query.end }
+        // Some grammars allow a set quantifier before the first
+        // grouping expression. It is not part of that expression.
+        if grouped && start < query.end && (t[start].upper is "DISTINCT" | "ALL") &&
+            ((dialect_family(dialect) is "postgres" | "trino") ||
+                (dialect_family(dialect) == "mssql" && t[start].word("ALL"))) { start += 1 }
+    }
+    start < query.end && st_positional_list(t, start, query.end, grouped, dialect)
+}
+
+// A position can be nested inside a grouping set or enclosed in
+// parentheses. Literals in ordinary functions and arithmetic do not
+// refer to output columns. In SQLite, unary signs preserve ordinals.
+priv fn st_positional_list(t: Vec<Token>, start: u64, end: u64, grouped: bool, dialect: str) -> bool {
+    let i = start
+    while i < end {
+        let stop = am_item_end(t, i, end, dialect)
+        let limit = stop
+        for j in i + 1..stop {
+            if t[j].depth != t[i].depth { continue }
+            if (t[j].upper is "ASC" | "DESC" | "ASCENDING" | "DESCENDING" | "NULLS" | "USING" |
+                "WITH" | "COLLATE" | "FOR") || grouped && am_pair(t, j, stop, "GROUPING", "SETS") {
+                limit = j
+                break
+            }
+        }
+        if !grouped && i == start && stop == end && limit == i + 1 && t[i].word("ALL") &&
+            ((dialect_family(dialect) is "duckdb" | "clickhouse" | "databricks" | "snowflake") ||
+                dialect == "fabric") { return true }
+        if grouped && am_pair(t, i, limit, "GROUPING", "SETS") { i += 2 }
+        else if grouped && (t[i].upper is "ROLLUP" | "CUBE") { i += 1 }
+        while i < limit && dialect == "sqlite" && (t[i].text is "+" | "-") { i += 1 }
+        if i + 1 == limit && t[i].kind == "number" { return true }
+        if i + 2 < limit && t[i].text == "(" && matching_paren(t, i) == limit - 1 &&
+            (grouped || am_item_end(t, i + 1, limit - 1, dialect) == limit - 1) {
+            if t[i].depth >= AM_MAX_DEPTH || st_positional_list(t, i + 1, limit - 1, grouped, dialect) { return true }
+        }
+        i = stop + 1
+    }
+    false
+}
+
+// Comments inside targets travel with them. Between targets, a same-line
+// comment belongs to the preceding target, a standalone one can belong to
+// either, and an inline block can also describe the next target.
+priv fn st_displaces_comment(doc: LintInput, query: StSelect, order: Vec<u64>) -> bool {
+    for i in 0..=order.len() {
+        let left = i > 0 && order[i - 1] != i - 1
+        let right = i < order.len() && order[i] != i
+        if !left && !right { continue }
+        let before = if i == 0 { query.items[0].start } else { query.items[i - 1].end }
+        let after = if i == order.len() { query.projection_end } else { query.items[i].start }
+        let start = doc.tokens[before - 1].end
+        let end = if after < doc.tokens.len() { doc.tokens[after].start } else { doc.sql.len() }
+        let gap = doc.sql[start..end]
+        if !gap.contains("--") && !gap.contains("/*") && !gap.contains("#") && !gap.contains("//") { continue }
+        // Parser recovery can discard a trailing comma. The source gap
+        // retains it and the comments attached to the final target.
+        let tokens = lex_with_comments(gap, doc.dialect)
+        let comma = for token in tokens {
+            if token.text == "," { break token.start }
+        } else { 0 }
+        for token in tokens {
+            if token.kind != "comment" { continue }
+            let leading = i == 0 || gap[..token.start].contains("\n")
+            if i == order.len() {
+                // A trailing comma still belongs to the select clause. After
+                // its end only a comment on the final target's line counts.
+                if !leading || token.end <= comma { return true }
+            } else if left || leading || (token.text.starts_with("/*") && !gap[token.end..].contains("\n")) {
                 return true
             }
-            first = t[i].word("BY") || t[i].text == ","
         }
     }
     false
 }
 
-priv fn st_inline_comment(doc: LintInput, query: StSelect) -> bool {
-    for item in query.items {
-        if item.end >= query.from_at { continue }
-        let start = doc.tokens[item.end - 1].end
-        let end = doc.tokens[item.end].start
-        for i in start..end {
-            let byte = doc.sql.byte(i)
-            if byte == '\n' || byte == '\r' { break }
-            if !std.text.is_ascii_space(byte) { return true }
+// A question mark binds by appearance. SQLite also assigns slot numbers
+// to named parameters, so crossing one can renumber a subsequent binding.
+priv fn st_ordered_binding(token: Token, dialect: str) -> bool {
+    if token.text == "?" { return true }
+    if dialect == "redshift" && st_redshift_array(token) && token.text.contains("?") { return true }
+    dialect == "sqlite" && (token.text.starts_with("?") || (token.kind == "string" &&
+        (token.text.starts_with(":") || token.text.starts_with("@") || token.text.starts_with(r"$"))))
+}
+
+// Stable sorting only reverses two targets when the later one is in a
+// lower band. In dialects with lateral aliases it may read the first
+// target's value, including through a simple cast.
+priv fn st_moves_before_alias(doc: LintInput, items: Vec<StItem>) -> bool {
+    // ClickHouse aliases are visible throughout their query, including
+    // to targets preceding the declaration.
+    if doc.dialect == "clickhouse" || !projection_supports_lateral(doc.dialect) && doc.dialect != "redshift" {
+        return false
+    }
+    let aliases: Map<str, u64> = Map.new()
+    for item in items {
+        if item.band < 2 && !aliases.is_empty() {
+            for name in simple_identifiers(doc.tokens, item.expr_start, item.expr_end, doc.dialect) {
+                if (aliases.get(upper(name)) ?? 0) > item.band { return true }
+            }
         }
+        if item.band == 0 || (item.expr_start == item.start && item.expr_end == item.end) { continue }
+        let at = if item.expr_start > item.start { item.start } else { item.end - 1 }
+        let alias = upper(projection_alias_name(doc.tokens[at], doc.dialect))
+        let band = std.num.max(aliases.get(alias) ?? 0, item.band)
+        aliases.insert(move alias, band)
     }
     false
 }
 
-priv fn st_reorder(doc: LintInput, query: StSelect, span: Span) -> str {
-    let original = doc.sql[span.start..span.end]
-    let multiline = original.contains("\n") || original.contains("\r")
-    let indent = st_indent(doc.sql, 0, span.start)
-    let replacement = ""
-    // A stable partition retains the original order within each band. For
-    // multiline projections each target carries its own separator trivia.
-    for band in 0..3 {
+priv fn st_reorder(doc: LintInput, query: StSelect) -> Vec<IssuePatchEdit> {
+    if st_moves_before_alias(doc, query.items) { return [] }
+    if dialect_family(doc.dialect) == "mssql" {
+        // Never move a read across a SELECT variable assignment.
         for item in query.items {
-            if item.band != band { continue }
-            let core = st_span(doc.tokens, item.start, item.end)
-            if !replacement.is_empty() {
-                replacement.push(",")
-                if !multiline {
-                    replacement.push(" ")
-                } else if core.start > span.start && doc.tokens[item.start - 1].end < core.start {
-                    replacement.push(doc.sql[doc.tokens[item.start - 1].end..core.start])
-                } else {
-                    replacement.push("\n")
-                    replacement.push(indent)
-                }
-            }
-            replacement.push(doc.sql[core.start..core.end])
-            if multiline && item.end < query.from_at {
-                replacement.push(doc.sql[core.end..doc.tokens[item.end].start])
-            }
+            if st_mssql_assignment(doc.tokens, item.start, item.end, doc.dialect) > item.start { return [] }
         }
     }
-    move replacement
+    let order: Vec<u64> = []
+    for band in 0..3 {
+        for i in 0..query.items.len() {
+            if query.items[i].band == band { order.push(i) }
+        }
+    }
+    if st_displaces_comment(doc, query, order) { return [] }
+    // Keep commas, comments and whitespace in their original slots, including
+    // nonuniform indentation and line endings. The moves form one patch.
+    let edits: Vec<IssuePatchEdit> = []
+    let last_binding: u64 = 0
+    for i in 0..order.len() {
+        let replacement = query.items[order[i]]
+        // A column named SQL_NO_CACHE can take a label elsewhere in
+        // the list. Moving it to the front makes the label the column.
+        if i == 0 && order[i] != i && (st_mysql_leading_option(doc, replacement.start, replacement.end) ||
+            st_mysql_leading_option(doc, query.items[0].start, query.items[0].end)) { return [] }
+        for j in replacement.start..replacement.end {
+            if !st_ordered_binding(doc.tokens[j], doc.dialect) { continue }
+            if j < last_binding { return [] }
+            last_binding = j
+        }
+        if order[i] == i { continue }
+        let item = query.items[i]
+        let target = st_span(doc.tokens, item.start, item.end)
+        let source = st_span(doc.tokens, replacement.start, replacement.end)
+        let text = doc.sql[source.start..source.end].clone()
+        // A bracket can touch SELECT, DISTINCT or a TOP count directly.
+        // A replacement must still be a separate token.
+        let before = doc.tokens[item.start - 1]
+        let first = doc.tokens[replacement.start]
+        // Prefixes and dollar parameters can extend the preceding word
+        // even when the scanner classifies the value as a string.
+        let prefixed = first.kind == "string" && (first.text.starts_with(r"$") || std.text.is_ascii_alpha(first.text.byte(0)))
+        if before.end == target.start && (before.kind == "number" ||
+            (before.ident() && (first.ident() || first.kind == "number" || prefixed))) {
+            text = " $text"
+        }
+        let last = doc.tokens[replacement.end - 1]
+        if item.end < doc.tokens.len() && target.end == doc.tokens[item.end].start &&
+            (last.ident() || last.kind == "number") && doc.tokens[item.end].ident() { text.push(" ") }
+        edits.push(st_edit(target, move text))
+    }
+    move edits
 }

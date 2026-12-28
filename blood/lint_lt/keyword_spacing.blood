@@ -1,0 +1,214 @@
+namespace flowscope
+
+@derive(Copy, Eq)
+priv enum LtKeywordTag { Literal, Comment, Block, Empty, Protected }
+
+@derive(Copy)
+priv struct LtKeywordGap {
+    priv start: u64
+    priv end: u64
+    priv tag: LtKeywordTag = .Literal
+    priv inner: bool = false
+}
+
+// In the rendered SQL, the whitespace on either side of a comment
+// or an empty branch can be one gap. The keyword only owns the part
+// inside its own source literal. Never transfer indentation through
+// a tag, or replace a space removed by a whitespace control marker.
+priv fn lt_keyword_gap(doc: LintInput, start: u64, end: u64, before: bool) -> LtKeywordGap {
+    let gap = LtKeywordGap { start, end }
+    if !doc.source_map.track || doc.rendered_sql.is_some() { return gap }
+    let .Some(raw) = doc.source_sql else { return gap }
+    let literals = doc.source_map.literals
+    let at = if before { end } else { start - 1 }
+    let i = lint_literal_index(doc.source_map, at)
+    if i >= literals.len() || literals[i].rendered.start > at { return gap }
+    let next = if before { i } else { i + 1 }
+    if next == 0 || next == literals.len() { return gap }
+    let left = literals[next - 1]
+    let right = literals[next]
+    let cut = right.rendered.start
+    if cut < start || cut > end || left.rendered.end != cut { return gap }
+    let from = left.source_start + (left.rendered.end - left.rendered.start)
+    if from == right.source_start { return gap }
+    gap.tag = .Protected
+    gap.inner = cut > start && cut < end
+    if before { gap.start = cut } else { gap.end = cut }
+    if left.repeated || right.repeated || from > right.source_start || right.source_start > raw.len() {
+        return gap
+    }
+    let tag = raw[from..right.source_start]
+    if tag.contains("-%}") || tag.contains("{%-") || tag.contains("-#}") || tag.contains("{#-") ||
+        tag.contains("-}}") || tag.contains("{{-") { return gap }
+    let non_sql: u64 = 0
+    gap.tag = if tag.starts_with("{#") && tag.ends_with("#}") { .Comment }
+        else if tag.len() >= 4 && tag.ends_with("%}") &&
+            (indent_tag_kind(tag, mut non_sql) is .Open | .Close | .Branch) { .Block } else { .Empty }
+    gap
+}
+
+priv fn lt_keyword_can_break(gap: LtKeywordGap, before: bool) -> bool {
+    match gap.tag {
+        .Literal | .Comment => true,
+        .Block => !gap.inner,
+        .Empty => !before && gap.start == gap.end,
+        .Protected => false,
+    }
+}
+
+// A leading keyword may have its own newline before a template. Remove
+// only that line boundary, leaving the tag and its padding untouched.
+// Do not merge two words if the tag renders to the empty string.
+priv fn lt_keyword_split_join(sql: str, gap: LtKeywordGap, limit: u64, mut edits: Vec<IssuePatchEdit>) {
+    if gap.tag == .Protected || gap.start >= gap.end { return }
+    if !lt_newline(sql[gap.start..gap.end]) { return }
+    let joined = ""
+    let at = gap.start
+    while at < gap.end {
+        let stop = std.bytes.find_byte(sql, at, gap.end, '\n')
+        let end = if stop > at && sql.byte(stop - 1) == '\r' { stop - 1 } else { stop }
+        if end > at {
+            joined.push(sql[at..end])
+            // Multiple runs collapse to the first when the other side
+            // of the tag has no padding to separate them.
+            if gap.end == limit || !lt_inline(sql.byte(gap.end)) { break }
+        }
+        at = stop + 1
+    }
+    if joined.is_empty() && gap.end == limit { return }
+    edits.push(lt_edit(gap.start, gap.end, joined))
+}
+
+// Transfer the indentation of the opposite gap without changing any
+// existing blank lines or the text of an adjacent comment.
+priv fn lt_keyword_break(sql: str, gap: LtKeywordGap, before: bool, other: str, newline: str,
+                         mut edits: Vec<IssuePatchEdit>) {
+    if !lt_keyword_can_break(gap, before) { return }
+    let start = gap.start
+    let end = gap.end
+    let from = lt_line_start(other, other.len(), 0)
+    let indent = if from > 0 { other[from..].clone() } else { "" }
+    let at = lt_line_start(sql, end, start)
+    if gap.tag != .Literal && start == end {
+        // An insertion between two rendered literals is ambiguous.
+        // Anchor the edit to the adjacent byte of the keyword instead.
+        if before {
+            if start < sql.len() && sql.is_char_boundary(start + 1) {
+                let first = sql[start..start + 1]
+                edits.push(lt_edit(start, start + 1, "$newline$indent$first"))
+            }
+        } else {
+            edits.push(lt_append_after(sql, start, true, "$newline$indent"))
+        }
+    } else if !before && gap.inner && gap.tag == .Comment && at == start {
+        // A comment with padding on both sides owns that padding.
+        edits.push(lt_edit(start, start, "$newline$indent"))
+    } else if at == start {
+        edits.push(lt_edit(start, end, "$newline$indent"))
+    } else if sql[at..end] != indent {
+        edits.push(lt_edit(at, end, indent))
+    }
+}
+
+@derive(Copy)
+priv struct LtKeywordBoundary {
+    priv first: u64
+    priv after: u64
+    priv alone: bool
+}
+
+priv struct LtKeywordContext {
+    priv st: LtStatement
+    priv roles: Vec<CpRole>
+    priv invalid_wildcard: bool = false
+    priv partition: Option<LtKeywordBoundary> = .None
+}
+
+// A clause can meet either end of a qualified name. Use the same
+// reference and field-access boundaries as LT01, including aliases
+// and qualified wildcards.
+priv fn lt_keyword_reference(doc: LintInput, at: u64, before: bool, ctx: LtKeywordContext,
+                             styles: Map<str, LtStyle>) -> Option<LtSpace> {
+    if ctx.roles.is_empty() || at <= ctx.st.first || at >= ctx.st.limit { return .None }
+    let tokens = doc.tokens.view_of()[ctx.st.first..ctx.st.limit]
+    let i = at - ctx.st.first
+    if !before && (ctx.roles[i] is .ColumnAlias | .TableAlias) {
+        return (styles.lookup("alias_expression") ?? LtStyle {}).after
+    }
+    let first = if before { i } else { lt_name_prefix(tokens, i) }
+    if first == 0 { return .None }
+    let ref = lt_reference_at(tokens, first, doc.dialect, LtNameContext { query: true }, ctx.roles[first], styles)
+    if before { return ref.style.before }
+    if ref.end != i + 1 { return .None }
+    if ref.accessor < ref.end { return (styles.lookup("semi_structured_expression") ?? LtStyle {}).after }
+    ref.style.after
+}
+
+// Segment edges override their enclosing clause or bracketed expression.
+// A clause's spacing_before applies at its first keyword. Its spacing_after
+// belongs to the end of the clause, not to the keyword's next argument.
+priv fn lt_keyword_side(doc: LintInput, at: u64, before: bool, clause: str, ctx: LtKeywordContext,
+                        styles: Map<str, LtStyle>) -> LtSpace {
+    let t = doc.tokens
+    let token = t[at]
+    if !styles.is_empty() {
+        let role = lt_reflow_role(t, at, doc.dialect)
+        let style = styles.lookup(role) ?? LtStyle {}
+        let side = if before { style.before } else { style.after }
+        if side is .Some(mode) { return mode }
+        if role != "keyword" && (token.ident() || token.text == "*") &&
+            lt_keyword_reference(doc, at, before, ctx, styles) is .Some(mode) { return mode }
+        if before && !clause.is_empty() && styles.lookup(clause) is .Some(parent) &&
+            parent.before is .Some(mode) { return mode }
+        if ((before && token.text == "(") || (!before && token.text == ")")) &&
+            styles.lookup("bracketed") is .Some(group) {
+            let edge = if before { group.before } else { group.after }
+            if edge is .Some(mode) { return mode }
+        }
+    }
+    let tight = if before {
+        (token.text is ")" | "]" | "," | ";" | "::" | ">" | ".") ||
+            (token.text == "(" && at > 0 && t[at - 1].ident() &&
+            lt_bracket_role(t, at - 1, doc.dialect, LtNameContext { query: true }) == .Call)
+    } else { (token.text is "(" | "[" | "::" | "<") || lt_prefix_sign(t, at, doc.dialect) }
+    if tight { .Tight } else { .Single }
+}
+
+priv fn lt_keyword_join(doc: LintInput, i: u64, clause: str, styles: Map<str, LtStyle>,
+                        mut ctx: LtKeywordContext, mut edits: Vec<IssuePatchEdit>) {
+    let a = doc.tokens[i - 1]
+    if i == doc.tokens.len() {
+        if a.end < doc.sql.len() && lt_whitespace(doc.sql[a.end..]) { edits.push(lt_edit(a.end, doc.sql.len(), "")) }
+        return
+    }
+    let b = doc.tokens[i]
+    let gap = doc.sql[a.end..b.start]
+    if a.kind == "batch" || b.kind == "batch" || !lt_whitespace(gap) { return }
+    let left = lt_keyword_side(doc, i - 1, false, "", ctx, styles)
+    let right = lt_keyword_side(doc, i, true, clause, ctx, styles)
+    let mode = lt_combine_space(left, right)
+    if (mode is .Skip | .KeepInline) && !lt_newline(gap) { return }
+    let space = lt_separator_join(doc.sql, doc.tokens, i, doc.dialect, mode)
+    if space.is_empty() && !gap.is_empty() && lt_requires_wildcard_gap(doc.tokens, i, doc.dialect) {
+        ctx.invalid_wildcard = true
+    }
+    if gap != space { edits.push(lt_edit(a.end, b.start, space)) }
+}
+
+// In a T-SQL window the last partition key can belong to the keyword
+// span. Moving the break before ORDER to the other side of BY must
+// preserve the break required by PARTITION, even when that clause had
+// no finding of its own. Each keyword takes the prior gap's indent.
+priv fn lt_window_break(doc: LintInput, boundary: LtKeywordBoundary, gap: LtKeywordGap, newline: str,
+                        styles: Map<str, LtStyle>, mut ctx: LtKeywordContext, mut edits: Vec<IssuePatchEdit>) {
+    let at = boundary.first
+    let left = doc.tokens[at - 1].end
+    let right = doc.tokens[at].start
+    let sql = doc.sql
+    if !lt_whitespace(sql[left..right]) { return }
+    if !boundary.alone { lt_keyword_join(doc, at, "partitionby_clause", styles, mut ctx, mut edits) }
+    let indent = lt_line_start(sql, right, left)
+    let replacement = newline.clone()
+    if indent > left { replacement.push(sql[indent..right]) }
+    if sql[gap.start..gap.end] != replacement { edits.push(lt_edit(gap.start, gap.end, replacement)) }
+}

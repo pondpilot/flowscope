@@ -1,0 +1,59 @@
+namespace flowscope
+
+test "Unity Catalog group membership parses comma lists and role boundaries" {
+    check_utility("CREATE GROUP reports WITH USER `user@example.com`, reviewer GROUP finance, risk", "databricks")?
+    check_utility("ALTER GROUP reports DROP USER reviewer", "databricks")?
+    check_utility("ALTER GROUP reports ADD GROUP risk, auditors", "databricks")?
+    check_utility("DROP GROUP reports", "databricks")?
+    check_val_error("CREATE GROUP reports WITH", "databricks", "USER or GROUP, found: EOF")
+    check_val_error("ALTER GROUP reports DROP USER", "databricks", "identifier, found: EOF")
+    check_val_error("CREATE GROUP reports", "sparksql", "object type after CREATE")
+    check_val_error("DROP GROUP", "databricks", "identifier, found: EOF")
+}
+
+test "Unity Catalog share clauses depend on the shared object and action" {
+    check_utility("ALTER SHARE daily ADD TABLE src.events COMMENT 'daily' PARTITION (ds = '2025-04-02', region = 7) AS public.events WITH HISTORY", "databricks")?
+    check_utility("ALTER SHARE daily ALTER src.events WITHOUT HISTORY", "databricks")?
+    check_utility("ALTER SHARE daily ADD MATERIALIZED VIEW src.stats AS public.stats", "databricks")?
+    check_utility("ALTER SHARE daily REMOVE MODEL src.model", "databricks")?
+    check_val_error("ALTER SHARE s ADD TABLE t WITH", "databricks", "HISTORY, found: EOF")
+    check_val_error("ALTER SHARE s ALTER MODEL m WITHOUT HISTORY", "databricks", "end of statement, found: WITHOUT")
+    check_val_error("ALTER SHARE s ADD SCHEMA ns AS other", "databricks", "end of statement, found: AS")
+    check_val_error("ALTER SHARE s REMOVE t", "databricks", "shared object type, found: t")
+    check_val_error("ALTER SHARE s ADD TABLE t", "sparksql", "found: SHARE")
+}
+
+test "Unity Catalog ownership, properties and connection options validate their values" {
+    check_utility("ALTER PROVIDER supplier SET OWNER TO `data scientists`", "databricks")?
+    check_utility("ALTER CONNECTION db OPTIONS (host 'db.local', user secret('scope', 'user'), port 5432)", "databricks")?
+    check_utility("ALTER SERVICE CREDENTIAL db RENAME TO new_cred", "databricks")?
+    check_utility("ALTER EXTERNAL LOCATION logs SET STORAGE CREDENTIAL cred", "databricks")?
+    check_utility("ALTER EXTERNAL LOCATION logs SET URL 's3://bucket/logs' FORCE", "databricks")?
+    check_utility("ALTER RECIPIENT org SET PROPERTIES ('region' = 'eu', billing.user 'accounts')", "databricks")?
+    check_utility("ALTER RECIPIENT org UNSET PROPERTIES (billing.user, 'region')", "databricks")?
+    check_val_error("ALTER STORAGE CREDENTIAL c SET OWNER TO 'user'", "databricks", "principal, found:")
+    check_val_error("ALTER CONNECTION c OPTIONS (port)", "databricks", "literal or function call, found: )")
+    check_val_error("ALTER CONNECTION c OPTIONS (host secret('scope', ))", "databricks", "an expression, found: )")
+    check_val_error("ALTER PROVIDER p SET URL 's3://bucket/'", "databricks", "object alteration, found: SET")
+    check_val_error("ALTER RECIPIENT r SET PROPERTIES (a = 5)", "databricks", "string literal, found: 5")
+    check_val_error("ALTER RECIPIENT r UNSET PROPERTIES (a = 'v')", "databricks", "), found: =")
+}
+
+test "Databricks external functions distinguish options from missing SQL or Python bodies" {
+    check_val_accept("CREATE FUNCTION ext AS pkg.class_name", "databricks")
+    check_val_accept("CREATE FUNCTION ext() ENVIRONMENT (dependencies = '[]', environment_version = 'None')", "databricks")
+    check_val_accept("CREATE FUNCTION ext(a INT) RETURNS INT LANGUAGE PYTHON PARAMETER STYLE PANDAS HANDLER 'run' AS 'return a'", "databricks")
+    check_val_error("CREATE FUNCTION f() ENVIRONMENT (dependencies = 1)", "databricks", "string literal, found: 1")
+    check_val_error("CREATE FUNCTION f() PARAMETER STYLE PYTHON", "databricks", "PANDAS, found: PYTHON")
+    check_val_error("CREATE FUNCTION f() HANDLER", "databricks", "string literal, found: EOF")
+    check_val_error("CREATE FUNCTION f() RETURNS INT", "databricks", "RETURN, found: EOF")
+    check_val_error("CREATE FUNCTION f() LANGUAGE PYTHON HANDLER 'f'", "databricks", "AS, found: EOF")
+    check_val_error("CREATE FUNCTION f() HANDLER 'f'", "sparksql", "RETURN, found: HANDLER")
+}
+
+test "Databricks location changes do not claim to alter a table" {
+    let sql = "ALTER EXTERNAL LOCATION logs SET URL 's3://bucket/logs'; ALTER TABLE events RENAME TO events_v2"
+    let rows = parse_sql_with_dialect(sql, "databricks")?
+    assert rows.len() == 2
+    assert rows[0].kind == "UNKNOWN" && rows[1].kind == "ALTER_TABLE"
+}

@@ -67,13 +67,15 @@ test "AM01 follows derived queries but skips scalar subqueries" {
     assert am_test_rule("SELECT DISTINCT a FROM t UNION ALL SELECT a FROM t GROUP BY a", "LINT_AM_001").is_empty()
 }
 
-test "AM01 recognizes FROM-first and MySQL DISTINCTROW syntax" {
+test "AM01 distinguishes FROM-first DISTINCT from the MySQL DISTINCTROW modifier" {
     let sql = "FROM foo SELECT DISTINCT a GROUP BY a"
     let issues = am_test_rule(sql, "LINT_AM_001")
     assert issues.len() == 1 && am_test_apply(sql, issues[0]) == "FROM foo SELECT a GROUP BY a"
     let mysql = am_test_issues("SELECT DISTINCTROW x FROM foo GROUP BY x", "mysql", .Null)
-    assert mysql.len() == 1 && mysql[0].code == "LINT_AM_001"
-    assert mysql[0].span.is_none() && mysql[0].autofix.is_none()
+    assert mysql.is_empty()
+    let distinct = am_test_issues("SELECT DISTINCT x FROM foo GROUP BY x", "mysql", .Null)
+    assert distinct.len() == 1 && distinct[0].code == "LINT_AM_001"
+    assert distinct[0].span == .Some(Span { start: 7, end: 15 }) && distinct[0].autofix.is_none()
 }
 
 test "AM02 quantifiers consume union spans and preserve keyword case" {
@@ -86,13 +88,11 @@ test "AM02 quantifiers consume union spans and preserve keyword case" {
     assert am_test_rule("SELECT * FROM (SELECT 1 UNION SELECT 2) q", "LINT_AM_002").is_empty()
 }
 
-test "AM02 and AM08 use tokenizer positions in MySQL executable comments" {
+test "AM02 and AM08 refuse edits at shifted MySQL executable comment positions" {
     let sql = "SELECT 1 /*! UNION */ SELECT 2"
     let issues = am_test_issues(sql, "mysql", .Null)
     assert issues.len() == 1 && issues[0].code == "LINT_AM_002"
-    let span = Span { start: 10, end: 15 }
-    let edit = IssuePatchEdit { span, replacement: "${sql[span.start..span.end]} DISTINCT" }
-    assert issues[0].autofix == .Some(IssueAutofix { applicability: "safe", edits: [edit] })
+    assert issues[0].autofix.is_none() && issues[0].span.is_none()
     let joins = am_test_issues("SELECT x FROM t LEFT /*! JOIN */ y", "mysql", .Null)
     assert joins.len() == 1 && joins[0].code == "LINT_AM_008"
     assert joins[0].span == .Some(Span { start: 16, end: 26 })
@@ -262,7 +262,9 @@ test "AM08 defers WHERE filters and exempts explicit and positional joins" {
     }
     let sql = "SELECT t.id FROM t INNER JOIN UNNEST(t.items) AS item"
     let issues = am_test_issues(sql, "duckdb", .Null)
-    assert issues.len() == 1 && issues[0].code == "LINT_AM_008" && issues[0].span.is_none()
+    assert issues.is_empty()
+    let missing = am_test_issues(sql.replace("UNNEST(t.items)", "other"), "duckdb", .Null)
+    assert missing.len() == 1 && missing[0].code == "LINT_AM_008" && missing[0].autofix.is_none()
 }
 
 test "AM09 counts each unordered query independently and ignores FETCH TOP and LIMIT ALL" {
@@ -296,50 +298,99 @@ test "AM rules respect Snowflake time travel aliases and right nested joins" {
     let width = am_test_issues(sql, "snowflake", .Null)
     assert width.len() == 1 && width[0].code == "LINT_AM_004"
     let joins = am_test_issues("SELECT a.x FROM a JOIN b JOIN c ON b.id=c.id", "snowflake", .Null)
-    assert joins.len() == 2
-    assert joins[0].code == "LINT_AM_005" && joins[0].span.is_none()
-    assert joins[1].code == "LINT_AM_008" && joins[1].span == .Some(Span { start: 18, end: 22 })
+    assert joins.len() == 3
+    assert joins[0].code == "LINT_AM_005" && joins[0].span == .Some(Span { start: 18, end: 22 })
+    assert joins[1].code == "LINT_AM_005" && joins[1].span == .Some(Span { start: 25, end: 29 })
+    assert joins[2].code == "LINT_AM_008" && joins[2].span == .Some(Span { start: 18, end: 24 })
+    assert joins[2].autofix.is_none()
 }
 
 test "AM rules distinguish MySQL assignment subqueries from table definitions" {
     let assignment = "INSERT INTO result SET v=(SELECT DISTINCT a FROM x JOIN y GROUP BY a LIMIT 2)"
     let insert = am_test_issues(assignment, "mysql", .Null)
-    assert insert.len() == 2 && insert[0].code == "LINT_AM_005" && insert[1].code == "LINT_AM_008"
+    let join = assignment.find("JOIN")?
+    assert insert.len() == 4
+    assert insert[0].code == "LINT_AM_001" && insert[0].span == .Some(Span { start: 33, end: 41 })
+    assert insert[1].code == "LINT_AM_005" && insert[1].span == .Some(Span { start: join, end: join + 4 })
+    assert insert[2].code == "LINT_AM_008" && insert[2].span == .Some(Span { start: join, end: join + 6 })
+    assert insert[3].code == "LINT_AM_009" && insert[3].span == .Some(Span { start: 69, end: 76 })
+    let config = fix_config(["LINT_AM_001", "LINT_AM_005", "LINT_AM_008", "LINT_AM_009"])
+    assert fix_sql(assignment, "mysql", config, FixOptions {}).sql == assignment.replace("JOIN", "INNER JOIN")
+    assert am_test_issues("INSERT INTO result SET v=(SELECT a FROM x GROUP BY a ORDER BY a LIMIT 2)", "mysql", .Null).is_empty()
     let create = am_test_issues("CREATE TABLE result SELECT DISTINCT x FROM t GROUP BY 1 LIMIT 1", "mysql", .Null)
     assert create.len() == 2 && create[0].code == "LINT_AM_001" && create[1].code == "LINT_AM_009"
 }
 
 test "AM04 distinguishes the optional target TABLE from a TABLE source" {
     let sql = "INSERT INTO TABLE dst SELECT id FROM t; INSERT OVERWRITE TABLE dst TABLE src; INSERT INTO dst (id) TABLE src"
-    let issues = am_test_issues(sql, "databricks", .Null)
+    assert am_test_issues(sql, "databricks", .Null).is_empty()
+    let projected = sql.replace("TABLE src", "SELECT * FROM src")
+    let issues = am_test_issues(projected, "databricks", .Null)
     assert issues.len() == 2
     assert issues[0].code == "LINT_AM_004" && issues[0].statement_index == .Some(1)
     assert issues[1].code == "LINT_AM_004" && issues[1].statement_index == .Some(2)
+    for issue in issues {
+        let span = issue.span ?? Span { start: 0, end: 0 }
+        assert projected[span.start..span.end] == "*" && issue.autofix.is_none()
+    }
     for prefix in ["REPLACE dst", "REPLACE DELAYED dst PARTITION (p)", "REPLACE LOW_PRIORITY INTO dst (id)"] {
-        let table = am_test_issues("$prefix TABLE src", "mysql", .Null)
-        assert table.len() == 1 && table[0].code == "LINT_AM_004"
+        assert am_test_issues("$prefix TABLE src", "mysql", .Null).is_empty()
         assert am_test_issues("$prefix VALUES (1)", "mysql", .Null).is_empty()
+        let table = lint_test_findings("$prefix SELECT * FROM src", "mysql", "LINT_AM_004")?
+        assert table.len() == 1 && table[0].span == .Some(Span { start: prefix.len() + 8, end: prefix.len() + 9 })
     }
     assert am_test_issues("INSERT INTO db.table SELECT 1", "mysql", .Null).is_empty()
     assert am_test_issues("INSERT INTO dst DEFAULT VALUES", "generic", .Null).is_empty()
-    let qualified = am_test_issues("INSERT INTO dst TABLE db.src LIMIT 2", "mysql", .Null)
-    assert qualified.len() == 2 && qualified[1].code == "LINT_AM_009"
-    assert am_test_issues("REPLACE dst TABLE src LIMIT 2", "mysql", .Null).len() == 1
+    assert am_test_issues("INSERT INTO dst TABLE db.src LIMIT 2", "mysql", .Null).is_empty()
+    assert am_test_issues("REPLACE dst TABLE src LIMIT 2", "mysql", .Null).is_empty()
+    let qualified = am_test_issues("INSERT INTO dst SELECT * FROM db.src LIMIT 2", "mysql", .Null)
+    assert qualified.len() == 2 && qualified[0].code == "LINT_AM_004" && qualified[1].code == "LINT_AM_009"
+    assert am_test_rule("INSERT INTO dst TABLE src", "LINT_AM_004").len() == 1
 }
 
-test "AM skips DuckDB macro bodies and directory exports but visits CTAS" {
+test "AM visits DuckDB macro bodies, directory exports and CTAS" {
     let source = "SELECT * FROM tab JOIN t LIMIT 2"
-    assert am_test_issues("CREATE OR REPLACE TEMP MACRO f(i) AS TABLE $source", "duckdb", .Null).is_empty()
-    assert am_test_issues("INSERT OVERWRITE LOCAL DIRECTORY 'out' STORED AS ORC $source", "databricks", .Null).is_empty()
+    let config = fix_config(["LINT_AM_004", "LINT_AM_005", "LINT_AM_008", "LINT_AM_009"])
+    // DuckDB requires a predicate on an ordinary JOIN. A malformed
+    // macro must remain byte-exact, even when unsafe fixes are enabled.
+    let macro = "CREATE OR REPLACE TEMP MACRO f(i) AS TABLE $source"
+    let invalid = lint_source(macro, "duckdb", config, .None)
+    assert invalid.any { i => i.code == "PARSE_ERROR" && i.message.contains("a JOIN condition") }
+    assert !invalid.any { i => i.code.starts_with("LINT_AM_") }
+    assert !fix_sql(macro, "duckdb", config, FixOptions {}).changed
+    assert !fix_sql(macro, "duckdb", config, FixOptions { include_unsafe: true }).changed
+    for (dialect, prefix, body) in [
+        ("duckdb", "CREATE OR REPLACE TEMP MACRO f(i) AS TABLE ", source.replace(" LIMIT", " ON tab.id=t.id LIMIT")),
+        ("databricks", "INSERT OVERWRITE LOCAL DIRECTORY 'out' STORED AS ORC ", source),
+    ] {
+        let sql = "$prefix$body"
+        let issues = lint_source(sql, dialect, config, .None)
+        assert !issues.any { i => i.code == "PARSE_ERROR" }
+        issues.retain { i => i.code.starts_with("LINT_") }
+        let star = sql.find("*")?
+        let join = sql.find("JOIN")?
+        let last: u64 = if dialect == "duckdb" { 2 } else { 3 }
+        assert issues.len() == last + 1
+        assert issues[0].code == "LINT_AM_004" && issues[0].span == .Some(Span { start: star, end: star + 1 })
+        assert issues[1].code == "LINT_AM_005" && issues[1].span == .Some(Span { start: join, end: join + 4 })
+        if dialect == "databricks" {
+            assert issues[2].code == "LINT_AM_008" && issues[2].span == .Some(Span { start: join, end: join + 6 })
+        }
+        assert issues[last].code == "LINT_AM_009" && issues[last].span == .Some(Span { start: sql.find("LIMIT")?, end: sql.len() })
+        let fixed = sql.replace("JOIN", "INNER JOIN")
+        assert fix_sql(sql, dialect, config, FixOptions {}).sql == fixed
+        assert !fix_sql(fixed, dialect, config, FixOptions { include_unsafe: true }).changed
+        assert am_test_issues("${prefix}SELECT id FROM tab ORDER BY id LIMIT 2", dialect, .Null).is_empty()
+    }
     let table = am_test_issues("CREATE TABLE macro AS SELECT * FROM tab", "duckdb", .Null)
     assert table.len() == 1 && table[0].code == "LINT_AM_004"
 }
 
-test "AM visiting query arguments differs from visiting scalar subqueries and MERGE sources" {
+test "AM visits SELECTs in direct function arguments, scalar subqueries and MERGE sources" {
     let inner = "SELECT x.id FROM t x JOIN u ON x.id=u.id LIMIT 1"
-    assert am_test_issues("SELECT f($inner)", "snowflake", .Null).is_empty()
+    assert am_test_issues("SELECT f($inner)", "snowflake", .Null).len() == 2
     assert am_test_issues("SELECT f(($inner))", "snowflake", .Null).len() == 2
-    assert am_test_issues("SELECT ARRAY(($inner))", "bigquery", .Null).is_empty()
+    assert am_test_issues("SELECT ARRAY(($inner))", "bigquery", .Null).len() == 2
     assert am_test_issues("SELECT ARRAY(($inner))", "databricks", .Null).len() == 2
     let merge = "SELECT d.id FROM (MERGE INTO t USING ($inner) s ON t.id=s.id WHEN MATCHED THEN DELETE OUTPUT deleted.id) AS d"
     let issues = am_test_issues(merge, "mssql", .Null)

@@ -1,0 +1,240 @@
+namespace flowscope
+
+test "PostgreSQL separates a parenthesized VALUES query from a column named values" {
+    for sql in ["INSERT INTO t (VALUES (1)) UNION ALL SELECT a FROM u",
+        "WITH q AS (SELECT a FROM u) INSERT INTO t (VALUES (1)) UNION ALL SELECT * FROM q",
+        "INSERT INTO t (VALUES (1), (2)) RETURNING *", "INSERT INTO t (VALUES (1)) ON CONFLICT DO NOTHING",
+        "INSERT INTO t (values) VALUES (1)", "INSERT INTO t (values,x) SELECT 1,2",
+        "INSERT INTO t (values[1]) VALUES(1)", "INSERT INTO t (values.x) VALUES(1)"] {
+        check_val_accept(sql, "postgres")
+    }
+    for sql in ["INSERT INTO t (VALUES (1,))", "INSERT INTO t (VALUES (1) UNION ALL)", "INSERT INTO t (VALUES 1)"] {
+        assert (try parse_sql_with_dialect(sql, "postgres")).is_err()
+    }
+}
+
+test "Teradata DELETE ALL stays distinct from a predicate and from a quoted alias" {
+    let rows = parse_sql_with_dialect("DELETE t ALL; DELETE db.t AS d ALL; DEL FROM t AS \"ALL\" ALL; DELETE t WHERE id=1", "teradata")?
+    assert rows.len() == 4
+    for row in rows { assert row.kind == "DELETE" }
+    check_utility("DELETE d FROM dst AS d, src AS s WHERE d.id=s.id", "teradata")?
+    check_utility("SELECT * FROM t ALL; DELETE FROM t AS \"ALL\"", "teradata")?
+    check_val_error("DELETE FROM t WHERE id=1 ALL", "teradata", "end of statement, found: ALL")
+    check_val_error("DELETE t ALL WHERE id=1", "teradata", "end of statement, found: WHERE")
+    check_val_error("DEL FROM ALL", "teradata", "target table, found: ALL")
+    check_val_error("DELETE t ALL", "postgres", "FROM, found: t")
+}
+
+test "DELETE with a target preceding FROM requires a supporting dialect" {
+    for dialect in ["postgres", "sqlite", "duckdb"] {
+        check_utility("DELETE FROM dst AS d WHERE d.id = 1", dialect)?
+        check_val_error("DELETE d FROM dst AS d WHERE d.id = 1", dialect, "FROM, found: d")
+        check_val_error("DELETE a, b FROM one a JOIN two b USING (id)", dialect, "FROM, found: a")
+    }
+}
+
+test "Teradata implicit rows use the expression grammar and preserve column lists" {
+    check_utility("INSERT INTO db.t (1, CURRENT_TIMESTAMP(0), 'value'); INS t (2, NULL, 'null')", "teradata")?
+    check_utility("INSERT db.t (COALESCE(NULL,3), CAST(NULL AS TIMESTAMP(0)), CAST('cast-row' AS VARCHAR(20)))", "teradata")?
+    check_utility("INSERT t (a,b) VALUES(1,'x'); INSERT t (a,b) SELECT x,y FROM s", "teradata")?
+    check_val_error("INSERT t (1,)", "teradata", "an expression, found: )")
+    check_val_error("INSERT t (a,b)", "teradata", "query body, found: EOF")
+    check_val_error("INSERT t (1,'x')", "postgres", "identifier, found: 1")
+}
+
+test "SQLite conflict actions require a recognized mode before a target" {
+    check_utility("UPDATE OR REPLACE t SET v=1; UPDATE OR ABORT t SET v=1; UPDATE OR FAIL t SET v=1", "sqlite")?
+    check_utility("UPDATE OR ROLLBACK t SET v=1; UPDATE OR IGNORE t SET v=1; INSERT OR IGNORE INTO t VALUES(1)", "sqlite")?
+    check_val_error("UPDATE OR t SET b = 'x'", "sqlite", "FAIL or IGNORE, found: t")
+    check_val_error("INSERT OR INVALID INTO t VALUES(1)", "sqlite", "FAIL or IGNORE, found: INVALID")
+}
+
+test "Spark wildcard merge actions remain scoped to the matching branch" {
+    check_utility("MERGE INTO t USING s ON t.id=s.id WHEN MATCHED THEN UPDATE * WHEN NOT MATCHED THEN INSERT *", "sparksql")?
+    check_val_error("MERGE INTO t USING s ON t.id=s.id WHEN MATCHED THEN UPDATE *", "postgres", "SET, found: *")
+    check_val_error("MERGE INTO t USING s ON t.id=s.id WHEN NOT MATCHED THEN UPDATE *", "sparksql", "not allowed")
+}
+
+test "Spark INSERT separates the object identifier from columns and a query source" {
+    for dialect in ["databricks", "sparksql"] {
+        check_utility("INSERT INTO IDENTIFIER('d.t')(x) SELECT 1", dialect)?
+        check_utility("WITH q AS (SELECT x FROM stage) INSERT INTO IDENTIFIER(:target) (x) SELECT x FROM q", dialect)?
+        check_utility("INSERT OVERWRITE TABLE IDENTIFIER(:db || '.t') PARTITION (ds='a') (x) SELECT x FROM stage", dialect)?
+        check_utility("INSERT INTO IDENTIFIER(:dst) BY NAME SELECT * FROM stage", dialect)?
+        check_utility("INSERT INTO `IDENTIFIER` (x,y) SELECT 1,2", dialect)?
+        check_val_error("INSERT INTO IDENTIFIER() (x) SELECT 1", dialect, "an expression, found: )")
+        check_val_error("INSERT INTO IDENTIFIER('a','b') SELECT 1", dialect, "), found: ,")
+        check_val_error("INSERT INTO IDENTIFIER(:db ||) (x) SELECT 1", dialect, "an expression, found: )")
+        check_val_error("INSERT INTO IDENTIFIER('t') () SELECT 1", dialect, "identifier, found: )")
+        check_val_error("INSERT INTO IDENTIFIER('t') (x,) SELECT 1", dialect, "identifier, found: )")
+        check_val_error("INSERT INTO IDENTIFIER('t') (x)", dialect, "query body, found: EOF")
+        check_val_error("INSERT INTO IDENTIFIER('t') (x) BY NAME SELECT 1", dialect, "query body, found: BY")
+    }
+    check_val_error("INSERT INTO IDENTIFIER('d.t')(x) SELECT 1", "postgres", "query body, found: x")
+}
+
+test "Databricks dynamic identifiers may name individual target components and columns" {
+    check_utility("INSERT INTO identifier (x,y) VALUES (1,2); INSERT INTO db.identifier (x,y) SELECT 1,2", "databricks")?
+    check_utility("INSERT INTO identifier (WITH q AS (SELECT 1) SELECT * FROM q)", "databricks")?
+    check_utility("INSERT INTO IDENTIFIER(:db).IDENTIFIER(:tbl) (IDENTIFIER(:col),t.y) VALUES (1,2)", "databricks")?
+    check_utility("INSERT WITH SCHEMA EVOLUTION INTO db.IDENTIFIER(:tbl) (x) SELECT x FROM src", "databricks")?
+    check_utility("INSERT INTO IDENTIFIER(:db).t AS dst REPLACE ON dst.x=s.x SELECT x FROM s", "databricks")?
+    check_utility("INSERT INTO IDENTIFIER(:db '.' :tbl) REPLACE USING (IDENTIFIER(:key)) SELECT x FROM s", "databricks")?
+    check_utility("UPDATE db.IDENTIFIER(:tbl) SET IDENTIFIER(:col)=1", "databricks")?
+    check_utility("CREATE TABLE IDENTIFIER(:db).t (x INT) USING DELTA", "databricks")?
+    check_utility("CREATE TABLE identifier (id INT, v STRING); CREATE TABLE IDENTIFIER(:db).identifier (id DECIMAL(10,2))", "databricks")?
+    let tables = parse_sql_with_dialect("CREATE TABLE db.identifier (SELECT x FROM src); CREATE TABLE identifier (id INT)", "databricks")?
+    assert tables.len() == 2 && tables[0].kind == "CREATE_TABLE_AS" && tables[1].kind == "CREATE_TABLE"
+    check_utility("ALTER TABLE db.IDENTIFIER(:t) RENAME TO IDENTIFIER(:dst).new_table", "databricks")?
+    check_val_error("INSERT INTO IDENTIFIER(:db).(x) SELECT 1", "databricks", "identifier, found: (")
+    check_val_error("INSERT INTO t (IDENTIFIER()) SELECT 1", "databricks", "an expression, found: )")
+    check_val_error("UPDATE t SET IDENTIFIER()=1", "databricks", "an expression, found: )")
+    check_val_error("CREATE TABLE IDENTIFIER(:db).IDENTIFIER() (x INT)", "databricks", "an expression, found: )")
+    check_val_error("CREATE TABLE IDENTIFIER('a','b') (x INT)", "databricks", "), found: ,")
+    check_val_error("CREATE TABLE identifier (x INT,)", "databricks", "column name or constraint definition")
+    check_val_error("ALTER TABLE db.IDENTIFIER(:t) RENAME TO IDENTIFIER().t", "databricks", "an expression, found: )")
+    check_val_error("INSERT INTO IDENTIFIER(:db).t (x) SELECT 1", "sparksql", "query body, found: .")
+}
+
+test "INSERT target lists allow query keywords before a source or a second Hive list" {
+    check_utility("INSERT INTO select (with, id) WITH q AS (SELECT foo FROM t) SELECT q.f FROM q", "generic")?
+    check_utility("INSERT OVERWRITE TABLE dst PARTITION (p=1) (select, id) WITH q AS (SELECT foo FROM t) SELECT q.f FROM q", "hive")?
+    check_utility("INSERT INTO dst (with) (SELECT n FROM t)", "generic")?
+    check_utility("INSERT INTO tab (x) (y) SELECT id FROM users", "hive")?
+    check_utility("INSERT INTO dst (WITH q AS (SELECT id FROM t) SELECT id FROM q)", "postgres")?
+    check_val_error("INSERT INTO dst (select, ) SELECT id FROM q", "generic", "identifier, found: )")
+}
+
+test "SQL Server DML separates OUTPUT lists from sources, destinations and options" {
+    check_utility("INSERT TOP (2) INTO t(id) OUTPUT inserted.id INTO @ids(id) VALUES (1),(2)", "mssql")?
+    check_utility("INSERT INTO dbo.t WITH (TABLOCK) OUTPUT inserted.* EXEC dbo.p @status = 1", "fabric")?
+    check_utility("UPDATE TOP (10) t SET n += 1 OUTPUT deleted.n, inserted.n FROM t JOIN s ON t.id=s.id WHERE t.n<3 OPTION (MAXDOP 1)", "mssql")?
+    check_utility("DELETE t OUTPUT deleted.* INTO archive FROM t JOIN u ON t.id=u.id WHERE t.gone=1", "mssql")?
+    check_utility("DELETE dbo.t WHERE CURRENT OF c; DELETE TOP (10) FROM dbo.t OPTION (LABEL='clean')", "mssql")?
+    check_utility("BULK INSERT s.t FROM 'a.csv' WITH (BATCHSIZE=1024, CHECK_CONSTRAINTS, ORDER (a ASC,b DESC), FORMAT='CSV')", "mssql")?
+    check_val_error("INSERT INTO t OUTPUT VALUES (1)", "mssql", "output expression, found: VALUES")
+    check_val_error("UPDATE t SET n += ;", "mssql", "an expression, found: ;")
+    check_val_error("BULK INSERT t FROM 'a.csv' WITH (BATCHSIZE=)", "mssql", "literal int, found: )")
+    check_val_error("DELETE FROM t WHERE CURRENT OF", "mssql", "identifier, found: EOF")
+    check_val_error("BULK INSERT t FROM 'a.csv'", "postgres", "an SQL statement, found: BULK")
+}
+
+test "DML honors dialect-specific target and source clauses" {
+    check_utility("INSERT INTO t PARTITION (p0) (a,b) VALUES (1,2) AS src ON DUPLICATE KEY UPDATE b=src.b", "mariadb")?
+    check_utility("REPLACE INTO t PARTITION(p0) SET a=3, b='abc' RETURNING a", "mariadb")?
+    check_utility("UPDATE LOW_PRIORITY IGNORE t AS x, u AS y SET x.a=y.b WHERE x.id=y.id ORDER BY x.id LIMIT 2", "mysql")?
+    check_utility("DELETE LOW_PRIORITY QUICK IGNORE t.*, u.* FROM t JOIN u ON t.id=u.id", "mysql")?
+    check_utility("DELETE HISTORY FROM t PARTITION(p) BEFORE SYSTEM_TIME TRANSACTION 20", "mariadb")?
+    check_utility("INSERT INTO dst BY NAME SELECT 1 AS col; INSERT INTO dst BY POSITION VALUES (2)", "duckdb")?
+    check_utility("INSERT OVERWRITE DIRECTORY 'out' USING PARQUET OPTIONS (\"compression\" = 'gzip') SELECT * FROM t", "sparksql")?
+    check_utility("INSERT OVERWRITE DIRECTORY USING CSV OPTIONS (path 'out', header 'true') SELECT * FROM t", "sparksql")?
+    check_utility("INSERT INTO t PARTITION (x='us') (name) SELECT name FROM s", "hive")?
+    check_utility("INSERT INTO t REPLACE USING (id) SELECT * FROM changes", "databricks")?
+    check_utility("INSERT INTO t (a.b, c) SETTINGS async_insert=1 VALUES (1,2)", "clickhouse")?
+    check_utility("INSERT INTO a.b PARTITION (d=1) (x,y) SELECT x,y FROM t", "generic")?
+    check_utility("INSERT INTO t VALUES BETWEEN 1 AND 100 WITH STEP 4", "exasol")?
+    check_utility("EXECUTE INSERT INTO t PARTITION (d=1) SELECT * FROM src", "flink")?
+    check_utility("DEL FROM t WHERE id=1; INS INTO t VALUES (2); UPD t SET a=1", "teradata")?
+    check_val_error("INSERT OVERWRITE DIRECTORY USING CSV OPTIONS (header 'true') SELECT 1", "sparksql", "directory path")
+    check_val_error("INSERT INTO t BY NOTHING SELECT 1", "duckdb", "NAME, found: NOTHING")
+    check_val_error("REPLACE INTO t VALUES (1)", "postgres", "Unsupported statement REPLACE")
+    check_val_error("UPDATE t, SET a=1", "mysql", "identifier, found: SET")
+}
+
+test "PostgreSQL column targets allow fields, array elements and open slices" {
+    check_utility("INSERT INTO t (item[1].id, item[1].tags[2]) SELECT id, tag FROM src", "postgres")?
+    check_utility("INSERT INTO t (a[1:5], b[:1][2:], q.c.i) VALUES (x,y,z) ON CONFLICT (id) DO UPDATE SET q.c.i = 1", "postgres")?
+    check_utility("UPDATE t SET (a[1], val, tag) = (SELECT src.a, src.v, src.tag FROM src), item[n+1].x = 2", "postgres")?
+    check_utility("UPDATE t SET item[1].x[2:5].y = 1, a[:] = b", "greenplum")?
+    check_val_error("INSERT INTO t (item[1].) VALUES (1)", "postgres", "identifier, found: )")
+    check_val_error("INSERT INTO t (item[]) VALUES (1)", "postgres", "expression, found: ]")
+    check_val_error("UPDATE t SET a[1:2:3] = x", "postgres", "], found: :")
+    check_val_error("UPDATE t SET (a[1],) = (1,2)", "postgres", "identifier, found: )")
+    check_val_error("INSERT INTO t (item[1]) VALUES (1)", "mysql", "), found: [")
+}
+
+test "PostgreSQL MERGE binds joins before the predicate and inserts one row per match" {
+    let joined = "MERGE INTO t USING src s INNER JOIN rates r ON s.k=r.k ON t.id=s.id"
+    check_utility("$joined WHEN MATCHED THEN UPDATE SET items[1].cost = s.x * r.rate", "postgres")?
+    check_utility("$joined WHEN NOT MATCHED THEN INSERT (id, items[1].cost) VALUES (s.id, s.x * r.rate)", "postgres")?
+    check_utility("MERGE INTO t USING (SELECT id FROM a) s FULL JOIN b USING (id) ON t.id=s.id WHEN MATCHED THEN DELETE RETURNING t.*", "postgres")?
+    check_val_error("MERGE INTO t USING s JOIN r ON s.id=r.id WHEN MATCHED THEN DELETE", "postgres", "ON, found: WHEN")
+    check_val_error("$joined WHEN NOT MATCHED THEN INSERT VALUES (1,2), (3,4)", "postgres", "end of statement, found: ,")
+    check_val_error("$joined WHEN MATCHED THEN UPDATE SET a=1 WHERE x", "postgres", "end of statement, found: WHERE")
+}
+
+test "PostgreSQL conflict predicates and RETURNING aliases are separate from assignments" {
+    check_utility("INSERT INTO t (k,v) OVERRIDING SYSTEM VALUE VALUES (1,2) ON CONFLICT (k, lower(v)) WHERE active DO UPDATE SET v=excluded.v WHERE t.active RETURNING k", "postgres")?
+    check_utility("UPDATE t SET a[1:2]=x WHERE CURRENT OF c RETURNING WITH (OLD AS o, NEW AS n) o.id, n.id", "postgres")?
+    check_utility("DELETE FROM ONLY users WHERE CURRENT OF c; DELETE FROM users * RETURNING id", "postgres")?
+    check_utility("INSERT INTO t (k) DEFAULT VALUES RETURNING k", "sqlite")?
+    check_utility("INSERT INTO t AS dst (k) VALUES(1) ON CONFLICT (k) DO UPDATE SET k=1 ON CONFLICT DO NOTHING", "sqlite")?
+    check_val_error("INSERT INTO t OVERRIDING DEFAULT VALUE VALUES(1)", "postgres", "USER, found: DEFAULT")
+    check_val_error("INSERT INTO t VALUES(1) ON CONFLICT (k) WHERE x DO UPDATE SET k =", "postgres", "an expression, found: EOF")
+    check_val_error("UPDATE t SET a=2 RETURNING WITH (BEFORE AS b) b.a", "postgres", "NEW, found: BEFORE")
+}
+
+test "Oracle INSERT consumes the target database link before aliases and columns" {
+    for target in ["hr.sales@origin.site", "hr.sales @origin.site", "hr.\"sales\"@origin.site",
+        "hr.sales@ origin.site", "hr.sales@\"origin.site\"", "hr.\"Sales.A\" @ \"origin.site\""] {
+        check_utility("INSERT INTO $target(k) SELECT k FROM src", "oracle")?
+        check_utility("INSERT INTO $target dest (k) VALUES (1)", "oracle")?
+    }
+    for target in ["hr.sales@", "hr.sales @", "hr.sales@.site", "hr.sales @.site", "hr.sales@'site'",
+        "hr.sales @origin.", "hr.sales @origin..site", "(SELECT k FROM sales) @origin.site"] {
+        let sql = "INSERT INTO $target(k) SELECT k FROM src"
+        assert (try parse_sql_with_dialect(sql, "oracle")).is_err()
+        assert (try parse_sql_input(sql, "oracle", true)).is_err()
+    }
+    check_val_error("INSERT INTO hr.sales@ SELECT k FROM src", "oracle", "identifier, found: SELECT")
+    assert (try parse_sql_with_dialect("INSERT INTO hr.sales @origin.site(k) SELECT k FROM src", "postgres")).is_err()
+}
+
+test "Oracle INSERT partition extensions belong to local named targets" {
+    check_val_error("INSERT INTO hr.sales@origin PARTITION (p) VALUES (1)", "oracle",
+        "a local table for a partition extension, found: PARTITION")
+    for clause in ["PARTITION (q1)", "SUBPARTITION (east)", "PARTITION FOR (DATE '2025-01-01')",
+        "SUBPARTITION FOR (DATE '2025-01-01', 'A')"] {
+        check_utility("INSERT INTO hr.sales $clause dest (k) SELECT k FROM src", "oracle")?
+        check_utility("INSERT INTO hr.\"sales@home\" $clause (k) VALUES (1)", "oracle")?
+        for target in ["hr.sales@origin.site", "hr.sales @origin.site", "hr.\"sales\"@\"origin.site\"",
+            "hr.sales @origin.site dest", "(SELECT k FROM sales)"] {
+            let sql = "INSERT INTO $target $clause (k) VALUES (1)"
+            assert (try parse_sql_with_dialect(sql, "oracle")).is_err()
+            assert (try parse_sql_input(sql, "oracle", true)).is_err()
+        }
+    }
+    for target in ["sales PARTITION (p)@origin", "sales PARTITION (p,q)", "sales SUBPARTITION ()",
+        "sales PARTITION FOR (:key)", "sales PARTITION FOR (DEFAULT)", "sales SUBPARTITION FOR (1, MAXVALUE)",
+        "sales PARTITION (p) SUBPARTITION (q)", "sales@origin (k) PARTITION (p)"] {
+        assert (try parse_sql_with_dialect("INSERT INTO $target VALUES (1)", "oracle")).is_err()
+    }
+}
+
+test "Oracle and Snowflake multi-table inserts require targets for each branch and one query" {
+    check_utility("INSERT ALL INTO x(a) VALUES (s.a) INTO y(b) VALUES (s.b) SELECT a,b FROM s", "oracle")?
+    check_utility("INSERT FIRST WHEN n>10 THEN INTO large_rows ELSE INTO small_rows SELECT n FROM src", "snowflake")?
+    check_utility("INSERT OVERWRITE ALL INTO t1 INTO t2 (a) VALUES (n) SELECT n FROM src", "snowflake")?
+    check_utility("INSERT INTO sales PARTITION(p1) x (id) VALUES(1) RETURNING id INTO :new_id", "oracle")?
+    check_utility("UPDATE emp SET salary=salary+1 RETURNING OLD salary, NEW salary BULK COLLECT INTO old_sals, new_sals", "oracle")?
+    check_utility("MERGE INTO emp t USING s ON (t.id=s.id) WHEN MATCHED THEN UPDATE SET t.sal=s.sal RETURNING id, OLD sal, NEW sal INTO v, o, n", "oracle")?
+    check_utility("DELETE FROM emp RETURNING old.id, new, old INTO a, b, c", "oracle")?
+    check_val_error("UPDATE t SET v=1 RETURNING OLD v, INTO x", "oracle", "RETURNING expression, found: INTO")
+    check_utility("UPDATE (SELECT n FROM t WITH CHECK OPTION) SET n=3 LOG ERRORS INTO errlog REJECT LIMIT UNLIMITED", "oracle")?
+    check_val_error("INSERT ALL INTO t(x) VALUES (x)", "oracle", "source query, found: EOF")
+    check_val_error("INSERT FIRST WHEN x THEN SELECT x FROM s", "snowflake", "INTO, found: SELECT")
+    check_val_error("INSERT INTO t VALUES (1) RETURNING id INTO", "oracle", "identifier, found: EOF")
+}
+
+test "MERGE preserves action restrictions across dialect-specific branches" {
+    check_utility("MERGE INTO t USING s ON t.id=s.id WHEN MATCHED THEN DO NOTHING WHEN NOT MATCHED THEN INSERT OVERRIDING USER VALUE VALUES (s.id) RETURNING *", "postgres")?
+    check_utility("MERGE INTO t WITH (HOLDLOCK) AS dst USING s ON dst.id=s.id WHEN MATCHED THEN UPDATE SET dst.a=s.a OUTPUT inserted.a INTO log(a)", "mssql")?
+    check_utility("MERGE INTO t USING s ON t.id=s.id WHEN MATCHED THEN UPDATE ALL BY NAME WHEN NOT MATCHED THEN INSERT ALL BY NAME", "snowflake")?
+    check_utility("MERGE INTO t USING s USING (id) WHEN MATCHED THEN UPDATE WHEN NOT MATCHED THEN INSERT BY NAME", "duckdb")?
+    check_utility("MERGE WITH SCHEMA EVOLUTION INTO t USING s ON t.id=s.id WHEN MATCHED THEN UPDATE SET * EXCEPT (id) WHEN NOT MATCHED THEN INSERT *", "databricks")?
+    check_utility("MERGE INTO t USING s ON t.id=s.id REMOVE DUPLICATES", "redshift")?
+    check_val_error("MERGE INTO t USING s ON t.id=s.id", "postgres", "WHEN, found: EOF")
+    check_val_error("MERGE INTO t USING s ON true WHEN MATCHED THEN INSERT ALL BY NAME", "snowflake", "INSERT is not allowed")
+    check_val_error("MERGE INTO t USING s ON true WHEN NOT MATCHED BY SOURCE THEN INSERT VALUES (1)", "mssql", "INSERT is not allowed")
+    check_val_error("MERGE INTO t USING s ON true WHEN MATCHED THEN UPDATE ALL BY NAME", "postgres", "SET, found: ALL")
+}

@@ -1,0 +1,142 @@
+namespace flowscope
+
+// SET and RESET accept reserved words in each component of an external
+// property. Report their spelling, but never change runtime keys or values.
+priv fn cp_flink_setting(t: [Token], mut words: Map<u64, CpWord>) {
+    words.insert(t[0].start, .Keyword)
+    cp_mark_words(t[1..], .ReadOnlyName, mut words)
+    if !t[0].word("SET") { return }
+    let end = if t[t.len() - 1].upper == ";" { t.len() - 1 } else { t.len() }
+    if end > 2 && t[end - 2].text == "=" && (t[end - 1].upper is "TRUE" | "FALSE" | "NULL") {
+        words.insert(t[end - 1].start, .Literal)
+    }
+}
+
+// A computed column and a watermark introduce expressions, whereas
+// only a physical column definition participates in the aliases policy.
+priv fn cp_flink_column(t: [Token], at: u64, mut words: Map<u64, CpWord>) -> u64 {
+    let i = at + 1
+    if t[at].word("WATERMARK") && val_at(t, i) == "FOR" {
+        cp_mark_words(t[at..i + 1], .Keyword, mut words)
+        i = cp_object_name(t, i + 1, .Identifier, mut words)
+    } else if val_at(t, i) is "," | ")" {
+        words.insert(t[at].start, .Identifier)
+        return i
+    } else if val_at(t, i) == "AS" {
+        words.insert(t[at].start, .Identifier)
+    } else {
+        let end = cp_column_type(t, i, "flink", mut words)
+        words.insert(t[at].start, if val_at(t, end) == "METADATA" { .Identifier } else { .ColumnAlias })
+        return end
+    }
+    if val_at(t, i) != "AS" { return i }
+    words.insert(t[i].start, .Keyword)
+    let p = ValParser { t, sql: "", dialect: "flink", i: i + 1 }
+    if (try val_expr(mut p)).is_err() { return i + 1 }
+    cp_ddl_expression(t, i + 1, p.i, "flink", mut words)
+    p.i
+}
+
+// DESCRIPTOR is syntax in the argument-list grammar. When the entire
+// contents of a call parse as one ordinary expression, it is a function.
+priv fn cp_flink_argument(t: [Token], i: u64, open: u64, mut words: Map<u64, CpWord>) {
+    if !(t[i - 1].text is "(" | "," | "=>") || !t[open - 1].ident() { return }
+    let next = val_at(t, i + 1)
+    if next == "=>" {
+        words.insert(t[i].start, .Identifier)
+    } else if (t[i].upper is "MODEL" | "TABLE") && i + 1 < t.len() && t[i + 1].ident() {
+        words.insert(t[i].start, .Keyword)
+        let _ = cp_object_name(t, i + 1, .Identifier, mut words)
+    } else if t[i].word("DESCRIPTOR") && next == "(" && cp_function(t, open - 1, "flink") {
+        let p = ValParser { t, i: i + 2, dialect: "flink", sql: "" }
+        loop {
+            if (try val_name(mut p)).is_err() { return }
+            if !val_take(mut p, ",") { break }
+        }
+        if !val_take(mut p, ")") || !(val_key(p) is "," | ")") ||
+            (i == open + 1 && val_key(p) == ")") { return }
+        words.insert(t[i].start, .Keyword)
+        cp_mark_words(t[i + 2..p.i], .Identifier, mut words)
+    }
+}
+
+priv fn cp_flink_statement(t: [Token], mut words: Map<u64, CpWord>) -> bool {
+    let head = t[0].upper
+    if head is "SET" | "RESET" {
+        cp_flink_setting(t, mut words)
+        return true
+    }
+    if (head is "DESC" | "DESCRIBE") && val_at(t, 1) == "FUNCTION" {
+        let at: u64 = if val_at(t, 2) == "EXTENDED" { 3 } else { 2 }
+        cp_mark_words(t[..at], .Keyword, mut words)
+        let _ = cp_object_name(t, at, .Function, mut words)
+        return true
+    }
+    if head == "REPLACE" && val_at(t, 1) == "TABLE" { cp_schema_header(t, "flink", mut words) }
+    let ddl = head is "CREATE" | "ALTER" | "REPLACE"
+    let command = ddl || (head is "LOAD" | "SHOW" | "ANALYZE" | "INSERT")
+    let brackets: u64 = 0
+    let function = false
+    for i in 0..t.len() {
+        let key = t[i].upper
+        let next = val_at(t, i + 1)
+        let prev = if i > 0 { t[i - 1].upper } else { "" }
+        if key == "[" { brackets += 1; continue }
+        if key == "]" && brackets > 0 { brackets -= 1; continue }
+        if t[i].kind != "word" || prev == "." { continue }
+        if (key is "ARRAY" | "MAP" | "MULTISET") && next == "[" {
+            words.insert(t[i].start, .Keyword)
+        } else if brackets > 0 {
+            cp_expression_names(t, i, i + 1, "flink", mut words)
+        } else if key == "ORDINALITY" && prev == "WITH" {
+            words.insert(t[i].start, .Keyword)
+            if i + 1 < t.len() && t[i + 1].ident() && val_at(t, i + 2) == "(" && next != "AS" {
+                words.insert(t[i + 1].start, .TableAlias)
+            }
+        } else if key == "OVERWRITE" && prev == "INSERT" {
+            words.insert(t[i].start, .Keyword)
+        } else if key == "DO" && prev == "CONFLICT" && (next is "DEDUPLICATE" | "ERROR") {
+            cp_mark_words(t[i..i + 2], .Keyword, mut words)
+        } else if key == "TABLE" && next == "(" && !(val_at(t, i + 2) is "SELECT" | "WITH") &&
+            (prev is "SELECT" | "FROM" | "JOIN" | "=>") {
+            words.insert(t[i].start, .Function)
+        }
+        if t[i].depth != 0 {
+            if head == "ALTER" && key == "AFTER" && t[i].depth == 1 {
+                let _ = cp_object_name(t, i + 1, .Identifier, mut words)
+            }
+            continue
+        }
+        if key == "SELECT" {
+            if command && ddl { cp_query_names(t[i..], "flink", mut words) }
+            command = false
+        }
+        if !command { continue }
+        if key == "FUNCTION" && ddl { function = true }
+        if key == "AS" && function {
+            let _ = cp_object_name(t, i + 1, .ReadOnlyName, mut words)
+        } else if (key is "WITH" | "SET") && next == "(" {
+            words.insert(t[i].start, .Keyword)
+            cp_mark_words(t[i + 1..cp_group_end(t, i + 1)], .ReadOnlyName, mut words)
+        } else if (key is "INPUT" | "OUTPUT") && next == "(" && ddl {
+            words.insert(t[i].start, .Keyword)
+            cp_columns(t, i + 1, "flink", false, mut words)
+        } else if (key is "DISTRIBUTION" | "DISTRIBUTED") && next == "BY" {
+            let open = if val_at(t, i + 2) is "HASH" | "RANGE" { i + 3 } else { i + 2 }
+            if val_at(t, open) == "(" {
+                cp_mark_words(t[i..open], .Keyword, mut words)
+                cp_columns(t, open, "flink", true, mut words)
+            }
+        } else if key == "PARTITION" && next == "(" {
+            words.insert(t[i].start, .Keyword)
+            cp_columns(t, i + 1, "flink", true, mut words)
+        } else if key == "START_MODE" && next == "=" && i + 2 < t.len() {
+            cp_mark_words(t[i..i + 3], .Keyword, mut words)
+        } else if head == "ANALYZE" && key == "COLUMNS" && prev == "FOR" {
+            let _ = cp_name_list(t, i + 1, mut words)
+        } else if head == "ALTER" && (key is "TO" | "AFTER") {
+            let _ = cp_object_name(t, i + 1, .Identifier, mut words)
+        }
+    }
+    false
+}

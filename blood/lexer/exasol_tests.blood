@@ -1,0 +1,31 @@
+namespace flowscope
+
+test "Exasol script content is opaque across token streams and statement splitting" {
+    let body = "(1 + 2);\r\n-- it's Lua\r\nx = 10\r\n    /\r\n    2\r\nreturn [[SELECT * FROM orders;]]"
+    let script = "create /* script */ or replace Lua script s.f(arg) returns rowcount as\r\n$body"
+    let sql = "SELECT 0; $script\r\n/\r\nSELECT 1;"
+    let ranges = statement_spans(sql, "exasol")
+    assert ranges.len() == 3
+    assert sql[ranges[1].start..ranges[1].end] == script
+    assert sql[ranges[2].start..ranges[2].end] == "SELECT 1"
+    for t in [lex(sql, "exasol"), lex_with_comments(sql, "exasol"), lex_primary(sql, "exasol")] {
+        let scripts = t.filter { token => token.kind == "script" }
+        assert scripts.len() == 1 && scripts[0].text == body
+        assert sql[scripts[0].start..scripts[0].end] == body
+        assert t[t.len() - 4].kind == "batch" && t[t.len() - 4].text == "/"
+        assert t[t.len() - 3].word("SELECT") && t[t.len() - 3].depth == 0
+    }
+}
+
+test "Exasol script header recognition resets at the slash and ordinary SQL terminators" {
+    let first = "CREATE JAVA ADAPTER SCRIPT ext AS\n%jar app.jar; -- keep this\n"
+    let second = "CREATE PYTHON3 SET SCRIPT agg (...) EMITS (...) AS\ndef run(c):\n c.emit('it\\'s SQL')\n"
+    let sql = "SELECT script AS x FROM t; $first/\n$second/\nCREATE VIEW v AS SELECT ';' AS script;"
+    let spans = statement_spans(sql, "exasol")
+    assert spans.len() == 4
+    let t = lex(sql, "exasol")
+    assert t.filter { token => token.kind == "script" }.len() == 2
+    assert t.filter { token => token.kind == "batch" }.len() == 2
+    assert t[t.len() - 2].word("SCRIPT")
+    assert !lex(first, "ansi").any { token => token.kind == "script" }
+}

@@ -1,0 +1,67 @@
+namespace flowscope
+
+// PREDICT and VECTOR_SEARCH return both an input relation and a
+// separate set of generated columns. The two names are available to
+// SELECT, subsequent APPLY items and filters, but not to the scalar
+// arguments of the rowset itself or an earlier FROM item.
+priv struct AlRfRowsetBinding {
+    priv name: str
+    priv token: u64
+    priv hidden: Span
+}
+
+priv fn al_rf_rowset_binding(bindings: Vec<AlRfRowsetBinding>, at: u64, name: str) -> Option<u64> {
+    let i = bindings.len()
+    while i > 0 {
+        i -= 1
+        let b = bindings[i]
+        if (at < b.hidden.start || at >= b.hidden.end) && b.name == name { return .Some(b.token) }
+    }
+    .None
+}
+
+// Keep positional, quoted and schema-qualified calls on the ordinary
+// table function path, even when their final name matches a built-in.
+priv fn al_rf_mssql_rowset(t: Vec<Token>, start: u64, open: u64, close: u64, dialect: str) -> Option<RelMssqlAi> {
+    if open != start + 1 || !(t[start].upper is "PREDICT" | "VECTOR_SEARCH") { return .None }
+    rel_mssql_ai_call(t, start, close, dialect)
+}
+
+priv fn al_rf_rowset_input(t: Vec<Token>, call: RelMssqlAi, dialect: str) -> Option<u64> {
+    if call.alias.is_some() { return call.alias }
+    if call.vector.is_some() && call.table is .Some(path) && path.start < path.end &&
+        !al_rf_parameter(t[path.end - 1], dialect) { return .Some(path.end - 1) }
+    .None
+}
+
+priv fn al_mssql_factor_rowset(doc: LintInput, factor: AlFactor) -> Option<RelMssqlAi> {
+    let t = doc.tokens
+    if factor.name_end >= factor.end || t[factor.name_end].text != "(" ||
+        !(t[factor.start].upper is "PREDICT" | "VECTOR_SEARCH") { return .None }
+    al_rf_mssql_rowset(t, factor.start, factor.name_end, matching_paren(t, factor.name_end), doc.dialect)
+}
+
+// The schema in DATA = d.docs and the name in COLUMN = d.embedding
+// are independent of an enclosing alias d. A simple DATA = d can
+// instead refer to a preceding table alias. Keep arguments of input
+// table-valued functions visible for expressions such as dbo.f(DEFAULT, d.x).
+priv fn al_mssql_rowset_paths(doc: LintInput, at: u64, end: u64, mut skip: Map<u64, u64>) -> Option<u64> {
+    let t = doc.tokens
+    if at + 1 >= end || t[at + 1].text != "(" || at > 0 && t[at - 1].text == "." { return .None }
+    let close = matching_paren(t, at + 1)
+    if close >= end { return .None }
+    let .Some(call) = al_rf_mssql_rowset(t, at, at + 1, close, doc.dialect) else { return .None }
+    if call.vector is .Some(col) { skip.insert(col.start, col.end) }
+    let .Some(table) = call.table else { return .None }
+    skip.insert(table.start, table.end)
+    if call.vector.is_none() && table.end == table.start + 1 && t[table.start - 1].text == "=" &&
+        !al_rf_parameter(t[table.start], doc.dialect) {
+        return .Some(table.start)
+    }
+    .None
+}
+
+priv fn al_local_binding(scope: AlReferenceScope, name: str, at: u64) -> Option<u64> {
+    if scope.local.lookup(name) is .Some(token) { return .Some(token) }
+    al_rf_rowset_binding(scope.rowsets, at, name)
+}

@@ -1,0 +1,52 @@
+namespace flowscope
+
+priv struct DmlFromInsert {
+    priv source: Span
+    priv laterals: Span
+    priv inserts: Vec<Span> = []
+}
+
+// Hive's FROM-first form shares one read across one or more INSERT
+// branches. Each branch has its own target and SELECT projection.
+priv fn dml_from_ranges(t: Vec<Token>, start: u64, end: u64, dialect: str) -> Option<DmlFromInsert> {
+    if !t[start].word("FROM") || !(dialect_family(dialect) is "hive" | "databricks") { return .None }
+    let p = ValParser { t: t.view_of()[..end], i: start + 1, sql: "", dialect }
+    if (try val_tables(mut p)).is_err() { return .None }
+    let source = Span { start: start + 1, end: p.i }
+    if (try val_lateral_views(mut p)).is_err() || val_key(p) != "INSERT" { return .None }
+    let result = DmlFromInsert { source, laterals: Span { start: source.end, end: p.i } }
+    while val_key(p) == "INSERT" {
+        let first = p.i
+        if (try val_dml(mut p)).is_err() || p.i <= first { return .None }
+        result.inserts.push(Span { start: first + 1, end: p.i })
+    }
+    .Some(move result)
+}
+
+priv fn dml_from_insert(mut ctx: Context, t: Vec<Token>, body: DmlFromInsert) {
+    let depth = ctx.scopes.len()
+    push_scope(mut ctx)
+    analyze_from(mut ctx, t, body.source.start, body.source.end, .None)
+    rel_lateral_views(mut ctx, t, body.laterals.start, body.laterals.end)
+    let inputs = column_instances(ctx.scopes[depth])
+    for branch in body.inserts {
+        let .Ok(ranges) = try dml_insert_ranges(t, branch.start, branch.end, ctx.reg.dialect) else { continue }
+        let sink: Option<str> = if ranges.targets.is_empty() { .None }
+            else { dml_write_target(mut ctx, t, ranges.targets[0]) }
+        if sink is .Some(id) {
+            for i in inputs {
+                let source = ctx.scopes[depth].relations[i].id.clone()
+                column_flow(mut ctx, source, id, .None, false)
+            }
+        }
+        let query = ranges.source
+        if query.start >= query.end { continue }
+        if t[query.start].word("SELECT") {
+            let parts = query_select_parts(t, query.start, query.end, ctx.reg.dialect)
+            query_select_clauses(mut ctx, t, query.start, parts, sink, [])
+        } else {
+            let _ = analyze_query(mut ctx, t, query.start, query.end, sink)
+        }
+    }
+    pop_scope(mut ctx)
+}

@@ -1,0 +1,135 @@
+namespace flowscope
+
+// Only SELECT, INSERT, UPDATE and REFERENCES accept column lists in
+// both dialects. MySQL also parses registered dynamic privilege names.
+priv fn val_mysql_privilege(mut p: ValParser) -> bool fails { ValError } {
+    let maria = p.dialect == "mariadb"
+    let columns = false
+    match val_key(p) {
+        "SELECT" | "INSERT" | "UPDATE" | "REFERENCES" => { columns = true; p.i += 1 },
+        "USAGE" | "INDEX" | "EXECUTE" | "RELOAD" | "SHUTDOWN" | "PROCESS" |
+        "FILE" | "SUPER" | "EVENT" | "TRIGGER" => p.i += 1,
+        "CREATE" => {
+            p.i += 1
+            if val_take(mut p, "TEMPORARY") { val_need(mut p, "TABLES")? }
+            else if (val_key(p) is "VIEW" | "ROUTINE" | "USER" | "TABLESPACE") ||
+                !maria && val_matches(p, "ROLE") { p.i += 1 }
+        },
+        "DELETE" => { p.i += 1; if maria { let _ = val_take(mut p, "HISTORY") } },
+        "ALTER" => { p.i += 1; let _ = val_take(mut p, "ROUTINE") },
+        "DROP" => { p.i += 1; if !maria { let _ = val_take(mut p, "ROLE") } },
+        "GRANT" => { p.i += 1; val_need(mut p, "OPTION")? },
+        "LOCK" => { p.i += 1; val_need(mut p, "TABLES")? },
+        "SHOW" => {
+            p.i += 1
+            if maria && val_take(mut p, "CREATE") { val_need(mut p, "ROUTINE")? }
+            else if !val_take(mut p, "DATABASES") { val_need(mut p, "VIEW")? }
+        },
+        "REPLICATION" => {
+            p.i += 1
+            if maria && val_take(mut p, "MASTER") { val_need(mut p, "ADMIN")? }
+            else if !val_take(mut p, "CLIENT") {
+                if !maria || !val_take(mut p, "REPLICA") { val_need(mut p, "SLAVE")? }
+                if maria { let _ = val_take(mut p, "ADMIN") }
+            }
+        },
+        "READ" if maria => { p.i += 1; val_need(mut p, "ONLY")?; val_need(mut p, "ADMIN")? },
+        "FEDERATED" | "CONNECTION" | "READ_ONLY" if maria => { p.i += 1; val_need(mut p, "ADMIN")? },
+        "SET" if maria => { p.i += 1; val_need(mut p, "USER")? },
+        "SLAVE" | "REPLICA" if maria => { p.i += 1; val_need(mut p, "MONITOR")? },
+        "BINLOG" if maria => {
+            p.i += 1
+            if !val_take(mut p, "MONITOR") && !val_take(mut p, "REPLAY") { val_need(mut p, "ADMIN")? }
+        },
+        _ if !maria => {
+            let start = p.i
+            val_mysql_role(mut p)?
+            if p.i != start + 1 {
+                fail val_error(p, "A privilege cannot have an account host")
+            }
+            columns = true
+        },
+        _ => fail val_expected(p, "a privilege keyword"),
+    }
+    if !columns || !val_take(mut p, "(") { return false }
+    val_mysql_name_list(mut p)?
+    val_need(mut p, ")")?
+    true
+}
+
+priv fn val_mysql_grant_target(mut p: ValParser, columns: bool) fails { ValError } {
+    if !val_mysql_qualifier(p) {
+        let routine = val_take(mut p, "PROCEDURE") || val_take(mut p, "FUNCTION")
+        if p.dialect == "mariadb" && !routine && val_take(mut p, "PACKAGE") {
+            let _ = val_take(mut p, "BODY")
+            routine = true
+        }
+        if routine {
+            if columns { fail val_error(p, "Column privileges require a table") }
+        } else { let _ = val_take(mut p, "TABLE") }
+    }
+    if val_take(mut p, "*") {
+        if val_take(mut p, ".") { val_need(mut p, "*")? }
+    } else if p.dialect == "mariadb" && val_take(mut p, ".") {
+        val_mysql_identifier(mut p, true)?
+    } else {
+        val_mysql_identifier(mut p)?
+        if val_take(mut p, ".") && !val_take(mut p, "*") { val_mysql_identifier(mut p, true)? }
+    }
+}
+
+priv fn val_mysql_grant(mut p: ValParser, revoke: bool) fails { ValError } {
+    let maria = p.dialect == "mariadb"
+    if revoke && !maria { let _ = val_pair(mut p, "IF", "EXISTS") }
+    let roles = false
+    let proxy = false
+    if revoke && maria && val_triple(mut p, "ADMIN", "OPTION", "FOR") {
+        val_mysql_role(mut p)?
+        roles = true
+    } else if val_pair(mut p, "PROXY", "ON") {
+        proxy = true
+        if maria && val_matches(p, "CURRENT_ROLE") { fail val_expected(p, "user account") }
+        val_mysql_principal(mut p)?
+    } else if val_take(mut p, "ALL") {
+        let _ = val_take(mut p, "PRIVILEGES")
+        if revoke && val_take(mut p, ",") {
+            val_need(mut p, "GRANT")?
+            val_need(mut p, "OPTION")?
+        } else {
+            val_need(mut p, "ON")?
+            val_mysql_grant_target(mut p, false)?
+        }
+    } else {
+        // A role and a dynamic privilege can have the same spelling.
+        // Only the complete list followed by TO/FROM is a role grant.
+        let start = p.i
+        roles = (if maria { (try val_mysql_role(mut p)).is_ok() } else { (try val_mysql_roles(mut p)).is_ok() }) &&
+            val_key(p) == (if revoke { "FROM" } else { "TO" })
+        if !roles {
+            p.i = start
+            let columns = val_mysql_privilege(mut p)?
+            while val_take(mut p, ",") { if val_mysql_privilege(mut p)? { columns = true } }
+            val_need(mut p, "ON")?
+            val_mysql_grant_target(mut p, columns)?
+        }
+    }
+    val_need(mut p, val_choice(revoke, "FROM", "TO"))?
+    loop {
+        if maria && revoke && proxy && val_matches(p, "CURRENT_ROLE") { fail val_expected(p, "user account") }
+        val_mysql_principal(mut p)?
+        if !revoke && maria && val_matches(p, "IDENTIFIED") { val_mariadb_authentication(mut p)? }
+        if !val_take(mut p, ",") { break }
+    }
+    if revoke {
+        if !maria { let _ = val_triple(mut p, "IGNORE", "UNKNOWN", "USER") }
+    } else if roles { let _ = val_triple(mut p, "WITH", "ADMIN", "OPTION") }
+    else if proxy { let _ = val_triple(mut p, "WITH", "GRANT", "OPTION") }
+    else if maria { val_mysql_require(mut p, true)? }
+    else {
+        let _ = val_triple(mut p, "WITH", "GRANT", "OPTION")
+        if val_take(mut p, "AS") {
+            val_mysql_principal(mut p)?
+            if val_pair(mut p, "WITH", "ROLE") { val_mysql_set_roles(mut p, false)? }
+        }
+    }
+}

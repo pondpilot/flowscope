@@ -1,0 +1,101 @@
+namespace flowscope
+
+test "MySQL and MariaDB EXPLAIN separate plans, tables and connection IDs" {
+    for dialect in ["mysql", "mariadb"] {
+        check_utility("DESC FORMAT='JSON' SELECT id FROM src; EXPLAIN db.t 'col%'; EXPLAIN FOR CONNECTION 8", dialect)?
+        check_utility("EXPLAIN INSERT INTO dst SELECT id FROM src; DESCRIBE UPDATE t SET k=DEFAULT", dialect)?
+        check_utility("ANALYZE LOCAL TABLES t,u; CHECK TABLES t QUICK FOR UPGRADE; REPAIR TABLE t USE_FRM QUICK", dialect)?
+        check_utility("KILL LASTVAL(s)", dialect)?
+        for sql in ["EXPLAIN FORMAT=JSON", "EXPLAIN CALL p()", "EXPLAIN SELECT * FROM", "EXPLAIN FOR CONNECTION",
+            "EXPLAIN FORMAT=TEXT SELECT 1", "EXPLAIN x.y.z", "ANALYZE TABLE t,", "CHECK TABLE @t", "CHECK TABLES",
+            "SHOW CREATE TABLE 't'", "PURGE MASTER LOGS BEFORE (SELECT 1)"] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        }
+    }
+    check_utility("ANALYZE FORMAT=JSON SELECT * FROM t; ANALYZE DELETE FROM dst WHERE k=1; EXPLAIN EXTENDED ALL SELECT 1", "mariadb")?
+    check_utility("EXPLAIN FOR CONNECTION @id; EXPLAIN PARTITIONS SELECT * FROM t", "mariadb")?
+    check_utility("ANALYZE TABLE t PERSISTENT FOR COLUMNS (a,b) INDEXES (PRIMARY,i), db.u PERSISTENT FOR ALL", "mariadb")?
+    check_utility("ANALYZE NO_WRITE_TO_BINLOG TABLES t PERSISTENT FOR COLUMNS ALL INDEXES (); OPTIMIZE TABLE t WAIT 1", "mariadb")?
+    check_utility("ANALYZE TABLE t,u UPDATE HISTOGRAM ON k WITH 100 BUCKETS", "mysql")?
+    for sql in ["INSTALL COMPONENT 'file://x' SET @@x=1", "INSTALL COMPONENT 'file://x' SET a=(SELECT 1)"] {
+        assert (try parse_sql_with_dialect(sql, "mysql")).is_err()
+    }
+    for sql in ["ANALYZE FORMAT=JSON", "ANALYZE TABLE t PERSISTENT FOR INDEXES ALL",
+        "ANALYZE TABLE t PERSISTENT FOR COLUMNS (a,)", "ANALYZE TABLE t PERSISTENT FOR COLUMNS (a) INDEXES (i,)",
+        "ANALYZE TABLE t PERSISTENT FOR ALL INDEXES ALL", "ANALYZE FORMAT=TEXT SELECT 1"] {
+        assert (try parse_sql_with_dialect(sql, "mariadb")).is_err()
+    }
+    for sql in ["ANALYZE SELECT 1", "ANALYZE TABLE t PERSISTENT FOR ALL", "EXPLAIN FOR CONNECTION @id",
+        "EXPLAIN PARTITIONS SELECT 1", "OPTIMIZE TABLE t WAIT 1"] {
+        assert (try parse_sql_with_dialect(sql, "mysql")).is_err()
+    }
+}
+
+test "MySQL handler reads require an unqualified handle and a complete read selector" {
+    for dialect in ["mysql", "mariadb"] {
+        check_utility("HANDLER db.t OPEN AS h; HANDLER h READ FIRST; HANDLER h READ NEXT; HANDLER h CLOSE", dialect)?
+        check_utility("HANDLER h READ `PRIMARY` LAST; HANDLER h READ k >= (1,@v) WHERE ok LIMIT 2 OFFSET 3", dialect)?
+        check_utility("HANDLER h READ first FIRST; HANDLER h READ i = (DEFAULT, DEFAULT(k)) LIMIT ?", dialect)?
+        for sql in ["HANDLER t OPEN AS", "HANDLER db.t CLOSE", "HANDLER t READ", "HANDLER t READ LAST",
+            "HANDLER t READ PRIMARY NEXT", "HANDLER t READ i <=> (1)", "HANDLER h READ i = ()",
+            "HANDLER h READ i = ((SELECT 1))", "HANDLER t READ FIRST WHERE", "HANDLER t READ NEXT LIMIT -1"] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        }
+    }
+    assert (try parse_sql_with_dialect("HANDLER t OPEN", "postgres")).is_err()
+}
+
+test "MySQL CACHE and LOAD INDEX distinguish key lists and a single partitioned table" {
+    for dialect in ["mysql", "mariadb"] {
+        check_utility("CACHE INDEX db.t KEY (PRIMARY, i), u INDEX () IN DEFAULT; CACHE INDEX t PARTITION (p,q) IN hot", dialect)?
+        check_utility("LOAD INDEX INTO CACHE t KEY (i) IGNORE LEAVES, s; LOAD INDEX INTO CACHE t PARTITION (ALL) INDEX (i)", dialect)?
+        for sql in ["CACHE INDEX t", "CACHE INDEX t IN db.c", "CACHE INDEX t KEY (i,) IN DEFAULT",
+            "CACHE INDEX t PARTITION (p),s IN hot", "CACHE INDEX t, u PARTITION (p) IN hot",
+            "LOAD INDEX t INTO CACHE", "LOAD INDEX INTO CACHE t IGNORE", "LOAD INDEX INTO CACHE t PARTITION ()"] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        }
+    }
+}
+
+test "MySQL LOAD DATA shares separators and assignment syntax with LOAD XML" {
+    for dialect in ["mysql", "mariadb"] {
+        for kind in ["DATA", "XML"] {
+            let source = "LOAD $kind INFILE 'data' INTO TABLE db.t"
+            check_utility("$source CHARSET 'utf8' ROWS IDENTIFIED BY '<r>' FIELDS ESCAPED BY 'x' TERMINATED BY ',' OPTIONALLY ENCLOSED BY 'z' LINES TERMINATED BY 'n' STARTING BY 's' IGNORE 1 ROWS (k,@'v') SET k:=@'v'", dialect)?
+            check_utility("$source PARTITION (p) CHAR SET BINARY COLUMNS TERMINATED BY ',' TERMINATED BY '!' () SET a=DEFAULT", dialect)?
+            for suffix in ["PARTITION ()", "PARTITION (ALL)", "CHARACTER SET @x", "FIELDS OPTIONALLY ESCAPED BY 'a'",
+                "LINES", "LINES TERMINATED BY 'a' FIELDS TERMINATED BY 'b'", "IGNORE ? ROWS", "(@@x)",
+                "(a,@ x)", "(a,)", "(a.b.c.d)", "SET @x=1"] {
+                assert (try parse_sql_with_dialect("$source $suffix", dialect)).is_err()
+            }
+        }
+    }
+}
+
+test "MariaDB administrative clauses preserve scopes, connection names and wait options" {
+    for dialect in ["mysql", "mariadb"] {
+        check_utility("SHOW LOCAL VARIABLES LIKE 'a%'; SHOW LOCAL STATUS; SHOW ENGINE ALL LOGS; SHOW WARNINGS LIMIT ?", dialect)?
+        check_utility("SHOW RELAYLOG EVENTS IN 'log' FROM 1 LIMIT 2 FOR CHANNEL 'prod'", dialect)?
+        for sql in ["SHOW LOCAL TABLES", "SHOW SESSION GLOBAL STATUS", "SHOW LOCAL LOCAL VARIABLES",
+            "SHOW BINLOG EVENTS FOR CHANNEL 'prod'", "SHOW RELAYLOG EVENTS FOR CHANNEL 'prod' LIMIT 2",
+            "LOCK TABLES t READ CONCURRENT", "LOCK TABLES @t READ", "FLUSH TABLES t WITH READ LOCK AND DISABLE"] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+        }
+    }
+    for sql in ["SHOW ANALYZE FORMAT=JSON FOR @id", "SHOW EXPLAIN FOR CONNECTION_ID()", "SHOW CREATE PACKAGE BODY d.p",
+        "REPAIR LOCAL VIEW v,u FROM MYSQL", "CHECK VIEW v FOR UPGRADE", "SHOW REPLICA HOSTS",
+        "SHOW PLUGINS SONAME LIKE '%lib%'", "SHOW BINLOG STATUS", "FLUSH THREADS, THREAD_POOL_WAITS, DES_KEY_FILE",
+        "SHOW PACKAGE BODY STATUS", "SHOW CREATE SEQUENCE db.s", "SHOW SLAVE 'prod' STATUS", "SHOW RELAYLOG 'prod' EVENTS",
+        "SHOW CONTRIBUTORS", "SHOW AUTHORS", "SHOW CLIENT_STATISTICS WHERE n>0", "SHOW PLUGINS SONAME 'lib.so'",
+        "BACKUP STAGE START", "BACKUP STAGE BLOCK_DDL", "BACKUP LOCK db.t", "BACKUP UNLOCK",
+        "FLUSH TABLES t WITH READ LOCK AND DISABLE CHECKPOINT", "FLUSH SLAVE 'prod', PRIVILEGES",
+        "LOCK TABLES t WRITE CONCURRENT NOWAIT", "INSTALL SONAME 'lib.so'", "UNINSTALL SONAME IF EXISTS 'lib.so'",
+        "INSTALL PLUGIN IF NOT EXISTS p SONAME 'lib.so'", "UNINSTALL PLUGIN IF EXISTS p"] {
+        check_utility(sql, "mariadb")?
+        assert (try parse_sql_with_dialect(sql, "mysql")).is_err()
+    }
+    for sql in ["BACKUP STAGE LOCK", "BACKUP LOCK t,u", "SHOW SLAVE 'prod' STATUS 'staging'", "SHOW ANALYZE FOR",
+        "UNINSTALL PLUGIN IF p", "INSTALL SONAME IF EXISTS 'lib.so'", "LOCK TABLES t LOW_PRIORITY WRITE CONCURRENT"] {
+        assert (try parse_sql_with_dialect(sql, "mariadb")).is_err()
+    }
+}

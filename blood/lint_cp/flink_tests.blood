@@ -1,0 +1,65 @@
+namespace flowscope
+
+test "Flink runtime properties check each component without changing external bindings" {
+    let sql = "SET execution.runtime-mode = streaming;\r\nRESET table.local-time-zone;\r\nSET table.local-time-zone = UTC;\r\n"
+    let config = fix_config(["LINT_CP_001", "LINT_CP_002", "LINT_CP_003", "LINT_CP_004", "LINT_CP_005"])
+    let issues = lint_source(sql, "flink", config, .None)
+    // RESET has no lineage representation. Keep every lint and parse issue.
+    issues.retain { issue => issue.code != "UNSUPPORTED_SYNTAX" }
+    let start = sql.find("UTC")?
+    assert issues.len() == 1 && issues[0].code == "LINT_CP_002"
+    assert issues[0].span == .Some(Span { start, end: start + 3 }) && issues[0].autofix.is_none()
+    assert !fix_sql(sql, "flink", config, FixOptions { include_unsafe: true }, .None).changed
+    let forced = cp_object_issues(sql, "flink")?
+    assert forced.len() == 12
+    for issue in forced { assert issue.code == "LINT_CP_002" && issue.autofix.is_none() }
+    for setting in [
+        "SET table.exec.checkpointing = 5 hour",
+        "SET table.connector = Mixed-Case.Source",
+        "SET table.trigger = current_timestamp",
+        "RESET execution.select-mode",
+    ] {
+        assert cp_test_upper(setting, "flink")? == setting
+        assert cp_test_upper_aliases(setting, "flink")?.is_empty()
+    }
+    let literal = "set table.true-key = false"
+    let checked = cp_object_issues(literal, "flink")?
+    assert cp_test_fixed(literal, checked, "LINT_CP_001") == "SET table.true-key = false"
+    assert cp_test_fixed(literal, checked, "LINT_CP_004") == "set table.true-key = FALSE"
+}
+
+test "Flink physical, computed, metadata and watermark columns have separate roles" {
+    let sql = "create table events (name string, ts timestamp metadata from 'ts', label as lower(name), watermark for ts as ts - interval '1' second) distributed by hash(name) into 4 buckets"
+    let issues = cp_object_issues(sql, "flink")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "CREATE TABLE events (name string, ts timestamp METADATA FROM 'ts', label AS lower(name), WATERMARK FOR ts AS ts - INTERVAL '1' SECOND) DISTRIBUTED BY HASH(name) INTO 4 BUCKETS"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "create table EVENTS (NAME string, TS timestamp metadata from 'ts', LABEL as lower(NAME), watermark for TS as TS - interval '1' second) distributed by hash(NAME) into 4 buckets"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") == sql.replace("lower", "LOWER")
+    assert cp_test_fixed(sql, issues, "LINT_CP_005") == sql.replace("string", "STRING").replace("timestamp", "TIMESTAMP")
+    let aliases = cp_test_upper_aliases(sql, "flink")?
+    assert cp_test_fixed(sql, aliases, "LINT_CP_002") == sql.replace("(name string", "(NAME string")
+    let alter = "alter table events add watermark for ts as source_watermark()"
+    assert cp_test_fixed(alter, cp_object_issues(alter, "flink")?, "LINT_CP_003") ==
+        "alter table events add watermark for ts as SOURCE_WATERMARK()"
+}
+
+test "Flink model signatures and table-function arguments distinguish syntax from names" {
+    let model = "create model scorer input(text string) output(score double) with (provider=LocalProvider)"
+    let decl = cp_object_issues(model, "flink")?
+    assert cp_test_fixed(model, decl, "LINT_CP_002") ==
+        "create model SCORER input(TEXT string) output(SCORE double) with (provider=LocalProvider)"
+    assert cp_test_fixed(model, decl, "LINT_CP_005") == model.replace("string", "STRING").replace("double", "DOUBLE")
+    let sql = "select descriptor(x), map['k',name] from predict(input => table events, model => model scorer, cols => descriptor(name))"
+    let issues = cp_object_issues(sql, "flink")?
+    assert cp_test_fixed(sql, issues, "LINT_CP_001") ==
+        "SELECT descriptor(x), MAP['k',name] FROM predict(input => TABLE events, model => MODEL scorer, cols => DESCRIPTOR(name))"
+    assert cp_test_fixed(sql, issues, "LINT_CP_002") ==
+        "select descriptor(X), map['k',NAME] from predict(INPUT => table EVENTS, MODEL => model SCORER, COLS => descriptor(NAME))"
+    assert cp_test_fixed(sql, issues, "LINT_CP_003") ==
+        "select DESCRIPTOR(x), map['k',name] from PREDICT(input => table events, model => model scorer, cols => descriptor(name))"
+    let function = "alter temporary system function if exists find_model as org.acme.MyFunction language java"
+    let alter = cp_object_issues(function, "flink")?
+    assert cp_test_fixed(function, alter, "LINT_CP_003") == function.replace("find_model", "FIND_MODEL")
+    assert cp_test_fixed(function, alter, "LINT_CP_002") == function
+}

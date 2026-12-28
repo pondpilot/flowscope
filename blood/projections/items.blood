@@ -5,6 +5,7 @@ priv struct ProjectionItem {
     priv start: u64
     priv end: u64
     priv alias: Option<u64> = .None
+    priv aliases: Option<Span> = .None
     priv wildcard: bool = false
 }
 
@@ -14,6 +15,7 @@ priv fn projection_item_end(tokens: Vec<Token>, start: u64, end: u64, dialect: s
     let i = start
     while i < end {
         if tokens[i].text == "," { return i }
+        if tokens[i].word("MATCH") { i = mysql_match_against(tokens.view_of()[..end], i, dialect) }
         if tokens[i].text is "(" | "[" | "{" {
             i = infer_step(tokens, i, end)
             continue
@@ -28,12 +30,13 @@ priv fn projection_item_end(tokens: Vec<Token>, start: u64, end: u64, dialect: s
         }
         // Field commas belong to a cast, constructor or typed literal. Use
         // the full type, including any dimensions after the closing '>'.
-        if (tokens[i].upper is "STRUCT" | "ARRAY") && i + 1 < end && tokens[i + 1].text == "<" &&
+        if val_angle_type(tokens[i].upper) && i + 1 < end && tokens[i + 1].text == "<" &&
             (i == start || tokens[i - 1].text != ".") {
             let next = fmt_type_end(tokens, i, end, dialect)
             if next > i + 1 {
                 let cast = i > start && tokens[i - 1].text == "::"
-                let constructor = tokens[i].word("STRUCT") && next < end && tokens[next].text == "("
+                let constructor = next < end && ((tokens[i].word("STRUCT") && tokens[next].text == "(") ||
+                    (tokens[i].word("ARRAY") && dialect == "bigquery" && tokens[next].text == "["))
                 if cast || constructor || (fmt_typed_value(tokens, next, end, dialect) &&
                     !fmt_type_name(tokens[i].upper, dialect).is_empty()) {
                     i = next
@@ -46,6 +49,59 @@ priv fn projection_item_end(tokens: Vec<Token>, start: u64, end: u64, dialect: s
     end
 }
 
+// Spark parses a star as a primary expression. Only a complete star,
+// optionally followed by EXCEPT, expands into separate output columns.
+priv fn projection_spark_star(t: Vec<Token>, start: u64, end: u64, dialect: str) -> Option<u64> {
+    if start >= end || dialect_family(dialect) != "databricks" { return .None }
+    let star = start
+    if t[start].text != "*" {
+        if !t[start].ident() { return .None }
+        let dot = expr_identifier_end(t, start, end, dialect, true)
+        while dot + 1 < end && t[dot].text == "." && t[dot + 1].ident() {
+            dot = expr_identifier_end(t, dot + 1, end, dialect, true)
+        }
+        if dot + 1 >= end || t[dot].text != "." || t[dot + 1].text != "*" { return .None }
+        star = dot + 1
+    }
+    let after = star + 1
+    if after == end || after + 2 < end && t[after].word("EXCEPT") && t[after + 1].text == "(" &&
+        matching_paren(t, after + 1) == end - 1 { return .Some(after) }
+    .None
+}
+
+// DuckDB allows a star as an expression operand. Only a whole projection
+// expands into columns. Leave an enclosing cast or access to the scalar
+// visitor, and keep modifiers out of the qualifier's token range.
+priv fn projection_duck_star(t: Vec<Token>, start: u64, end: u64, columns: bool = false) -> Option<ProjectionItem> {
+    if start >= end || !(t[start].text is "*" | "(" || columns && t[start].word("COLUMNS") || start + 2 < end &&
+        t[start + 1].text == "." && t[start + 2].text == "*") { return .None }
+    let expression_end = if t[start].text == "(" { std.num.min(end, matching_paren(t, start) + 1) } else { end }
+    let group = query_unwrap(t, start, expression_end)
+    let first = group.start
+    if first >= group.end { return .None }
+    // Only the unquoted, one-argument COLUMNS form is a selector. Zero
+    // or several arguments invoke a routine that happens to share its name.
+    let selector = columns && first + 3 < group.end && t[first].word("COLUMNS") && t[first + 1].text == "("
+    let after = if selector {
+        let close = matching_paren(t, first + 1)
+        if close >= group.end || close == first + 2 || projection_item_end(t, first + 2, close, "duckdb") != close { return .None }
+        close + 1
+    } else if t[first].text == "*" { first + 1 }
+        else if first + 2 < group.end && t[first].ident() && t[first + 1].text == "." &&
+            t[first + 2].text == "*" { first + 3 } else { return .None }
+    let p = ValParser { t: t.view_of()[..group.end], i: after, sql: "", dialect: "duckdb" }
+    if !selector && (try val_duck_star(mut p)).is_err() { return .None }
+    if group.start != start && p.i != group.end { return .None }
+    let after_star = if group.start != start { expression_end } else { p.i }
+    let alias: Option<u64> = .None
+    if after_star < end {
+        let rest = ValParser { t: t.view_of()[..end], i: after_star, sql: "", dialect: "duckdb" }
+        if (try val_alias(mut rest, false)).is_err() || rest.i != end { return .None }
+        alias = .Some(end - 1)
+    }
+    .Some(ProjectionItem { start: first, end: after, alias, wildcard: true })
+}
+
 // The validator distinguishes a SELECT wildcard from a star inside an
 // expression, and an alias from an operand or typed literal. In PostgreSQL
 // "x ? AS result" uses AS as a JSON key and result as its implicit alias.
@@ -56,10 +112,28 @@ priv fn projection_item(tokens: Vec<Token>, start: u64, end: u64, dialect: str) 
         return item
     }
     let p = ValParser { t: tokens.view_of()[..end], i: start, sql: "", dialect }
-    if dialect is "oracle" | "snowflake" { let _ = val_take(mut p, "CONNECT_BY_ROOT") }
+    if val_prefix_alias(p) && start + 2 < end {
+        p.i += 2
+        if dialect == "duckdb" && projection_duck_star(tokens, p.i, end, true) is .Some(star) {
+            return ProjectionItem { start: star.start, end: star.end, alias: .Some(start), wildcard: true }
+        }
+        let wildcard = val_wildcard_expr(mut p) ?? false
+        return ProjectionItem { start: start + 2, end, alias: .Some(start), wildcard }
+    }
+    if dialect == "duckdb" && projection_duck_star(tokens, start, end, true) is .Some(star) { return star }
+    if val_root_prefix(p) { p.i += 1 }
+    let mssql = dialect_family(dialect) == "mssql"
+    if mssql && tokens[start].text.starts_with("@") {
+        p.i = start + 1
+        if val_mssql_compound_assignment(mut p) && p.i < end {
+            return ProjectionItem { start: p.i, end, alias: .Some(start) }
+        }
+        p.i = start
+    }
     // Only an ordinary outer equality can assign a T-SQL alias.
-    if dialect == "mssql" && end >= start + 3 && (tokens[start + 1].text is "=" | "==") &&
-        !(tokens[start + 2].upper is "ANY" | "ALL" | "SOME") && val_identifier_expr(tokens[start], dialect) {
+    if mssql && end >= start + 3 && (tokens[start + 1].text is "=" | "==") &&
+        !(tokens[start + 2].upper is "ANY" | "ALL" | "SOME") && (val_identifier_expr(tokens[start], dialect) ||
+            tokens[start].kind == "string" && (tokens[start].text.starts_with("'") || tokens[start].upper.starts_with("N'"))) {
         let .Ok(root) = try val_expr_root(mut p, 0) else { return item }
         if root == start + 1 {
             return ProjectionItem { start: start + 2, end, alias: .Some(start) }
@@ -67,6 +141,17 @@ priv fn projection_item(tokens: Vec<Token>, start: u64, end: u64, dialect: str) 
     } else {
         let first = p.i
         let .Ok(wildcard) = try val_wildcard_expr(mut p) else { return item }
+        // Preserve the output name of an introduced literal followed by
+        // a quoted label. In nested expressions the same two chunks form
+        // one value, so the expression grammar consumes both.
+        if dialect == "mysql" && p.i == end && end == first + 3 &&
+            mysql_charset_introducer(tokens[first], dialect) && tokens[first + 1].kind == "string" &&
+            tokens[end - 1].kind == "string" {
+            return ProjectionItem { start, end: end - 1, alias: .Some(end - 1) }
+        }
+        if !wildcard && p.i == end && projection_spark_star(tokens, first, end, dialect) is .Some(stop) {
+            return ProjectionItem { start: first, end: stop, wildcard: true }
+        }
         if wildcard {
             // CONNECT_BY_ROOT is discarded for wildcards and (*) is a
             // bare star. The remaining EXCEPT/REPLACE options are ignored.
@@ -74,9 +159,22 @@ priv fn projection_item(tokens: Vec<Token>, start: u64, end: u64, dialect: str) 
             return ProjectionItem { start: if bare { first + 1 } else { first }, end: p.i, wildcard: true }
         }
     }
-    if (p.i + 1 == end || (p.i + 2 == end && tokens[p.i].word("AS"))) &&
-        (tokens[end - 1].ident() || fmt_plain_string(tokens[end - 1])) {
-        return ProjectionItem { start, end: p.i, alias: .Some(end - 1) }
+    if p.i < end {
+        let stop = p.i
+        let explicit = val_take(mut p, "AS")
+        let alias = p.i
+        // A generator may declare several outputs after one expression.
+        // An ordinary call such as f(a,b) has already consumed its group.
+        if dialect == "sparksql" && val_key(p) == "(" &&
+            (try val_alias_columns(mut p, true)).is_ok() && p.i == end {
+            return ProjectionItem { start, end: stop, aliases: .Some(Span { start: alias + 1, end: end - 1 }) }
+        }
+        let parsed = if dialect == "sparksql" { try val_spark_static_identifier(mut p) }
+            else if mssql && val_kind(p, "string") { try val_alias_label(mut p, explicit, false) }
+            else { try val_ident(mut p) }
+        if parsed.is_ok() && p.i == end {
+            return ProjectionItem { start, end: stop, alias: .Some(alias) }
+        }
     }
     item
 }
@@ -84,11 +182,21 @@ priv fn projection_item(tokens: Vec<Token>, start: u64, end: u64, dialect: str) 
 // A bare word is not necessarily an Identifier. SQLParser represents
 // literals as values and time functions without parentheses as functions.
 priv fn projection_simple(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> bool {
-    if expr_name_end(tokens, start, end) != end { return false }
+    if dialect == "mariadb" && expr_mariadb_unary(tokens, start, end) { return false }
+    // An unqualified T-SQL pseudocolumn such as MERGE OUTPUT $action
+    // is generated by the statement and has no physical field owner.
+    if start + 1 == end && expr_mssql_pseudo(tokens[start], dialect) { return false }
+    let first = if dialect == "mariadb" && expr_mariadb_column(tokens, start, end) { start + 1 } else { start }
+    if expr_name_end(tokens, first, end, dialect) != end { return false }
+    if (dialect is "mysql" | "mariadb") && first + 1 < end { return true }
     let i = start
     while i < end {
         let word = tokens[i].upper
-        if expr_value_keyword(word, dialect) || expr_bare_function(word, dialect) { return false }
+        if word == "." && dialect_family(dialect) == "mssql" { return true }
+        // Separate escape clauses are not contiguous name components.
+        if i + 1 < end && tokens[i + 1].text != "." { return false }
+        if (i == start || dialect != "sqlite") &&
+            (expr_value_keyword(word, dialect) || expr_bare_function(word, dialect)) { return false }
         i += 2
     }
     true

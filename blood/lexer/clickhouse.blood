@@ -1,0 +1,26 @@
+namespace flowscope
+
+// ClickHouse's typographic delimiters are asymmetric. The first closing
+// character ends the token, even after a backslash or before another quote.
+priv fn lex_curved_quote(sql: str, start: u64) -> LexExtent {
+    let rest = sql[start..]
+    let close = if rest.starts_with("‘") { "’" } else if rest.starts_with("“") { "”" }
+        else { return LexExtent { end: start } }
+    if (try sql.find_from(close, start + 3)) is .Ok(at) { return LexExtent { end: at + 3 } }
+    LexExtent { end: sql.len(), closed: false }
+}
+
+// Byte widths of the delimiters on a complete SQL name or literal.
+priv fn lex_quote_width(s: str) -> u64 {
+    if s.len() < 2 { return 0 }
+    let first = s.byte(0)
+    let last = s.byte(s.len() - 1)
+    if first == '[' && last == ']' || first == last && (first is '\'' | '"' | '`') { return 1 }
+    if (s.starts_with("“") && s.ends_with("”")) || (s.starts_with("‘") && s.ends_with("’")) { return 3 }
+    0
+}
+
+priv fn lex_click_string_width(text: str) -> u64 {
+    if !text.starts_with("'") && !text.starts_with("‘") { return 0 }
+    lex_quote_width(text)
+}

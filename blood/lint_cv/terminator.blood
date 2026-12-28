@@ -1,159 +1,389 @@
 namespace flowscope
 
-// CV06 treats a line comment's terminating newline as part of the comment.
-priv fn cv_line_comment_end(sql: str, end: u64) -> u64 {
-    let i = end
-    if i < sql.len() && sql.byte(i) == '\r' { i += 1 }
-    if i < sql.len() && sql.byte(i) == '\n' { i += 1 }
-    i
-}
-
-priv fn cv_line_start(sql: str, start: u64) -> u64 {
-    let i = start
-    while i > 0 && sql.byte(i - 1) != '\n' { i -= 1 }
-    i
-}
-
-priv fn cv_indent(sql: str, at: u64) -> str {
-    let start = cv_line_start(sql, at)
-    let end = start
-    while end < at && std.text.is_ascii_space(sql.byte(end)) { end += 1 }
-    sql[start..end].clone()
-}
-
-priv fn cv_is_last(doc: LintInput, stmt: CvStatement) -> bool {
-    for i in stmt.end..doc.tokens.len() {
-        let token = doc.tokens[i]
-        if token.text == ";" { continue }
-        if doc.dialect != "mssql" || !token.word("GO") { return false }
-        let start = cv_line_start(doc.sql, token.start)
-        let end = doc.sql.find_from("\n", token.end) ?? doc.sql.len()
-        if doc.sql[start..end].trim() != token.text { return false }
+// Client directives are batch tokens outside all SQL statement ranges.
+// Only their separate ';' token is subject to CV06. The argument itself
+// can be a semicolon (DELIMITER ;) or a multi-character terminator.
+priv fn cv_client_terminators(doc: LintInput, mut issues: Vec<Issue>) {
+    if doc.tokenizer_fallback || dialect_family(doc.dialect) != "mysql" { return }
+    let index: u64 = 0
+    for i in 1..doc.tokens.len() {
+        let command = doc.tokens[i - 1]
+        let semi = doc.tokens[i]
+        if command.kind != "batch" || semi.text != ";" || command.end >= semi.start { continue }
+        // The short SOURCE form consumes its whole line as a file name.
+        let parts = command.text.split_whitespace()
+        if parts.len() < 2 || (parts[0] != r"\d" && !(upper(parts[0]) is "DELIMITER" | "SOURCE")) { continue }
+        let gap = doc.sql[command.end..semi.start]
+        if !gap.trim().is_empty() || gap.contains("\n") || gap.contains("\r") { continue }
+        while index + 1 < doc.spans.len() && doc.spans[index + 1].start <= command.start { index += 1 }
+        let span = Span { start: command.end, end: semi.end }
+        // The short \d command reads an unquoted delimiter up to whitespace.
+        // Joining a semicolon to it would change how later SQL is split.
+        let edits: Vec<IssuePatchEdit> = []
+        if parts[0] != r"\d" || (parts[1].byte(0) is '\'' | '"' | '`') {
+            edits.push(cv_edit(span, ";"))
+        }
+        let anchor = cv_separator_anchor(doc, command.end, semi.span())
+        issues.push(cv_issue(index, "LINT_CV_006", "Semi-colon should be immediately after the statement.",
+            .Some(anchor), move edits))
     }
-    true
-}
-
-priv fn cv_line_breaks(text: str) -> u64 {
-    let count: u64 = 0
-    for i in 0..text.len() {
-        let b = text.byte(i)
-        if b == '\r' || (b == '\n' && (i == 0 || text.byte(i - 1) != '\r')) { count += 1 }
-    }
-    count
 }
 
 // Look only between code tokens so newlines inside literals and block
 // comments never turn a one-line statement into a multi-line one.
 priv fn cv_multiline(doc: LintInput, stmt: CvStatement) -> bool {
+    if cv_psql_continuation(doc, stmt) { return true }
     for i in stmt.start + 1..stmt.end {
         let gap = doc.sql[doc.tokens[i - 1].end..doc.tokens[i].start]
         if !gap.contains("\n") && !gap.contains("\r") { continue }
-        if gap.trim().is_empty() { return true }
+        if gap.trim().is_empty() {
+            // U&'...' UESCAPE '!' is a single raw Unicode literal,
+            // including whitespace before and after the escape keyword.
+            let key = if doc.tokens[i].word("UESCAPE") { i } else { i - 1 }
+            if key > stmt.start && doc.tokens[key].word("UESCAPE") &&
+                val_unicode_token(doc.tokens[key - 1], doc.dialect) { continue }
+            return true
+        }
         let offset: u64 = 0
         for token in lex_with_comments(gap, doc.dialect) {
-            if cv_line_breaks(gap[offset..token.start]) > 0 { return true }
-            offset = if token.text.starts_with("/*") { token.end }
-                else { cv_line_comment_end(gap, token.end) }
+            if std.bytes.find_byte2(gap, offset, token.start, '\r', '\n') < token.start { return true }
+            offset = token.end
         }
-        if cv_line_breaks(gap[offset..]) > 0 { return true }
+        if lex_line_end(gap, offset) < gap.len() { return true }
     }
     false
 }
 
+// A line comment attached to the code stays there (it may contain noqa).
+// A detached comment must stay below the moved terminator. Only whitespace
+// between the last comment and the old terminator can be consumed.
 @derive(Copy)
 priv struct CvTail {
-    priv anchor: u64
-    priv standalone: bool = false
-    priv outside: bool = false
+    priv attached: Option<Span> = .None
+    priv last_end: u64
+    priv line_comment: bool = false
+    priv hidden_code: bool = false
 }
 
-priv fn cv_comment_tail(doc: LintInput, stmt: CvStatement, limit: u64) -> CvTail {
-    let token = doc.tokens[stmt.end - 1]
-    let tail = CvTail { anchor: token.end }
-    if token.end >= limit { return tail }
-    let gap = doc.sql[token.end..limit]
+priv fn cv_comment_tail(doc: LintInput, start: u64, limit: u64) -> CvTail {
+    let tail = CvTail { last_end: start }
+    if start >= limit { return tail }
+    let gap = doc.sql[start..limit]
     if gap.trim().is_empty() { return tail }
-    for comment in lex_with_comments(gap, doc.dialect) {
-        if comment.kind != "comment" { continue }
-        let start = token.end + comment.start
-        let block = comment.text.starts_with("/*")
-        let inline = !block && !gap[..comment.start].contains("\n") &&
-            (comment.start > 0 || start >= stmt.span.end)
-        if inline && tail.anchor == token.end {
-            tail.anchor = cv_line_comment_end(doc.sql, token.end + comment.end)
-        } else if start >= stmt.span.end {
-            tail.outside = true
+    let line_end = lex_line_end(gap, 0)
+    // Read each raw comment once. Expanding a version comment here
+    // would mistake a line comment inside it for the outer line's tail.
+    let at: u64 = 0
+    while at < gap.len() {
+        let first = at
+        let (end, kind) = lex_read(gap, first, doc.dialect, 0, false)
+        at = end
+        if kind != "comment" { continue }
+        let text = gap[first..end]
+        tail.last_end = start + end
+        tail.line_comment = !text.starts_with("/*")
+        // Some dialects keep a bare CR inside a line comment. The file
+        // splitter can still see SQL or a terminator on the next line.
+        if tail.line_comment && text.contains("\r") {
+            let line = lex_line_end(text, 0)
+            if !lex(text[line..], doc.dialect).is_empty() { tail.hidden_code = true }
         }
-        tail.standalone = doc.sql[token.start..start].contains("\n") ||
-            (block && comment.text.contains("\n"))
+        if tail.line_comment && first < line_end {
+            tail.attached = .Some(Span { start: start + first, end: tail.last_end })
+        }
     }
     tail
 }
 
-priv fn cv_newline_semi(sql: str, anchor: u64, indent: str) -> str {
-    if anchor > 0 && sql.byte(anchor - 1) == '\n' { "$indent;" } else { "\n$indent;" }
+// An empty statement has no final code token. Anchor to the first raw
+// segment after its predecessor, keeping a CRLF together as one newline.
+priv fn cv_separator_anchor(doc: LintInput, start: u64, semi: Span) -> Span {
+    if start == semi.start { return semi }
+    let (end, kind) = lex_read(doc.sql[..semi.start], start, doc.dialect, 0, true)
+    if kind == "space" {
+        let line = std.bytes.find_byte2(doc.sql, start, end, '\r', '\n')
+        if line > start { end = line }
+        else if start + 1 < end && doc.sql.byte(start) == '\r' && doc.sql.byte(start + 1) == '\n' { end = start + 2 }
+        else { end = start + 1 }
+    }
+    Span { start, end }
 }
 
-priv fn cv_multiline_edits(doc: LintInput, stmt: CvStatement, semi: Span) -> Vec<IssuePatchEdit> {
-    let sql = doc.sql
-    let code_end = doc.tokens[stmt.end - 1].end
-    let tail = cv_comment_tail(doc, stmt, semi.start)
-    let gap = sql[stmt.span.end..semi.start]
-    if !tail.standalone && !tail.outside && cv_line_breaks(gap) == 1 &&
-        (gap.trim().is_empty() || tail.anchor > stmt.span.end) { return [] }
+// SQLFluff splits a block comment at line breaks and separates the
+// surrounding whitespace. Only the reported span can end inside the block.
+priv fn cv_reported_anchor(sql: str, anchor: Span) -> Span {
+    let text: view str = sql[anchor.start..anchor.end]
+    if !text.starts_with("/*") { return anchor }
+    let line = lex_line_end(text, 0)
+    Span { start: anchor.start, end: anchor.start + text[..line].trim_end_view().len() }
+}
 
-    let indent = cv_indent(sql, stmt.span.start)
-    let line_end = sql.find_from("\n", semi.end) ?? sql.len()
-    let after = sql[semi.end..line_end].trim()
-    if after.starts_with("--") {
-        let at = if line_end < sql.len() { line_end + 1 } else { line_end }
-        return [cv_edit(semi, ""), cv_edit(cv_point(at), cv_newline_semi(sql, at, indent))]
+// The diagnostic is attached to a raw segment. The insertion point may
+// instead be the preceding code boundary, or the end of an inline comment.
+// Limit the search to the next code token. Moving a semicolon past another
+// statement or separator could concatenate the SQL or lose an empty statement.
+priv fn cv_move_terminator(doc: LintInput, at: u64, index: u64, multiline: bool, newline: str,
+    tail: CvTail, initial: Span, head: Span, editable: bool) -> Issue {
+    let anchor = initial
+    let ts = doc.tokens
+    let sql = doc.sql
+    let semi = ts[at].span()
+    let message = if multiline { "Semi-colon should be on a new line after a multi-line statement." }
+        else { "Semi-colon should be immediately after the statement." }
+    let replacement = if multiline { "$newline;" } else { ";" }
+    let edits: Vec<IssuePatchEdit> = []
+    let next = at + 1
+    let bound = if next < ts.len() { ts[next].start } else { sql.len() }
+    let line_end = std.bytes.find_byte2(sql, semi.end, bound, '\r', '\n')
+    let comment = !sql[semi.end..line_end].trim().is_empty()
+    // File comments and SQL*Plus includes are outside the batch. Inline
+    // comments within it stay on their original code line, even after GO.
+    let batch_end = (doc.dialect is "mssql" | "oracle") &&
+        (next == ts.len() || (ts[next].kind == "batch" && ts[next].text.starts_with("@")))
+    if multiline && !batch_end && comment &&
+        std.bytes.find_byte2(sql, anchor.start, semi.start, '\r', '\n') == semi.start &&
+        cv_comment_tail(doc, semi.end, bound).attached is .Some(attached) {
+        // Inserting inside a comment could expose the rest of it as SQL.
+        anchor = Span { start: attached.start, end: std.num.min(attached.end, line_end) }
+        if editable && attached.end <= line_end {
+            edits.push(cv_edit(Span { start: tail.last_end, end: semi.end }, ""))
+            edits.push(cv_edit(cv_point(anchor.end), replacement))
+        }
+    } else if editable {
+        if tail.last_end <= head.start {
+            let edit = Span { start: head.start, end: semi.end }
+            if sql[edit.start..edit.end] != replacement { edits.push(cv_edit(edit, replacement)) }
+        } else {
+            // A following empty statement can itself move across a line
+            // break. Preserve the one ending the comment so independent
+            // fixes cannot pull a semicolon or SQL into that comment.
+            let followed = (next < ts.len() && (line_end == bound || (!multiline && ts[next].text == ";"))) || comment
+            let remove = if tail.line_comment && followed { lex_after_newline(sql, tail.last_end) } else { tail.last_end }
+            edits.push(cv_edit(head, replacement))
+            edits.push(cv_edit(Span { start: remove, end: semi.end }, ""))
+        }
     }
-    let end = if after.is_empty() { line_end } else { semi.end }
-    if sql[code_end..semi.start].trim().is_empty() {
-        return [cv_edit(Span { start: code_end, end }, "\n$indent;")]
+    cv_issue(index, "LINT_CV_006", message, .Some(cv_reported_anchor(sql, anchor)), move edits)
+}
+
+// A single physical newline satisfies the rule, even if the statement
+// contains another line ending. Choose an insertion style only for edits.
+priv fn cv_terminator_gap(gap: str, multiline: bool) -> bool {
+    if multiline { gap is "\n" | "\r" | "\r\n" } else { gap.is_empty() }
+}
+
+priv fn cv_version_at(blocks: Vec<Span>, at: u64) -> Option<Span> {
+    let i = blocks.view_of().partition_point { b => b.end <= at }
+    if i < blocks.len() && blocks[i].start <= at { .Some(blocks[i]) } else { .None }
+}
+
+// SQLFluff sees a trailing MySQL version comment as trivia. Anchor its
+// diagnostic at the preceding ordinary token, but keep the terminator
+// outside the last conditional clause so both server versions receive it.
+priv fn cv_statement_end(doc: LintInput, stmt: CvStatement) -> (CvStatement, u64, bool) {
+    let t = doc.tokens
+    let visible = stmt
+    let physical = t[stmt.end - 1].end
+    let editable = true
+    if doc.executable.is_empty() { return (visible, physical, editable) }
+    while visible.end > stmt.start {
+        let .Some(block) = cv_version_at(doc.executable, t[visible.end - 1].start) else { break }
+        if visible.end == stmt.end { physical = block.end }
+        while visible.end > stmt.start && t[visible.end - 1].start >= block.start {
+            visible.end -= 1
+            // Never duplicate an existing conditional separator or move
+            // one between the active and inactive forms of the query.
+            if t[visible.end].text == ";" { editable = false }
+        }
     }
-    // Keep intervening comments in place by moving only the semicolon.
-    let insert = cv_edit(cv_point(tail.anchor), cv_newline_semi(sql, tail.anchor, indent))
-    let remove = cv_edit(Span { start: semi.start, end }, "")
-    if tail.anchor == semi.start { [remove, insert] } else { [insert, remove] }
+    (visible, physical, editable)
+}
+
+// With ST12 enabled, the moved separator is removed before CV06
+// can close the gap on a later pass. LT01 can still trim the gap
+// between the semicolons, including line breaks with inline spacing.
+priv struct CvSeparatorRules {
+    priv collapse: bool = false
+    priv spacing: LtSpace = .Skip
+    priv noqa: LintNoqa = LintNoqa {}
+}
+
+priv fn cv_separator_rules(doc: LintInput) -> CvSeparatorRules {
+    let disabled = lint_disabled(doc.config)
+    if doc.spans.is_empty() || disabled.contains("LINT_ST_012") { return CvSeparatorRules {} }
+    let style = lt_space_styles(lt_layout_types(doc)).lookup("statement_terminator") ?? LtStyle {}
+    let spacing = lt_combine_space(style.after ?? .Single, style.before ?? .Tight)
+    CvSeparatorRules {
+        collapse: true
+        spacing: if disabled.contains("LINT_LT_001") { .Skip } else { spacing }
+        noqa: lint_noqa_ranges(doc.sql, lint_source_tokens(doc.sql, doc.dialect), doc.config)
+    }
+}
+
+priv fn cv_separator_head(doc: LintInput, at: u64, head: Span, multiline: bool, rules: CvSeparatorRules) -> Span {
+    let start = head.start
+    let trim = if lex_at_line_end(doc.sql, start) { lt_strip_breaks(rules.spacing) }
+        else { rules.spacing is .Tight | .Join }
+    if !rules.collapse || (trim && !lint_noqa_suppressed(rules.noqa, start, "LINT_LT_001")) { return head }
+    if !multiline && lint_noqa_empty(rules.noqa) { return cv_point(start) }
+    let ts = doc.tokens
+    let first = at - 1
+    let normalized = true
+    while first > 0 && ts[first - 1].text == ";" && ts[first - 1].kind != "batch" {
+        let gap = doc.sql[ts[first - 1].end..ts[first].start]
+        if !gap.trim_view().is_empty() { break }
+        if !cv_terminator_gap(gap, multiline) { normalized = false }
+        first -= 1
+    }
+    let anchor = if doc.dialect != "generic" { ts[first].start }
+        else if first + 1 < at { ts[first + 1].start } else { start }
+    if lint_noqa_suppressed(rules.noqa, anchor, "LINT_ST_012") { return head }
+    // ST12 may already be removing a sibling on this pass. Attach
+    // the new line to the one separator that survives the collapse.
+    if multiline && normalized && first + 1 < at &&
+        lint_is_literal(doc, Span { start: ts[first].start, end: ts[at].end }) {
+        return cv_point(ts[first].end)
+    }
+    cv_point(start)
+}
+
+// The parser omits empty statements. Visit only separators between parsed
+// ranges, never the contents of a routine, a COPY stream or a client token.
+priv fn cv_empty_terminators(doc: LintInput, multiline_policy: bool, mut issues: Vec<Issue>) {
+    if doc.tokenizer_fallback { return }
+    let ts = doc.tokens
+    let batch = doc.dialect == "mssql"
+    if doc.spans.is_empty() && (!batch || (ts.any { t => t.text != ";" && t.kind != "batch" && !t.word("GO") })) { return }
+    let newline = if doc.sql.contains("\r\n") { "\r\n" } else { "\n" }
+    let index: u64 = 0
+    let after_go = false
+    let rules: Option<CvSeparatorRules> = .None
+    for i in 0..ts.len() {
+        if ts[i].text != ";" || ts[i].depth != 0 {
+            // GO followed by its own semicolon is a standalone client
+            // command after splitting. It remains a word in expressions.
+            after_go = batch && ts[i].word("GO") && (i == 0 || ts[i - 1].upper == ";")
+            continue
+        }
+        let first = i == 0 || ts[i - 1].kind == "batch" || (after_go && ts[i - 1].word("GO"))
+        if first {
+            if (i > 0 && !batch) || doc.dialect == "oracle" { continue }
+        } else if ts[i - 1].text != ";" { continue }
+        if !doc.executable.is_empty() && (cv_version_at(doc.executable, ts[i].start).is_some() ||
+            (i > 0 && cv_version_at(doc.executable, ts[i - 1].start).is_some())) { continue }
+        let semi = ts[i].span()
+        while index + 1 < doc.spans.len() && doc.spans[index + 1].start <= semi.start { index += 1 }
+        if index < doc.spans.len() && doc.spans[index].start <= semi.start && semi.start < doc.spans[index].end { continue }
+        // T-SQL file trivia precedes the batch, so the first semicolon
+        // inside the batch is already at its start.
+        let start = if first { if batch { semi.start } else { 0 } } else { ts[i - 1].end }
+        let multiline = multiline_policy
+        let branch = false
+        if batch && !first && index < doc.spans.len() && doc.spans[index].start < start {
+            let span = doc.spans[index]
+            // The first separator may belong to a module or to a branch
+            // of an IF. Only the latter has an outer statement boundary.
+            if ts[i - 1].start < span.end { continue }
+            if i > 1 && ts[i - 2].text != ";" {
+                let at = lint_seek(ts, span.start, i)
+                if at < i && (ts[at].upper is "IF" | "WHILE") {
+                    branch = true
+                    multiline = multiline && cv_multiline(doc, CvStatement { start: at, end: i, span, index })
+                }
+            }
+        }
+        if start > semi.start { continue }
+        let tail = cv_comment_tail(doc, start, semi.start)
+        if tail.hidden_code { continue }
+        let anchor = if branch { cv_point(start) } else { cv_separator_anchor(doc, start, semi) }
+        let head = anchor
+        if multiline && tail.attached is .Some(attached) {
+            anchor = attached
+            head = cv_point(attached.end)
+        }
+        let gap = doc.sql[head.start..semi.start]
+        if cv_terminator_gap(gap, multiline) { continue }
+        let span = Span { start, end: semi.end }
+        // Never move a semicolon into a leading line comment or across
+        // a GO command. A branch ends in a zero-width dedent.
+        let block = start < semi.start && doc.sql[start..anchor.end].starts_with("/*")
+        let movable = branch || start == semi.start || lex_trim_byte(doc.sql.byte(start)) || block ||
+            (multiline && tail.attached == .Some(anchor))
+        let editable = movable && !after_go && !(first && batch) && lint_is_literal(doc, span)
+        if editable && !first && !block && head.start < head.end && tail.last_end > head.end {
+            if rules.is_none() { rules = .Some(cv_separator_rules(doc)) }
+            if rules is .Some(active) { head = cv_separator_head(doc, i, head, multiline, active) }
+        }
+        if block { head = cv_point(anchor.end) }
+        issues.push(cv_move_terminator(doc, i, index, multiline, newline, tail, anchor, head, editable))
+    }
 }
 
 priv fn cv_terminator(doc: LintInput, stmt: CvStatement, options: std.json.Value, mut issues: Vec<Issue>) {
     // Terminators lie outside the parsed statement. A partial token stream
     // cannot establish the trailing trivia or the final statement.
     if doc.tokenizer_fallback { return }
-    let multiline = cv_bool(options, "multiline_newline", false)
-    let code_end = doc.tokens[stmt.end - 1].end
-    if stmt.end == doc.tokens.len() || doc.tokens[stmt.end].text != ";" {
-        if !cv_bool(options, "require_final_semicolon", false) || !cv_is_last(doc, stmt) { return }
-        let at = code_end
-        let replacement = ";"
-        if multiline && cv_line_breaks(doc.sql[stmt.span.start..code_end]) > 0 {
-            let limit = if stmt.end == doc.tokens.len() { doc.sql.len() } else { doc.tokens[stmt.end].start }
-            at = cv_comment_tail(doc, stmt, limit).anchor
-            replacement = cv_newline_semi(doc.sql, at, cv_indent(doc.sql, stmt.span.start))
+    let ts = doc.tokens
+    let sql = doc.sql
+    let existing = stmt.end < ts.len() && ts[stmt.end].text == ";"
+    let required = cv_bool(options, "require_final_semicolon", false)
+    if (!existing && !required) || cv_body_terminator(doc, stmt) { return }
+    let block = doc.dialect == "bigquery" && cv_bq_block(ts, stmt.start, stmt.end)
+    if block && required {
+        if cv_bq_only_blocks(doc, stmt) {
+            // A control block contains its last statement. SQLFluff
+            // reports the block even when a separate semicolon follows.
+            // Do not add a second terminator to an already closed block.
+            if existing {
+                issues.push(cv_issue(stmt.index, "LINT_CV_006", "Statements must end with a semi-colon.",
+                    .Some(st_span(ts, stmt.start, stmt.end)), []))
+            }
+        } else if !existing { return }
+    }
+    if existing && doc.dialect == "mssql" {
+        let body = cv_mssql_body(doc, stmt, required)
+        if body == .Conditional && required &&
+            cv_final_site(doc, CvStatement { end: stmt.end + 1, ..stmt }, false) is .Some(site) {
+            issues.push(cv_issue(stmt.index, "LINT_CV_006", "Statements must end with a semi-colon.",
+                .Some(site.anchor), []))
         }
-        issues.push(cv_replace(stmt.index, "LINT_CV_006", "Final statement must end with a semi-colon.",
-            cv_point(at), replacement))
+        if body != .Ordinary { return }
+    }
+    let (visible, physical, editable) = cv_statement_end(doc, stmt)
+    if visible.end == stmt.start { return }
+    // Recovery can map both sides of a conditional separator to one range.
+    if !editable && stmt.index > 0 && doc.spans[stmt.index - 1] == stmt.span { return }
+    let code = ts[visible.end - 1]
+    let batch = doc.dialect is "mssql" | "oracle"
+    let multiline = cv_bool(options, "multiline_newline", false) && (block || cv_multiline(doc, visible))
+    let limit = if stmt.end < ts.len() { ts[stmt.end].start } else { sql.len() }
+    if physical > limit { return }
+    let tail = cv_comment_tail(doc, physical, limit)
+    if tail.hidden_code { return }
+    let anchor = cv_point(code.end)
+    let position = physical
+    if multiline && (existing || !batch) && tail.attached is .Some(comment) {
+        anchor = comment
+        position = comment.end
+    }
+    let newline = if sql[stmt.span.start..code.end].contains("\r\n") { "\r\n" } else { "\n" }
+    if !existing {
+        let .Some(site) = cv_final_site(doc, stmt, block) else { return }
+        let replacement = if multiline { "$newline;" } else { ";" }
+        if visible.end != stmt.end { site.anchor = cv_separator_anchor(doc, code.end, cv_point(limit)) }
+        let edits: Vec<IssuePatchEdit> = if editable && site.editable {
+            [cv_edit(cv_point(position), replacement)]
+        } else { [] }
+        issues.push(cv_issue(stmt.index, "LINT_CV_006", "Statements must end with a semi-colon.",
+            .Some(cv_reported_anchor(sql, site.anchor)), move edits))
         return
     }
 
-    let semi = doc.tokens[stmt.end].span()
-    let message = "Statement terminator style is inconsistent."
-    let edits: Vec<IssuePatchEdit> = []
-    if multiline && cv_multiline(doc, stmt) {
-        message = "Multi-line statements must place the semi-colon on a new line."
-        edits = cv_multiline_edits(doc, stmt, semi)
-    } else if semi.start != stmt.span.end {
-        if code_end == stmt.span.end && doc.sql[code_end..semi.start].trim().is_empty() {
-            edits.push(cv_edit(Span { start: code_end, end: semi.end }, ";"))
-        } else {
-            edits.push(cv_edit(cv_point(code_end), ";"))
-            edits.push(cv_edit(semi, ""))
-        }
+    let semi = ts[stmt.end].span()
+    if cv_terminator_gap(sql[anchor.end..semi.start], multiline) { return }
+    let movable = editable && (position == anchor.end || !cv_terminator_gap(sql[position..semi.start], multiline))
+    if anchor.start == code.end && !cv_ends_in_dedent(doc, visible) {
+        anchor = cv_separator_anchor(doc, code.end, semi)
     }
-    if edits.is_empty() { return }
-    let span = edits[0].span
-    issues.push(cv_issue(stmt.index, "LINT_CV_006", message, .Some(span), move edits))
+    issues.push(cv_move_terminator(doc, stmt.end, stmt.index, multiline, newline, tail, anchor, cv_point(position), movable))
 }

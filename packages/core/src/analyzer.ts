@@ -177,7 +177,7 @@ export async function analyzeSql(request: AnalyzeRequest): Promise<AnalyzeResult
   const requestJson = JSON.stringify(request);
 
   // Call WASM function
-  const resultJson = analyzeSqlJson(requestJson);
+  const resultJson = analyzeSqlJson(requestJson, request);
 
   // Parse result
   try {
@@ -327,8 +327,8 @@ export async function exportJson(
     throw new Error('WASM module not properly initialized');
   }
 
-  const requestJson = JSON.stringify({ result, compact: options.compact ?? false });
-  return exportJsonFn(requestJson);
+  const request = { result, compact: options.compact ?? false };
+  return exportJsonFn(JSON.stringify(request), request);
 }
 
 export async function exportMermaid(

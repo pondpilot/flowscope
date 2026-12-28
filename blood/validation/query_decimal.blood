@@ -1,0 +1,31 @@
+namespace flowscope
+
+// Significant digits and decimal point position give the exact order of
+// nonnegative decimal constants. Converting frame or sample boundaries
+// to floats can make distinct values compare equal.
+priv struct ValDecimalMagnitude {
+    priv digits: str
+    priv power: i64
+}
+
+priv fn val_decimal_magnitude(p: ValParser, expected: str) -> ValDecimalMagnitude fails { ValError } {
+    let text = val_number_digits(p, expected)?
+    let e = text.find("e") ?? (text.find("E") ?? text.len())
+    let power: i64 = 0
+    if e < text.len() {
+        let parsed: Option<i64> = try std.num.parse_i64(text[e + 1..])
+        let .Some(exponent) = parsed else { fail val_expected(p, expected) }
+        power = exponent
+    }
+    let point = text.find(".") ?? e
+    let digits = text[..e].clone().replace(".", "")
+    if digits.is_empty() || lex_digits(digits, 0, 10, false) != digits.len() { fail val_expected(p, expected) }
+    let first: u64 = 0
+    let last = digits.len()
+    while first < last && digits.byte(first) == '0' { first += 1 }
+    while last > first && digits.byte(last - 1) == '0' { last -= 1 }
+    ValDecimalMagnitude {
+        power: power.saturating_add(point.to_i64() - first.to_i64()),
+        digits: digits[first..last].clone(),
+    }
+}

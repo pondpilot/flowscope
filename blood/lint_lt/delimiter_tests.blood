@@ -1,0 +1,61 @@
+namespace flowscope
+
+test "LT01 delimiter comparisons preserve every byte except the argument separator" {
+    for dialect in ["mysql", "mariadb"] {
+        for (before, after) in [
+            ("DELIMITER  $$", "DELIMITER $$"),
+            ("delimiter\t'//'", "delimiter '//'"),
+            ("DeLimiter \t $$ ignored text", "DeLimiter $$ ignored text"),
+            ("\\d\t;;", r"\d ;;"),
+        ] {
+            let a = lex(before, dialect)
+            let b = lex(after, dialect)
+            assert a.len() == 1 && b.len() == 1
+            assert lt_same_delimiter(a[0], b[0], dialect)
+            assert lt_same_delimiter(b[0], a[0], dialect)
+            assert !lt_same_delimiter(a[0], b[0], "ansi")
+            assert !lt_same_delimiter(a[0], b[0], "generic")
+        }
+        let a = lex("DELIMITER  //", dialect)[0]
+        for text in ["DELIMITER ;", "DELIMITER//", "delimiter //", "DELIMITER '//'", "DELIMITER // ",
+            "DELIMITER // extra", r"\d //", "SOURCE //", "DELIMITER\n//", "DELIMITER\r//"] {
+            let changed = a.clone()
+            changed.text = text.clone()
+            assert !lt_same_delimiter(a, changed, dialect)
+            assert !lt_same_delimiter(changed, a, dialect)
+        }
+        for text in ["DELIMITER ", "DELIMITER  ", "DELIMITER\t", "DELIMITER \n//", "DELIMITER \r//"] {
+            let empty = a.clone()
+            empty.text = text.clone()
+            assert !lt_same_delimiter(empty, empty, dialect)
+        }
+        let ordinary = a.clone()
+        ordinary.kind = "word"
+        assert !lt_same_delimiter(a, ordinary, dialect)
+        assert !lt_same_delimiter(ordinary, a, dialect)
+    }
+}
+
+test "LT01 normalizes command gaps once per MySQL client submission" {
+    let config = std.json.Value.parse(r#"{"enabledRules":["LT01"]}"#)?
+    for dialect in ["mysql", "mariadb"] {
+        let sql = "DELIMITER  $$\nSELECT  1;SELECT  2 $$\nDELIMITER ;\n"
+        let fixed = "DELIMITER $$\nSELECT 1; SELECT 2$$\nDELIMITER ;\n"
+        let shared = statement_spans(sql, dialect)
+        assert shared.len() == 1
+        let issues = lint_document(sql, dialect, config, [shared[0], shared[0]], 0, .None)
+        assert issues.len() == 5
+        for issue in issues { assert issue.code == "LINT_LT_001" }
+        assert issues[0].message == "Expected only single space before delimiter argument. Found '  '."
+        assert lt_fixed(sql, issues) == fixed
+        for (before, after) in [
+            (sql, fixed),
+            ("DELIMITER\t'//'\nSELECT 1 //\nDELIMITER ;", "DELIMITER '//'\nSELECT 1//\nDELIMITER ;"),
+            ("SELECT 2; DELIMITER // ;\nSELECT 3 //", "SELECT 2; DELIMITER //;\nSELECT 3//"),
+        ] {
+            let result = fix_sql(before, dialect, config, FixOptions {})
+            assert result.sql == after && result.changed
+            assert !fix_sql(result.sql, dialect, config, FixOptions {}).changed
+        }
+    }
+}

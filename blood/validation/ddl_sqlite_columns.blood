@@ -1,0 +1,163 @@
+namespace flowscope
+
+// SQLite starts a table with a nonempty list of columns. The first
+// table constraint requires a comma. Further constraints can omit the
+// separator, but a column can never follow a table constraint.
+priv fn val_sqlite_table(mut p: ValParser) -> bool fails { ValError } {
+    if val_take(mut p, "AS") { val_sqlite_select_start(p)?; return true }
+    if !val_take(mut p, "(") { fail val_expected(p, "a table definition or AS") }
+    let flexible = val_sqlite_column(mut p)?
+    let constraints = false
+    while !val_take(mut p, ")") {
+        let comma = val_take(mut p, ",")
+        if !constraints && !comma { fail val_expected(p, "',' or ')' after column definition") }
+        if val_table_constraint(mut p)? { constraints = true }
+        else if !comma { fail val_expected(p, "',' or ')' after column definition") }
+        else if constraints { fail val_expected(p, "a table constraint after the last column") }
+        else {
+            let next = val_sqlite_column(mut p)?
+            if flexible.is_none() { flexible = next }
+        }
+    }
+    if (val_key(p) is "STRICT" | "WITHOUT") && val_sqlite_table_options(mut p)? {
+        if flexible is .Some(at) {
+            p.i = at
+            fail val_expected(p, "INT, INTEGER, REAL, TEXT, BLOB or ANY in a STRICT table")
+        }
+    }
+    false
+}
+
+// The declared type is an SQLite typename (one or more ids). GENERATED
+// can begin a generated column without a declared type.
+priv fn val_sqlite_type_word(p: ValParser) -> bool {
+    val_sqlite_ids_at(p) &&
+        !(val_has_pair(p, "GENERATED", "ALWAYS") && val_at(p.t, p.i + 2) == "AS")
+}
+
+priv fn val_sqlite_signed_number(mut p: ValParser) fails { ValError } {
+    if !val_take(mut p, "+") { let _ = val_take(mut p, "-") }
+    if !val_kind(p, "number") { fail val_expected(p, "a number in the declared type") }
+    p.i += 1
+}
+
+priv fn val_sqlite_declared_type(mut p: ValParser) fails { ValError } {
+    if !val_sqlite_type_word(p) { return }
+    while val_sqlite_type_word(p) { p.i += 1 }
+    if val_take(mut p, "(") {
+        val_sqlite_signed_number(mut p)?
+        if val_take(mut p, ",") { val_sqlite_signed_number(mut p)? }
+        val_need(mut p, ")")?
+    }
+}
+
+// STRICT is a table suffix. Remember the first column that would
+// require flexible typing so a later STRICT reports that declaration.
+priv fn val_sqlite_column(mut p: ValParser) -> Option<u64> fails { ValError } {
+    val_sqlite_ident(mut p)?
+    let start = p.i
+    val_sqlite_declared_type(mut p)?
+    let strict = p.i == start + 1 &&
+        (upper(unquote(p.t[start].text)) is "INT" | "INTEGER" | "REAL" | "TEXT" | "BLOB" | "ANY")
+    while val_column_option(mut p)? {}
+    if strict { .None } else { .Some(start) }
+}
+
+// SQLFluff also accepts a bare expression. Bound it before column
+// constraints so NOT NULL ON CONFLICT and COLLATE keep their own grammar.
+priv fn val_sqlite_lint_default(mut p: ValParser) fails { ValError } {
+    let end = p.i
+    let depth = p.t[p.i - 1].depth
+    while end < p.t.len() && p.t[end].depth >= depth {
+        if p.t[end].depth == depth {
+            let key = val_at(p.t, end)
+            if (key is "," | ";" | "COLLATE" | "DEFAULT") ||
+                (key == "NOT" && val_at(p.t, end + 1) == "NULL") { break }
+        }
+        end += 1
+    }
+    let value = ValParser { t: p.t[..end], sql: p.sql, dialect: p.dialect, i: p.i,
+        level: p.level, lint_extensions: true }
+    val_expr(mut value)?
+    p.i = value.i
+}
+
+priv fn val_sqlite_default(mut p: ValParser) fails { ValError } {
+    if p.lint_extensions { return val_sqlite_lint_default(mut p)? }
+    if val_matches(p, "(") { val_check_expr(mut p)?; return }
+    let signed = val_take(mut p, "+") || val_take(mut p, "-")
+    if val_kind(p, "number") || val_kind(p, "string") ||
+        (val_key(p) is "NULL" | "CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_TIMESTAMP") {
+        p.i += 1
+    } else if !signed && (val_sqlite_ids_at(p) || val_matches(p, "INDEXED")) { p.i += 1 }
+    else { fail val_expected(p, "a default literal or parenthesized expression") }
+}
+
+priv fn val_sqlite_defer(mut p: ValParser) -> bool fails { ValError } {
+    if !val_pair(mut p, "NOT", "DEFERRABLE") && !val_take(mut p, "DEFERRABLE") { return false }
+    if val_take(mut p, "INITIALLY") && !val_take(mut p, "IMMEDIATE") { val_need(mut p, "DEFERRED")? }
+    true
+}
+
+priv fn val_sqlite_references(mut p: ValParser) fails { ValError } {
+    val_sqlite_ident(mut p)?
+    if val_matches(p, "(") { val_sqlite_names(mut p)? }
+    loop {
+        if val_take(mut p, "MATCH") { val_sqlite_ident(mut p)?; continue }
+        if !val_matches(p, "ON") || !(val_next(p) is "UPDATE" | "DELETE" | "INSERT") { break }
+        p.i += 2
+        if !val_pair(mut p, "SET", "DEFAULT") && !val_pair(mut p, "SET", "NULL") &&
+            !val_take(mut p, "CASCADE") && !val_take(mut p, "RESTRICT") && !val_pair(mut p, "NO", "ACTION") {
+            fail val_expected(p, "one of RESTRICT, CASCADE, SET NULL, NO ACTION or SET DEFAULT")
+        }
+    }
+}
+
+priv fn val_sqlite_key(mut p: ValParser, primary: bool, column: bool) fails { ValError } {
+    if primary { val_need(mut p, "KEY")? }
+    if !column {
+        val_need(mut p, "(")?
+        loop {
+            val_sqlite_ident(mut p)?
+            if val_take(mut p, "COLLATE") { val_sqlite_ident(mut p)? }
+            if !val_take(mut p, "ASC") { let _ = val_take(mut p, "DESC") }
+            if !val_take(mut p, ",") { break }
+        }
+        if primary { let _ = val_take(mut p, "AUTOINCREMENT") }
+        val_need(mut p, ")")?
+    } else if primary && !val_take(mut p, "ASC") { let _ = val_take(mut p, "DESC") }
+    val_sqlite_conflict(mut p)?
+    if primary && column { let _ = val_take(mut p, "AUTOINCREMENT") }
+}
+
+// CONSTRAINT name is its own production in both lists. Repeated names
+// and a name before the closing parenthesis are accepted by SQLite.
+priv fn val_sqlite_constraint(mut p: ValParser, column: bool) -> bool fails { ValError } {
+    if val_take(mut p, "CONSTRAINT") { val_sqlite_ident(mut p)? }
+    else if val_take(mut p, "CHECK") {
+        val_check_expr(mut p)?
+        if !column { val_sqlite_conflict(mut p)? }
+    } else if val_take(mut p, "PRIMARY") { val_sqlite_key(mut p, true, column)? }
+    else if val_take(mut p, "UNIQUE") { val_sqlite_key(mut p, false, column)? }
+    else if !column {
+        if !val_take(mut p, "FOREIGN") { return false }
+        val_need(mut p, "KEY")?
+        val_sqlite_names(mut p)?
+        val_need(mut p, "REFERENCES")?
+        val_sqlite_references(mut p)?
+        let _ = val_sqlite_defer(mut p)?
+    } else if val_take(mut p, "NULL") || val_pair(mut p, "NOT", "NULL") {
+        val_sqlite_conflict(mut p)?
+    } else if val_take(mut p, "DEFAULT") { val_sqlite_default(mut p)? }
+    else if val_take(mut p, "REFERENCES") { val_sqlite_references(mut p)? }
+    else if val_take(mut p, "COLLATE") {
+        if !val_sqlite_ids_at(p) { fail val_expected(p, "a collation name") }
+        p.i += 1
+    }
+    else if val_take(mut p, "GENERATED") { return val_generated_column(mut p)? }
+    else if val_take(mut p, "AS") {
+        val_check_expr(mut p)?
+        val_generated_storage(mut p)
+    } else { return val_sqlite_defer(mut p)? }
+    true
+}

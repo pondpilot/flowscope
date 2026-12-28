@@ -1,0 +1,110 @@
+namespace flowscope
+
+// AL05 and the reference rules resolve names using the same dialect
+// folding. A delimited identifier is case-sensitive unless its dialect
+// folds it too. MySQL table aliases and ClickHouse names keep their case.
+priv fn al_rf_identifier_key(name: str, quoted: bool, dialect: str) -> str {
+    if dialect == "athena" { return unicode_lower(name) }
+    if dialect == "fabric" { return name.clone() }
+    match dialect_family(dialect) {
+        "mysql" | "clickhouse" => name.clone(),
+        "duckdb" | "hive" => unicode_lower(name),
+        "bigquery" | "databricks" | "flink" | "sqlite" | "mssql" |
+        "teradata" | "trino" | "vertica" => schema_case(name, true, false),
+        _ if quoted => name.clone(),
+        "postgres" | "redshift" => unicode_lower(name),
+        _ => schema_case(name, true, false),
+    }
+}
+
+// Some alias grammars retain the case of a string-delimited name
+// while folding regular delimited identifiers. Snowflake also keeps
+// the delimiters on a single-quoted alias.
+priv fn al_rf_name(token: Token, dialect: str) -> str {
+    if dialect == "snowflake" && token.kind == "string" { token.text.clone() }
+    else { unquote(token.text) }
+}
+
+priv fn al_rf_lookup_key(token: Token, dialect: str) -> str {
+    let name = al_rf_name(token, dialect)
+    if token.kind == "string" && !(dialect is "duckdb" | "sqlite") { return move name }
+    al_rf_identifier_key(name, token.kind != "word", dialect)
+}
+
+// Hints use physical byte offsets, while statement recovery can split
+// several token ranges out of a single source span.
+priv fn al_rf_hint_range(hints: [Token], t: Vec<Token>, start: u64, end: u64) -> Span {
+    let first = hints.partition_point { token => token.start < t[start].start }
+    let last = hints.partition_point { token => token.start < t[end - 1].end }
+    Span { start: first, end: last }
+}
+
+priv fn al_rf_value_table(token: Token, dialect_bit: u64) -> bool {
+    token.kind == "word" && (rf_keyword_mask(RF_VALUE_TABLES, token.upper) & dialect_bit) != 0
+}
+
+// The rules opt in by dialect. An inherited PostgreSQL grammar can
+// still support row expressions even when AL05 reports the alias.
+priv fn al_rf_whole_row(dialect: str) -> bool {
+    dialect is "postgres" | "redshift" | "bigquery"
+}
+
+// T-SQL assigns to a variable without creating a projection alias.
+// Operators such as += occupy two tokens in the significant token stream.
+priv fn al_rf_assignment_rhs(tokens: Vec<Token>, start: u64, end: u64, dialect: str) -> Option<u64> {
+    if dialect_family(dialect) != "mssql" || start + 2 >= end || !tokens[start].text.starts_with("@") {
+        return .None
+    }
+    if tokens[start + 1].text == "=" { return .Some(start + 2) }
+    if start + 3 < end && (tokens[start + 1].text is "+" | "-" | "*" | "/" | "%" | "&" | "^" | "|") &&
+        tokens[start + 2].text == "=" { return .Some(start + 3) }
+    .None
+}
+
+// ClickHouse ARRAY JOIN expands a list of expressions on the current row.
+priv fn lint_array_join(tokens: Vec<Token>, at: u64, dialect: str) -> bool {
+    dialect == "clickhouse" && at > 0 && tokens[at].word("JOIN") && tokens[at - 1].word("ARRAY")
+}
+
+// A disabled guard has no significant tokens. It can still introduce a
+// different alias or another path component when the SQL runs elsewhere.
+priv fn al_rf_hidden_binding(doc: LintInput, end: u64) -> bool {
+    if !(doc.dialect is "mysql" | "mariadb") || end >= doc.sql.len() || !doc.sql.is_char_boundary(end) {
+        return false
+    }
+    let i = end
+    while i < doc.sql.len() {
+        if lex_ascii_space(doc.sql.byte(i)) { i += 1; continue }
+        if !(doc.sql.byte(i) is '/' | '#' | '-') { break }
+        if doc.sql[i..].starts_with("/*!") || doc.sql[i..].starts_with("/*M!") {
+            return lex_executable_body(doc.sql, i, doc.dialect) == i
+        }
+        let (next, kind) = lex_read(doc.sql, i, doc.dialect, 0, false)
+        if kind != "comment" { break }
+        i = next
+    }
+    false
+}
+
+// A name declared in a MySQL executable comment can disappear on an
+// older server. A fix can depend on it only within the same block. A
+// multipart name split by a version boundary is never safe to copy.
+priv fn al_rf_binding_visible(doc: LintInput, source: Span, target: Span) -> bool {
+    if al_rf_hidden_binding(doc, source.end) { return false }
+    if doc.executable.is_empty() { return true }
+    let i = doc.executable.view_of().partition_point { span => span.end <= source.start }
+    if i == doc.executable.len() || doc.executable[i].start >= source.end { return true }
+    let block = doc.executable[i]
+    source.start >= block.start && source.end <= block.end &&
+        target.start >= block.start && target.end <= block.end
+}
+
+// A recovered token or expanded executable comment can have a spelling
+// different from its source range. A digit-leading name must also
+// stay a single token in native SQL when copied or requalified.
+priv fn lint_matches_literal_token(doc: LintInput, token: Token) -> bool {
+    (!token.ident() || !lex_split_number(token.text, doc.dialect)) &&
+        token.start < token.end && token.end <= doc.sql.len() &&
+        doc.sql.is_char_boundary(token.start) && doc.sql.is_char_boundary(token.end) && doc.sql[token.start..token.end] == token.text &&
+        lint_is_literal(doc, token.span())
+}

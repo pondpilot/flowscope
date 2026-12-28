@@ -1,0 +1,162 @@
+namespace flowscope
+
+// Index columns and stop words allow a language name, a string, an
+// integer LCID or a binary LCID. Query predicates use variables in place of names.
+priv fn val_mssql_fulltext_language(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "LANGUAGE")?
+    if val_kind(p, "string") { val_mssql_text(mut p)? }
+    else if val_key(p).starts_with("0X") { val_mssql_binary(mut p, true)? }
+    else if val_kind(p, "number") { val_mssql_integer(mut p)? }
+    else { val_mssql_source_ident(mut p)? }
+}
+
+priv fn val_mssql_fulltext_columns(mut p: ValParser) fails { ValError } {
+    val_need(mut p, "(")?
+    loop {
+        val_mssql_source_ident(mut p)?
+        if val_pair(mut p, "TYPE", "COLUMN") { val_mssql_source_ident(mut p)? }
+        if val_matches(p, "LANGUAGE") { val_mssql_fulltext_language(mut p)? }
+        let _ = val_take(mut p, "STATISTICAL_SEMANTICS")
+        if !val_take(mut p, ",") { break }
+    }
+    val_need(mut p, ")")?
+}
+
+priv fn val_mssql_fulltext_option(mut p: ValParser, create: bool) fails { ValError } {
+    if val_take(mut p, "CHANGE_TRACKING") {
+        let _ = val_take(mut p, "=")
+        if val_take(mut p, "OFF") {
+            if create { let _ = val_triple(mut p, ",", "NO", "POPULATION") }
+        } else if !val_take(mut p, "MANUAL") { val_need(mut p, "AUTO")? }
+    } else if val_take(mut p, "STOPLIST") || val_triple(mut p, "SEARCH", "PROPERTY", "LIST") {
+        let _ = val_take(mut p, "=")
+        if !val_take(mut p, "OFF") { val_mssql_source_ident(mut p)? }
+    } else { fail val_expected(p, "full-text index option") }
+}
+
+priv fn val_mssql_create_fulltext_index(mut p: ValParser) fails { ValError } {
+    if val_matches(p, "(") { val_mssql_fulltext_columns(mut p)? }
+    val_need(mut p, "KEY")?
+    val_need(mut p, "INDEX")?
+    val_mssql_source_ident(mut p, "identifier")?
+    if val_take(mut p, "ON") {
+        // Only a catalog can stand alone. SQLFluff also parses a
+        // filegroup or a complete ungrouped pair with a trailing comma.
+        let grouped = val_take(mut p, "(")
+        let multiple = grouped || p.lint_extensions
+        let filegroup = multiple && val_matches(p, "FILEGROUP") && !(val_next(p) is "," | ")" | "WITH" | "")
+        if filegroup { p.i += 1 }
+        val_mssql_source_ident(mut p, "identifier")?
+        if multiple && val_take(mut p, ",") {
+            if !filegroup { val_need(mut p, "FILEGROUP")? }
+            val_mssql_source_ident(mut p, "identifier")?
+            if !grouped { let _ = val_take(mut p, ",") }
+        }
+        if grouped { val_need(mut p, ")")? }
+    }
+    if val_take(mut p, "WITH") {
+        let grouped = val_take(mut p, "(")
+        let seen = Set.new<str>()
+        loop {
+            if !seen.insert(val_key(p).to_owned()) { fail val_expected(p, "a distinct full-text index option") }
+            val_mssql_fulltext_option(mut p, true)?
+            if !val_take(mut p, ",") { break }
+        }
+        if grouped { val_need(mut p, ")")? }
+    }
+}
+
+priv fn val_mssql_alter_fulltext_index(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "ENABLE") || val_take(mut p, "DISABLE") { return }
+    if val_take(mut p, "START") {
+        if !val_take(mut p, "INCREMENTAL") && !val_take(mut p, "UPDATE") { val_need(mut p, "FULL")? }
+        val_need(mut p, "POPULATION")?
+    } else if val_take(mut p, "STOP") || val_take(mut p, "PAUSE") || val_take(mut p, "RESUME") {
+        val_need(mut p, "POPULATION")?
+    } else {
+        if val_take(mut p, "ADD") { val_mssql_fulltext_columns(mut p)? }
+        else if val_take(mut p, "DROP") { val_mssql_name_list(mut p)? }
+        else if val_pair(mut p, "ALTER", "COLUMN") {
+            val_mssql_source_ident(mut p)?
+            if !val_take(mut p, "ADD") { val_need(mut p, "DROP")? }
+            val_need(mut p, "STATISTICAL_SEMANTICS")?
+        } else {
+            val_need(mut p, "SET")?
+            let tracking = val_matches(p, "CHANGE_TRACKING")
+            val_mssql_fulltext_option(mut p, false)?
+            if tracking { return }
+        }
+        let _ = val_triple(mut p, "WITH", "NO", "POPULATION")
+    }
+}
+
+priv fn val_mssql_fulltext_catalog(mut p: ValParser, create: bool) fails { ValError } {
+    if create {
+        if val_pair(mut p, "ON", "FILEGROUP") { val_mssql_source_ident(mut p)? }
+        if val_pair(mut p, "IN", "PATH") { val_mssql_text(mut p)? }
+    } else {
+        if val_take(mut p, "REORGANIZE") || val_pair(mut p, "AS", "DEFAULT") { return }
+        val_need(mut p, "REBUILD")?
+    }
+    if val_pair(mut p, "WITH", "ACCENT_SENSITIVITY") {
+        val_need(mut p, "=")?
+        val_mssql_ddl_switch(mut p)?
+    }
+    if create { let _ = val_pair(mut p, "AS", "DEFAULT") }
+}
+
+priv fn val_mssql_alter_search_list(mut p: ValParser, property: bool) fails { ValError } {
+    let add = val_take(mut p, "ADD")
+    if !add {
+        val_need(mut p, "DROP")?
+        if !property && val_take(mut p, "ALL") {
+            if val_matches(p, "LANGUAGE") { val_mssql_fulltext_language(mut p)? }
+            return
+        }
+    }
+    val_mssql_text(mut p)?
+    if !property { val_mssql_fulltext_language(mut p)?; return }
+    if !add { return }
+    val_need(mut p, "WITH")?
+    val_need(mut p, "(")?
+    val_need(mut p, "PROPERTY_SET_GUID")?
+    val_need(mut p, "=")?
+    val_mssql_text(mut p)?
+    val_need(mut p, ",")?
+    val_need(mut p, "PROPERTY_INT_ID")?
+    val_need(mut p, "=")?
+    val_mssql_integer(mut p)?
+    if val_take(mut p, ",") {
+        val_need(mut p, "PROPERTY_DESCRIPTION")?
+        val_need(mut p, "=")?
+        val_mssql_text(mut p)?
+    }
+    val_need(mut p, ")")?
+}
+
+// STOPLIST and SEARCH PROPERTY LIST also parse as isolated statement
+// ranges, which leave the terminating semicolon to the batch splitter.
+priv fn val_mssql_fulltext(mut p: ValParser, verb: view str) -> bool fails { ValError } {
+    let property = val_triple(mut p, "SEARCH", "PROPERTY", "LIST")
+    if !property && !val_take(mut p, "FULLTEXT") { return false }
+    let create = verb == "CREATE"
+    if !property && val_take(mut p, "INDEX") {
+        val_need(mut p, "ON")?
+        val_mssql_object_name(mut p, if create { 4 } else { 3 })?
+        if create { val_mssql_create_fulltext_index(mut p)? }
+        else if verb == "ALTER" { val_mssql_alter_fulltext_index(mut p)? }
+        return true
+    }
+    let catalog = !property && val_take(mut p, "CATALOG")
+    if !catalog && !property { val_need(mut p, "STOPLIST")? }
+    val_mssql_source_ident(mut p)?
+    if verb == "DROP" { return true }
+    if catalog { val_mssql_fulltext_catalog(mut p, create)? }
+    else if !create { val_mssql_alter_search_list(mut p, property)? }
+    else if val_take(mut p, "FROM") {
+        if property { val_mssql_object_name(mut p, 2)? }
+        else if !val_pair(mut p, "SYSTEM", "STOPLIST") { val_mssql_local_name(mut p)? }
+    }
+    if create && val_take(mut p, "AUTHORIZATION") { val_mssql_source_ident(mut p)? }
+    true
+}

@@ -1,0 +1,322 @@
+namespace flowscope
+
+test "RF01 applies the struct exemption to the originating SELECT only" {
+    let strict = r#"{"RF01":{"force_enable":true}}"#
+    for dialect in ["athena", "clickhouse", "databricks", "duckdb", "hive", "impala", "redshift", "trino"] {
+        let single = "SELECT x.meta.a FROM orders AS x"
+        assert rf_test_count(rf_test(single, dialect, "{}")?, "LINT_RF_001") == 0
+        assert rf_test_count(rf_test(single, dialect, strict)?, "LINT_RF_001") == 1
+        let sub = "SELECT o.id FROM sch.orders AS o WHERE EXISTS (SELECT 1 FROM a, b WHERE a.x = o.meta.y)"
+        assert rf_test_count(rf_test(sub, dialect, "{}")?, "LINT_RF_001") == 0
+        let bad = sub.replace("o.meta.y", "missing.o.meta.y")
+        let issues = rf_test(bad, dialect, "{}")?
+        assert rf_test_count(issues, "LINT_RF_001") == 1
+        let at = bad.find("meta.y")?
+        assert issues[0].span == .Some(Span { start: at, end: at + 4 })
+    }
+}
+
+test "RF01 respects quoted names, pseudocolumns and schema suffixes" {
+    let code = "LINT_RF_001"
+    let alias = "SELECT CI.id FROM users AS ci, orders AS o"
+    assert rf_test_count(rf_test(alias, "ansi", "{}")?, code) == 0
+    assert rf_test_count(rf_test(alias, "clickhouse", "{}")?, code) == 1
+    let schema = "SELECT sch.users.id FROM catalog.sch.users"
+    assert rf_test_count(rf_test(schema, "postgres", "{}")?, code) == 0
+    assert rf_test_count(rf_test(schema.replace("catalog.sch", "catalog.other"), "postgres", "{}")?, code) == 1
+    let quoted = r#"SELECT "schema".MYTABLE.id FROM SCHEMA."MYTABLE""#
+    assert rf_test_count(rf_test(quoted, "postgres", "{}")?, code) == 1
+    for dialect in ["oracle", "snowflake"] {
+        assert rf_test_count(rf_test("SELECT sch.seq.nextval, seq.currval FROM t", dialect, "{}")?, code) == 0
+        assert rf_test_count(rf_test(r#"SELECT seq."NEXTVAL" FROM t"#, dialect, "{}")?, code) == 1
+    }
+    let force = r#"{"RF01":{"force_enable":true}}"#
+    assert rf_test_count(rf_test("SELECT _metadata.file FROM t", "sparksql", force)?, code) == 0
+    assert rf_test_count(rf_test("SELECT `_metadata`.file FROM t", "sparksql", force)?, code) == 1
+}
+
+test "RF02 resolves USING columns, whole rows and T-SQL search columns" {
+    let sql = r#"SELECT a, "b", "C", "c" FROM first AS t JOIN second AS s USING ("a", B, "C")"#
+    let issues = rf_test(sql, "postgres", "{}")?
+    assert rf_test_count(issues, "LINT_RF_002") == 1
+    let at = sql.find("\"c\"")?
+    assert issues[0].span == .Some(Span { start: at, end: at + 3 })
+    let rows = "SELECT to_jsonb(O), orders FROM orders AS o, history AS h"
+    assert rf_test_count(rf_test(rows, "postgres", "{}")?, "LINT_RF_002") == 1
+    assert rf_test_count(rf_test(rows, "mysql", "{}")?, "LINT_RF_002") == 2
+    let search = "SELECT t.id FROM tab AS t JOIN CONTAINSTABLE(tab, name, 'x') AS f ON t.id = f.[key]"
+    let found = rf_test(search, "mssql", "{}")?
+    let name = search.find("name")?
+    assert rf_test_count(found, "LINT_RF_002") == 1
+    assert found[0].span == .Some(Span { start: name, end: name + 4 })
+}
+
+test "Reference rules track BigQuery WITH variables after their value and only within the expression" {
+    let code = "LINT_RF_002"
+    let inputs = " FROM ta AS t JOIN tb AS u ON t.k = u.k"
+    let expr = "WITH(a AS t.x, b AS a + u.x, (SELECT a + b FROM c, d))"
+    assert rf_test_count(rf_test("SELECT $expr$inputs", "bigquery", "{}")?, code) == 0
+    assert rf_test_count(rf_test("SELECT $expr, b$inputs", "bigquery", "{}")?, code) == 1
+    let own = "SELECT WITH(a AS (SELECT a FROM c, d), a)"
+    assert rf_test_count(rf_test(own, "bigquery", "{}")?, code) == 1
+    let strict = r#"{"RF01":{"force_enable":true}}"#
+    let nested = "SELECT WITH(x AS STRUCT(1 AS f), (SELECT x.f FROM tab))"
+    assert rf_test_count(rf_test(nested, "bigquery", strict)?, "LINT_RF_001") == 0
+    let missing = nested.replace("x.f", "unknown.f")
+    assert rf_test_count(rf_test(missing, "bigquery", strict)?, "LINT_RF_001") == 1
+    let style = "SELECT WITH(a AS 1, (SELECT a + t.b FROM t))"
+    assert rf_test_count(rf_test(style, "bigquery", r#"{"RF03":{"force_enable":true}}"#)?, "LINT_RF_003") == 0
+}
+
+test "RF03 qualifies standalone derived tables and refuses ambiguous outer references" {
+    let options = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    let code = "LINT_RF_003"
+    let child = "(SELECT k FROM items AS i)"
+    for (dialect, join) in [("postgres", "CROSS JOIN LATERAL"), ("mssql", "OUTER APPLY")] {
+        let sql = "SELECT x.k FROM orders AS o $join $child AS x"
+        let reports = rf_test(sql, dialect, options)?
+        assert rf_test_count(reports, code) == 1 && rf_test_fix(sql, reports, code) == sql
+        let isolated = sql.replace(join, "CROSS JOIN")
+        assert rf_test_fix(isolated, rf_test(isolated, dialect, options)?, code) == isolated.replace("SELECT k", "SELECT i.k")
+    }
+    let update = "UPDATE orders AS o SET x = 1 WHERE EXISTS (WITH src AS $child SELECT src.k FROM src)"
+    let reports = rf_test(update, "postgres", options)?
+    assert rf_test_count(reports, code) == 1 && rf_test_fix(update, reports, code) == update
+    let shadow = "SELECT k FROM unnest(ARRAY[1, 2]) AS k WHERE EXISTS (SELECT 1 FROM t WHERE t.id = k)"
+    assert rf_test_fix(shadow, rf_test(shadow, "postgres", options)?, code) == shadow
+}
+
+test "RF03 preserves quote spelling and limits wildcard edits to their source" {
+    let options = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    let alias = r#"SELECT id FROM orders AS "Order""Line""#
+    assert rf_test_fix(alias, rf_test(alias, "postgres", options)?, "LINT_RF_003") ==
+        r#"SELECT "Order""Line".id FROM orders AS "Order""Line""#
+    let remove = r#"{"RF03":{"single_table_references":"unqualified"}}"#
+    let sql = "SELECT t.* FROM outer_t AS t WHERE EXISTS (SELECT t.id FROM other AS t)"
+    assert rf_test_fix(sql, rf_test(sql, "postgres", remove)?, "LINT_RF_003") ==
+        "SELECT * FROM outer_t AS t WHERE EXISTS (SELECT t.id FROM other AS t)"
+    let comment = "SELECT t /* owner */ .id FROM orders AS t"
+    // Postgres parses the gap as a separate field accessor. T-SQL
+    // and Oracle still see a qualified reference, retaining the comment.
+    let field = rf_test(comment, "postgres", remove)?
+    assert rf_test_count(field, "LINT_RF_003") == 0
+    assert rf_test_fix(comment, field, "LINT_RF_003") == comment
+    for d in ["mssql", "oracle"] {
+        let reports = rf_test(comment, d, remove)?
+        assert rf_test_count(reports, "LINT_RF_003") == 1
+        assert rf_test_fix(comment, reports, "LINT_RF_003") == comment
+    }
+    let star = comment.replace(".id", ".*")
+    let wildcard = rf_test(star, "postgres", remove)?
+    assert rf_test_count(wildcard, "LINT_RF_003") == 1
+    assert rf_test_fix(star, wildcard, "LINT_RF_003") == star
+}
+
+test "Reference visitors distinguish ClickHouse ARRAY JOIN from a table source" {
+    let sql = "SELECT x FROM data AS d ARRAY JOIN d.arr AS x, [1, 2] AS y"
+    let options = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let issues = rf_test(sql, "clickhouse", options)?
+    assert rf_test_count(issues, "LINT_RF_002") == 0
+    assert rf_test_fix(sql, issues, "LINT_RF_003") == sql.replace("SELECT x", "SELECT d.x")
+    let with_join = "$sql INNER JOIN other AS o ON d.id = o.id"
+    assert rf_test_count(rf_test(with_join, "clickhouse", options)?, "LINT_RF_002") == 1
+}
+
+test "RF03 qualifies the value assigned to a T-SQL variable" {
+    let options = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    let sql = "SELECT @total += amount, @id = payment FROM payments AS p"
+    let issues = rf_test(sql, "mssql", options)?
+    assert rf_test_fix(sql, issues, "LINT_RF_003") == "SELECT @total += p.amount, @id = p.payment FROM payments AS p"
+}
+
+test "RF03 ignores a placeholder before a cast but still checks templated columns" {
+    for (mode, value) in [("placeholder", ":param"), ("python", "{param}")] {
+        let options = if mode == "placeholder" { r#"{"param_style":"colon"}"# } else {
+            r#"{"context":{"param":"param"}}"#
+        }
+        let config = std.json.Value.parse("{\"ruleConfigs\":{\"core\":{\"templater\":\"$mode\"},\"templater\":{\"$mode\":$options}}}")?
+        let raw = "SELECT t.id FROM tab AS t WHERE t.name = ${value}::text"
+        let map = TemplateSourceMap { track: true }
+        let sql = tmpl_substitute(raw, mode, config, mut map)?
+        assert sql == "SELECT t.id FROM tab AS t WHERE t.name = param::text"
+        let doc = LintInput { sql: sql.clone(), dialect: "postgres", tokens: lex(sql, "postgres"),
+                              spans: statement_spans(sql, "postgres"), config, source_map: map, is_templated: true }
+        let issues: Vec<Issue> = []
+        lint_rf(doc, mut issues)
+        assert (rf_test_count(issues, "LINT_RF_003") == 0) == (mode == "placeholder")
+        assert rf_test_fix(sql, issues, "LINT_RF_003") == sql
+    }
+}
+
+test "RF03 does not copy a generated table name or prefix a generated list of columns" {
+    let tmpl = std.json.Value.parse(r#"{"mode":"jinja","context":{"table":"users","columns":"x, y"}}"#)?
+    let config = std.json.Value.parse(r#"{"ruleConfigs":{"RF03":{"single_table_references":"qualified"}}}"#)?
+    for raw in ["SELECT id FROM {{ table }}", "SELECT {{ columns }} FROM users"] {
+        let errors: Vec<Issue> = []
+        let map = TemplateSourceMap { track: true }
+        let sql = tmpl_render(raw, tmpl, mut errors, mut map)
+        assert errors.is_empty()
+        let doc = LintInput { sql: sql.clone(), dialect: "postgres", tokens: lex(sql, "postgres"),
+                              spans: statement_spans(sql, "postgres"), config: config.clone(),
+                              source_map: map, is_templated: true }
+        let issues: Vec<Issue> = []
+        lint_rf(doc, mut issues)
+        assert rf_test_count(issues, "LINT_RF_003") > 0
+        assert rf_test_fix(sql, issues, "LINT_RF_003") == sql
+    }
+}
+
+test "RF01 only binds trigger and conflict names in their owning statements" {
+    let code = "LINT_RF_001"
+    let sql = "SELECT excluded.id, inserted.id, deleted.id FROM t"
+    assert rf_test_count(rf_test(sql, "postgres", "{}")?, code) == 3
+    let insert = "INSERT INTO t (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET id = excluded.id"
+    assert rf_test_count(rf_test(insert, "postgres", "{}")?, code) == 0
+}
+
+test "RF03 qualifies tuple and subscript expressions and removes complete wildcard paths" {
+    let sql = "SELECT (x,y), arr[idx] FROM tab AS t"
+    let options = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    let code = "LINT_RF_003"
+    let issues = rf_test(sql, "postgres", options)?
+    assert rf_test_count(issues, code) == 4
+    assert rf_test_fix(sql, issues, code) == "SELECT (t.x,t.y), t.arr[t.idx] FROM tab AS t"
+    let wildcard = "SELECT public.t.* FROM public.t"
+    let remove = r#"{"RF03":{"single_table_references":"unqualified"}}"#
+    assert rf_test_fix(wildcard, rf_test(wildcard, "postgres", remove)?, code) == "SELECT * FROM public.t"
+}
+
+test "Reference rules treat Teradata SEL as a query without reserving an ordinary identifier elsewhere" {
+    let sql = "SEL id FROM foo, bar"
+    let issues = rf_test(sql, "teradata", "{}")?
+    assert rf_test_count(issues, "LINT_RF_002") == 1
+    assert issues[0].span == .Some(Span { start: 4, end: 6 })
+    let subquery = "SEL x FROM (SEL bad.x FROM tab) AS q"
+    assert rf_test_count(rf_test(subquery, "teradata", "{}")?, "LINT_RF_001") == 1
+    let ordinary = "SELECT (sel) FROM t, u"
+    assert rf_test_count(rf_test(ordinary, "postgres", "{}")?, "LINT_RF_002") == 1
+}
+
+test "RF03 walks both predicate operands without qualifying SQL syntax" {
+    let options = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    let code = "LINT_RF_003"
+    for (expr, fixed) in [
+        ("x IS TRUE", "t.x IS TRUE"),
+        ("x IS NOT DISTINCT FROM y", "t.x IS NOT DISTINCT FROM t.y"),
+        ("x SIMILAR TO pattern", "t.x SIMILAR TO t.pattern"),
+        ("x AT TIME ZONE zone_name", "t.x AT TIME ZONE t.zone_name"),
+        ("EXTRACT(YEAR FROM d)", "EXTRACT(YEAR FROM t.d)"),
+        ("TRIM(LEADING pad FROM x)", "TRIM(LEADING t.pad FROM t.x)"),
+        ("SUBSTRING(x FROM pos FOR len)", "SUBSTRING(t.x FROM t.pos FOR t.len)"),
+        ("STRING_AGG(x, ',' ORDER BY y)", "STRING_AGG(t.x, ',' ORDER BY t.y)"),
+        ("CASE WHEN x LIKE pat THEN y ELSE z END", "CASE WHEN t.x LIKE t.pat THEN t.y ELSE t.z END"),
+    ] {
+        let sql = "SELECT $expr AS val FROM tab AS t"
+        let result = rf_test_fix(sql, rf_test(sql, "postgres", options)?, code)
+        assert result == "SELECT $fixed AS val FROM tab AS t"
+        assert rf_test_count(rf_test(result, "postgres", options)?, code) == 0
+    }
+    let missing = "SELECT q.x FROM tab AS t WHERE q.x LIKE q.y"
+    assert rf_test_count(rf_test(missing, "postgres", "{}")?, "LINT_RF_001") == 3
+}
+
+test "RF03 distinguishes type names and fields from dialect-specific argument expressions" {
+    let options = r#"{"RF03":{"force_enable":true,"single_table_references":"qualified"}}"#
+    let code = "LINT_RF_003"
+    for (dialect, expr, fixed) in [
+        ("redshift", "CONVERT(integer, x)", "CONVERT(integer, t.x)"),
+        ("mssql", "TRY_CONVERT(int, x)", "TRY_CONVERT(int, t.x)"),
+        ("mysql", "CONVERT(x USING utf8mb4)", "CONVERT(t.x USING utf8mb4)"),
+        ("mysql", "x NOT REGEXP y", "t.x NOT REGEXP t.y"),
+        ("bigquery", "STRUCT<a INT64, b INT64>(x, y)", "STRUCT<a INT64, b INT64>(t.x, t.y)"),
+        ("bigquery", "STRUCT(x AS a, y AS b)", "STRUCT(t.x AS a, t.y AS b)"),
+        ("bigquery", "x IN UNNEST(arr)", "t.x IN UNNEST(t.arr)"),
+        ("snowflake", "obj:field::int", "t.obj:field::int"),
+        ("trino", "transform(arr, x -> x + y)", "transform(t.arr, x -> x + t.y)"),
+    ] {
+        let sql = "SELECT $expr AS val FROM tab AS t"
+        let result = rf_test_fix(sql, rf_test(sql, dialect, options)?, code)
+        assert result == "SELECT $fixed AS val FROM tab AS t"
+        assert rf_test_count(rf_test(result, dialect, options)?, code) == 0
+    }
+}
+
+test "RF03 respects word boundaries and declines non-identifier string qualifiers" {
+    let code = "LINT_RF_003"
+    let q = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    let u = r#"{"RF03":{"single_table_references":"unqualified"}}"#
+    let bare = r#"SELECT"x"FROM t"#
+    let prefixed = r#"SELECT"t".x FROM "t""#
+    assert rf_test_fix(bare, rf_test(bare, "postgres", q)?, code) == r#"SELECT t."x"FROM t"#
+    assert rf_test_fix(prefixed, rf_test(prefixed, "postgres", u)?, code) == r#"SELECT x FROM "t""#
+    for (dialect, sql) in [
+        ("mysql", "SELECT amount FROM acct AS 'foo.bar'"),
+        ("mysql", "SELECT amount FROM acct AS 'group'"),
+        ("duckdb", "SELECT amount FROM 'data/path.csv'"),
+    ] {
+        let issues = rf_test(sql, dialect, q)?
+        assert rf_test_count(issues, code) == 1
+        assert rf_test_fix(sql, issues, code) == sql
+    }
+}
+
+test "RF03 reports both derived table visits and inserts each qualifier once" {
+    let options = r#"{"RF03":{"single_table_references":"qualified"}}"#
+    let code = "LINT_RF_003"
+    let nested = "SELECT d.x FROM (SELECT x FROM items AS i) AS d"
+    let base = "SELECT s.x FROM orders AS o JOIN ($nested) AS s ON s.x = o.id"
+    let issues = rf_test(base, "postgres", options)?
+    assert rf_test_count(issues, code) == 2
+    let spans: Vec<Span> = []
+    let edits: u64 = 0
+    for issue in issues {
+        if issue.code != code { continue }
+        if issue.span is .Some(span) { spans.push(span) }
+        if issue.autofix.is_some() { edits += 1 }
+    }
+    assert spans.len() == 2 && spans[0] == spans[1] && edits == 1
+    assert rf_test_fix(base, issues, code) == base.replace("SELECT x FROM", "SELECT i.x FROM")
+    let only = "SELECT s.x FROM ($nested) AS s"
+    assert rf_test_count(rf_test(only, "postgres", options)?, code) == 1
+    let correlated = base.replace("JOIN", "JOIN LATERAL")
+    let blocked = rf_test(correlated, "postgres", options)?
+    assert rf_test_count(blocked, code) == 1 && rf_test_fix(correlated, blocked, code) == correlated
+    let cte = base.replace(nested, "WITH c AS (SELECT x FROM items AS i) SELECT c.x FROM c")
+    assert rf_test_count(rf_test(cte, "postgres", options)?, code) == 1
+    let mixed = base.replace(nested, "SELECT x, i.y FROM items AS i")
+    let diagnostics = rf_test(mixed, "postgres", "{}")?
+    assert rf_test_count(diagnostics, code) == 3
+    assert rf_test_fix(mixed, diagnostics, code) == mixed.replace("SELECT x,", "SELECT i.x,")
+}
+
+test "RF02 checks bare wildcards and RF03 uses their order without rewriting them" {
+    let code = "LINT_RF_003"
+    for dialect in ["postgres", "vertica", "ansi"] {
+        let join = "SELECT * FROM t JOIN u ON t.id = u.id"
+        assert rf_test_count(rf_test(join, dialect, "{}")?, "LINT_RF_002") == 1
+        assert rf_test_count(rf_test(join.replace("*", "t.*"), dialect, "{}")?, "LINT_RF_002") == 0
+        assert rf_test_count(rf_test(join.replace("*", "count(*)"), dialect, "{}")?, "LINT_RF_002") == 0
+        let ignore = r#"{"RF02":{"ignore_words":"*"}}"#
+        assert rf_test_count(rf_test(join, dialect, ignore)?, "LINT_RF_002") == 0
+        let mixed = "SELECT *, t.id, k FROM t"
+        let reports = rf_test(mixed, dialect, "{}")?
+        assert rf_test_count(reports, code) == 2
+        assert rf_test_fix(mixed, reports, code) == "SELECT *, t.id, t.k FROM t"
+        assert rf_test_count(rf_test("SELECT t.id, *, k FROM t", dialect, "{}")?, code) == 0
+        let predicate = "SELECT * FROM t WHERE t.id = 1"
+        let diagnostic = rf_test(predicate, dialect, "{}")?
+        assert rf_test_count(diagnostic, code) == 1 && rf_test_fix(predicate, diagnostic, code) == predicate
+        let qualified = r#"{"RF03":{"single_table_references":"qualified"}}"#
+        assert rf_test_count(rf_test(predicate, dialect, qualified)?, code) == 0
+    }
+}
+
+test "RF01 distinguishes PostgreSQL bare functions from actual table names and aliases" {
+    let code = "LINT_RF_001"
+    for dialect in ["postgres", "materialize"] {
+        assert rf_test_count(rf_test("SELECT user.id FROM user", dialect, "{}")?, code) == 1
+        assert rf_test_count(rf_test("SELECT user.id FROM app.user", dialect, "{}")?, code) == 0
+        assert rf_test_count(rf_test("SELECT user.id FROM t AS user", dialect, "{}")?, code) == 0
+        assert rf_test_count(rf_test("SELECT user.id FROM \"user\"", dialect, "{}")?, code) == 0
+    }
+}

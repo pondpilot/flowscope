@@ -1,0 +1,132 @@
+namespace flowscope
+
+// Partitioning is a suffix on the complete action list, without a comma.
+// A maintenance command instead occupies the whole list. MySQL allows
+// ALGORITHM, LOCK and validation modifiers before a maintenance command.
+priv fn val_mysql_alter_table(mut p: ValParser) fails { ValError } {
+    let maria = p.dialect == "mariadb"
+    if maria { while val_take(mut p, "ONLINE") || val_take(mut p, "IGNORE") {} }
+    val_need(mut p, "TABLE")?
+    if maria { let _ = val_pair(mut p, "IF", "EXISTS") }
+    val_mysql_table_name(mut p)?
+    val_mariadb_lock_wait(mut p)?
+    if (val_key(p) is "" | ";") || val_mysql_repartition(mut p)? { return }
+    let standalone = true
+    loop {
+        if val_key(p) is "ALGORITHM" | "LOCK" {
+            val_alter_index_option(mut p)?
+            if maria { standalone = false }
+        } else if maria || !val_mysql_validation(mut p)? {
+            if standalone && val_mysql_maintenance_action(mut p)? { return }
+            val_mysql_alter_item(mut p)?
+            standalone = false
+        }
+        if !val_take(mut p, ",") { break }
+    }
+    let _ = val_mysql_repartition(mut p)?
+}
+
+priv fn val_mysql_repartition(mut p: ValParser) -> bool fails { ValError } {
+    if !val_pair(mut p, "PARTITION", "BY") { return val_pair(mut p, "REMOVE", "PARTITIONING") }
+    val_mysql_partition_layout(mut p)?
+    true
+}
+
+priv fn val_mysql_alter_item(mut p: ValParser) fails { ValError } {
+    let maria = p.dialect == "mariadb"
+    if val_take(mut p, "ADD") {
+        if maria && val_take(mut p, "SYSTEM") { val_need(mut p, "VERSIONING")?; return }
+        if maria && val_take(mut p, "PERIOD") { val_maria_period(mut p, false)?; return }
+        if val_mysql_table_constraint(mut p, true)? { return }
+        let _ = val_take(mut p, "COLUMN")
+        if maria || p.lint_extensions { val_if_not_exists(mut p) }
+        if val_matches(p, "(") { val_columns(mut p)?; return }
+        val_column(mut p)?
+        val_column_position(mut p)?
+    } else if val_take(mut p, "DROP") { val_mysql_drop_element(mut p)? }
+    else if val_take(mut p, "ALTER") { val_mysql_alter_element(mut p)? }
+    else if val_take(mut p, "RENAME") { let _ = val_mysql_alter_rename(mut p)? }
+    else if val_take(mut p, "CONVERT") {
+        val_need(mut p, "TO")?
+        if !val_mysql_charset(mut p) { fail val_expected(p, "CHARACTER SET or CHARSET") }
+        if p.lint_extensions { let _ = val_take(mut p, "=") }
+        val_mysql_charset_value(mut p, true)?
+        if val_take(mut p, "COLLATE") {
+            if p.lint_extensions { let _ = val_take(mut p, "=") }
+            val_mysql_charset_value(mut p, maria)?
+        }
+    } else if val_take(mut p, "ORDER") {
+        val_need(mut p, "BY")?
+        loop {
+            val_mysql_dml_column(mut p)?
+            if !val_take(mut p, "ASC") { let _ = val_take(mut p, "DESC") }
+            if !val_take(mut p, ",") { break }
+        }
+    } else if val_mysql_table_action(mut p)? { return }
+    else if val_mysql_table_option(mut p)? { val_mysql_table_options(mut p, true)? }
+    else { fail val_expected(p, "an ALTER TABLE action") }
+}
+
+// Only a table rename replaces the target in the analysis schema.
+// The returned token range excludes TO, AS and the optional equals sign.
+priv fn val_mysql_alter_rename(mut p: ValParser) -> Option<Span> fails { ValError } {
+    let index = val_take(mut p, "INDEX") || val_take(mut p, "KEY")
+    if index || val_take(mut p, "COLUMN") {
+        if p.dialect == "mariadb" { let _ = val_pair(mut p, "IF", "EXISTS") }
+        if index { val_mysql_field_name(mut p)? }
+        else { val_mysql_identifier(mut p)? }
+        val_need(mut p, "TO")?
+        if index { val_mysql_field_name(mut p)? }
+        else { val_mysql_identifier(mut p)? }
+        return .None
+    }
+    if !val_take(mut p, "AS") && !val_take(mut p, "TO") { let _ = val_take(mut p, "=") }
+    let start = p.i
+    val_mysql_table_name(mut p)?
+    .Some(Span { start, end: p.i })
+}
+
+priv fn val_mysql_drop_element(mut p: ValParser) fails { ValError } {
+    let maria = p.dialect == "mariadb"
+    if maria && val_take(mut p, "SYSTEM") { val_need(mut p, "VERSIONING")?; return }
+    if maria && val_take(mut p, "PERIOD") { val_maria_period(mut p, true)?; return }
+    if maria && val_has_pair(p, "CONSTRAINT", "PRIMARY") { p.i += 1 }
+    if val_take(mut p, "PRIMARY") { val_need(mut p, "KEY")?; return }
+    let index = val_take(mut p, "INDEX") || val_take(mut p, "KEY") || val_pair(mut p, "FOREIGN", "KEY") ||
+        val_take(mut p, "CONSTRAINT") || ((!maria || p.lint_extensions) && val_take(mut p, "CHECK"))
+    if !index { let _ = val_take(mut p, "COLUMN") }
+    if maria { let _ = val_pair(mut p, "IF", "EXISTS") }
+    val_mysql_field_name(mut p)?
+    if !index && !val_take(mut p, "RESTRICT") { let _ = val_take(mut p, "CASCADE") }
+}
+
+priv fn val_mysql_alter_element(mut p: ValParser) fails { ValError } {
+    let maria = p.dialect == "mariadb"
+    if val_take(mut p, "INDEX") || ((maria || p.lint_extensions) && val_take(mut p, "KEY")) {
+        if maria { let _ = val_pair(mut p, "IF", "EXISTS") }
+        val_mysql_identifier(mut p)?
+        if maria && (!p.lint_extensions || (val_key(p) is "NOT" | "IGNORED")) {
+            let _ = val_take(mut p, "NOT")
+            val_need(mut p, "IGNORED")?
+        } else if !val_take(mut p, "VISIBLE") { val_need(mut p, "INVISIBLE")? }
+        return
+    }
+    if (!maria || p.lint_extensions) && (val_take(mut p, "CHECK") || val_take(mut p, "CONSTRAINT")) {
+        val_mysql_identifier(mut p)?
+        let _ = val_take(mut p, "NOT")
+        val_need(mut p, "ENFORCED")?
+        return
+    }
+    let _ = val_take(mut p, "COLUMN")
+    if maria { let _ = val_pair(mut p, "IF", "EXISTS") }
+    val_mysql_field_name(mut p)?
+    if (!maria || p.lint_extensions) && val_matches(p, "SET") && (val_next(p) is "VISIBLE" | "INVISIBLE") {
+        p.i += 2
+        // SQLFluff allows a default change after a visibility change.
+        if !p.lint_extensions || !(val_key(p) is "DROP" | "SET") { return }
+    }
+    if val_pair(mut p, "DROP", "DEFAULT") { return }
+    val_need(mut p, "SET")?
+    val_need(mut p, "DEFAULT")?
+    val_mysql_column_default(mut p, true)?
+}

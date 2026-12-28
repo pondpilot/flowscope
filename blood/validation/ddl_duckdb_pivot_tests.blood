@@ -1,0 +1,99 @@
+namespace flowscope
+
+test "DuckDB views and macros preserve fixed PIVOT output columns" {
+    for (sql, kind) in [
+        ("CREATE VIEW v AS PIVOT t ON k IN ('a','b') USING sum(x)", "CREATE_VIEW"),
+        ("CREATE VIEW v AS PIVOT t ON (a,b) IN ((1,2),(3,4)) USING count(*)", "CREATE_VIEW"),
+        ("CREATE VIEW v AS PIVOT t ON k IN (1,(SELECT 2))", "CREATE_VIEW"),
+        ("CREATE VIEW v AS PIVOT t ON k IN ((SELECT 1), 2)", "CREATE_VIEW"),
+        ("CREATE VIEW v AS PIVOT t ON k IN k_enum", "CREATE_VIEW"),
+        ("CREATE VIEW v AS PIVOT t USING count(*)", "CREATE_VIEW"),
+        ("CREATE MACRO m() AS TABLE PIVOT_WIDER t ON k IN ('x','y')", "UNKNOWN"),
+        ("CREATE MACRO m(x:=(PIVOT sales ON d IN (1,2))) AS x", "UNKNOWN"),
+        ("CREATE OR REPLACE FUNCTION m() AS TABLE (SELECT * FROM (PIVOT t ON i IN (3,4)) q)", "UNKNOWN"),
+        ("CREATE VIEW v AS WITH c AS (PIVOT t ON a IN (1), b IN (2)) SELECT * FROM c", "CREATE_VIEW"),
+        ("CREATE VIEW v AS SELECT * FROM t PIVOT (sum(x) FOR k IN (1,2)) q", "CREATE_VIEW"),
+        ("CREATE VIEW v AS UNPIVOT t ON a,b INTO NAME key VALUE val", "CREATE_VIEW"),
+        ("CREATE TABLE out_t AS PIVOT t ON k USING SUM(x)", "CREATE_TABLE_AS"),
+        ("CREATE TABLE out_t AS SELECT * FROM (PIVOT t ON k IN (SELECT i FROM src)) q", "CREATE_TABLE_AS"),
+    ] {
+        let rows = parse_sql_with_dialect(sql, "duckdb")?
+        assert rows.len() == 1 && rows[0].kind == kind
+        assert rows[0].span == Span { start: 0, end: sql.len() }
+    }
+    for sql in [
+        "CREATE VIEW v AS PIVOT t ON k",
+        "CREATE VIEW v AS PIVOT t ON k IN (SELECT d FROM dates)",
+        "CREATE VIEW v AS PIVOT t ON k IN ((SELECT d FROM dates))",
+        "CREATE VIEW v AS PIVOT t ON k IN (SELECT d FROM dates WHERE d IN (1,2))",
+        "CREATE VIEW v AS PIVOT t ON k IN (VALUES(1),(2))",
+        "CREATE VIEW v AS PIVOT t ON k IN ()",
+        "CREATE SECURE VIEW v AS WITH c AS (PIVOT_WIDER t ON a IN (1,2), b USING max(x)) SELECT * FROM c",
+        "CREATE VIEW v WITH (defer_binding) AS SELECT * FROM (PIVOT t ON a) q",
+        "CREATE MACRO m() AS TABLE PIVOT t ON d USING sum(q)",
+        "CREATE MACRO m(x:=(PIVOT sales ON d)) AS x",
+        "CREATE MACRO m() AS (SELECT count(*) FROM (PIVOT t ON a IN (TABLE dates)) p)",
+        "CREATE FUNCTION f() AS TABLE PIVOT t ON k IN (FROM dates)",
+        "CREATE VIEW v AS PIVOT t ON k IN 'd'",
+        "CREATE VIEW v AS PIVOT t ON k IN (PIVOT q ON a IN (1,2))",
+    ] { assert (try parse_sql_with_dialect(sql, "duckdb")).is_err() }
+}
+
+test "DuckDB scalar queries and CTAS keep dynamic PIVOT syntax" {
+    for (sql, kind) in [
+        ("PIVOT t ON a IN ()", "SELECT"),
+        ("PIVOT t ON a IN ((SELECT d FROM dates))", "SELECT"),
+        ("PIVOT t ON a IN (SELECT d FROM dates)", "SELECT"),
+        ("PIVOT t ON a IN (PIVOT sales ON d IN (1,2))", "SELECT"),
+        ("SELECT (PIVOT t ON d IN (1,2))", "SELECT"),
+        ("SELECT EXISTS (PIVOT t ON d)", "SELECT"),
+        ("SELECT (UNPIVOT t ON a,b INTO NAME k VALUE v)", "SELECT"),
+        ("SELECT (PIVOT_WIDER t ON d USING SUM(x))", "SELECT"),
+        ("SELECT (PIVOT_LONGER t ON a,b INTO NAME k VALUE v)", "SELECT"),
+        ("SELECT (\"PIVOT\"(1))", "SELECT"),
+        ("WITH c AS (PIVOT t ON d) SELECT * FROM c", "WITH"),
+    ] {
+        let rows = parse_sql_with_dialect(sql, "duckdb")?
+        assert rows.len() == 1 && rows[0].kind == kind
+        assert rows[0].span == Span { start: 0, end: sql.len() }
+    }
+    for sql in [
+        "PIVOT t ON a IN (,)",
+        "PIVOT t ON a IN (SELECT)",
+        "PIVOT t ON a IN select",
+        "PIVOT t ON a IN (FROM)",
+        "SELECT (PIVOT t ON)",
+        "SELECT * FROM t PIVOT (sum(x) FOR k IN ())",
+        "SELECT * FROM t PIVOT (sum(x) FOR k IN (SELECT k FROM dim))",
+    ] { assert (try parse_sql_with_dialect(sql, "duckdb")).is_err() }
+}
+
+test "DuckDB PIVOT scope resets on success and when a stored query is rewound" {
+    let batch = "CREATE VIEW v AS PIVOT t ON k IN (1,2); PIVOT t ON k USING sum(x)"
+    assert parse_sql_with_dialect(batch, "duckdb")?.len() == 2
+    let macro = "CREATE MACRO m() AS TABLE PIVOT t ON k IN (1,2)"
+    let next = "UNPIVOT t ON a,b INTO NAME k VALUE v; PIVOT sales ON d USING sum(q)"
+    assert parse_sql_with_dialect("$macro; $next", "duckdb")?.len() == 3
+    let sql = "CREATE VIEW v AS SELECT * FROM (PIVOT t ON k) q"
+    let p = ValParser { sql, t: lex(sql, "duckdb"), dialect: "duckdb" }
+    assert (try val_create(mut p)).is_err()
+    assert !p.duck_stored_query
+    p.i = 4
+    p.level = 0
+    val_query(mut p)?
+    assert p.i == p.t.len()
+}
+
+test "DuckDB scalar relation commands keep ordinary and quoted calls distinct" {
+    for query in [
+        "SHOW TABLES", "SUMMARIZE t", "DESC t", "DESCRIBE t", "SHOW (SELECT 1)", "SUMMARIZE (SELECT 1)",
+        "\"show\"(1)", "\"pivot\"(1)", "abs(1)",
+    ] {
+        check_val_accept("SELECT ($query)", "duckdb")
+        check_val_accept("CREATE VIEW v AS SELECT ($query)", "duckdb")
+    }
+    for query in ["SUMMARIZE", "SUMMARIZE TABLE", "DESCRIBE (", "SHOW TABLES FROM", "PIVOT t", "DESC(1)"] {
+        assert (try parse_sql_with_dialect("SELECT ($query)", "duckdb")).is_err()
+    }
+    check_val_accept("SELECT (show(1)), (summarize(1))", "postgres")
+}

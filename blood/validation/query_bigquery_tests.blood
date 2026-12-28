@@ -1,0 +1,209 @@
+namespace flowscope
+
+test "GoogleSQL TABLE and FROM queries can be grouped, piped or used as scalar subqueries" {
+    for sql in ["TABLE src", "TABLE ds.src |> SELECT x", "TABLE t UNION ALL TABLE u", "TABLE t ORDER BY x",
+        "SELECT * FROM (TABLE t) AS s", "WITH q AS (TABLE t) TABLE q", "SELECT (TABLE t)",
+        "SELECT (FROM src)", "SELECT (FROM src |> SELECT x)", "SELECT * FROM (FROM src |> SELECT x) q",
+        "SELECT * FROM TABLE src", "SELECT * FROM TABLE(src)"] {
+        check_val_accept(sql, "bigquery")
+    }
+    for sql in ["TABLE", "TABLE t AS t", "TABLE t WHERE x=1", "TABLE t |> SELECT", "SELECT (TABLE t AS x)",
+        "SELECT (FROM src WHERE x=1)", "SELECT (FROM src |> SELECT)"] {
+        assert (try parse_sql_with_dialect(sql, "bigquery")).is_err()
+    }
+    check_val_error("TABLE t", "sqlite", "an SQL statement")
+}
+
+test "BigQuery treats VALUES as an INSERT payload and permits ordinary functions named values" {
+    for sql in ["INSERT INTO dst VALUES (1), (2)", "INSERT INTO dst (n) VALUES (1)",
+        "SELECT values(1)", "SELECT (values(1))", "SELECT (values(1), (2))",
+        "SELECT x FROM t WHERE x IN (values(1))", "SELECT * FROM values", "SELECT * FROM values(1)"] {
+        check_val_accept(sql, "bigquery")
+    }
+    let config = fix_config(["LINT_LT_001"])
+    for sql in ["VALUES (1)", "VALUE (1)", "SELECT * FROM (VALUES (1)) v", "WITH q AS (VALUES (1)) SELECT 1",
+        "WITH q AS (SELECT 1) VALUES (1)", "SELECT 1 UNION ALL VALUES (2)"] {
+        assert (try parse_sql_with_dialect(sql, "bigquery")).is_err()
+        assert !fix_errors(lint_source(sql, "bigquery", config, .None), "PARSE_ERROR")
+    }
+    for sql in ["VALUES ()", "VALUES (1),", "VALUES (1,)", "SELECT * FROM (VALUES (1,)) v"] {
+        assert fix_errors(lint_source(sql, "bigquery", config, .None), "PARSE_ERROR")
+    }
+    check_val_accept("WITH q AS (VALUES (1)) SELECT * FROM q", "postgres")
+}
+
+test "BigQuery mutations cannot stand in for a query operand" {
+    let config = fix_config(["LINT_LT_001"])
+    for sql in ["INSERT INTO dst SELECT 1", "UPDATE dst SET k=1 WHERE true",
+        "DELETE FROM dst WHERE true", "MERGE INTO dst USING src ON dst.x=src.x WHEN MATCHED THEN DELETE"] {
+        check_val_accept(sql, "bigquery")
+        let prefix = "WITH q AS (SELECT 1) $sql"
+        assert (try parse_sql_with_dialect(prefix, "bigquery")).is_err()
+        assert !fix_errors(lint_source(prefix, "bigquery", config, .None), "PARSE_ERROR")
+        for nested in ["SELECT * FROM ($sql) s", "WITH q AS ($sql) SELECT 1", "SELECT 1 UNION ALL ($sql)"] {
+            assert (try parse_sql_with_dialect(nested, "bigquery")).is_err()
+        }
+    }
+    check_val_accept("INSERT INTO dst WITH q AS (SELECT 1) SELECT * FROM q", "bigquery")
+}
+
+test "GoogleSQL queries permit one FOR UPDATE after paging and before pipes" {
+    for sql in ["SELECT 1 FOR UPDATE", "TABLE t FOR UPDATE", "FROM t FOR UPDATE",
+        "SELECT x FROM t ORDER BY x LIMIT 1 FOR UPDATE", "SELECT * FROM (SELECT * FROM t FOR UPDATE) q",
+        "WITH q AS (SELECT * FROM t FOR UPDATE) SELECT * FROM q", "SELECT (SELECT x FROM t FOR UPDATE)",
+        "INSERT INTO dst SELECT * FROM src FOR UPDATE", "UPDATE dst SET x=(SELECT x FROM src FOR UPDATE) WHERE true",
+        "SELECT * FROM t FOR UPDATE |> SELECT *"] {
+        check_val_accept(sql, "bigquery")
+    }
+    for end in ["SHARE", "UPDATE OF t", "UPDATE SKIP LOCKED", "UPDATE NOWAIT", "UPDATE FOR UPDATE",
+        "UPDATE LIMIT 1", "NO KEY UPDATE", "BROWSE", "JSON AUTO"] {
+        assert (try parse_sql_with_dialect("SELECT * FROM t FOR $end", "bigquery")).is_err()
+    }
+    check_val_accept("SELECT * FROM t FOR UPDATE OF t SKIP LOCKED", "postgres")
+}
+
+test "GoogleSQL lock restrictions unwind on failed definitions and remain local to query probes" {
+    for sql in ["SELECT * FROM t FOR UPDATE", "SELECT * FROM (SELECT * FROM t FOR UPDATE)",
+        "WITH q AS (SELECT * FROM t FOR UPDATE) SELECT * FROM q", "SELECT (SELECT x FROM t FOR UPDATE)"] {
+        let t = lex(sql, "bigquery")
+        let p = ValParser { t: t.view_of(), sql, dialect: "bigquery" }
+        assert (try val_bigquery_definition(mut p)).is_err()
+        assert !p.bigquery_definition
+    }
+    let sql = "(SELECT x FROM t FOR UPDATE)"
+    let t = lex(sql, "bigquery")
+    let p = ValParser { t: t.view_of(), sql, dialect: "bigquery" }
+    assert (try val_bigquery_definition(mut p, true)).is_err()
+    assert !p.bigquery_definition
+    p.i = 1
+    p.level = 0
+    p.bigquery_definition = true
+    assert (try val_query_alternative(mut p, true)).is_err()
+    assert p.i == 1 && p.bigquery_definition && !p.failed_queries.is_empty()
+    p.bigquery_definition = false
+    val_query_alternative(mut p, true)?
+    assert p.i == t.len()
+}
+
+test "GoogleSQL FROM queries require pipes or parentheses around ordering, paging and sets" {
+    for sql in ["FROM src |> ORDER BY k |> LIMIT 2", "(FROM src) ORDER BY k LIMIT 2",
+        "(FROM src) UNION ALL (FROM dst)", "SELECT k FROM src UNION ALL (FROM dst |> SELECT k)",
+        "WITH c AS (SELECT 1) FROM c FOR UPDATE |> SELECT *"] {
+        check_val_accept(sql, "bigquery")
+    }
+    for sql in ["FROM src ORDER BY k", "FROM src LIMIT 1", "FROM src UNION ALL SELECT 1",
+        "WITH c AS (SELECT 1) FROM c LIMIT 1", "SELECT 1 UNION ALL FROM src", "SELECT (FROM src LIMIT 1)"] {
+        assert (try parse_sql_with_dialect(sql, "bigquery")).is_err()
+    }
+    check_val_accept("FROM src ORDER BY k LIMIT 1", "duckdb")
+}
+
+test "GoogleSQL table operands preserve table function argument boundaries" {
+    for sql in ["TABLE ds.f(1)", "TABLE (src)", "TABLE (src PARTITION BY k ORDER BY x)",
+        "TABLE ((SELECT x FROM src) ORDER BY x)", "TABLE f(TABLE t) UNION ALL TABLE u",
+        "SELECT * FROM f(TABLE t)", "SELECT * FROM f(TABLE (ds.t PARTITION BY k ORDER BY ts), 1)",
+        "SELECT * FROM f(TABLE ((SELECT x FROM t) ORDER BY x))", "SELECT * FROM f(TABLE g(TABLE x))",
+        "SELECT * FROM ML.PREDICT(MODEL ds.m, (SELECT * FROM src))",
+        "SELECT * FROM EXTERNAL_QUERY('id', 'SELECT 1')", "SELECT * FROM f(x => TABLE t, y => 2)"] {
+        check_val_accept(sql, "bigquery")
+    }
+    for sql in ["TABLE (t ORDER BY)", "TABLE (SELECT * FROM t)", "TABLE (t PARTITION BY)",
+        "TABLE (t ORDER BY ts PARTITION BY k)", "TABLE f(TABLE ds.)", "SELECT * FROM f(TABLE (t ORDER BY))",
+        "SELECT * FROM f(x => TABLE (t PARTITION BY))", "SELECT * FROM f(TABLE t,)"] {
+        assert (try parse_sql_with_dialect(sql, "bigquery")).is_err()
+    }
+    check_val_error("TABLE ds.f(1)", "postgres", "end of statement")
+}
+
+test "GoogleSQL pipe CALL accepts resource inputs, an alias and its own keys" {
+    for sql in ["FROM src |> CALL f(TABLE t)", "FROM src |> CALL ds.f(TABLE t, INPUT TABLE) AS q",
+        "FROM src |> CALL f(x => TABLE (t ORDER BY k)) AS r PARTITION BY k ORDER BY ts",
+        "FROM src |> CALL f(TABLE ((SELECT * FROM src))) PARTITION BY k ORDER BY ts",
+        "FROM src |> CALL f() r PARTITION BY k", "FROM src |> CALL f() ORDER BY k |> SELECT k",
+        "FROM src |> CALL if(TABLE src)"] {
+        check_val_accept(sql, "bigquery")
+    }
+    for suffix in ["f() ORDER BY", "f() AS q(a)", "f() AS", "f() PARTITION BY",
+        "f(TABLE (SELECT 1))", "f(TABLE src,)", "f() ORDER BY ts PARTITION BY k"] {
+        assert (try parse_sql_with_dialect("FROM src |> CALL $suffix", "bigquery")).is_err()
+    }
+}
+
+test "GoogleSQL SELECT and pipe modifiers accept options before the output type" {
+    for sql in ["SELECT AS ds.Type x FROM t", "SELECT AS `pkg.Message` x, y FROM t",
+        "SELECT AS VALUE.foo x FROM t", "SELECT WITH ANONYMIZATION OPTIONS(epsilon=1) COUNT(*) FROM s",
+        "SELECT @1 WITH foo OPTIONS(k=1, v=(SELECT 2)) DISTINCT AS STRUCT x FROM t",
+        "SELECT WITH (n AS 1, n + 1)", "SELECT top FROM t", "SELECT top(x) FROM t",
+        "FROM t |> SELECT WITH foo OPTIONS() DISTINCT AS x.y 1 AS z",
+        "FROM t |> AGGREGATE WITH ANONYMIZATION OPTIONS(epsilon=1) count(*)"] {
+        check_val_accept(sql, "bigquery")
+    }
+    for sql in ["SELECT AS hash x", "SELECT AS ns. x.", "SELECT WITH foo FROM t",
+        "SELECT WITH foo OPTIONS(a=) x", "SELECT WITH foo OPTIONS(a=>1) x",
+        "SELECT WITH foo OPTIONS(a=1,) x", "SELECT DISTINCT WITH ANONYMIZATION x",
+        "SELECT AS STRUCT DISTINCT x", "SELECT DISTINCT ON(x) x", "SELECT 1 INTO t",
+        "FROM t |> EXTEND AS STRUCT 1", "FROM t |> AGGREGATE AS STRUCT count(*)"] {
+        assert (try parse_sql_with_dialect(sql, "bigquery")).is_err()
+    }
+    check_val_accept("SELECT DISTINCT ON(x) x FROM t", "postgres")
+}
+
+test "BigQuery TABLE source wrappers can contain calls with table arguments" {
+    for source in ["TABLE(f(TABLE events))", "TABLE(ds.f(TABLE events, 1))",
+        "TABLE(f(TABLE (events PARTITION BY k)))", "TABLE(t)", "TABLE(f())",
+        "TABLE(f(1, input => TABLE events))", "TABLE(f(DISTINCT value))",
+        "TABLE(f(1), f(2))", "TABLE()", "TABLE(1,2) @1"] {
+        check_val_accept("SELECT * FROM $source", "bigquery")
+    }
+    for sql in ["SELECT f(TABLE events)", "SELECT * FROM TABLE(f(TABLE events,))",
+        "SELECT * FROM TABLE(f(TABLE ds.))", "SELECT * FROM TABLE(f(TABLE t) + 1)",
+        "SELECT * FROM TABLE(f(TABLE a), f(TABLE b))"] {
+        assert (try parse_sql_with_dialect(sql, "bigquery")).is_err()
+    }
+}
+
+test "GoogleSQL grouped row inputs and row limits respect query boundaries" {
+    for sql in ["WITH f() AS GROUP ROWS SELECT * FROM f()", "WITH RECURSIVE f() AS GROUP ROWS, q AS (SELECT 1) SELECT * FROM q",
+        "SELECT AS ROW x FROM t", "SELECT x FROM t OFFSET", "SELECT x FROM t SAMPLE",
+        "SELECT x FROM t LIMIT ALL OFFSET 1", "FROM t |> LIMIT ALL OFFSET 2",
+        "SELECT x FROM t LIMIT @n + 1 OFFSET @o FOR UPDATE"] {
+        check_val_accept(sql, "bigquery")
+    }
+    for sql in ["WITH f() AS (SELECT 1) SELECT 1", "WITH select AS (SELECT 1) SELECT 1",
+        "WITH f(k) AS GROUP ROWS SELECT 1", "WITH f AS GROUP ROWS SELECT 1", "WITH f() AS GROUP ROWS() SELECT 1",
+        "SELECT x FROM t OFFSET 1", "SELECT x FROM t OFFSET 1 LIMIT 2", "SELECT x FROM t FETCH FIRST ROWS ONLY",
+        "SELECT x FROM t LIMIT 1 OFFSET 1 ROWS", "FROM t |> LIMIT ALL OFFSET ALL", "FROM t |> LIMIT 1 OFFSET 2 ROWS"] {
+        assert (try parse_sql_with_dialect(sql, "bigquery")).is_err()
+    }
+}
+
+test "BigQuery set operations require an explicit quantifier with or without a hint" {
+    for op in ["UNION", "INTERSECT", "EXCEPT"] {
+        check_val_accept("SELECT x FROM t $op DISTINCT SELECT y FROM u", "bigquery")
+        check_val_accept("SELECT x FROM t $op @1 ALL SELECT y FROM u", "bigquery")
+        check_val_accept("FROM t |> $op DISTINCT (FROM u)", "bigquery")
+        check_val_error("SELECT x FROM t $op SELECT y FROM u", "bigquery", "ALL or DISTINCT")
+        check_val_error("SELECT x FROM t LEFT $op BY NAME SELECT y FROM u", "bigquery", "ALL or DISTINCT")
+        check_val_error("FROM t |> $op (FROM u)", "bigquery", "ALL or DISTINCT")
+        check_val_error("SELECT x FROM t FULL $op ALL STRICT CORRESPONDING SELECT x FROM u", "bigquery", "without STRICT")
+    }
+    check_val_accept("SELECT minus.x FROM t minus", "bigquery")
+    check_val_error("SELECT x FROM t MINUS SELECT x FROM u", "bigquery", "end of statement")
+    check_val_accept("SELECT x FROM t UNION SELECT x FROM u", "generic")
+}
+
+test "BigQuery SQLFluff row constructors still need a BigQuery set operator" {
+    let config = fix_config(["LINT_LT_001"])
+    for head in ["VALUE (1)", "(VALUES (1))"] {
+        for op in ["UNION ALL", "UNION DISTINCT", "INTERSECT DISTINCT", "EXCEPT DISTINCT", "UNION ALL BY NAME"] {
+            let sql = "SELECT x FROM ($head $op SELECT y FROM sales s) v"
+            assert (try parse_sql_with_dialect(sql, "bigquery")).is_err()
+            assert !fix_errors(lint_source(sql, "bigquery", config, .None), "PARSE_ERROR")
+        }
+        for op in ["UNION", "INTERSECT", "EXCEPT", "MINUS", "INTERSECT ALL", "EXCEPT ALL"] {
+            let sql = "SELECT x FROM ($head $op SELECT y FROM sales s) v"
+            assert fix_errors(lint_source(sql, "bigquery", config, .None), "PARSE_ERROR")
+            assert fix_errors(lint_source("SELECT y FROM sales s $op $head", "bigquery", config, .None), "PARSE_ERROR")
+        }
+    }
+}

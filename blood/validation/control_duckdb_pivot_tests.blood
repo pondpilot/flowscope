@@ -1,0 +1,71 @@
+namespace flowscope
+
+test "DuckDB data-dependent PIVOT columns preclude parameters only in the source" {
+    let source = "(SELECT empid, amount + ? AS amount, month FROM monthly_sales)"
+    for key in ["month", "month IN ()", "month IN (SELECT i FROM dates)", "month IN ((SELECT i FROM dates))",
+        "empid IN (1), month", "month, empid IN (1)"] {
+        let sql = "PREPARE p AS PIVOT $source ON $key USING sum(amount)"
+        check_val_error(sql, "duckdb", "A dynamic PIVOT source cannot contain parameters")
+        assert (try parse_sql_input(sql, "duckdb", true)).is_err()
+    }
+    for sql in [
+        r"PIVOT_WIDER (SELECT $ /*c*/ n AS x, k FROM t) ON k",
+        r"PIVOT t JOIN u ON t.k=u.k AND u.id=$1 ON k USING sum(x)",
+        "PIVOT range(? 1) r(k) ON k",
+        "SELECT * FROM (PIVOT (SELECT ? AS k FROM t) ON k) q",
+    ] { assert (try parse_sql_with_dialect(sql, "duckdb")).is_err() }
+    for key in ["month IN ('jan','feb')", "month IN months", "month IN ((SELECT 1), 2)", "month IN (1), empid IN (2)"] {
+        check_utility("PREPARE p AS PIVOT $source ON $key USING sum(amount)", "duckdb")?
+    }
+    check_utility("PREPARE p AS PIVOT $source USING sum(amount)", "duckdb")?
+    check_utility("PREPARE p AS PIVOT t ON k USING sum(x + ?)", "duckdb")?
+    check_utility("WITH c AS (SELECT ? AS k FROM t) PIVOT c ON k", "duckdb")?
+    check_utility(r"PIVOT (SELECT $$ ? $n $$ AS label, k FROM t) ON k", "duckdb")?
+    check_utility("PIVOT t ON k IN (SELECT i FROM dates WHERE i > ?)", "duckdb")?
+    check_utility("UNPIVOT (SELECT ? AS x, 2 AS y) ON x, y INTO NAME key VALUE val", "duckdb")?
+}
+
+test "DuckDB PIVOT keys distinguish column positions from parameter names" {
+    for key in ["#1", "abs(# /*c*/ 1)", r"k + $ n", r"$ n + t.k", "s.f(t.k)", r#"s."f"(t."FROM")"#,
+        "date", "EXTRACT(year FROM d)",
+        "CASE WHEN ? THEN k ELSE 1 END", "COLUMNS(* REPLACE (i * ? AS i))", "struct_pack(x:=k)",
+        "sum(?) FILTER (WHERE k > 1)", "(k).field", "(k IN (1,2))", "interval", "list_transform([1], lambda a: 1)"] {
+        check_utility("PIVOT t ON $key USING count(*)", "duckdb")?
+    }
+    for key in [r"$ name", r#"abs($ /*c*/ "n")"#, r"($ x).field", r"$ n::INT", "? 1", "s.f(?)", r#""s"."f"(?)"#,
+        "CASE WHEN ? THEN 1 ELSE 2 END", "CAST(? AS TIMESTAMP WITH TIME ZONE)", "DATE '2025-01-01'",
+        "EXTRACT(year FROM ?)", "COLUMNS(* EXCLUDE (i))", "COLUMNS(* REPLACE (? AS i))", "t.*",
+        "INTERVAL 2 DAY", "COLUMNS(* REPLACE (1 AS x) RENAME (y AS z))",
+        "struct_pack(x:=1)", "{x: ?}.x", "sum(?) FILTER (WHERE TRUE)"] {
+        check_val_error("PIVOT t ON $key USING count(*)", "duckdb", "a nonconstant pivot key")
+    }
+}
+
+test "DuckDB PIVOT restores key scope before other clauses and aborted probes" {
+    check_utility("PIVOT t ON k IN (SELECT i FROM dates), x IN (1) USING sum(v + (SELECT 2))", "duckdb")?
+    check_val_error("PIVOT t ON k, ? USING sum(v)", "duckdb", "a nonconstant pivot key")
+    for key in ["k + (SELECT 2)", "k + (VALUES(1))", "k + (PIVOT src ON d)", "(k = ANY([1,2]))"] {
+        let sql = "PIVOT t ON $key USING sum(v)"
+        let p = ValParser { sql, t: lex(sql, "duckdb"), dialect: "duckdb" }
+        assert (try val_duck_pivot(mut p)).is_err()
+        assert p.expression_context == .Ordinary
+    }
+    let sql = "k + 1"
+    let p = ValParser { sql, t: lex(sql, "duckdb"), dialect: "duckdb", expression_context: .NoSubquery }
+    val_duck_pivot_key(mut p)?
+    assert p.expression_context == .NoSubquery && p.i == p.t.len()
+}
+
+test "DuckDB PIVOT lint accepts only unreserved bare key names" {
+    for key in ["FROM", "SELECT", "AND", "WINDOW", "PIVOT_LONGER"] {
+        let sql = "PIVOT t ON $key USING count(*)"
+        assert (try parse_sql_with_dialect(sql, "duckdb")).is_err()
+        assert (try parse_sql_input(sql, "duckdb", true)).is_err()
+        check_utility("PIVOT t ON t.$key USING count(*)", "duckdb")?
+    }
+    for key in ["ANTI", "ASOF", "BY", "TABLE"] {
+        let sql = "PIVOT t ON $key USING count(*)"
+        assert (try parse_sql_with_dialect(sql, "duckdb")).is_err()
+        assert parse_sql_input(sql, "duckdb", true)?.len() == 1
+    }
+}

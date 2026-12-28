@@ -1,14 +1,25 @@
 namespace flowscope
 
+@derive(Copy)
+priv struct RfStyleFinding {
+    priv span: Option<Span> = .None
+    priv qualified: bool = false
+    priv transition: bool = false
+}
+
 priv struct RfFindings {
     priv pending: Vec<RfTask> = []
-    priv unresolved: u64 = 0
-    priv unqualified: u64 = 0
-    priv inconsistent: u64 = 0
+    priv unresolved: Vec<(Span, Span)> = []
+    priv unqualified: Vec<Span> = []
+    priv inconsistent: Vec<RfStyleFinding> = []
+    priv reference_anchors: Map<u64, Span> = Map.new()
     priv style_edits: Vec<IssuePatchEdit> = []
-    priv keyword: bool = false
-    priv special: bool = false
-    priv quoting: bool = false
+    priv keyword: Vec<Span> = []
+    priv special: Vec<Span> = []
+    priv quoting: Vec<Span> = []
+    priv quote_messages: Map<u64, str> = []
+    priv quote_edits: Vec<RfQuoteEdit> = []
+    priv literal_names: Set<str> = []
 }
 
 priv fn rf_issue(
@@ -25,12 +36,21 @@ priv fn rf_issue(
     move issue
 }
 
+priv fn rf_style_message(doc: LintInput, finding: RfStyleFinding) -> str {
+    if doc.dialect != "generic" && finding.span is .Some(span) {
+        let raw = doc.sql[span.start..span.end]
+        let style = if finding.qualified { "Qualified" } else { "Unqualified" }
+        let tail = if finding.transition { " which is inconsistent with previous references" } else { "" }
+        return "$style reference ${rf_label(raw)} found in single table select$tail."
+    }
+    "Avoid mixing qualified and unqualified references."
+}
+
 priv fn rf_style_issues(
-    index: u64, style: RfStyle, violations: u64, move edits: Vec<IssuePatchEdit>, mut issues: Vec<Issue>
+    doc: LintInput, style: RfStyle, index: u64, violations: Vec<RfStyleFinding>, anchors: Map<u64, Span>,
+    move edits: Vec<IssuePatchEdit>, mut issues: Vec<Issue>
 ) {
-    if violations == 0 { return }
-    let message = "Avoid mixing qualified and unqualified references."
-    let report_select = style == .Consistent || edits.is_empty()
+    if violations.is_empty() && edits.is_empty() { return }
     edits.sort_by { left, right =>
         if left.span.start == right.span.start {
             left.span.end.cmp(right.span.end)
@@ -42,48 +62,101 @@ priv fn rf_style_issues(
     for edit in move edits {
         if previous == .Some(edit.span) { continue }
         previous = .Some(edit.span)
-        issues.push(rf_issue("LINT_RF_003", message, "info", index, [edit]))
+        let anchor = anchors.lookup(edit.span.start)
+        let label = if anchor is .Some(full) { full } else { edit.span }
+        let message = rf_style_message(doc, RfStyleFinding { span: .Some(label), qualified: style == .Unqualified })
+        let issue = rf_issue("LINT_RF_003", message, "info", index, [edit])
+        if anchor.is_some() { issue.span = anchor }
+        issues.push(move issue)
     }
     // Consistent mode also reports a transition for each mixed SELECT.
-    if report_select {
-        for _ in 0..violations {
-            issues.push(rf_issue("LINT_RF_003", message, "info", index, []))
+    for original in violations {
+        let finding = original
+        if original.span is .Some(at) && anchors.lookup(at.start) is .Some(full) { finding.span = .Some(full) }
+        let issue = rf_issue("LINT_RF_003", rf_style_message(doc, finding), "info", index, [])
+        issue.span = finding.span
+        if doc.source_map.track && finding.span is .Some(span) {
+            // A generated qualifier may be followed by a literal ".col".
+            // Anchor at the rendered prefix so template suppression does
+            // not relocate its diagnostic onto the literal suffix.
+            let parts = lint_literal_parts(doc, span)
+            if !parts.is_empty() && parts[0].start > span.start {
+                issue.span = .Some(Span { start: span.start, end: parts[0].start })
+            }
         }
+        issues.push(move issue)
+    }
+}
+
+// The same identifier can be reached through more than one expression
+// visitor. Emit one finding per source occurrence, with its own fix, so
+// a suppression or template boundary cannot affect an unrelated name.
+priv fn rf_name_issues(
+    code: str, message: str, severity: str, index: u64, generic: bool, move spans: Vec<Span>,
+    move edits: Vec<IssuePatchEdit>, mut issues: Vec<Issue>, messages: Map<u64, str> = []
+) {
+    if spans.is_empty() { return }
+    if generic {
+        issues.push(rf_issue(code, message, severity, index, move edits))
+        return
+    }
+    spans.sort_by_key { span => span.start }
+    let previous: Option<Span> = .None
+    let cursor: u64 = 0
+    for span in spans {
+        if previous == .Some(span) { continue }
+        previous = .Some(span)
+        let patch: Vec<IssuePatchEdit> = []
+        if cursor < edits.len() && edits[cursor].span == span {
+            patch.push(edits[cursor].clone())
+            cursor += 1
+        }
+        let issue = if messages.lookup(span.start) is .Some(description) {
+            rf_issue(code, description, severity, index, move patch)
+        } else {
+            rf_issue(code, message, severity, index, move patch)
+        }
+        issue.span = .Some(span)
+        issues.push(move issue)
     }
 }
 
 priv fn rf_finish(
-    doc: LintInput, rules: RfOptions, index: u64, span: Span, start: u64, end: u64,
+    doc: LintInput, rules: RfOptions, index: u64, start: u64, end: u64,
     move out: RfFindings, mut issues: Vec<Issue>
 ) {
-    for _ in 0..out.unresolved {
-        issues.push(rf_issue("LINT_RF_001", "Reference prefix appears unresolved from FROM/JOIN sources.",
-            "warning", index, []))
+    let generic = rules.dialect == "generic"
+    for (at, receiver) in out.unresolved {
+        let raw = if out.reference_anchors.lookup(receiver.start) is .Some(full) && !generic { full } else { receiver }
+        let message = if generic { "Reference prefix appears unresolved from FROM/JOIN sources." }
+            else { "Reference ${rf_label(doc.sql[raw.start..raw.end])} refers to table/view not found in the FROM clause or found in ancestor statement." }
+        let issue = rf_issue("LINT_RF_001", message, "warning", index, [])
+        if !generic { issue.span = .Some(at) }
+        issues.push(move issue)
     }
-    for _ in 0..out.unqualified {
-        issues.push(rf_issue("LINT_RF_002", "Use qualified references in multi-table queries.",
-            "warning", index, []))
+    for receiver in out.unqualified {
+        let at = if out.reference_anchors.lookup(receiver.start) is .Some(full) && !generic { full } else { receiver }
+        let message = if generic { "Use qualified references in multi-table queries." }
+            else { "Unqualified reference ${rf_label(doc.sql[at.start..at.end])} found in select with more than one referenced table/view." }
+        let issue = rf_issue("LINT_RF_002", message, "warning", index, [])
+        if !generic { issue.span = .Some(at) }
+        issues.push(move issue)
     }
-    rf_style_issues(index, rules.style, out.inconsistent, move out.style_edits, mut issues)
-    if out.keyword {
-        issues.push(rf_issue("LINT_RF_004", "Keyword used as identifier.", "info", index,
-            rf_keyword_edits(doc, start, end, rules)))
+    rf_style_issues(doc, rules.style, index, out.inconsistent, out.reference_anchors, move out.style_edits, mut issues)
+    let edits = if generic && !out.keyword.is_empty() { rf_keyword_edits(doc, start, end, rules) } else { [] }
+    let keyword = if generic { "Keyword used as identifier." } else { "Keywords should not be used as identifiers." }
+    rf_name_issues("LINT_RF_004", keyword, "info", index, generic, move out.keyword, move edits, mut issues)
+    let special = if generic { "Identifier contains unsupported special characters." }
+        else { "Do not use special characters in identifiers." }
+    rf_name_issues("LINT_RF_005", special, "warning", index, generic, move out.special, [], mut issues)
+    let message = if rules.prefer_quoted {
+        "Identifiers should be quoted."
+    } else if rules.prefer_keywords {
+        "Use the configured quoting style for keywords."
+    } else {
+        "Identifier quoting appears unnecessary."
     }
-    let sql = doc.sql[span.start..span.end]
-    if out.special || rf_property_key(sql, rules) {
-        issues.push(rf_issue("LINT_RF_005", "Identifier contains unsupported special characters.",
-            "warning", index, []))
-    }
-    let spark = rf_spark_options(sql, rules)
-    if out.quoting || spark {
-        let edits = rf_quote_edits(doc.sql, span, rules, spark)
-        if out.quoting || !edits.is_empty() {
-            let message = if rules.prefer_quoted {
-                "Identifiers should be quoted."
-            } else {
-                "Identifier quoting appears unnecessary."
-            }
-            issues.push(rf_issue("LINT_RF_006", message, "info", index, edits))
-        }
-    }
+    rf_name_issues("LINT_RF_006", message, "info", index, generic,
+                   move out.quoting, rf_quote_edits(doc, start, end, move out.quote_edits, out.literal_names),
+                   mut issues, out.quote_messages)
 }

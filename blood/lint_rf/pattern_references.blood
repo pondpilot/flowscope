@@ -1,0 +1,66 @@
+namespace flowscope
+
+// Pattern variables are local to MATCH_RECOGNIZE. The expression
+// grammar gives the extent of the keys, measure inputs and predicates.
+// Only the names take part in RF04–06, never the pattern operators.
+priv fn rf_match_columns(
+    doc: LintInput, open: u64, close: u64, rules: RfOptions, mut block: RfBlock, mut out: RfFindings
+) {
+    if block.scope.names == .None { return }
+    let t = doc.tokens
+    let depth = t[open].depth + 1
+    let p = ValParser { t: t.view_of()[..close], sql: doc.sql, dialect: rules.dialect, i: open + 1 }
+    if val_pair(mut p, "PARTITION", "BY") {
+        let first = p.i
+        if (try val_expr_list(mut p)).is_err() { return }
+        rf_add(mut block, first, p.i, .Expressions)
+    }
+    if val_pair(mut p, "ORDER", "BY") {
+        let first = p.i
+        if (try val_order_list(mut p)).is_err() { return }
+        rf_add(mut block, first, p.i, .Expressions)
+    }
+    if val_take(mut p, "MEASURES") {
+        loop {
+            let first = p.i
+            if (val_key(p) is "FINAL" | "RUNNING") && val_next(p) != "AS" {
+                first += 1
+                if rules.dialect != "trino" { p.i += 1 }
+            }
+            if (try val_expr(mut p)).is_err() { return }
+            rf_add(mut block, first, p.i, .Expressions)
+            let _ = val_take(mut p, "AS")
+            if p.i >= close || !t[p.i].ident() { return }
+            rf_candidate(t[p.i], .ColumnAlias, rules, mut out)
+            p.i += 1
+            if !val_take(mut p, ",") { break }
+        }
+    }
+    let pattern = rf_next_keyword(t, p.i, close, depth, "PATTERN")
+    if pattern + 1 >= close || t[pattern + 1].text != "(" { return }
+    for i in p.i..pattern {
+        if !t[i].word("TO") || i + 1 >= pattern || t[i + 1].word("NEXT") { continue }
+        let name = if i + 2 < pattern && (t[i + 1].upper is "FIRST" | "LAST") { i + 2 } else { i + 1 }
+        if t[name].ident() { rf_candidate(t[name], .Other, rules, mut out) }
+    }
+    let stop = rf_close(t, pattern + 1, close)
+    for i in pattern + 2..stop {
+        if t[i].ident() && !(t[i].word("PERMUTE") && i + 1 < stop && t[i + 1].text == "(") {
+            rf_candidate(t[i], .Other, rules, mut out)
+        }
+    }
+    let define = rf_next_keyword(t, stop + 1, close, depth, "DEFINE")
+    let subset = rf_next_keyword(t, stop + 1, define, depth, "SUBSET")
+    for i in subset + 1..define {
+        if t[i].ident() { rf_candidate(t[i], .Other, rules, mut out) }
+    }
+    p.i = define + 1
+    while p.i + 1 < close && t[p.i].ident() && t[p.i + 1].word("AS") {
+        rf_candidate(t[p.i], .Other, rules, mut out)
+        p.i += 2
+        let first = p.i
+        if (try val_expr(mut p)).is_err() { return }
+        rf_add(mut block, first, p.i, .Expressions)
+        if !val_take(mut p, ",") { break }
+    }
+}

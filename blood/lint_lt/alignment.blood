@@ -1,0 +1,295 @@
+namespace flowscope
+
+// One group per SELECT or table definition. Within a group, align the
+// first occurrence on each physical line, then the second, and so on.
+@derive(Copy)
+priv struct LtAlignScope {
+    group: u64
+    depth: u64
+    first: u64
+    table: bool = false
+    relations: bool = false
+    row: u64 = 0
+    slot: u64 = 0
+    aliases: u64 = 0
+}
+
+// No physical line can contain more operator columns than source
+// bytes. Reserve the subsequent ordinals for alias columns.
+priv const LT_ALIAS_SLOT: u64 = MAX_SOURCE_BYTES
+
+priv struct LtAlignCell {
+    group: u64
+    slot: u64
+    row: u64
+    gap: Span
+    table: bool
+    original: u64 = 0
+    trigger: Option<u64> = .None
+    width: u64 = 0
+    placed: u64 = 0
+    previous: Option<u64> = .None
+}
+
+priv fn lt_alias_here(tokens: [Token], i: u64, scope: LtAlignScope, config: LtSpacing) -> bool {
+    if i <= scope.first || (!config.align_alias && !config.align_alias_operator) { return false }
+    if scope.relations && !config.align_relations { return false }
+    let t = tokens[i]
+    if t.word("AS") { return i + 1 < tokens.len() && (tokens[i + 1].ident() || tokens[i + 1].kind == "string") }
+    if config.align_alias_operator && t.text == "=" && !scope.relations {
+        return i == scope.first + 1 && (tokens[scope.first].ident() || tokens[scope.first].kind == "string")
+    }
+    config.align_alias && lt_implicit_alias(tokens, i, scope.relations)
+}
+
+// An implicit alias terminates its expression. A qualified name, operand
+// following an operator, or the END of a CASE is not an alias.
+priv fn lt_implicit_alias(tokens: [Token], i: u64, relations: bool = false) -> bool {
+    if i == 0 || i >= tokens.len() { return false }
+    let t = tokens[i]
+    if !t.ident() || (t.upper is "END" | "NULL" | "AS" | "ASC" | "DESC" | "THEN" | "ELSE" |
+        "TRUE" | "FALSE" | "DISTINCT" | "ALL" | "AND" | "OR" | "ON" | "USING") { return false }
+    if i + 1 < tokens.len() && tokens[i + 1].depth >= t.depth && tokens[i + 1].text != "," &&
+        !lt_target_boundary(tokens[i + 1]) && !(relations && (lt_join_modifier(tokens[i + 1].upper) ||
+            (tokens[i + 1].upper is "JOIN" | "ON" | "USING"))) {
+        return false
+    }
+    let prev = tokens[i - 1]
+    if prev.kind == "operator" || (prev.upper is "." | "(" | "AS" | "AND" | "OR" | "NOT" | "IS" | "IN" |
+        "WHEN" | "THEN" | "ELSE" | "LIKE" | "BETWEEN" | "COLLATE" | "OVER" | "INTERVAL" | "DISTINCT" | "ALL") {
+        return false
+    }
+    prev.ident() || prev.kind == "number" || prev.kind == "string" || (prev.text is ")" | "]")
+}
+
+priv fn lt_relation_alias(tokens: [Token], body: u64, end: u64) -> u64 {
+    if body + 1 >= end || !tokens[end - 1].ident() { return end }
+    if body + 2 < end && tokens[end - 2].word("AS") { return end - 2 }
+    if lt_implicit_alias(tokens, end - 1, true) { end - 1 } else { end }
+}
+
+priv fn lt_align_slot(tokens: [Token], i: u64, dialect: str, config: LtSpacing, mut scope: LtAlignScope) -> Option<u64> {
+    let t = tokens[i]
+    if t.text == "," || (!scope.table && (t.upper is "FROM" | "JOIN")) {
+        if t.text != "," { scope.relations = true }
+        scope.first = i + 1
+        return .None
+    }
+    if i <= scope.first { return .None }
+    if scope.table {
+        if tokens[scope.first].upper is "PRIMARY" | "UNIQUE" | "CONSTRAINT" | "FOREIGN" | "CHECK" { return .None }
+        if i == scope.first + 1 { return if config.align_types && t.ident() { .Some(0) } else { .None } }
+        if !config.align_constraints || !(t.upper is "PRIMARY" | "UNIQUE" | "REFERENCES" | "DEFAULT" |
+            "CHECK" | "NOT" | "NULL" | "CONSTRAINT" | "COLLATE" | "GENERATED") { return .None }
+        if t.word("NULL") && (tokens[i - 1].upper is "NOT" | "DEFAULT") { return .None }
+    } else if lt_alias_here(tokens, i, scope, config) {
+        // Alias columns follow the operators in the projection.
+        scope.aliases += 1
+        return .Some(LT_ALIAS_SLOT + scope.aliases)
+    } else if !config.align_operators || !(lt_binary(t.text) || (t.upper is "*" | "AND" | "OR")) ||
+        !lt_infix_operator(tokens, i, dialect) { return .None }
+    scope.slot += 1
+    .Some(scope.slot)
+}
+
+priv fn lt_align_cells(sql: str, tokens: [Token], dialect: str, config: LtSpacing) -> Vec<LtAlignCell> {
+    let cells: Vec<LtAlignCell> = []
+    let scopes: Vec<LtAlignScope> = []
+    let row: u64 = 0
+    let create = false
+    let table = false
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        let lower: u64 = if i == 0 { 0 } else { tokens[i - 1].start }
+        if std.bytes.rfind_byte(sql[lower..t.start], '\n') is .Some(at) { row = lower + at + 1 }
+        while !scopes.is_empty() && scopes[scopes.len() - 1].depth > t.depth { scopes.truncate(scopes.len() - 1) }
+        if t.text == ";" {
+            scopes.clear()
+            create = false
+            table = false
+            continue
+        }
+        if t.word("CREATE") && (config.align_types || config.align_constraints) { create = true }
+        if create && t.word("TABLE") { table = true }
+        if table && t.text == "(" {
+            scopes.push(LtAlignScope { group: i, depth: t.depth + 1, first: i + 1, table: true })
+            table = false
+            create = false
+            continue
+        }
+        if t.word("SELECT") {
+            if !scopes.is_empty() && scopes[scopes.len() - 1].depth == t.depth { scopes.truncate(scopes.len() - 1) }
+            scopes.push(LtAlignScope { group: i, depth: t.depth, first: i + 1 })
+            table = false
+            create = false
+            continue
+        }
+        if scopes.is_empty() { continue }
+        let n = scopes.len() - 1
+        if scopes[n].depth != t.depth { continue }
+        if !scopes[n].table && ((!t.word("FROM") && lt_target_boundary(t)) ||
+            (t.word("FROM") && !config.align_relations && !config.align_operators)) {
+            scopes.truncate(scopes.len() - 1)
+            continue
+        }
+        if scopes[n].row != row {
+            scopes[n].row = row
+            scopes[n].slot = 0
+            scopes[n].aliases = 0
+        }
+        let .Some(slot) = lt_align_slot(tokens, i, dialect, config, mut scopes[n]) else { continue }
+        let gap = Span { start: tokens[i - 1].end, end: t.start }
+        if gap.start < row || !lt_whitespace(sql[gap.start..gap.end]) { continue }
+        cells.push(LtAlignCell { group: scopes[n].group, slot, row, gap, table: scopes[n].table })
+    }
+    move cells
+}
+
+priv fn lt_visual_width(text: str, start: u64, config: LtSpacing) -> u64 {
+    let column = start
+    for ch in text.chars() {
+        if ch == '\t' { column += config.tab_size - column % config.tab_size }
+        else { column += 1 }
+    }
+    column
+}
+
+priv fn lt_align_width(text: str, start: u64, config: LtSpacing) -> u64 {
+    if !config.generated_width || !text.contains("{{") { return lt_visual_width(text, start, config) }
+    let column = start
+    let cursor: u64 = 0
+    for tag in lt_template_spans(text, 0, text.len()) {
+        let body = text[tag.start..tag.end]
+        if !body.starts_with("{{") || !body.ends_with("}}") { continue }
+        let value = body[2..body.len() - 2].trim_view()
+        if value.len() < 2 || !(value.byte(0) == '\'' || value.byte(0) == '"') ||
+            value.byte(0) != value.byte(value.len() - 1) { continue }
+        column = lt_visual_width(text[cursor..tag.start], column, config)
+        column = lt_visual_width(value[1..value.len() - 1], column, config)
+        cursor = tag.end
+    }
+    lt_visual_width(text[cursor..], column, config)
+}
+
+// Measure a field after ordinary LT01 corrections. Later columns start at
+// the previous aligned position, so a change to a type name or operator
+// cannot leave the following constraints one pass behind.
+priv fn lt_measure_cells(sql: str, config: LtSpacing, gaps: [LtGap], mut cells: Vec<LtAlignCell>) {
+    let cursor: u64 = 0
+    for i in 0..cells.len() {
+        let start = cells[i].row
+        let end = cells[i].gap.start
+        // The diagnostic compares the original code positions. Only the
+        // patch should take earlier column and spacing corrections into account.
+        cells[i].original = if i > 0 && cells[i - 1].row == start {
+            lt_align_width(sql[cells[i - 1].gap.start..end], cells[i - 1].original, config)
+        } else { lt_align_width(sql[start..end], 0, config) }
+        if i > 0 && cells[i - 1].row == start && cells[i - 1].group == cells[i].group &&
+            cells[i - 1].slot < cells[i].slot {
+            start = cells[i - 1].gap.end
+            cells[i].previous = .Some(i - 1)
+        }
+        let width: u64 = 0
+        while cursor < gaps.len() && gaps[cursor].span.start < end {
+            let edit = gaps[cursor]
+            cursor += 1
+            if edit.span.start < start || edit.span.end > end { continue }
+            let .Some(text) = edit.replacement else { continue }
+            cells[i].trigger = .Some(edit.span.end)
+            width = lt_align_width(sql[start..edit.span.start], width, config)
+            width = lt_visual_width(text, width, config)
+            start = edit.span.end
+        }
+        cells[i].width = lt_align_width(sql[start..end], width, config)
+    }
+}
+
+priv fn lt_padding(target: u64, width: u64, tabs: bool, size: u64) -> u64 {
+    if tabs { target / size - width / size + 1 } else { target - width + 1 }
+}
+
+priv fn lt_alignment(doc: LintInput, tokens: [Token], start: u64, end: u64, config: LtSpacing,
+                     mut gaps: Vec<LtGap>, mut dependent: Vec<LtDependent>) {
+    let sql = doc.sql
+    let cells = if lt_template(sql[start..end]) {
+        let masked = lt_wrap_tokens(sql[start..end], doc.dialect, start, [])
+        masked.retain { token => token.kind != "comment" }
+        for token in mut masked {
+            token.start += start
+            token.end += start
+        }
+        lt_align_cells(sql, masked, doc.dialect, config)
+    } else { lt_align_cells(sql, tokens, doc.dialect, config) }
+    if cells.len() < 2 { return }
+    gaps.sort_by_key { gap => gap.span.start }
+    lt_measure_cells(sql, config, gaps, mut cells)
+    let order: Vec<u64> = []
+    for i in 0..cells.len() { order.push(i) }
+    order.sort_by { a, b =>
+        if cells[a].group == cells[b].group { cells[a].slot.cmp(cells[b].slot) }
+        else { cells[a].group.cmp(cells[b].group) }
+    }
+    let aligned: Set<u64> = []
+    let edits: Vec<LtGap> = []
+    let budget: u64 = MAX_SOURCE_BYTES - std.num.min(sql.len(), MAX_SOURCE_BYTES)
+    let first: u64 = 0
+    while first < order.len() {
+        let group = cells[order[first]].group
+        let slot = cells[order[first]].slot
+        let limit = first
+        let widest = order[first]
+        let longest = order[first]
+        while limit < order.len() {
+            let index = order[limit]
+            if cells[index].group != group || cells[index].slot != slot { break }
+            if cells[index].previous is .Some(prev) {
+                cells[index].width += cells[prev].placed
+                if cells[index].trigger.is_none() { cells[index].trigger = cells[prev].trigger }
+            }
+            if cells[index].original > cells[widest].original { widest = index }
+            if cells[index].width > cells[longest].width { longest = index }
+            limit += 1
+        }
+        let kind: LtGapKind = if slot > LT_ALIAS_SLOT {
+            if config.align_alias_operator { .AliasOperator } else { .Alias }
+        } else if slot == 0 { .Type }
+        else if cells[order[first]].table { .Constraint }
+        else { .Binary }
+        let raw_target = cells[widest].original
+        let target = cells[longest].width
+        let trigger = if target < raw_target { cells[widest].trigger } else { cells[longest].trigger }
+        let tabs = config.tabs && limit > first + 1
+        let position = if tabs { (target / config.tab_size + 1) * config.tab_size } else { target + 1 }
+        for j in first..limit {
+            let index = order[j]
+            cells[index].placed = position
+            if limit == first + 1 { continue }
+            let gap = cells[index].gap
+            let width = cells[index].width
+            let count = lt_padding(target, width, tabs, config.tab_size)
+            let expected = lt_padding(raw_target, cells[index].original, tabs, config.tab_size)
+            let raw = sql[gap.start..gap.end]
+            let correct = raw.len() == expected && !raw.contains(if tabs { " " } else { "\t" })
+            let _ = aligned.insert(gap.start)
+            if cells[index].trigger.is_none() { cells[index].trigger = trigger }
+            if count > budget {
+                if !correct { edits.push(LtGap { span: gap, kind }) }
+                continue
+            }
+            let padding = if tabs { "\t".repeat(count) } else { " ".repeat(count) }
+            if padding == raw || (config.report_alias && slot > LT_ALIAS_SLOT) {
+                if !correct { edits.push(LtGap { span: gap, kind }) }
+            } else if correct && cells[index].trigger is .Some(owner) {
+                budget -= count
+                dependent.push(LtDependent { trigger: owner, edit: IssuePatchEdit { span: gap, replacement: move padding } })
+            } else {
+                budget -= count
+                cells[index].trigger = .Some(gap.end)
+                edits.push(LtGap { span: gap, kind, replacement: .Some(move padding) })
+            }
+        }
+        first = limit
+    }
+    gaps.retain { gap => !aligned.contains(gap.span.start) }
+    gaps.append_move(move edits)
+}

@@ -1,0 +1,132 @@
+namespace flowscope
+
+// Utility commands have relation and parameter slots even without a
+// top-level SELECT. A prepared statement has a name followed by argument
+// types, whereas EXECUTE takes values.
+priv fn cp_redshift_command(t: [Token], mut words: Map<u64, CpWord>) {
+    if t.len() < 2 { return }
+    let head = t[0].upper
+    let kind = t[1].upper
+    let i: u64 = 1
+    match head {
+        "ATTACH" | "DETACH" if (kind is "MASKING" | "RLS") && val_at(t, 2) == "POLICY" =>
+            cp_redshift_policy_binding(t, mut words),
+        "ANALYZE" | "ANALYSE" | "COPY" => {
+            if head != "COPY" && (kind == "VERBOSE" || (kind == "COMPRESSION" && t.len() > 2 && t[2].ident())) {
+                words.insert(t[i].start, .Keyword)
+                i += 1
+            }
+            i = cp_object_name(t, i, .Identifier, mut words)
+            if val_at(t, i) == "(" {
+                let _ = cp_name_list(t, i + 1, mut words)
+                i = cp_group_end(t, i)
+            }
+            if head == "COPY" && val_at(t, i) == "FROM" { cp_mark_words(t[i..], .Keyword, mut words) }
+        },
+        "LOCK" => {
+            if kind == "TABLE" { i += 1 }
+            let _ = cp_name_list(t, i, mut words)
+        },
+        "VACUUM" => {
+            if kind is "FULL" | "REINDEX" | "RECLUSTER" { i += 1 }
+            else if (kind is "DELETE" | "SORT") && val_at(t, 2) == "ONLY" { i += 2 }
+            cp_mark_words(t[..i], .Keyword, mut words)
+            if val_at(t, i) != "TO" { let _ = cp_object_name(t, i, .Identifier, mut words) }
+        },
+        "SHOW" => {
+            if (kind is "TABLE" | "MODEL") && val_at(t, 2) != "ALL" { i = 2 }
+            else if (kind is "COLUMNS" | "TABLES" | "SCHEMAS") && val_at(t, 2) == "FROM" {
+                i = if val_at(t, 3) is "TABLE" | "SCHEMA" | "DATABASE" { 4 } else { 3 }
+            } else if !(kind is "ALL" | "DATABASES" | "TABLES" | "SCHEMAS" | "PRIVILEGES" |
+                "DATASHARES" | "MODEL") { words.insert(t[i].start, .Protected) }
+            if i > 1 { let _ = cp_object_name(t, i, .Identifier, mut words) }
+        },
+        "PREPARE" | "EXECUTE" | "DECLARE" => {
+            i = cp_object_name(t, i, .Identifier, mut words)
+            if head == "PREPARE" {
+                i = cp_signature(t, i, "redshift", mut words)
+                if val_at(t, i) == "AS" { cp_query_names(t[i + 1..], "redshift", mut words) }
+            } else if head == "EXECUTE" && val_at(t, i) == "(" {
+                cp_ddl_expression(t, i + 1, cp_group_end(t, i), "redshift", mut words)
+            } else if head == "DECLARE" && val_at(t, i) == "CURSOR" && val_at(t, i + 1) == "FOR" {
+                cp_query_names(t[i + 2..], "redshift", mut words)
+            }
+        },
+        "CLOSE" | "DEALLOCATE" if kind != "ALL" => {
+            let _ = cp_object_name(t, if kind == "PREPARE" { 2 } else { 1 }, .Identifier, mut words)
+        },
+        _ => (),
+    }
+}
+
+// EXCLUDE following a projection can begin a column list, while
+// SELECT EXCLUDE(x) and SELECT x AS EXCLUDE have ordinary names.
+priv fn cp_redshift_exclude(t: [Token], i: u64) -> bool {
+    if i == 0 || i + 1 >= t.len() { return false }
+    let prev = t[i - 1]
+    if cp_expression_boundary(prev.upper) && !prev.word("END") { return false }
+    if prev.upper is "TABLE" | "WITH" | "RECURSIVE" { return false }
+    if t[i + 1].upper is "LEFT" | "RIGHT" | "INNER" | "CROSS" | "FULL" { return false }
+    if (prev.upper is "ROW" | "FOLLOWING" | "PRECEDING") &&
+        (t[i + 1].upper is "CURRENT" | "GROUP" | "TIES" | "NO") { return false }
+    if !prev.ident() && !(prev.kind is "number" | "string") && !(prev.text is ")" | "]" | "*") { return false }
+    t[i + 1].text == "(" || (t[i + 1].ident() && !cp_expression_boundary(t[i + 1].upper))
+}
+
+priv fn cp_redshift_statement(t: [Token], bit: u64, mut words: Map<u64, CpWord>) {
+    let head = t[0].upper
+    cp_redshift_command(t, mut words)
+    let brackets: u64 = 0
+    let roles: Vec<CpRole> = []
+    for i in 0..t.len() {
+        let key = t[i].upper
+        if key == "[" { brackets += 1; continue }
+        if key == "]" && brackets > 0 { brackets -= 1; continue }
+        if t[i].kind != "word" { continue }
+        let next = val_at(t, i + 1)
+        let prev = if i > 0 { t[i - 1].upper } else { "" }
+        if prev == "." {
+            if (rf_keyword_mask(RF_KEYWORDS, key) & (bit << 32)) != 0 {
+                words.insert(t[i].start, .Protected)
+            } else if i > 1 && t[i - 2].text == "]" {
+                // SUPER field paths can be case-sensitive. Report their
+                // spelling without rewriting a key in semi-structured data.
+                let _ = cp_object_name(t, i, .ReadOnlyName, mut words)
+            }
+            continue
+        }
+        if key == "MAX" && !(next is "." | "(") && !words.contains(t[i].start) {
+            // The unqualified operand is a max_literal, including in
+            // MAX(max). Relation, alias and column slots still take names.
+            if roles.is_empty() { roles = cp_identifier_roles(t, "redshift", words) }
+            if roles[i] == .Reference || prev == "HAVING" { words.insert(t[i].start, .Protected) }
+        } else if head == "UNLOAD" && (key is "TRUE" | "FALSE" | "NULL") {
+            words.insert(t[i].start, .Keyword)
+        } else if head == "UNLOAD" && key == "PARTITION" && next == "BY" && val_at(t, i + 2) == "(" {
+            let _ = cp_name_list(t, i + 3, mut words)
+        } else if head == "MERGE" && key == "REMOVE" && next == "DUPLICATES" {
+            cp_mark_words(t[i..i + 2], .Keyword, mut words)
+        } else if head == "MERGE" && key == "INSERT" && prev == "THEN" {
+            if next == "(" { let _ = cp_name_list(t, i + 2, mut words) }
+        } else if key == "INTO" && (head is "SELECT" | "WITH" | "DECLARE" | "PREPARE") {
+            let p = ValParser { t, i: i + 1, dialect: "redshift", sql: "" }
+            val_into_table_prefix(mut p)
+            cp_mark_words(t[i..p.i], .Keyword, mut words)
+            let _ = cp_object_name(t, p.i, .Identifier, mut words)
+        } else if key == "APPROXIMATE" && (next is "COUNT" | "PERCENTILE_DISC") && val_at(t, i + 2) == "(" {
+            words.insert(t[i].start, .Keyword)
+        } else if key == "CONVERT" && next == "(" && !words.contains(t[i].start) {
+            words.insert(t[i].start, .Keyword)
+        } else if key == "EXCLUDE" && cp_redshift_exclude(t, i) {
+            words.insert(t[i].start, .Keyword)
+            let _ = cp_name_list(t, if next == "(" { i + 2 } else { i + 1 }, mut words)
+        } else if key == "UNPIVOT" && (prev is "," | "FROM" | "JOIN") && i + 1 < t.len() && t[i + 1].ident() {
+            words.insert(t[i].start, .Keyword)
+            let _ = cp_object_name(t, i + 1, .Identifier, mut words)
+        } else if key == "AT" && i >= 2 && t[i - 2].word("AS") && i + 1 < t.len() && t[i + 1].ident() {
+            words.insert(t[i].start, .Keyword)
+            words.insert(t[i - 1].start, .Identifier)
+            words.insert(t[i + 1].start, .Identifier)
+        } else if brackets > 0 { cp_expression_names(t, i, i + 1, "redshift", mut words) }
+    }
+}

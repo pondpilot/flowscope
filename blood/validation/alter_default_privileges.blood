@@ -1,0 +1,34 @@
+namespace flowscope
+
+// ALTER DEFAULT PRIVILEGES grants on object classes, not concrete objects.
+// The privilege list and grantees follow the ordinary GRANT syntax.
+priv fn val_alter_default_privileges(mut p: ValParser) fails { ValError } {
+    if val_take(mut p, "FOR") {
+        if p.dialect == "materialize" && val_take(mut p, "ALL") { val_need(mut p, "ROLES")? }
+        else {
+            if !val_take(mut p, "USER") { val_need(mut p, "ROLE")? }
+            val_ddl_ident_list(mut p)?
+        }
+    }
+    if val_pair(mut p, "IN", "SCHEMA") { val_ddl_ident_list(mut p)? }
+    else if p.dialect == "materialize" && val_pair(mut p, "IN", "DATABASE") { val_name(mut p)? }
+    let revoke = val_take(mut p, "REVOKE")
+    if revoke { let _ = val_triple(mut p, "GRANT", "OPTION", "FOR") }
+    else { val_need(mut p, "GRANT")? }
+    val_privilege_list(mut p)?
+    val_need(mut p, "ON")?
+    if (val_key(p) is "TABLES" | "FUNCTIONS" | "ROUTINES") || (p.dialect == "redshift" && val_matches(p, "PROCEDURES")) ||
+        (p.dialect == "materialize" && (val_key(p) is "CONNECTIONS" | "SECRETS" | "DATABASES" | "CLUSTERS")) ||
+        (val_in_family(p, "postgres") && (val_key(p) is "TYPES" | "SEQUENCES" | "SCHEMAS" | "LARGE")) {
+        if val_take(mut p, "LARGE") { val_need(mut p, "OBJECTS")? }
+        else { p.i += 1 }
+    } else { fail val_expected(p, "object class") }
+    if revoke { val_need(mut p, "FROM")? } else { val_need(mut p, "TO")? }
+    val_grantees(mut p, revoke)?
+    if revoke {
+        if !val_take(mut p, "CASCADE") { let _ = val_take(mut p, "RESTRICT") }
+    } else if val_take(mut p, "WITH") {
+        val_need(mut p, "GRANT")?
+        val_need(mut p, "OPTION")?
+    }
+}

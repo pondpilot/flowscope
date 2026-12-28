@@ -19,6 +19,8 @@ test('the distribution runs native analysis and serves the matching web build', 
   const notices = await (await request('/NOTICE.txt')).text();
   assert.match(notices, /Copyright \(c\) 2026 Anomaly/);
   assert.match(notices, /UNICODE LICENSE V3/);
+  assert.match(notices, /Copyright \(c\) 2026 Toby Mao/);
+  assert.match(notices, /Copyright \(c\) 2018-2026 Alan Cruickshank/);
   assert.equal(
     await (await request('/LICENSE-app.txt')).text(),
     readFileSync(new URL('../../app/LICENSE', import.meta.url), 'utf8')

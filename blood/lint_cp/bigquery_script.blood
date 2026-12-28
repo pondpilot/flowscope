@@ -1,0 +1,69 @@
+namespace flowscope
+
+// A BigQuery procedure and its nested blocks share one source statement.
+// Resolve the SQL inside them without restarting the document's style or
+// treating variables like the option names of the outer DDL.
+priv fn cp_bigquery_script(t: [Token], mut words: Map<u64, CpWord>) {
+    let start: u64 = 0
+    while start < t.len() {
+        let end = start
+        while end < t.len() && t[end].upper != ";" { end += 1 }
+        if end > start { cp_bigquery_body(t[start..end], start > 0, mut words) }
+        start = end + 1
+    }
+}
+
+priv fn cp_bigquery_body(t: [Token], nested: bool, mut words: Map<u64, CpWord>) {
+    for i in 0..t.len() {
+        if t[i].kind != "word" || (i > 0 && t[i - 1].text == ".") { continue }
+        let key = t[i].upper
+        let next = val_at(t, i + 1)
+        if key == "SELECT" && t[i].depth == 0 {
+            cp_query_names(t[i..], "bigquery", mut words)
+            return
+        }
+        if t[i].depth != 0 || (i > 0 && !(t[i - 1].upper is "BEGIN" | "THEN" | "ELSE" | "DO" | "LOOP" | ":")) {
+            continue
+        }
+        if (key is "CREATE" | "DROP" | "ALTER") && (nested || i > 0) {
+            cp_schema_header(t[i..], "bigquery", mut words)
+            cp_bigquery_ddl(t[i..], mut words)
+        } else if key == "IF" || key == "WHILE" {
+            let p = ValParser { t, i: i + 1, dialect: "bigquery", sql: "" }
+            if (try val_expr(mut p)).is_ok() {
+                cp_ddl_expression(t, i + 1, p.i, "bigquery", mut words)
+            }
+        } else if key == "FOR" && val_at(t, i + 2) == "IN" && val_at(t, i + 3) == "(" {
+            words.insert(t[i].start, .Keyword)
+            words.insert(t[i + 1].start, .Identifier)
+            words.insert(t[i + 2].start, .Keyword)
+            let end = cp_group_end(t, i + 3)
+            if end > i + 4 { cp_query_names(t[i + 4..end - 1], "bigquery", mut words) }
+        } else if key is "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "WITH" {
+            cp_query_names(t[i..], "bigquery", mut words)
+            if key == "INSERT" {
+                for j in i + 1..t.len() {
+                    if t[j].depth == 0 && t[j].word("VALUES") && val_at(t, j + 1) == "(" {
+                        cp_ddl_expression(t, j + 2, t.len(), "bigquery", mut words)
+                        break
+                    }
+                }
+            }
+            return
+        } else if key == "SET" || key == "ASSERT" || (key == "EXECUTE" && next == "IMMEDIATE") {
+            let expr = if key == "EXECUTE" { i + 2 } else { i + 1 }
+            cp_mark_words(t[i..expr], .Keyword, mut words)
+            for j in expr..t.len() {
+                if t[j].word("SELECT") {
+                    cp_query_names(t[j..], "bigquery", mut words)
+                    break
+                }
+                if key == "EXECUTE" && (t[j].upper is "INTO" | "USING") && t[j].depth == 0 {
+                    words.insert(t[j].start, .Keyword)
+                }
+            }
+            cp_ddl_expression(t, expr, t.len(), "bigquery", mut words)
+            return
+        }
+    }
+}

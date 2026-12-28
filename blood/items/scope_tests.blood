@@ -1,0 +1,465 @@
+namespace flowscope
+
+priv fn items_scoped(dialect: str, marked: str) -> CompletionItemsResult {
+    let request = completion_test_request(marked)
+    request.dialect = dialect.clone()
+    request.schema = .Some(SchemaMetadata {
+        default_catalog: .Some("main"), default_schema: .Some("public"),
+        tables: [
+            SchemaTable { catalog: .Some("main"), schema: .Some("public"), name: "users", columns: [
+                ColumnSchema { name: "id", data_type: .Some("int") },
+                ColumnSchema { name: "email", data_type: .Some("text") },
+            ] },
+            SchemaTable { catalog: .Some("main"), schema: .Some("public"), name: "orders", columns: [
+                ColumnSchema { name: "id", data_type: .Some("int") },
+                ColumnSchema { name: "total", data_type: .Some("int") },
+            ] },
+            SchemaTable { catalog: .Some("audit"), schema: .Some("public"), name: "events", columns: [
+                ColumnSchema { name: "event_id", data_type: .Some("int") },
+            ] },
+            SchemaTable { catalog: .Some("main"), schema: .Some("archive"), name: "users", columns: [
+                ColumnSchema { name: "legacy", data_type: .Some("text") },
+            ] },
+        ],
+    })
+    completion_items(request)
+}
+
+priv fn items_scoped_names(dialect: str, marked: str) -> Vec<str> {
+    items_scoped(dialect, marked).items.map { item => item.insert_text.clone() }
+}
+
+test "completion scopes qualified names by catalog and preserves quoted aliases" {
+    for (dialect, sql) in [
+        ("postgres", "SELECT u.| FROM public.users /*latest*/ AS u"),
+        ("postgres", "SELECT id.| FROM users id"),
+        ("postgres", "SELECT name.| FROM users name"),
+        ("postgres", "SELECT users.| FROM public.users"),
+        ("postgres", "SELECT \"User Alias\".| FROM public.users AS \"User Alias\""),
+        ("mysql", "SELECT `user alias`.| FROM public.users AS `user alias`"),
+        ("mssql", "SELECT [user alias].| FROM public.users AS [user alias]"),
+        ("bigquery", "SELECT u.| FROM `main.public.users` u"),
+        ("postgres", "SELECT u./* comment */e| FROM users u"),
+        ("postgres", "SELECT COUNT(u.| FROM users u"),
+        ("postgres", "SELECT COALESCE(u.|, FROM users u"),
+    ] {
+        assert items_scoped_names(dialect, sql) == ["email", "id"]
+    }
+    assert items_scoped_names("postgres", "SELECT main.archive.users.|") == ["legacy"]
+    assert items_scoped_names("postgres", "SELECT archive.users.|") == ["legacy"]
+    assert items_scoped_names("postgres", "SELECT * FROM main.public.|") == ["orders", "users"]
+    assert items_scoped_names("postgres", "SELECT * FROM audit.public.|") == ["events"]
+    assert items_scoped_names("postgres", "SELECT unknown.| FROM users").is_empty()
+    let joined = "SELECT * FROM main.public.users JOIN main.archive.users ON"
+    assert items_scoped_names("generic", "$joined main.public.users.id = main.archive.users.|") == ["legacy"]
+    assert items_scoped_names("generic", "$joined main.public.users.| = main.archive.users.legacy") == ["email", "id"]
+}
+
+test "completion resumes the source list after a JOIN predicate" {
+    let join = "SELECT * FROM users u JOIN orders o ON"
+    for sql in [
+        "$join (u.id = o.id), public.or|ders AS more",
+        "WITH q AS ($join u.id = o.id, users AS v, public.or|ders AS more) SELECT * FROM q",
+    ] {
+        let result = items_scoped("postgres", sql)
+        assert result.clause == "from"
+        assert result.items[0].kind == "schemaTable" && result.items[0].insert_text == "orders"
+    }
+    for sql in ["$join COALESCE(u.id, o.|)", "$join ARRAY[u.id, o.|] = ARRAY[1,2]"] {
+        let result = items_scoped("postgres", sql)
+        assert result.clause == "on"
+        assert result.items.map { item => item.insert_text.clone() } == ["id", "total"]
+    }
+}
+
+test "completion projects the first SELECT through a wrapper around a set query" {
+    let inner = "(SELECT id AS exposed FROM users UNION ALL SELECT total AS hidden FROM orders) ORDER BY exposed"
+    for sql in ["WITH q AS ($inner) SELECT q.| FROM q", "SELECT q.| FROM ($inner) AS q"] {
+        assert items_scoped_names("generic", sql) == ["exposed"]
+    }
+}
+
+test "completion uses only bindings visible in the current join condition" {
+    let join = "users u JOIN orders o ON"
+    let later = "JOIN audit.public.events e ON e.event_id=u.id"
+    assert items_scoped_names("postgres", "SELECT * FROM $join e.| $later").is_empty()
+    assert items_scoped_names("postgres", "SELECT * FROM $join o.| $later") == ["id", "total"]
+    assert items_scoped_names("postgres", "SELECT e.| FROM $join u.id=o.id $later") == ["event_id"]
+    let mixed = "SELECT * FROM users u, orders o JOIN audit.public.events e ON u.|"
+    assert items_scoped_names("postgres", mixed).is_empty()
+    assert items_scoped_names("sqlite", mixed) == ["email", "id"]
+    let outer = "SELECT * FROM users u JOIN"
+    assert items_scoped_names("postgres", "$outer (SELECT u.|) x ON true").is_empty()
+    assert items_scoped_names("postgres", "$outer LATERAL (SELECT u.|) x ON true") == ["email", "id"]
+    assert items_scoped_names("postgres", "$outer LATERAL (SELECT e.|) x ON true $later").is_empty()
+    assert items_scoped_names("duckdb", "$outer (SELECT u.|) x ON true") == ["email", "id"]
+    assert items_scoped_names("mssql", "SELECT * FROM users u CROSS APPLY (SELECT u.|) x") == ["email", "id"]
+}
+
+test "completion keeps sibling aliases distinct and respects inner shadowing" {
+    assert items_scoped_names("postgres", "SELECT users.| FROM users u").is_empty()
+    assert items_scoped_names("postgres", "SELECT orders.| FROM users u").is_empty()
+    assert items_scoped_names("postgres", "SELECT x.| FROM users x JOIN orders x ON true").is_empty()
+    for dialect in ["sqlite", "duckdb"] {
+        assert items_scoped_names(dialect, "SELECT x.| FROM users x JOIN orders x ON true") == ["email", "total"]
+    }
+    let hidden = "WITH q AS (SELECT id FROM users) SELECT * FROM q AS t WHERE q.|"
+    assert items_scoped_names("postgres", hidden).is_empty()
+    let nested = "SELECT * FROM users x WHERE EXISTS (SELECT 1 FROM orders x WHERE x.|"
+    assert items_scoped_names("postgres", nested) == ["id", "total"]
+    let outer = "SELECT * FROM users u WHERE EXISTS (SELECT 1 FROM orders x WHERE u.|"
+    assert items_scoped_names("postgres", outer) == ["email", "id"]
+}
+
+test "completion distinguishes merged join keys from ambiguous output names" {
+    for dialect in ["postgres", "mysql", "sqlite", "duckdb"] {
+        for join in ["JOIN orders o USING (id)", "NATURAL LEFT JOIN orders o"] {
+            let names = items_scoped_names(dialect, "SELECT id| FROM users u $join")
+            assert names[0] == "id" && !names.contains("o.id") && !names.contains("u.id")
+            assert items_scoped_names(dialect, "SELECT o.| FROM users u $join") == ["id", "total"]
+        }
+    }
+    let source = "users u JOIN orders o USING (id)"
+    let mixed = items_scoped_names("postgres", "SELECT id| FROM $source JOIN users v ON v.id=u.id")
+    assert mixed.contains("v.id") && mixed.contains("u.id") && !mixed.contains("id")
+    let merged = items_scoped_names("postgres", "SELECT id| FROM $source JOIN users v USING (id)")
+    assert merged[0] == "id" && !merged.contains("u.id")
+    let natural = "users u NATURAL JOIN orders o JOIN orders p ON true"
+    let separate = items_scoped_names("postgres", "SELECT tot| FROM $natural")
+    assert separate.contains("o.total") && separate.contains("p.total") && !separate.contains("total")
+    let cte = "WITH x AS (SELECT id FROM users) SELECT id| FROM x NATURAL JOIN orders o"
+    assert items_scoped_names("postgres", cte)[0] == "id"
+    for join in ["($source)", "(SELECT * FROM $source)"] {
+        assert items_scoped_names("postgres", "SELECT x.| FROM $join AS x") == ["email", "id", "total"]
+    }
+    let repeated = "users u JOIN orders o ON u.id=o.id"
+    for join in ["($repeated)", "(SELECT * FROM $repeated)"] {
+        assert items_scoped_names("postgres", "SELECT x.| FROM $join AS x") == ["email", "total"]
+    }
+    let duplicate = "SELECT id, email AS id, email FROM users"
+    assert items_scoped_names("postgres", "WITH x AS ($duplicate) SELECT x.| FROM x") == ["email"]
+    let explicit = "SELECT u.*, o.* FROM $source"
+    assert items_scoped_names("postgres", "SELECT x.| FROM ($explicit) x") == ["email", "total"]
+    let stars = "SELECT *, *, *, *, *, id, 1 AS keep FROM users"
+    assert items_scoped_names("postgres", "SELECT x.| FROM ($stars) x") == ["keep"]
+}
+
+test "completion resolves projected names, chained wildcards and CTE shadowing" {
+    for sql in [
+        "WITH q AS (SELECT id AS qi FROM users) SELECT x.| FROM q x",
+        "WITH users AS (SELECT id AS qi FROM orders) SELECT x.| FROM users x",
+        "WITH q AS (SELECT id AS qi FROM users), r AS (SELECT * FROM Q) SELECT r.| FROM r",
+        "WITH q AS (SELECT id AS qi FROM users), r AS (SELECT q.* FROM q) SELECT r.| FROM r",
+        "WITH q AS (SELECT * FROM (SELECT id AS qi FROM users) x) SELECT q.| FROM q",
+        "WITH q AS (SELECT id AS qi FROM users) SELECT x.| FROM (SELECT * FROM q) x",
+        "SELECT s.| FROM (SELECT id AS qi FROM users) s WHERE (",
+        "SELECT s.| FROM (SELECT * FROM (SELECT id AS qi FROM users) x) s",
+        "SELECT s.| FROM (SELECT id AS qi FROM users) s UNION SELECT * FROM (SELECT 2 AS other) s",
+        "SELECT * FROM users WHERE EXISTS (SELECT s.| FROM (SELECT id AS qi FROM orders) s)",
+    ] {
+        assert items_scoped_names("postgres", sql) == ["qi"]
+    }
+    let joined = items_scoped("postgres", "WITH q AS (SELECT id FROM users) SELECT id| FROM q a JOIN q b ON a.id=b.id")
+    assert joined.items[0].label == "a.id" && joined.items[1].label == "b.id"
+    let prior = items_scoped("postgres", "WITH q AS (SELECT id FROM users), r AS (SELECT * FROM |")
+    assert items_test_top(prior, "q")
+    let unused = items_scoped("postgres", "WITH q AS (SELECT id AS no_leak FROM users) SELECT | FROM orders")
+    for item in unused.items { assert item.label != "no_leak" }
+}
+
+test "a derived query only exports its own projection to sibling factors" {
+    let source = "FROM q JOIN (WITH q AS (SELECT total AS inside FROM orders) SELECT * FROM q) s ON 1=1"
+    let prefix = "WITH q AS (SELECT id AS outside FROM users)"
+    assert items_scoped_names("postgres", "$prefix SELECT q.| $source") == ["outside"]
+    assert items_scoped_names("postgres", "$prefix SELECT s.| $source") == ["inside"]
+    let nested = "SELECT x.| FROM (SELECT id AS a FROM users) x JOIN (SELECT * FROM (SELECT total AS b FROM orders) x) y ON 1=1"
+    assert items_scoped_names("postgres", nested) == ["a"]
+    let query = "SELECT * FROM (WITH hidden AS (SELECT id FROM users) SELECT * FROM hidden) x JOIN |"
+    for item in items_scoped("postgres", query).items { assert item.label != "hidden" }
+}
+
+test "completion applies dialect-specific wildcard modifiers to schema-backed subqueries" {
+    for (dialect, sql, expected) in [
+        ("duckdb", "WITH q AS (SELECT * EXCLUDE (id) FROM users) SELECT q.| FROM q", "email"),
+        ("bigquery", "WITH q AS (SELECT * EXCEPT (id) FROM users) SELECT q.| FROM q", "email"),
+        ("snowflake", "SELECT q.| FROM (SELECT * EXCLUDE id FROM users) q", "email"),
+        ("snowflake", "SELECT q.| FROM (SELECT * EXCLUDE id RENAME email AS address FROM users) q", "address"),
+    ] {
+        assert items_scoped_names(dialect, sql) == [expected.clone()]
+    }
+}
+
+test "completion table alias lists override projected names by position" {
+    let renamed = items_scoped("postgres", "SELECT u.| FROM users u(user_id)")
+    assert renamed.items.len() == 2 && renamed.items[0].label == "email"
+    assert renamed.items[1].label == "user_id" && renamed.items[1].detail == .Some("int")
+    for sql in [
+        "WITH q(k) AS (SELECT id FROM users) SELECT x.| FROM q x(z)",
+        "SELECT x.| FROM (SELECT id FROM users) AS x(z)",
+        "SELECT x.| FROM UNNEST(ARRAY[1, 2]) AS x(z)",
+    ] {
+        assert items_scoped_names("postgres", sql) == ["z"]
+    }
+}
+
+test "completion restores outer clauses and restricts projection aliases to allowed uses" {
+    for (dialect, sql, clause) in [
+        ("postgres", "SELECT * FROM users WHERE EXISTS (SELECT 1 FROM orders) AND |", "where"),
+        ("postgres", "SELECT (SELECT count(*) FROM orders), | FROM users", "select"),
+        ("postgres", "SELECT EXTRACT(YEAR FROM created_at), | FROM users", "select"),
+        ("postgres", "SELECT SUM(id) OVER (ORDER BY email), | FROM users", "select"),
+        ("postgres", "SELECT id FROM users GROUP /*comment*/ BY |", "groupBy"),
+        ("clickhouse", "SELECT * FROM users PREWHERE |", "where"),
+        ("oracle", "SELECT id FROM users START WITH id=1 CONNECT BY PRIOR |", "where"),
+    ] {
+        assert items_scoped(dialect, sql).clause == clause
+    }
+    for (dialect, sql, alias) in [
+        ("postgres", "SELECT id AS ident FROM users ORDER BY ide|", "ident"),
+        ("postgres", "SELECT id AS ident FROM users GROUP BY ide|", "ident"),
+        ("bigquery", "SELECT ROW_NUMBER() OVER() AS rn FROM users QUALIFY rn|", "rn"),
+        ("mysql", "SELECT SUM(total) AS revenue FROM orders HAVING rev|", "revenue"),
+        ("duckdb", "SELECT id+1 AS uid, ui| FROM users", "uid"),
+    ] {
+        assert items_test_top(items_scoped(dialect, sql), alias)
+    }
+    for sql in ["SELECT id AS ident FROM users HAVING ide|", "SELECT id AS ident FROM users WHERE ide|"] {
+        for item in items_scoped("postgres", sql).items { assert item.label != "ident" }
+    }
+}
+
+test "completion follows join modifiers and distinguishes SQL Server table hints" {
+    for (dialect, sql) in [
+        ("duckdb", "SELECT * FROM orders JOIN BY (TYPE INNER) users u ON u.|"),
+        ("mssql", "SELECT * FROM orders JOIN users AS u (ROWLOCK) ON u.|"),
+        ("oracle", "SELECT * FROM users PARTITION(p1) u JOIN orders o ON u.|"),
+        ("oracle", "SELECT * FROM users AS OF SCN 42 u JOIN orders o ON u.|"),
+        ("mariadb", "SELECT * FROM users FOR SYSTEM_TIME ALL AS u JOIN orders o ON u.|"),
+        ("hive", "SELECT u.| FROM users FOR SYSTEM_VERSION AS OF 42 u"),
+        ("hive", "SELECT u.| FROM users TABLESAMPLE (BUCKET 2 OUT OF 10 ON id, email) FOR SYSTEM_TIME AS OF now() AS u"),
+        ("snowflake", "SELECT * FROM users BEFORE (STATEMENT => 'q') AS u JOIN orders o ON u.|"),
+        ("ansi", "SELECT * FROM orders o JOIN ((users u JOIN orders j ON u.|)) ON o.id=u.id"),
+        ("postgres", "SELECT * FROM orders o JOIN (users u JOIN orders j ON j.id=u.id) ON u.|"),
+    ] {
+        assert items_scoped_names(dialect, sql) == ["email", "id"]
+    }
+    let grouped = "SELECT u.| FROM (users u JOIN orders j ON u.id=j.id) AS grouped"
+    assert items_scoped_names("postgres", grouped).is_empty()
+    let schema = "SELECT * FROM users AS public JOIN public.|"
+    assert items_scoped_names("mssql", schema) == ["orders", "users"]
+    assert items_scoped_names("mssql", "SELECT public.| FROM users AS public") == ["email", "id"]
+}
+
+test "completion offers visible CTEs again across aliases, recursion and nested queries" {
+    for sql in [
+        "WITH recent AS (SELECT id FROM orders) SELECT * FROM rec|ent AS r",
+        "WITH recent AS (SELECT id FROM orders) SELECT * FROM recent r JOIN rec|ent s ON s.id=r.id",
+        "WITH RECURSIVE recent AS (SELECT 1 AS id UNION ALL SELECT id+1 FROM rec|ent) SELECT * FROM recent",
+        "SELECT * FROM (WITH recent AS (SELECT id FROM orders) SELECT * FROM rec|ent) x",
+        "SELECT 1 WHERE EXISTS (WITH recent AS (SELECT 1) SELECT 1 FROM rec|)",
+    ] {
+        assert items_test_top(items_scoped("postgres", sql), "recent")
+    }
+    let outside = "SELECT * FROM (WITH recent AS (SELECT 1) SELECT * FROM recent) x JOIN rec|"
+    assert !items_scoped_names("postgres", outside).contains("recent")
+    let soft = items_scoped("redshift", "WITH qualify AS (SELECT 1 AS x) SELECT * FROM qua|lify")
+    assert items_test_top(soft, "qualify")
+    let chain = "WITH recent AS (SELECT 1 AS inventory UNION ALL SELECT 2 UNION ALL SELECT 3)"
+    assert items_scoped_names("redshift", "$chain SELECT * FROM recent ed, ed.| AS value AT idx") == ["inventory"]
+    assert items_scoped_names("redshift", "$chain SELECT * FROM recent ed, UNPIVOT ed.| AS value AT idx") == ["inventory"]
+    let pipeline = "WITH step1 AS (SELECT 1), step2 AS (SELECT * FROM step1), step3 AS (SELECT * FROM ste|)"
+    let prior = items_scoped("postgres", "$pipeline, step4 AS (SELECT 4) SELECT * FROM step4")
+    assert prior.items[0].label == "step2"
+    for item in prior.items { assert !(item.label is "step3" | "step4") }
+    let label = items_scoped("postgres", "WITH \"step.a\" AS (SELECT 1) SELECT * FROM ste|")
+    assert items_find(label, "step.a")?.insert_text == "\"step.a\""
+    let scalar = items_scoped("clickhouse", "WITH (SELECT 1) AS y SELECT * FROM y|")
+    for item in scalar.items { assert item.label != "y" }
+    assert items_test_top(items_scoped("clickhouse", "WITH (SELECT 1) AS y SELECT y|"), "y")
+    assert items_test_top(items_scoped("clickhouse", "WITH 'x' AS filter SELECT * FROM users WHERE fil|"), "filter")
+}
+
+test "completion treats join extensions as ordinary names in other dialects" {
+    let request = completion_test_request("SELECT * FROM t JOIN BY (TYPE INNER) straight_join AS b ON b.|")
+    request.dialect = "duckdb"
+    request.schema = .Some(SchemaMetadata { tables: [SchemaTable {
+        name: "straight_join", columns: [ColumnSchema { name: "key_id" }],
+    }] })
+    let items = completion_items(request).items
+    assert items.len() == 1 && items[0].insert_text == "key_id"
+}
+
+test "completion follows typed STRUCT fields, leaving unrelated columns hidden" {
+    for (dialect, sql, data_type) in [
+        ("sparksql", "ALTER TABLE events RENAME COLUMN point.| TO z", "STRUCT<x: DECIMAL(8, 4), y: INT>"),
+        ("databricks", "ALTER TABLE events DROP COLUMN IF EXISTS point.|", "STRUCT<x: FLOAT, y: DOUBLE>"),
+        ("duckdb", "SELECT e.point.| FROM events e", "STRUCT(x DECIMAL(8, 4), y INTEGER)"),
+        ("bigquery", "SELECT point.| FROM events", "STRUCT<x NUMERIC, y ARRAY<INT64>>"),
+        ("hive", "SELECT e.point.inner_point.| FROM events e", "STRUCT<inner_point: STRUCT<x: INT, y: INT>>"),
+    ] {
+        let request = completion_test_request(sql)
+        request.dialect = dialect.clone()
+        request.schema = .Some(SchemaMetadata { tables: [SchemaTable {
+            name: "events", columns: [
+                ColumnSchema { name: "point", data_type: .Some(data_type.clone()) },
+                ColumnSchema { name: "unrelated" },
+            ],
+        }] })
+        let items = completion_items(request).items
+        assert items.len() == 2 && items[0].insert_text == "x" && items[1].insert_text == "y"
+        assert items[0].detail.is_some() && items[1].detail.is_some()
+    }
+    assert items_scoped_names("sparksql", "ALTER TABLE users DROP COLUMN unknown.|").is_empty()
+}
+
+test "completion ranks window column prefixes above unrelated built-in calls" {
+    for sql in [
+        "SELECT FIRST_VALUE(co|l1) OVER (ORDER BY col1) FROM events",
+        "SELECT ROW_NUMBER() OVER (PARTITION BY co|l1 ORDER BY col1) FROM events",
+        "SELECT ROW_NUMBER() OVER (ORDER BY co|l1) FROM events",
+    ] {
+        let request = completion_test_request(sql)
+        request.dialect = "mysql"
+        request.schema = .Some(SchemaMetadata { tables: [
+            SchemaTable { name: "events", columns: [ColumnSchema { name: "col1" }] },
+        ] })
+        assert items_test_top(completion_items(request), "col1")
+    }
+}
+
+test "completion restricts join keys, assignments and column lists to eligible names" {
+    for sql in [
+        "SELECT * FROM users u JOIN orders o USING (|)",
+        "SELECT * FROM users u JOIN orders o USING (|) JOIN audit.public.events e USING (id)",
+        "SELECT * FROM users u JOIN orders o USING (i|",
+    ] {
+        assert items_scoped_names("postgres", sql) == ["id"]
+    }
+    assert items_scoped_names("postgres", "SELECT * FROM users u JOIN orders o USING (id, |)").is_empty()
+    assert items_scoped_names("postgres", "UPDATE users SET |") == ["email", "id"]
+    assert items_scoped_names("postgres", "INSERT INTO users (id, |)") == ["email"]
+    assert items_scoped_names("bigquery", "SELECT * EXCEPT (id, |) FROM users") == ["email"]
+    assert items_scoped_names("duckdb", "SELECT * EXCLUDE (email, |) FROM users") == ["id"]
+}
+
+test "completion clears table and CTE bindings at client batch boundaries" {
+    for (dialect, start, separator) in [
+        ("mssql", "", "\nGo\n"), ("fabric", "", "\nGO\n"), ("oracle", "", "\n/\n"),
+        ("mysql", "", "\\G\n"), ("mariadb", "DELIMITER //\n", "//\nDELIMITER ;\n"),
+        ("mysql", "DELIMITER //\n", "//\n"),
+    ] {
+        let first = "${start}WITH q AS (SELECT id FROM users) SELECT * FROM users u$separator"
+        assert items_scoped_names(dialect, "${first}SELECT u.| FROM orders u") == ["id", "total"]
+        assert items_scoped_names(dialect, "${first}SELECT u.|").is_empty()
+        assert items_scoped_names(dialect, "${first}SELECT q.| FROM q").is_empty()
+        let fresh = items_scoped(dialect, "$first|")
+        assert fresh.clause == "unknown" && items_test_top(fresh, "SELECT")
+        for item in fresh.items { assert item.kind == "keyword" }
+    }
+    let separated = items_scoped("postgres", "SELECT * FROM users u; |")
+    assert items_test_top(separated, "SELECT")
+    for item in separated.items { assert item.kind == "keyword" }
+}
+
+test "completion suppresses suggestions in incomplete comments and quoted text" {
+    for sql in ["SELECT 'unfinished |", "SELECT /* unfinished |", "SELECT -- unfinished |",
+        "SELECT -- trailing */|", "SELECT \"bad name|"] {
+        let result = items_scoped("postgres", sql)
+        assert !result.should_show && result.items.is_empty() && result.error.is_none()
+    }
+    for (dialect, sql) in [
+        ("postgres", r#"SELECT $$text| valid$$"#),
+        ("oracle", "SELECT q'[text| valid]'"),
+        ("bigquery", "SELECT '''text| valid'''"),
+    ] {
+        let result = items_scoped(dialect, sql)
+        assert !result.should_show && result.items.is_empty() && result.error.is_none()
+    }
+}
+
+test "completion recovers earlier bindings before a later unfinished token" {
+    for tail in ["'unfinished", "/* missing", "\"quoted"] {
+        let query = "SELECT u.| FROM users u WHERE email = $tail"
+        assert items_scoped_names("postgres", query) == ["email", "id"]
+        let cte = "WITH q AS (SELECT id AS key_id FROM users) SELECT q.| FROM q WHERE key_id = $tail"
+        assert items_scoped_names("postgres", cte) == ["key_id"]
+    }
+}
+
+test "completion edits use physical spelling and keep the right identifier after a dot" {
+    for (dialect, sql) in [
+        ("postgres", "SELECT u.|email FROM users u"),
+        ("mysql", "SELECT /*!50000 VERSION() AS v, u.em|ail */ FROM users u"),
+        ("mariadb", "SELECT '🚀', /*!50000 u.em|ail */ FROM users u"),
+    ] {
+        let result = items_scoped(dialect, sql)
+        assert items_test_top(result, "email")
+        let .Some(token) = result.token else { assert false; continue }
+        let source = sql.replace("|", "")
+        assert token.value == "email" && source[token.span.start..token.span.end] == "email"
+    }
+    assert !items_scoped("postgres", "SELECT u.|\"email\" FROM users u").should_show
+}
+
+test "PostgreSQL completions distinguish quoted field labels before removing ambiguous names" {
+    for sql in [
+        r#"WITH q AS (SELECT t.USER, t."User", t.NULL FROM t) SELECT q.| FROM q"#,
+        r#"WITH q AS (SELECT 1 AS "User", 2 AS user, 3 AS null) SELECT x.| FROM (SELECT * FROM q) x"#,
+        r#"WITH q("User", "user", "null") AS (SELECT 1,2,3) SELECT q.| FROM q"#,
+    ] {
+        let names = items_scoped_names("postgres", sql)
+        assert names.len() == 3 && names.contains("\"User\"") && names.contains("\"user\"")
+        assert names.contains("\"null\"")
+    }
+    let duplicate = "WITH q(id, \"id\", code) AS (SELECT 1,2,3) SELECT q.| FROM q"
+    assert items_scoped_names("postgres", duplicate) == ["code"]
+    let names = items_scoped_names("postgres", "SELECT x.| FROM (SELECT 1 AS Ab, 2 AS \"Ab\") x")
+    assert names.len() == 2 && names.contains("ab") && names.contains("\"Ab\"")
+}
+
+test "completion keeps the spelling of delimited aliases and stored PostgreSQL names" {
+    let joined = items_scoped("postgres", "SELECT i| FROM users \"u.name\" JOIN orders o ON TRUE")
+    assert items_find(joined, "u.name.id")?.insert_text == "\"u.name\".id"
+    let projected = "SELECT d.| FROM (SELECT id AS \"RecordID\" FROM users) d"
+    assert items_scoped_names("postgres", projected) == ["\"RecordID\""]
+    let unquoted = "SELECT d.| FROM (SELECT id AS RecordID FROM users) d"
+    assert items_scoped_names("postgres", unquoted) == ["RecordID"]
+    let cte = items_scoped("postgres", "WITH \"Recent\" AS (SELECT id FROM users) SELECT * FROM Rec|")
+    assert items_find(cte, "Recent")?.insert_text == "\"Recent\""
+    let request = completion_test_request("SELECT t.| FROM \"OrderLines\" t")
+    request.dialect = "postgres"
+    request.schema = .Some(SchemaMetadata { tables: [SchemaTable {
+        name: "OrderLines", columns: [ColumnSchema { name: "ItemID" }],
+    }] })
+    assert completion_items(request).items[0].insert_text == "\"ItemID\""
+}
+
+test "completion keeps notebook magic and intervening blanks read-only" {
+    let boundary = "-- COMMAND ----------\n"
+    for cell in ["%python\nprint(1)|", "-- MAGIC %md\n-- MAGIC text |", "-- MAGIC %scala\n-- MAGIC val x = 1\n|"] {
+        let result = items_scoped("databricks", "$cell\n$boundary%sql SELECT id FROM users")
+        assert !result.should_show && result.items.is_empty()
+    }
+    let active = "%python\nprint('🚀')\n$boundary%sql SELECT u.| FROM users u"
+    assert items_scoped_names("databricks", active) == ["email", "id"]
+}
+
+test "completion quotes one metadata component at a time using native delimiters" {
+    for (dialect, name, inserted, table) in [
+        ("postgres", "a\"b", "\"a\"\"b\"", "\"odd name\".\"select\""),
+        ("mysql", "a`b", "`a``b`", "`odd name`.`select`"),
+        ("bigquery", "a`b", "`a\\`b`", "`odd name`.`select`"),
+        ("mssql", "a]b", "[a]]b]", "[odd name].[select]"),
+    ] {
+        let request = completion_test_request("SELECT |")
+        request.dialect = dialect.clone()
+        request.schema = .Some(SchemaMetadata { tables: [SchemaTable {
+            name: "select", schema: .Some("odd name"), columns: [ColumnSchema { name: name.clone() }],
+        }] })
+        let selected = completion_items(request)
+        assert items_find(selected, name)?.insert_text == inserted
+        request.sql = "SELECT * FROM "
+        request.cursor_offset = request.sql.len()
+        assert items_find(completion_items(request), "odd name.select")?.insert_text == table
+    }
+}

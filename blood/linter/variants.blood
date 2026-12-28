@@ -1,0 +1,173 @@
+namespace flowscope
+
+// A projected issue belongs to the primary document. A different branch
+// may change the number and order of statements, but cannot add lineage.
+priv fn lint_variant_index(group: LintGroup, span: Span, local: u64) -> u64 {
+    if group.spans.is_empty() { return 0 }
+    let index = std.num.min(local, group.spans.len() - 1)
+    if index < group.originals.len() && group.originals[index] is .Some(range) &&
+        range.start <= span.start && span.start <= range.end { return index }
+    let i = group.originals.view_of().partition_point { item =>
+        item is .Some(range) && range.end < span.start
+    }
+    if i < group.originals.len() && group.originals[i] is .Some(range) &&
+        range.start <= span.start { return i }
+    index
+}
+
+priv fn lint_variant_key(issue: Issue, span: Span) -> ((str, str), (u64, u64)) {
+    ((issue.code.clone(), issue.message.clone()), (span.start, span.end))
+}
+
+priv fn lint_variant_touches(ranges: Vec<Span>, patch: IssueAutofix) -> bool {
+    for edit in patch.edits {
+        let span = edit.span
+        let i = ranges.view_of().partition_point { part =>
+            part.end < span.start || (part.end == span.start && span.start != span.end)
+        }
+        if i < ranges.len() && (ranges[i].start < span.end ||
+            (span.start == span.end && ranges[i].start == span.start)) { return true }
+    }
+    false
+}
+
+priv struct LintAlternate {
+    shared: Vec<Span>
+    issues: Vec<Issue>
+}
+
+priv fn lint_shared_regions(mapping: TemplateSourceMap, active: Set<u64>) -> Vec<Span> {
+    let shared: Vec<Span> = []
+    let covered: Set<u64> = []
+    for piece in mapping.literals {
+        let start = piece.source_start
+        if !active.contains(start) || !covered.insert(start) { continue }
+        shared.push(Span { start, end: start + (piece.rendered.end - piece.rendered.start) })
+    }
+    shared.sort_by { a, b => a.start.cmp(b.start) }
+    move shared
+}
+
+// Only the primary render may supply an edit. For SQL visible in multiple
+// renders they must agree on the entire patch, including all move anchors.
+priv fn lint_merge_variant(group: LintGroup, shared: Vec<Span>, rendered: Set<str>,
+                           primary: u64, mut issues: Vec<Issue>,
+                           mut seen: Set<((str, str), (u64, u64))>, move extra: Vec<Issue>) {
+    // Different diagnostic anchors can propose the same edit to shared
+    // text, for example a function name selected before a common argument.
+    let matches: Map<(str, u64, u64), u64> = []
+    for i in 0..extra.len() {
+        let .Some(fix) = extra[i].autofix else { continue }
+        if fix.edits.is_empty() { continue }
+        let anchor = fix.edits[0].span
+        let key = (extra[i].code.clone(), anchor.start, anchor.end)
+        if matches.lookup(key) is .Some(j) && (j == std.u64.MAX || extra[j].autofix != extra[i].autofix) {
+            matches.insert(move key, std.u64.MAX)
+        } else { matches.insert(move key, i) }
+    }
+    for i in 0..primary {
+        let .Some(fix) = issues[i].autofix else { continue }
+        if !rendered.contains(issues[i].code) || !lint_variant_touches(shared, fix) { continue }
+        let anchor = fix.edits[0].span
+        let key = (issues[i].code.clone(), anchor.start, anchor.end)
+        if matches.lookup(key) is .Some(j) && j < extra.len() && extra[j].autofix == issues[i].autofix { continue }
+        issues[i].autofix = .None
+    }
+    // Distinct loop destinations can share an anchor within one render.
+    // Suppress only diagnostics already reported by an earlier render.
+    let first = issues.len()
+    for issue in move extra {
+        let .Some(span) = issue.span else { continue }
+        if seen.contains(lint_variant_key(issue, span)) { continue }
+        issue.autofix = .None
+        issue.statement_index = .Some(lint_variant_index(group, span, issue.statement_index ?? 0))
+        issues.push(move issue)
+    }
+    for i in first..issues.len() {
+        if issues[i].span is .Some(span) { seen.insert(lint_variant_key(issues[i], span)) }
+    }
+}
+
+priv fn lint_template_group(group: LintGroup, dialect: str, config: std.json.Value,
+                            dbt: bool, lint_only: bool) -> Vec<Issue> {
+    let .Some(program) = group.variants.program else {
+        return lint_template_document(group.sql, dialect, config, group.spans, 0, .None, group.original,
+            group.originals, group.recovered, group.mapping)
+    }
+    let ignore: Option<bool> = if config.get_view("ruleConfigs") is .Some(rules) &&
+        rules.get_view("core") is .Some(core) && core.get_view("ignore_templated_areas") is .Some(value) {
+        value.as_bool()
+    } else { .None }
+    let mapped = group.originals.is_empty() || group.originals[0].is_some()
+    let source = LintSourceMap {
+        ignore, track: true, parameters: false, alternate: true, mapped: [mapped],
+        source_indent: dialect != "generic" && !group.recovered
+    }
+    let plan = lint_schedule(config, dialect, true)
+    let rendered: Set<str> = []
+    for code in plan.rules.keys_view() {
+        if plan.rules.get_view(code) is .Some(rule) && lint_source_view(rule, source, mapped) == .Rendered {
+            rendered.insert(code.clone())
+        }
+    }
+    // The same bounded set of renders supplies both semantic visitors
+    // and source coverage. Keep only the shared ranges and diagnostics
+    // needed to reconcile each branch with the primary document.
+    let spacing = dialect != "generic" && (ignore ?? true) && plan.rules.contains("LINT_LT_001")
+    let coverage = spacing || (source.source_indent && plan.rules.contains("LINT_LT_002"))
+    let regions = LintTemplateRegions {}
+    let alternates: Vec<LintAlternate> = []
+    let active: Set<u64> = []
+    for piece in group.mapping.literals { active.insert(piece.source_start) }
+    if coverage {
+        for tag in group.mapping.tags { if tag.copies > 0 { active.insert(tag.source.start) } }
+    }
+    let lint: Option<std.json.Value> = .Some(config.clone())
+    for path in group.variants.paths {
+        if rendered.is_empty() && !coverage { break }
+        let mapping = TemplateSourceMap { track: true }
+        for tag in group.mapping.tags { mapping.tags.push(TmplTag { source: tag.source }) }
+        // Invalid alternate output has no effect on primary diagnostics.
+        let .Ok(sql) = try tmpl_execute(program, group.variants.config, dbt, mut mapping, lint,
+            lint_only, path.choices) else { continue }
+        if !mapping.track || !(mapping.literals.any { piece => !active.contains(piece.source_start) }) { continue }
+        let errors: Vec<Issue> = []
+        let (statements, recovered) = parse_document(sql, dialect, .None, mut errors, lint_only)
+        if recovered || !errors.is_empty() { continue }
+        if coverage {
+            lint_visible_regions(sql, dialect, group.original, mapping, config, mut regions, .Some(active))
+            for statement in statements {
+                lint_quoted_regions(statement.tokens, mapping, group.original, mut regions)
+                if spacing {
+                    lt_branch_brackets(sql, statement.tokens, dialect, mapping, active, mut regions.brackets)
+                }
+            }
+        }
+        if rendered.is_empty() { continue }
+        let spans = statements.map { statement => statement.span }
+        let (extra, mask) = lint_template_pass(sql, dialect, config, spans, 0, .None, group.original, group.originals,
+            false, mapping, true)
+        lint_apply_template_noqa(mask, group.originals, 0, .None, mut extra, false)
+        alternates.push(LintAlternate { shared: lint_shared_regions(mapping, active), issues: move extra })
+    }
+    let (issues, primary_mask) = lint_template_pass(group.sql, dialect, config, group.spans, 0, .None, group.original,
+        group.originals, group.recovered, group.mapping, false, move regions)
+    let primary = issues.len()
+    let seen: Set<((str, str), (u64, u64))> = []
+    for issue in issues {
+        if issue.span is .Some(span) { seen.insert(lint_variant_key(issue, span)) }
+    }
+    // The primary mask emits its diagnostics after merging. A malformed
+    // directive shared with an alternate should only be reported once.
+    for issue in primary_mask.diagnostics {
+        if issue.code == "NOQA_ERROR" && issue.span is .Some(span) { seen.insert(lint_variant_key(issue, span)) }
+    }
+    for branch in move alternates {
+        lint_merge_variant(group, branch.shared, rendered, primary, mut issues, mut seen, move branch.issues)
+    }
+    if issues.len() > primary { issues.sort_by(lint_issue_order) }
+    // A primary directive can suppress a finding visible only in another
+    // rendering. Report unused controls after all branches have contributed.
+    lint_apply_template_noqa(primary_mask, group.originals, 0, .None, mut issues)
+    move issues
+}

@@ -59,11 +59,12 @@ test "parse_sql consumes procedure bodies without analyzer recovery" {
 }
 
 test "parse_sql preserves dialect-specific batch and comment tokens" {
-    let .Err(batch) = try parse_sql_with_dialect("SELECT * FROM foo\nGO\nSELECT * FROM bar", "mssql") else {
-        assert false
-        return
-    }
-    assert batch.message == "sql parser error: Expected: end of statement, found: SELECT at Line: 3, Column: 1"
+    let batch = parse_sql_with_dialect("SELECT * FROM foo\nGO\nSELECT * FROM bar", "mssql")?
+    assert batch.len() == 2 && extract_tables(batch) == ["foo", "bar"]
+    assert batch[0].span == Span { start: 0, end: 17 }
+    assert batch[1].span == Span { start: 21, end: 38 }
+    assert parse_sql_with_dialect("SELECT * FROM foo GO", "mssql")?.len() == 1
+    assert (try parse_sql_with_dialect("SELECT * FROM foo\nGO\nSELECT * FROM", "mssql")).is_err()
     let sql = "SELECT 1; # comment\nSELECT * FROM t"
     let .Err(hash) = try parse_sql(sql) else { assert false; return }
     assert hash.message == "sql parser error: Expected: an SQL statement, found: # at Line: 1, Column: 11"
@@ -81,14 +82,22 @@ test "parse_sql preserves SQL Server IF chains with internal separators" {
     assert extract_tables(parse_sql_with_dialect(block, "mssql")?) == ["d"]
 }
 
-test "parse_sql keeps the whitespace needed to recognize a MySQL line comment" {
+test "parse_sql distinguishes MySQL client terminators from arithmetic after two dashes" {
     let comment = parse_sql_with_dialect("SELECT 1 -- ", "mysql")?
     assert comment.len() == 1 && comment[0].tokens.len() == 2
     assert comment[0].span.end == 11
     let sql = "SELECT * FROM users --\n; SELECT * FROM logs;"
     assert extract_tables(parse_sql_with_dialect(sql, "mysql")?) == ["users", "logs"]
-    assert (try parse_sql_with_dialect("SELECT 1 --", "mysql")).is_err()
-    assert (try parse_sql_with_dialect("SELECT 1 --;", "mysql")).is_err()
+    for dialect in ["mysql", "mariadb"] {
+        for suffix in ["--", "--;"] {
+            let statements = parse_sql_with_dialect("SELECT 1 $suffix", dialect)?
+            assert statements.len() == 1 && statements[0].tokens.len() == 2
+            assert statements[0].span.end == 11
+        }
+        let math = parse_sql_with_dialect("SELECT 1--2;", dialect)?
+        assert math.len() == 1 && math[0].tokens.len() == 5
+        assert (try parse_sql_with_dialect("SELECT 1--)", dialect)).is_err()
+    }
 }
 
 test "parse_sql preserves statement boundaries and diagnostics in executable comments" {
@@ -113,8 +122,35 @@ test "parse_sql preserves statement boundaries and diagnostics in executable com
     let .Err(next) = try parse_sql("/*!50001 SELECT '🌱'\nFROM 234 */") else { assert false; return }
     assert next.message == "sql parser error: Expected: identifier, found: 234 at Line: 2, Column: 6"
     let nested = "/*!50001 SELECT 1 /* comment */ FROM 0 */"
-    let .Err(inner) = try parse_sql_with_dialect(nested, "mysql") else { assert false; return }
+    let .Err(bad) = try parse_sql_with_dialect(nested, "mysql") else { assert false; return }
+    assert bad.message == "sql parser error: Expected: identifier, found: 0 at Line: 1, Column: 30"
+    let .Err(inner) = try parse_sql_with_dialect("/*!50001 SELECT 1 /*!comment */ FROM 0 */", "mysql") else { assert false; return }
     assert inner.message == "sql parser error: Unexpected EOF while in a multi-line comment at Line: 1, Column: 22"
+}
+
+test "executable comments respect nested trivia and quoted delimiters" {
+    for dialect in ["mysql", "mariadb"] {
+        let sql = "/*!50001 SELECT '*/', '/*', 1 /* 8 + */ + 2 FROM users */"
+        let parsed = parse_sql_with_dialect(sql, dialect)?
+        assert parsed.len() == 1 && parsed[0].span == Span { start: 0, end: sql.len() }
+        assert extract_tables(parsed) == ["users"]
+        for input in [
+            "SELECT 1 /*! + 2 /*! + 4 */ */", "SELECT 1 /*!99999 /* hidden */",
+            "/*!50001 SELECT 1 /* comment */ FROM 0", "SELECT 1 /*! -- line */",
+        ] { assert (try parse_sql_with_dialect(input, dialect)).is_err() }
+        check_val_accept("SELECT 1 /*! -- line */\n + 2 */", dialect)
+        for sql in ["SELECT 1 /*! -- line */", "SELECT 1 /*!50121 # π */  ;"] {
+            assert (try parse_sql_with_dialect(sql, dialect)).is_err()
+            assert parse_sql_input(sql, dialect, true)?.len() == 1
+        }
+        for sql in ["SELECT 1 /*! + 2 # line */", "SELECT 1 /*! # line */ ; SELECT 2"] {
+            assert (try parse_sql_input(sql, dialect, true)).is_err()
+        }
+        check_val_accept("SELECT /*!2*/ /*!99999 + FROM broken */", dialect)
+    }
+    let sql = "SELECT * /*!80000 FROM mysql_table */ /*M!100100 FROM maria_table */"
+    assert extract_tables(parse_sql_with_dialect(sql, "mysql")?) == ["mysql_table"]
+    assert extract_tables(parse_sql_with_dialect(sql, "mariadb")?) == ["maria_table"]
 }
 
 test "parse_sql leaves COPY payloads and consumed delimiters inside their statements" {
@@ -122,25 +158,27 @@ test "parse_sql leaves COPY payloads and consumed delimiters inside their statem
     let statements = parse_sql_with_dialect(sql, "postgres")?
     assert statements.len() == 2 && statements[0].kind == "COPY"
     assert sql[statements[0].span.start..statements[0].span.end].ends_with("\\.")
-    assert extract_tables(statements) == ["visible"]
+    assert extract_tables(statements) == ["t", "visible"]
+    assert extract_tables(parse_sql(sql)?) == ["visible"]
     let header = "COPY t FROM STDIN;"
     assert parse_sql_with_dialect(header, "postgres")?[0].span.end == header.len()
     let copy = "COPY INTO @stage FROM t; SELECT 2"
-    let .Err(e) = try parse_sql_with_dialect(copy, "snowflake") else { assert false; return }
-    assert e.message == "sql parser error: Expected: end of statement, found: SELECT at Line: 1, Column: 26"
+    let items = parse_sql_with_dialect(copy, "snowflake")?
+    assert items.len() == 2 && items[0].kind == "COPY" && items[1].kind == "SELECT"
+    assert copy[..items[0].span.end] == "COPY INTO @stage FROM t"
     let separate = "COPY INTO @stage FROM t;; SELECT 2"
     let parsed = parse_sql_with_dialect(separate, "snowflake")?
-    assert parsed.len() == 2 && separate[..parsed[0].span.end] == "COPY INTO @stage FROM t;"
+    assert parsed.len() == 2 && separate[..parsed[0].span.end] == "COPY INTO @stage FROM t"
 }
 
 test "parse_sql rolls malformed Redshift UNLOAD options back to their first keyword" {
     let base = "unload ('select * from venue')\nto 's3://bucket/venue/'\niam_role default\n"
-    for option in ["fixedwidth 'id:3,name:9'", "DELIMITER \"\"\"\"", "ROWGROUPSIZE $1 MB MAXFILESIZE :size GB"] {
+    for option in ["fixedwidth 'id:3,name:9'", "fixedwidth as 'id:3,name:9'", "DELIMITER \"\"\"\"", "ROWGROUPSIZE $1 MB MAXFILESIZE :size GB"] {
         let parsed = parse_sql_with_dialect("$base$option", "redshift")?
         assert parsed.len() == 1 && parsed[0].kind == "UNLOAD"
         assert extract_tables(parsed).is_empty()
     }
-    let .Err(width) = try parse_sql_with_dialect("${base}fixedwidth as 'id:3,name:9'", "redshift") else {
+    let .Err(width) = try parse_sql_with_dialect("${base}fixedwidth as", "redshift") else {
         assert false; return
     }
     assert width.message == "sql parser error: Expected: end of statement, found: fixedwidth at Line: 4, Column: 1"

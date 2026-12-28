@@ -1,0 +1,66 @@
+namespace flowscope
+
+test "Snowflake resampling derives metadata from the input time and partition" {
+    let spec = "RESAMPLE(USING s.a INCREMENT BY 1 PARTITION BY b METADATA_COLUMNS IS_GENERATED() AS inserted, BUCKET_START())"
+    for select in ["*", "s.*", "s.inserted, bucket_start"] {
+        let sql = "SELECT $select FROM src AS s $spec WHERE s.inserted=false"
+        assert extract_tables(parse_sql_with_dialect(sql, "snowflake")?) == ["src"]
+        let ctx = rel_alias_context("snowflake")
+        let outputs = query_test_sql(mut ctx, sql)
+        let names: Vec<str> = if select.contains("*") { ["A","B","INSERTED","BUCKET_START"] }
+            else { ["INSERTED","BUCKET_START"] }
+        assert outputs.map { c => c.name.clone() } == names
+        assert outputs[outputs.len()-2].data_type == .Some("BOOLEAN")
+        assert outputs[outputs.len()-1].data_type == .Some("INTEGER")
+        assert query_source_flow(ctx, "SRC", "A", "INSERTED") && query_source_flow(ctx, "SRC", "B", "INSERTED")
+        assert query_source_flow(ctx, "SRC", "A", "BUCKET_START") && !query_source_flow(ctx, "SRC", "B", "BUCKET_START")
+        assert ctx.issues.is_empty()
+    }
+    let join = "SELECT s.inserted, s.bucket_start FROM other o JOIN src s $spec ON o.a=s.a"
+    let joined = query_test_context("snowflake")
+    let _ = query_test_sql(mut joined, join)
+    assert query_source_flow(joined, "SRC", "B", "INSERTED")
+    assert !query_source_flow(joined, "OTHER", "B", "INSERTED")
+    for item in ["src.*", "sales.src.*", "sales.src.flag"] {
+        let named = query_test_context("snowflake")
+        let _ = query_test_sql(mut named, "SELECT $item FROM sales.src RESAMPLE(USING src.a INCREMENT BY 1 METADATA_COLUMNS IS_GENERATED() flag)")
+        assert query_source_flow(named, "SALES.SRC", "A", "FLAG")
+        assert !query_source_flow(named, "SALES.SRC", "FLAG", "FLAG")
+    }
+    let inner = "SELECT s.* FROM (SELECT a, b FROM src) AS s $spec"
+    let outer = "WITH q AS ($inner) SELECT inserted, bucket_start FROM q"
+    let result = analyze_at(AnalyzeRequest { dialect: "snowflake", sql: outer, schema: .Some(rel_alias_schema()) }, 0)
+    assert !result.summary.has_errors
+    assert !(result.nodes.any { n => n.qualified_name == .Some("SRC.inserted") ||
+        n.qualified_name == .Some("SRC.bucket_start") })
+    let control = rel_alias_context("snowflake")
+    let raw = query_test_sql(mut control, "SELECT resample.a FROM src AS resample")
+    assert raw.len() == 1 && query_source_flow(control, "SRC", "A", "A")
+}
+
+test "Snowflake resampling metadata completes on the resampled source only" {
+    let spec = "RESAMPLE(USING id INCREMENT BY 1 METADATA_COLUMNS IS_GENERATED() flag, BUCKET_START() bucket)"
+    for sql in ["SELECT u.| FROM users u $spec", "SELECT q.| FROM (SELECT u.* FROM users u $spec) q",
+        "WITH q AS (SELECT * FROM users) SELECT u.| FROM q u $spec"] {
+        assert items_scoped_names("snowflake", sql) == ["bucket","email","flag","id"]
+    }
+    assert items_scoped_names("snowflake", "SELECT o.| FROM users u $spec JOIN orders o ON u.id=o.id") == ["id","total"]
+}
+
+test "Snowflake scan hints stay outside the join predicate while ASOF keeps its comparison" {
+    let forms = ["INNER DIRECTED JOIN b ON a.k=b.k FIRST(b)", "LEFT DIRECTED JOIN b USING(k) LAST(a)",
+        "INNER DIRECTED JOIN b ON a.k=FIRST(b.k) LAST(b)",
+        "ASOF JOIN b MATCH_CONDITION(a.ts>=b.ts) ON a.k=b.k"]
+    for suffix in forms {
+        let sql = "SELECT a.k,b.f FROM a $suffix"
+        assert extract_tables(parse_sql_with_dialect(sql, "snowflake")?) == ["a","b"]
+        let ctx = query_test_context("snowflake")
+        let _ = query_test_sql(mut ctx, sql)
+        let condition = upper(ctx.join_conditions.get(node_id("table", "B"))?)
+        assert !condition.contains("FIRST(B)") && !condition.contains("LAST(")
+        if suffix.contains("FIRST(b.k)") { assert condition.contains("FIRST(B.K)") }
+        if suffix.contains("ASOF") {
+            assert condition.contains("MATCH_CONDITION") && condition.contains("A.TS") && condition.contains("B.TS")
+        }
+    }
+}
