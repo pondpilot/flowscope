@@ -61,7 +61,6 @@ test "Spark lint accepts complete SQLFluff storage and schema extensions" {
         "CREATE TABLE t USING parquet CLUSTER BY NONE",
         "CREATE TEMPORARY TABLE t USING csv OPTIONS (header=true)",
         "CREATE TEMP VIEW v TBLPROPERTIES (k=1) AS SELECT 1",
-        "ALTER TABLE t ALTER COLUMN c TYPE bigint COMMENT 'new'",
     ] {
         assert (try val_parse_ranges_with_dialect(sql, lex(sql, "sparksql"), "sparksql", mut ranges)).is_err()
         let _ = val_parse_ranges_with_dialect(sql, lex(sql, "sparksql"), "sparksql", mut ranges, true)?

@@ -131,12 +131,12 @@ test "Spark adds partitions with their locations and drops a comma list together
 
 test "Spark ALTER and CHANGE take one descriptor per column" {
     check_val_accept("ALTER TABLE t ALTER c TYPE bigint, d COMMENT 'tag', e SET NOT NULL", "sparksql")
+    check_val_accept("ALTER TABLE t ALTER COLUMN c TYPE bigint COMMENT 'tag'", "sparksql")
     check_val_accept("ALTER TABLE t ALTER c FIRST, e AFTER c", "sparksql")
     check_val_accept("ALTER TABLE t CHANGE COLUMN x.c C INT COMMENT 'field' AFTER z", "sparksql")
     check_val_accept("ALTER TABLE t CHANGE IDENTIFIER('x.c') IDENTIFIER('C') STRING", "sparksql")
     check_val_accept("ALTER TABLE t CHANGE COLUMN old_name new_name STRING COMMENT 'field' AFTER previous_name", "sparksql")
     check_val_error("ALTER TABLE t ALTER c", "sparksql", "column modification, found: EOF")
-    check_val_error("ALTER TABLE t ALTER COLUMN c TYPE bigint COMMENT 'tag'", "sparksql", "end of statement, found: COMMENT")
     check_val_error("ALTER TABLE t CHANGE c TYPE int AFTER d", "sparksql", "end of statement, found: AFTER")
     check_val_error("ALTER TABLE t ALTER c COMMENT 'field' FIRST", "sparksql", "end of statement, found: FIRST")
     check_val_accept("ALTER TABLE t CHANGE COLUMN x.c other INT", "sparksql")
