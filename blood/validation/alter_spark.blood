@@ -104,18 +104,6 @@ priv fn val_spark_columns(mut p: ValParser, plural: bool, replace: bool) fails {
     if !val_take(mut p, "CASCADE") { let _ = val_take(mut p, "RESTRICT") }
 }
 
-// CHANGE repeats only the last component of the original column path.
-// The column parser has already checked any static IDENTIFIER clause.
-priv fn val_spark_column_leaf(p: ValParser) -> str {
-    let last = p.i - 1
-    if p.t[last].text != ")" { return unquote(p.t[last].upper) }
-    let open = last - 1
-    while open > 0 && p.t[open].text != "(" { open -= 1 }
-    let parts = val_spark_literal_parts(p.t, open, last, p.dialect, true)
-    if parts.is_empty() { return "" }
-    unquote(parts[parts.len() - 1].upper)
-}
-
 priv fn val_spark_change(mut p: ValParser, rename: bool) fails { ValError } {
     val_spark_column_path(mut p)?
     let native = p.dialect == "sparksql" && !p.lint_extensions
@@ -136,10 +124,8 @@ priv fn val_spark_change(mut p: ValParser, rename: bool) fails { ValError } {
         val_type(mut p)?
         if native { return }
     } else if rename && !(val_key(p) is "COMMENT" | "FIRST" | "AFTER") {
-        let old = if native { val_spark_column_leaf(p) } else { "" }
         if val_in_family(p, "databricks") { val_spark_name_part(mut p)? }
         else { val_ident(mut p)? }
-        if native && old != val_spark_column_leaf(p) { fail val_expected(p, "the same column name in CHANGE COLUMN") }
         val_type(mut p)?
     }
     let standalone = p.i == start
