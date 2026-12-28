@@ -7,16 +7,16 @@ still produce different diagnostics, edits or lineage.
 
 ## Results on the pinned inputs
 
-The baseline uses FlowScope revision `4bf4a7c1` with the same comparison
-inputs. Counts include every eligible input, including those for which
+The baseline uses FlowScope revision `4bf4a7c1`. The current results are from
+FlowScope revision `5ee84ba3` with the same comparison inputs. Counts include every eligible input, including those for which
 the earlier engine lacked a dialect. The two statement sets overlap.
 
 | Check | Baseline | Current | Inputs |
 | --- | ---: | ---: | ---: |
-| Accepted SQLGlot examples and SQLFluff files | 21,346 | 30,495 | 30,891 |
+| Accepted SQLGlot examples and SQLFluff files | 21,346 | 30,516 | 30,891 |
 | Rejected negative examples | 244 | 650 | 652 |
-| Accepted individual SQLFluff statements | 6,118 | 17,518 | 17,802 |
-| Exact direct table lists | 2,999 | 4,121 | 4,185 |
+| Accepted individual SQLFluff statements | 6,118 | 17,571 | 17,802 |
+| Exact direct table lists | 2,999 | 4,122 | 4,185 |
 | Exact isolated SQLFluff diagnostics | 1,158 | 3,144 | 3,144 |
 | Exact whole-file diagnostics | 88 | 2,671 | 2,699 |
 | Byte-identical whole-file fixes, safe | 305 | 2,575 | 2,699 |
@@ -41,14 +41,14 @@ endings in CV06, kept MySQL `CONVERT` syntax in CV11 and preserved a
 comment inside a `CASE` expression in ST02. All 437 cases marked
 unfixable were unchanged.
 
-The parser accepted 27,917 of 28,192 SQLGlot examples and 2,578 of 2,699
-SQLFluff files. It rejected all 456 malformed controls. Both remaining
+The current parser replay accepted 30,516 of 30,891 eligible SQLGlot and SQLFluff
+inputs, including 17,571 of 17,802 individual SQLFluff statements. It matched
+4,122 of 4,185 direct table lists. It rejected all 456 malformed controls. Both remaining
 negative examples use Teradata hexadecimal character literals. Some
 new rejections are deliberate. For example, a SQL Server `QUALIFY` clause
 and a PostgreSQL statement with conflicting volatility options should
-not pass a strict syntax check. The comparison still reports 120 lost
-parses against the baseline and exits with a nonzero status in comparison
-mode. The direct table comparison also counts naming differences such
+not pass a strict syntax check. The comparison still reports the remaining lost parses against the baseline and
+exits with a nonzero status in comparison mode. The direct table comparison also counts naming differences such
 as SQL Server `#temp` versus `temp`. In the generic dialect, table
 extraction skips pivot wrappers while lineage reads the underlying source.
 
