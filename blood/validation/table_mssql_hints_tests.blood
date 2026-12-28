@@ -3,9 +3,9 @@ namespace flowscope
 test "T-SQL hints distinguish physical relations from function arguments" {
     for dialect in ["mssql", "fabric"] {
         for suffix in ["(NOLOCK) AS n", "WITH (ROWLOCK, INDEX(ix, [order], 2))",
-            "AS n (INDEX(ix))", "n (INDEX=[IX name])", "n (1)", "n WITH (1)",
+            "AS n (INDEX(ix))", "n (1)", "n WITH (1)",
             "AS n WITH (FORCESEEK(ix (k, [name])))", "WITH (FORCESEEK(2 (id)) TABLOCKX)",
-            "WITH (SPATIAL_WINDOW_MAX_CELLS=128)", "WITH (NOEXPAND INDEX=[index])",
+            "WITH (SPATIAL_WINDOW_MAX_CELLS=128)",
             "WITH (READCOMMITTEDLOCK, SNAPSHOT)", "HOLDLOCK", "n HOLDLOCK (1)",
             "FOR SYSTEM_TIME AS OF @ts (INDEX(ix)) n", "FOR SYSTEM_TIME ALL AS a WITH (NOLOCK)",
             "AS n TABLESAMPLE SYSTEM (5+5 PERCENT) REPEATABLE (@seed) WITH (UPDLOCK)",
@@ -60,7 +60,7 @@ test "malformed hints and misplaced samples stay outside the SQL Server function
 
 test "lint accepts SQLFluff T-SQL index syntax and aliases after WITH hints" {
     let config = fix_config(["LINT_LT_001"])
-    for suffix in ["WITH (INDEX = (ix_table_id))", "WITH (INDEX = ([ix]))", "WITH (INDEX=(1))",
+    for suffix in ["WITH (INDEX=[IX name])", "WITH (NOEXPAND INDEX=[index])",
         "WITH (INDEX([db].[ix]))", "WITH (NOLOCK) AS t", "(INDEX(ix))", "(INDEX(ix,iy), NOLOCK) AS t"] {
         let sql = "SELECT * FROM dbo.t $suffix"
         assert (try parse_sql_with_dialect(sql, "mssql")).is_err()
@@ -69,6 +69,17 @@ test "lint accepts SQLFluff T-SQL index syntax and aliases after WITH hints" {
     for suffix in ["WITH (INDEX=(ix_one,ix_two))", "WITH (INDEX=())", "WITH (BOGUS)",
         "WITH (FORCESEEK(ix))", "WITH (NOLOCK) AS", "WITH (NOLOCK) WITH (INDEX(i))"] {
         assert fix_errors(lint_source("SELECT * FROM t $suffix", "mssql", config, .None), "PARSE_ERROR")
+    }
+}
+
+test "strict SQL Server INDEX equals hints require a parenthesized index value" {
+    for dialect in ["mssql", "fabric"] {
+        for suffix in ["WITH (INDEX = (ix_table_id))", "WITH (INDEX = ([ix]))", "WITH (INDEX=(1))"] {
+            check_val_accept("SELECT * FROM dbo.t $suffix", dialect)
+        }
+        for suffix in ["WITH (INDEX=ix_table_id)", "WITH (INDEX = ())", "WITH (INDEX = (ix, iy))"] {
+            assert (try parse_sql_with_dialect("SELECT * FROM dbo.t $suffix", dialect)).is_err()
+        }
     }
 }
 
