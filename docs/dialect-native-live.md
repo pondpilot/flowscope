@@ -56,7 +56,6 @@ against the official syntax reference. No live Snowflake claim is made here.
 
 ## Reproduction
 
-The raw commands and outputs are in
-`/mnt/bulk/tasks/flowscope-native-live/live_grammar_probe.py` and
-`live_grammar_results.json`. The probe uses isolated container objects and
-does not connect to production services.
+Repeat the checks above against isolated local containers or the documented
+engine installations. The probes use isolated objects and do not connect to
+production services.
