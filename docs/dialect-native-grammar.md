@@ -68,6 +68,11 @@ The follow-up matrix uses vendor grammar references as the authority for
 parser changes. SQLFluff and SQLGlot inputs are useful discovery material, but
 their acceptance does not override the native grammar.
 
+The baseline parity replay gives SQL Server `1,346 / 1,426` accepted inputs
+and Snowflake `4,049 / 4,078`. Those totals are discovery signals rather than
+native compatibility scores. The focused controls below separate confirmed
+grammar behavior from fixture-only differences.
+
 | Dialect | Native form | FlowScope before | Action | Reference |
 | --- | --- | --- | --- | --- |
 | SQL Server | `ALTER TABLE t ALTER COLUMN c ADD MASKED` | rejected | accept the default masking function | [ALTER TABLE](https://learn.microsoft.com/en-us/sql/t-sql/statements/alter-table-transact-sql) |
