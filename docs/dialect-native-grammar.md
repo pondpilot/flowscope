@@ -60,6 +60,26 @@ FlowScope. Invalid candidates remained rejected.
 
 ## Interpretation
 
+### SQL Server and Snowflake focused matrix
+
+The follow-up matrix uses vendor grammar references as the authority for
+parser changes. SQLFluff and SQLGlot inputs are useful discovery material, but
+their acceptance does not override the native grammar.
+
+| Dialect | Native form | FlowScope before | Action | Reference |
+| --- | --- | --- | --- | --- |
+| SQL Server | `ALTER TABLE t ALTER COLUMN c ADD MASKED` | rejected | accept the default masking function | [ALTER TABLE](https://learn.microsoft.com/en-us/sql/t-sql/statements/alter-table-transact-sql) |
+| SQL Server | `ALTER TABLE t ALTER COLUMN c ADD MASKED WITH (FUNCTION = N'email()')` | parsed | keep | [Dynamic data masking](https://learn.microsoft.com/en-us/sql/relational-databases/security/dynamic-data-masking) |
+| Snowflake | `INNER DIRECTED JOIN ...` with `ON` or `USING` | parsed | keep | [JOIN](https://docs.snowflake.com/en/sql-reference/constructs/join) |
+| Snowflake | `CROSS DIRECTED JOIN ...` without `ON` or `USING` | parsed | keep | [JOIN](https://docs.snowflake.com/en/sql-reference/constructs/join) |
+| Snowflake | bare `DIRECTED JOIN ...` | accepted | reject because a join type is required | [JOIN](https://docs.snowflake.com/en/sql-reference/constructs/join) |
+
+The Snowflake reference also shows that `FIRST` and `LAST` read-order clauses
+require a directed join with an `ON` or `USING` clause. The SQLGlot examples
+`CROSS DIRECTED JOIN ... USING (...)` and
+`NATURAL INNER DIRECTED JOIN ... USING (...)` are therefore not promoted into
+the parser without native evidence.
+
 - BigQuery requires `WITH PARTITION COLUMNS` before `OPTIONS` for the external
   table form. FlowScope accepts that documented order.
 - Spark requires conditions on non-final `WHEN MATCHED` clauses. The valid

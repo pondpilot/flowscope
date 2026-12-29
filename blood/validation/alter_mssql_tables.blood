@@ -95,8 +95,9 @@ priv fn val_mssql_change_column(mut p: ValParser) fails { ValError } {
     let add = val_take(mut p, "ADD")
     if add || val_take(mut p, "DROP") {
         if val_take(mut p, "MASKED") {
-            // SQLFluff also accepts ADD MASKED without the masking function.
-            if add && (!p.lint_extensions || val_matches(p, "WITH")) { val_mssql_mask(mut p)? }
+            // SQL Server permits ADD MASKED with the default masking function
+            // and with an explicit WITH (FUNCTION = ...) clause.
+            if add && val_matches(p, "WITH") { val_mssql_mask(mut p)? }
         } else if val_key(p) is "ROWGUIDCOL" | "PERSISTED" | "SPARSE" | "HIDDEN" { p.i += 1 }
         else if val_has_pair(p, "NOT", "FOR") { val_mssql_no_replication(mut p)? }
         else { fail val_expected(p, "a column property") }

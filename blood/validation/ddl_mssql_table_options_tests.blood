@@ -49,8 +49,7 @@ test "SQL Server checks temporal settings while retaining SQLFluff option spelli
             check_val_accept(sql, d)
             let _ = parse_sql_input(sql, d, true)?
         }
-        assert (try parse_sql_with_dialect("ALTER TABLE dbo.Membership ALTER COLUMN LastName ADD MASKED", d)).is_err()
-        let _ = parse_sql_input("ALTER TABLE dbo.Membership ALTER COLUMN LastName ADD MASKED", d, true)?
+        check_val_accept("ALTER TABLE dbo.Membership ALTER COLUMN LastName ADD MASKED", d)
         for option in [
             "SYSTEM_VERSIONING=ON (HISTORY_TABLE=db.dbo.t)",
             "SYSTEM_VERSIONING=ON (HISTORY_TABLE=h, HISTORY_TABLE=h2)",
