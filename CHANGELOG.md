@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.3] - 2026-12-29
+
+### Fixed
+
+- Accepted SQL Server `ALTER COLUMN ... ADD MASKED` with the default masking function. (#99)
+- Enforced Snowflake's requirement for an explicit join type before `DIRECTED JOIN`. (#100)
+- Documented the SQL Server and Snowflake native grammar gap matrix.
+
 ## [0.10.2] - 2026-12-29
 
 ### Fixed
