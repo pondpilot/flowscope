@@ -155,8 +155,6 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-          - runner: macos-15-intel
-            target: x86_64-apple-darwin
           - runner: macos-15
             target: aarch64-apple-darwin
           - runner: windows-2025
@@ -191,15 +189,27 @@ jobs:
           git diff --exit-code -- package.lock
           if [[ "$RUNNER_OS" == Linux ]]; then
             export BLOOD_CC="$PWD/scripts/linux-release-cc" BLOOD_NO_RELR=1
-          elif [[ "$TARGET" == x86_64-apple-darwin ]]; then
-            # Intel Mach-O needs Blood's trap records and their strings in
-            # one object to resolve the relative offsets.
-            export BLOOD_LTO=full
+          fi
+          targets=("$TARGET")
+          # Blood's macOS compiler is published for arm64. Build both
+          # macOS archives on the single arm64 runner so the x86_64 target
+          # does not contend for the scarce hosted macOS ARM pool.
+          if [[ "$TARGET" == aarch64-apple-darwin ]]; then
+            targets+=(x86_64-apple-darwin)
           fi
           binary=cli/flowscope
           if [[ "$RUNNER_OS" == Windows ]]; then binary+=.exe; fi
-          blood build flowscope_cli.main --release --target "$TARGET" -o "$binary"
-          node scripts/pack-cli.mjs "$TARGET"
+          for target in "${targets[@]}"; do
+            if [[ "$target" == x86_64-apple-darwin ]]; then
+              # Intel Mach-O needs Blood's trap records and their strings in
+              # one object to resolve the relative offsets.
+              export BLOOD_LTO=full
+            else
+              unset BLOOD_LTO
+            fi
+            blood build flowscope_cli.main --release --target "$target" -o "$binary"
+            node scripts/pack-cli.mjs "$target"
+          done
       - name: Execute on glibc 2.31
         if: runner.os == 'Linux'
         run: |
