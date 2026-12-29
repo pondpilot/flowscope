@@ -9,8 +9,10 @@ The full probe log and rerun inputs are kept in the task artifact directory
 
 ## Result
 
-The checked cases found no confirmed native grammar omission. Strict
-rejections were either rejected by the live engine or were SQLFluff fixtures
+The reference-only pass found no confirmed native grammar omission. A later
+live-engine pass found one Spark strict over-acceptance and corrected it in the
+follow-up parser change below. Other strict rejections were either rejected by
+the live engine or were SQLFluff fixtures
 using a client extension, invalid clause order, invalid semantics, or a
 version-specific form. Valid reference controls parsed successfully.
 
@@ -47,7 +49,7 @@ FlowScope. Invalid candidates remained rejected.
 | SQL Server | `SELECT TOP (10) * FROM dbo.t WITH (NOLOCK)` | `DROP VIEW some_view RESTRICT` | [table hints](https://learn.microsoft.com/en-us/sql/t-sql/queries/hints-transact-sql-table), [DROP VIEW](https://learn.microsoft.com/en-us/sql/t-sql/statements/drop-view-transact-sql) |
 | BigQuery | `CREATE EXTERNAL TABLE t WITH PARTITION COLUMNS (dt DATE) OPTIONS(format='CSV')` | `OPTIONS(...) WITH PARTITION COLUMNS (...)` | [DDL](https://cloud.google.com/bigquery/docs/reference/standard-sql/data-definition-language), [lexical rules](https://cloud.google.com/bigquery/docs/reference/standard-sql/lexical) |
 | Snowflake | `ALTER ROW ACCESS POLICY p SET BODY -> false` | `EXISTS(some_val)` policy body | [ALTER ROW ACCESS POLICY](https://docs.snowflake.com/en/sql-reference/sql/alter-row-access-policy), [semi-structured data](https://docs.snowflake.com/en/user-guide/querying-semistructured) |
-| Spark SQL | `ALTER TABLE t ALTER COLUMN c TYPE STRING COMMENT 'x'` | quoted multi-unit interval and an unconditional non-final `WHEN MATCHED` branch | [ALTER TABLE](https://spark.apache.org/docs/latest/sql-ref-syntax-ddl-alter-table.html), [interval literals](https://spark.apache.org/docs/latest/sql-ref-literals.html), [MERGE](https://spark.apache.org/docs/latest/sql-ref-syntax-dml-merge-into.html) |
+| Spark SQL | `ALTER TABLE t ALTER COLUMN c COMMENT 'x'` | quoted multi-unit interval and an unconditional non-final `WHEN MATCHED` branch, plus combined `TYPE ... COMMENT` | [ALTER TABLE](https://spark.apache.org/docs/latest/sql-ref-syntax-ddl-alter-table.html), [interval literals](https://spark.apache.org/docs/latest/sql-ref-literals.html), [MERGE](https://spark.apache.org/docs/latest/sql-ref-syntax-dml-merge-into.html) |
 | Databricks | `MERGE INTO t USING s ON t.id=s.id WHEN MATCHED THEN UPDATE SET id=s.id` | incomplete `DECLARE OR REPLACE VARIABLE var` | [MERGE](https://docs.databricks.com/aws/en/sql/language-manual/delta-merge-into), [SQL language manual](https://docs.databricks.com/aws/en/sql/language-manual/) |
 | ClickHouse | `ALTER TABLE x MODIFY COLUMN c String AFTER c1` | `MODIFY COLUMN c TYPE String` | [ALTER COLUMN](https://clickhouse.com/docs/sql-reference/statements/alter/column) |
 | Oracle | `SELECT CASE WHEN x = 5 THEN 1 ELSE 0 END AS result FROM abc` | `END CASE` in a SQL CASE expression | [CASE expressions](https://docs.oracle.com/en/database/oracle/oracle-database/23/sqlrf/CASE-Expressions.html) |
@@ -62,6 +64,9 @@ FlowScope. Invalid candidates remained rejected.
   table form. FlowScope accepts that documented order.
 - Spark requires conditions on non-final `WHEN MATCHED` clauses. The valid
   conditioned form parses.
+- Spark 4.0.1 rejects `ALTER COLUMN ... TYPE ... COMMENT` at the parser. A
+  standalone `ALTER COLUMN ... COMMENT` is accepted. FlowScope now keeps the
+  combined form lint-only.
 - ClickHouse's native spelling is `MODIFY COLUMN c type` or `ALTER COLUMN c
   TYPE type`. The SQLFluff `MODIFY COLUMN c TYPE type` form remains lint-only.
 - Oracle SQL CASE expressions end with `END`. `END CASE` belongs to procedural

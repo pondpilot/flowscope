@@ -122,7 +122,7 @@ priv fn val_spark_change(mut p: ValParser, rename: bool) fails { ValError } {
     let start = p.i
     if val_take(mut p, "TYPE") {
         val_type(mut p)?
-        if native && (rename || !(val_key(p) is "COMMENT" | "FIRST" | "AFTER")) { return }
+        if native { return }
     } else if rename && !(val_key(p) is "COMMENT" | "FIRST" | "AFTER") {
         if val_in_family(p, "databricks") { val_spark_name_part(mut p)? }
         else { val_ident(mut p)? }
