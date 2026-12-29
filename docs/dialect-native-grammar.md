@@ -9,10 +9,12 @@ The full probe log and rerun inputs are kept in the task artifact directory
 
 ## Result
 
-The reference-only pass found no confirmed native grammar omission. A later
-live-engine pass found one Spark strict over-acceptance and corrected it in the
-follow-up parser change below. Other strict rejections were either rejected by
-the live engine or were SQLFluff fixtures
+The initial reference-only pass found no confirmed native grammar omission. The
+focused SQL Server and Snowflake matrix below then identified one SQL Server
+omission and one Snowflake strict over-acceptance. Both are covered by stacked
+parser changes. A later live-engine pass found one Spark strict over-acceptance
+and corrected it in the follow-up parser change below. Other strict rejections
+were either rejected by the live engine or were SQLFluff fixtures
 using a client extension, invalid clause order, invalid semantics, or a
 version-specific form. Valid reference controls parsed successfully.
 
