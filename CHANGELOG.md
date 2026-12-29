@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.2] - 2026-12-29
+
+### Fixed
+
+- Fixed DuckDB exports writing compact edge type names such as `dataflow`, which caused lineage views to omit data-flow edges.
 - Fixed large issue lists in the web editor with virtualized rendering and stabilized graph fitting after layout updates.
 
 ## [0.10.0] - 2026-12-28

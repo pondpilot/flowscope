@@ -207,6 +207,10 @@ test(
     assert.equal(Number(read('SELECT count(*) FROM nodes')), result.nodes.length);
     assert.equal(Number(read('SELECT count(*) FROM edges')), result.edges.length);
     assert.equal(Number(read('SELECT count(*) FROM statements')), result.statements.length);
+    assert.ok(Number(read("SELECT count(*) FROM edges WHERE edge_type='data_flow'")) > 0);
+    assert.equal(Number(read("SELECT count(*) FROM edges WHERE edge_type='dataflow'")), 0);
+    assert.ok(Number(read('SELECT count(*) FROM column_lineage')) > 0);
+    assert.ok(Number(read('SELECT count(*) FROM data_flow_paths')) > 0);
   }
 );
 

@@ -55,6 +55,41 @@ test "SQL isolates predicates by statement and rejects invalid identifiers" {
     assert (try export_sql(broken, "", 0)).is_err()
 }
 
+test "DuckDB export preserves snake_case edge labels used by lineage views" {
+    let result = AnalyzeResult {
+        statements: [StatementMeta { statement_index: 0, statement_type: "SELECT" }],
+        nodes: [
+            Node { id: "src_col", node_type: "column", label: "id" },
+            Node { id: "dst_col", node_type: "column", label: "id" },
+            Node { id: "left_col", node_type: "column", label: "left_id" },
+            Node { id: "right_col", node_type: "column", label: "right_id" },
+            Node { id: "producer", node_type: "table", label: "producer" },
+            Node { id: "consumer", node_type: "table", label: "consumer" },
+        ],
+        edges: [
+            Edge {
+                id: "data_edge", source: "src_col", target: "dst_col", edge_type: "data_flow",
+                statement_ids: [0],
+            },
+            Edge {
+                id: "join_edge", source: "left_col", target: "right_col", edge_type: "join_dependency",
+                statement_ids: [0],
+            },
+            Edge {
+                id: "cross_edge", source: "producer", target: "consumer", edge_type: "cross_statement",
+                statement_ids: [0],
+            },
+        ],
+    }
+    let sql = export_sql(result, "", 0)?
+    assert sql.contains("'data_flow', 'src_col', 'dst_col'")
+    assert sql.contains("'join_dependency', 'left_col', 'right_col'")
+    assert sql.contains("'cross_statement', 'producer', 'consumer'")
+    assert !sql.contains("'dataflow', 'src_col', 'dst_col'")
+    assert !sql.contains("'joindependency', 'left_col', 'right_col'")
+    assert !sql.contains("'crossstatement', 'producer', 'consumer'")
+}
+
 test "report names use UTC and reject unsupported formats" {
     assert export_filename(" A  B_c !!", "csv", "table", 0)? == "a-b-c-19700101-000000-csv.zip"
     assert export_filename("!!!", "mermaid", "all", 0)? == "lineage-19700101-000000-mermaid.md"
