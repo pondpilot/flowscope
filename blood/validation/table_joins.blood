@@ -20,6 +20,9 @@ priv fn val_join_head(mut p: ValParser, after_comma: bool = false) -> Option<Val
     if p.dialect == "sqlite" { return val_sqlite_join(mut p)? }
     if p.dialect is "mysql" | "mariadb" { return val_mysql_join(mut p)? }
     if p.dialect == "clickhouse" { return val_click_join(mut p)? }
+    if p.dialect == "snowflake" && !p.lint_extensions && val_matches(p, "DIRECTED") && val_next_is(p, "JOIN") {
+        fail val_expected(p, "INNER, LEFT, RIGHT or FULL before DIRECTED")
+    }
     if val_set_prefix(p) || (p.dialect is "postgres" | "trino") && (val_key(p) is "GLOBAL" | "SEMI" | "ANTI" |
         "ASOF" | "STRAIGHT_JOIN") { return .None }
     if after_comma && p.dialect == "bigquery" && (val_key(p) is "RIGHT" | "FULL") {

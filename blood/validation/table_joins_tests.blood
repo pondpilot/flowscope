@@ -32,6 +32,8 @@ test "CROSS JOIN constraints and directed ordering are dialect-specific" {
     check_val_error("SELECT * FROM a CROSS JOIN b ON", "sqlite", "Expected: an expression")
     check_val_accept("SELECT * FROM a CROSS DIRECTED JOIN b", "snowflake")
     check_val_error("SELECT * FROM a CROSS DIRECTED JOIN b ON true", "snowflake", "end of statement, found: ON")
+    check_val_error("SELECT * FROM a DIRECTED JOIN b ON a.id=b.id", "snowflake", "INNER, LEFT, RIGHT or FULL before DIRECTED")
+    assert !fix_errors(lint_source("SELECT * FROM a DIRECTED JOIN b ON a.id=b.id", "snowflake", fix_config(["LINT_LT_001"]), .None), "PARSE_ERROR")
     for dialect in ["generic", "postgres"] {
         check_val_error("SELECT * FROM a CROSS JOIN b ON true", dialect, "end of statement, found: ON")
         check_val_error("SELECT * FROM a CROSS DIRECTED JOIN b", dialect, "JOIN or APPLY after CROSS")
