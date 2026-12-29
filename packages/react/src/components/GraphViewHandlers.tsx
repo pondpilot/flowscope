@@ -80,6 +80,29 @@ export function FitViewHandler({ trigger }: { trigger?: number }): null {
 }
 
 /**
+ * Fits the graph after the final layout has been committed. This is separate
+ * from the user-triggered handler so initial layout can be corrected without
+ * reacting to later highlight, filter, or pan updates.
+ */
+export function LayoutFitViewHandler({ trigger }: { trigger: number }): null {
+  const { fitView } = useReactFlow();
+  const lastTriggerRef = useRef(trigger);
+
+  useEffect(() => {
+    if (trigger === lastTriggerRef.current) return;
+    lastTriggerRef.current = trigger;
+
+    const timer = setTimeout(() => {
+      fitView({ padding: 0.2, duration: 200 });
+    }, 0);
+
+    return () => clearTimeout(timer);
+  }, [trigger, fitView]);
+
+  return null;
+}
+
+/**
  * Helper component to handle viewport changes and restoration.
  * Must be rendered inside ReactFlow to access useReactFlow hook.
  */

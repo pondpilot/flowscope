@@ -158,6 +158,8 @@ export function getFastLayoutedNodes<N extends NodeData>(
 
     return {
       ...node,
+      width: NODE_WIDTH,
+      height: calculateNodeHeight(node.data),
       position: direction === 'TB' ? { x: y, y: x } : { x, y },
     };
   });
@@ -192,6 +194,20 @@ function calculateNodeHeight(data: NodeData | undefined): number {
 }
 
 /**
+ * Keep React Flow's fit calculations independent from DOM measurement. The
+ * layout algorithms already know the dimensions they used, so carrying those
+ * values on each node lets fitView calculate bounds even when only visible
+ * nodes are mounted.
+ */
+function withLayoutDimensions<N extends NodeData>(nodes: Node<N>[]): Node<N>[] {
+  return nodes.map((node) => ({
+    ...node,
+    width: NODE_WIDTH,
+    height: calculateNodeHeight(node.data),
+  }));
+}
+
+/**
  * Arranges nodes using the Dagre algorithm (synchronous)
  */
 function layoutWithDagre<N extends NodeData, E extends Record<string, unknown>>(
@@ -222,19 +238,21 @@ function layoutWithDagre<N extends NodeData, E extends Record<string, unknown>>(
 
   dagre.layout(dagreGraph);
 
-  const layoutedNodes = nodes.map((node) => {
-    const nodeWithPosition = dagreGraph.node(node.id);
-    if (!nodeWithPosition) return node;
+  const layoutedNodes = withLayoutDimensions(
+    nodes.map((node) => {
+      const nodeWithPosition = dagreGraph.node(node.id);
+      if (!nodeWithPosition) return node;
 
-    const height = calculateNodeHeight(node.data);
-    return {
-      ...node,
-      position: {
-        x: nodeWithPosition.x - NODE_WIDTH / 2,
-        y: nodeWithPosition.y - height / 2,
-      },
-    };
-  });
+      const height = calculateNodeHeight(node.data);
+      return {
+        ...node,
+        position: {
+          x: nodeWithPosition.x - NODE_WIDTH / 2,
+          y: nodeWithPosition.y - height / 2,
+        },
+      };
+    })
+  );
 
   return { nodes: layoutedNodes, edges };
 }
@@ -277,18 +295,20 @@ async function layoutWithElk<N extends NodeData, E extends Record<string, unknow
 
   const layoutedGraph = await elk.layout(graph);
 
-  const layoutedNodes = nodes.map((node) => {
-    const elkNode = layoutedGraph.children?.find((n) => n.id === node.id);
-    if (!elkNode) return node;
+  const layoutedNodes = withLayoutDimensions(
+    nodes.map((node) => {
+      const elkNode = layoutedGraph.children?.find((n) => n.id === node.id);
+      if (!elkNode) return node;
 
-    return {
-      ...node,
-      position: {
-        x: elkNode.x ?? 0,
-        y: elkNode.y ?? 0,
-      },
-    };
-  });
+      return {
+        ...node,
+        position: {
+          x: elkNode.x ?? 0,
+          y: elkNode.y ?? 0,
+        },
+      };
+    })
+  );
 
   return { nodes: layoutedNodes, edges };
 }
@@ -359,7 +379,7 @@ export async function getLayoutedElementsInWorker<
   const cachedNodes = readLayoutCache(nodes, cacheKey);
   if (cachedNodes) {
     if (LAYOUT_DEBUG) console.log('[Layout] Cache HIT');
-    return { nodes: cachedNodes, edges };
+    return { nodes: withLayoutDimensions(cachedNodes), edges };
   }
   if (LAYOUT_DEBUG) console.log('[Layout] Cache MISS, computing layout...');
 
@@ -396,7 +416,7 @@ export async function getLayoutedElementsInWorker<
     if (LAYOUT_DEBUG) console.timeEnd('[Layout] computeLayoutInWorker');
     if (LAYOUT_DEBUG) console.time('[Layout] Apply positions after worker');
     writeLayoutCache(cacheKey, positions);
-    const layoutedNodes = applyPositionsToNodes(nodes, positions);
+    const layoutedNodes = withLayoutDimensions(applyPositionsToNodes(nodes, positions));
     if (LAYOUT_DEBUG) console.timeEnd('[Layout] Apply positions after worker');
     return { nodes: layoutedNodes, edges };
   } catch (error) {

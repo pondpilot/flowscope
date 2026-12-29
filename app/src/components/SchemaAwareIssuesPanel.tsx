@@ -1,9 +1,10 @@
-import { useMemo } from 'react';
+import { useMemo, type CSSProperties, type ReactElement } from 'react';
 import { useLineage } from '@flowscope-react/store';
+import { List, useDynamicRowHeight } from 'react-window';
 import { AlertCircle, Database } from 'lucide-react';
 import { useNavigation } from '@/lib/navigation-context';
 import { useProject } from '@/lib/project-store';
-import { useIssueLocations } from '@/hooks';
+import { useIssueLocations, type IssueLocation } from '@/hooks';
 import { IssuesFilterBar } from './IssuesFilterBar';
 import { useViewStateStore, getIssuesStateWithDefaults } from '@/lib/view-state-store';
 import type { Issue } from '@pondpilot/flowscope-core';
@@ -23,6 +24,97 @@ function isSchemaIssue(issue: Issue): boolean {
 
 function isLintIssue(issue: Issue): boolean {
   return issue.code.startsWith('LINT_');
+}
+
+interface IssueRowProps {
+  issues: Issue[];
+  issueLocationsMap: Map<Issue, IssueLocation>;
+  onIssueClick: (issue: Issue) => void;
+}
+
+function IssueRow({
+  issues,
+  issueLocationsMap,
+  index,
+  style,
+  ariaAttributes,
+  onIssueClick,
+}: {
+  index: number;
+  style: CSSProperties;
+  ariaAttributes: {
+    'aria-posinset': number;
+    'aria-setsize': number;
+    role: 'listitem';
+  };
+} & IssueRowProps): ReactElement {
+  const issue = issues[index];
+  const isSchema = isSchemaIssue(issue);
+  const locationInfo = issueLocationsMap.get(issue);
+  const sourceName = locationInfo?.sourceName;
+  const location = locationInfo?.location;
+
+  return (
+    <div style={{ ...style, boxSizing: 'border-box', paddingBottom: 8 }} {...ariaAttributes}>
+      <div
+        onClick={() => onIssueClick(issue)}
+        className={`h-full p-3 border rounded-md cursor-pointer transition-colors ${
+          issue.severity === 'error'
+            ? 'border-error-light/30 dark:border-error-dark/30 bg-error-light/10 dark:bg-error-dark/10 hover:bg-error-light/20 dark:hover:bg-error-dark/20'
+            : issue.severity === 'warning'
+              ? 'border-warning-light/30 dark:border-warning-dark/30 bg-warning-light/10 dark:bg-warning-dark/10 hover:bg-warning-light/20 dark:hover:bg-warning-dark/20'
+              : 'border-primary/20 bg-highlight hover:bg-highlight/80'
+        } ${isSchema ? 'ring-2 ring-primary ring-offset-1 dark:ring-offset-background' : ''}`}
+      >
+        <div className="flex items-start justify-between gap-2 mb-1">
+          <div className="flex items-center gap-2">
+            <AlertCircle
+              className={`h-4 w-4 shrink-0 ${
+                issue.severity === 'error'
+                  ? 'text-error-light dark:text-error-dark'
+                  : issue.severity === 'warning'
+                    ? 'text-warning-light dark:text-warning-dark'
+                    : 'text-primary'
+              }`}
+            />
+            <span
+              className={`text-xs font-medium uppercase ${
+                issue.severity === 'error'
+                  ? 'text-error-light dark:text-error-dark'
+                  : issue.severity === 'warning'
+                    ? 'text-warning-light dark:text-warning-dark'
+                    : 'text-primary'
+              }`}
+            >
+              {issue.severity}
+            </span>
+            <code className="text-xs bg-black/5 dark:bg-white/10 px-1.5 py-0.5 rounded font-mono">
+              {issue.code}
+            </code>
+          </div>
+          {isSchema && (
+            <span className="text-xs bg-primary text-primary-foreground px-2 py-0.5 rounded-full font-medium flex items-center gap-1">
+              <Database className="h-3 w-3" />
+              Schema
+            </span>
+          )}
+        </div>
+        <p className="text-sm text-foreground mb-1">{issue.message}</p>
+        <div className="flex items-center gap-2 text-xs text-muted-foreground">
+          {issue.statementIndex !== undefined && <span>Statement {issue.statementIndex + 1}</span>}
+          {sourceName && (
+            <>
+              {issue.statementIndex !== undefined && <span>•</span>}
+              <span className="font-mono truncate max-w-[200px]">
+                {sourceName}
+                {location && `:${location}`}
+              </span>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
 }
 
 export function SchemaAwareIssuesPanel({
@@ -136,6 +228,11 @@ export function SchemaAwareIssuesPanel({
     [filteredIssues, getIssueLocationsMap]
   );
 
+  const issueRowHeight = useDynamicRowHeight({
+    defaultRowHeight: 112,
+    key: `${filteredIssues.length}:${filteredIssues[0]?.code ?? ''}:${filteredIssues[filteredIssues.length - 1]?.code ?? ''}`,
+  });
+
   const handleIssueClick = (issue: Issue) => {
     const sourceName = getIssueSourceName(issue);
     if (!sourceName) {
@@ -176,7 +273,7 @@ export function SchemaAwareIssuesPanel({
       )}
 
       {/* Issues list */}
-      <div className="flex-1 overflow-auto p-4">
+      <div className="flex-1 min-h-0 p-4">
         {sortedIssues.length === 0 ? (
           <div className="flex flex-col items-center justify-center h-full text-muted-foreground">
             <p className="text-sm">Analysis completed without issues</p>
@@ -186,81 +283,25 @@ export function SchemaAwareIssuesPanel({
             <p className="text-sm">No issues match the current filters</p>
           </div>
         ) : (
-          <div className="space-y-2">
+          <div className="h-full flex flex-col">
             {/* Filtered count indicator */}
             {hasActiveFilters && (
-              <p className="text-xs text-muted-foreground mb-3">
+              <p className="text-xs text-muted-foreground mb-3 shrink-0">
                 Showing {filteredIssues.length} of {baseIssues.length} issues
               </p>
             )}
-            {filteredIssues.map((issue, idx) => {
-              const isSchema = isSchemaIssue(issue);
-              const locationInfo = issueLocationsMap.get(issue);
-              const sourceName = locationInfo?.sourceName;
-              const location = locationInfo?.location;
-              return (
-                <div
-                  key={`${issue.code}-${idx}`}
-                  onClick={() => handleIssueClick(issue)}
-                  className={`p-3 border rounded-md cursor-pointer transition-colors ${
-                    issue.severity === 'error'
-                      ? 'border-error-light/30 dark:border-error-dark/30 bg-error-light/10 dark:bg-error-dark/10 hover:bg-error-light/20 dark:hover:bg-error-dark/20'
-                      : issue.severity === 'warning'
-                        ? 'border-warning-light/30 dark:border-warning-dark/30 bg-warning-light/10 dark:bg-warning-dark/10 hover:bg-warning-light/20 dark:hover:bg-warning-dark/20'
-                        : 'border-primary/20 bg-highlight hover:bg-highlight/80'
-                  } ${isSchema ? 'ring-2 ring-primary ring-offset-1 dark:ring-offset-background' : ''}`}
-                >
-                  <div className="flex items-start justify-between gap-2 mb-1">
-                    <div className="flex items-center gap-2">
-                      <AlertCircle
-                        className={`h-4 w-4 shrink-0 ${
-                          issue.severity === 'error'
-                            ? 'text-error-light dark:text-error-dark'
-                            : issue.severity === 'warning'
-                              ? 'text-warning-light dark:text-warning-dark'
-                              : 'text-primary'
-                        }`}
-                      />
-                      <span
-                        className={`text-xs font-medium uppercase ${
-                          issue.severity === 'error'
-                            ? 'text-error-light dark:text-error-dark'
-                            : issue.severity === 'warning'
-                              ? 'text-warning-light dark:text-warning-dark'
-                              : 'text-primary'
-                        }`}
-                      >
-                        {issue.severity}
-                      </span>
-                      <code className="text-xs bg-black/5 dark:bg-white/10 px-1.5 py-0.5 rounded font-mono">
-                        {issue.code}
-                      </code>
-                    </div>
-                    {isSchema && (
-                      <span className="text-xs bg-primary text-primary-foreground px-2 py-0.5 rounded-full font-medium flex items-center gap-1">
-                        <Database className="h-3 w-3" />
-                        Schema
-                      </span>
-                    )}
-                  </div>
-                  <p className="text-sm text-foreground mb-1">{issue.message}</p>
-                  <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                    {issue.statementIndex !== undefined && (
-                      <span>Statement {issue.statementIndex + 1}</span>
-                    )}
-                    {sourceName && (
-                      <>
-                        {issue.statementIndex !== undefined && <span>•</span>}
-                        <span className="font-mono truncate max-w-[200px]">
-                          {sourceName}
-                          {location && `:${location}`}
-                        </span>
-                      </>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
+            <List
+              className="min-h-0"
+              rowCount={filteredIssues.length}
+              rowHeight={issueRowHeight}
+              rowComponent={IssueRow}
+              rowProps={{
+                issues: filteredIssues,
+                issueLocationsMap,
+                onIssueClick: handleIssueClick,
+              }}
+              overscanCount={5}
+            />
           </div>
         )}
       </div>

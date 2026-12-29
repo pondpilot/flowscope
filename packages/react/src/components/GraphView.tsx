@@ -31,6 +31,7 @@ import { TableNode } from './TableNode';
 import { AnimatedEdge } from './AnimatedEdge';
 import {
   FitViewHandler,
+  LayoutFitViewHandler,
   NodeFocusHandler,
   RevealHandler,
   ViewportHandler,
@@ -484,6 +485,8 @@ export function GraphView({
   const lastShowTables = useRef<boolean | null>(null);
   const lastLayoutAlgorithm = useRef<LayoutAlgorithm | null>(null);
   const lastAppliedDefaultCollapsed = useRef<boolean | null>(null);
+  const lastFittedAnalysisResultRef = useRef<AnalyzeResult | null>(null);
+  const [postLayoutFitTrigger, setPostLayoutFitTrigger] = useState(0);
 
   // Track last applied collapse states to detect individual node collapse changes
   const lastAppliedCollapseStates = useRef<Map<string, boolean>>(new Map());
@@ -542,6 +545,16 @@ export function GraphView({
     if (needsFullUpdate) {
       setNodes(applyRenderDataToNodes(layoutedNodes, renderGraphIndex.nodeDataById));
       setEdges(applyRenderDataToEdges(layoutedEdges, renderGraphIndex.edgeById));
+
+      // React Flow's built-in initial fit can run before the final worker
+      // positions arrive. Trigger one fit after the final nodes are committed,
+      // and only for a new analysis result. Search/highlight/filter updates keep
+      // the user's viewport where they left it.
+      if (!initialViewport && analysisResult !== lastFittedAnalysisResultRef.current) {
+        lastFittedAnalysisResultRef.current = analysisResult;
+        setPostLayoutFitTrigger((trigger) => trigger + 1);
+      }
+
       isInitialized.current = true;
       lastResultId.current = currentResultId;
       lastViewMode.current = layoutSnapshot.viewMode;
@@ -559,7 +572,15 @@ export function GraphView({
     // Update tracked collapse states
     lastAppliedCollapseStates.current = getNodeCollapseStates(layoutedNodes);
     if (GRAPH_DEBUG) console.timeEnd('[Layout] Stage 2: apply layout positions');
-  }, [layoutedNodes, layoutedEdges, renderGraphIndex, setNodes, setEdges]);
+  }, [
+    analysisResult,
+    initialViewport,
+    layoutedNodes,
+    layoutedEdges,
+    renderGraphIndex,
+    setNodes,
+    setEdges,
+  ]);
 
   const internalGraphRef = useRef<HTMLDivElement>(null);
   const finalRef = graphContainerRef || internalGraphRef;
@@ -816,7 +837,7 @@ export function GraphView({
         onPaneClick={handlePaneClick}
         nodeTypes={nodeTypes}
         edgeTypes={edgeTypes}
-        fitView={!initialViewport}
+        fitView={false}
         minZoom={0.1}
         maxZoom={2}
         onlyRenderVisibleElements
@@ -824,6 +845,7 @@ export function GraphView({
         <NodeFocusHandler focusNodeId={focusNodeId} onFocusApplied={onFocusApplied} />
         <RevealHandler applyPulse={applyRevealPulse} />
         <ViewportHandler initialViewport={initialViewport} onViewportChange={onViewportChange} />
+        <LayoutFitViewHandler trigger={postLayoutFitTrigger} />
         <FitViewHandler trigger={fitViewTrigger} />
         <GraphViewControls
           viewMode={viewMode}
