@@ -25,7 +25,7 @@ export function cleanup() {
 // API version implemented by this adapter. The host test checks it against
 // the version of the TypeScript package that consumes this interface.
 export function get_version() {
-  return '0.10.2';
+  return '0.10.3';
 }
 
 export function initSync(input) {
