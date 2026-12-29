@@ -56,6 +56,8 @@ test "MySQL merge table members are qualified table names" {
 test "MySQL and MariaDB indexes have ordered locking and algorithm clauses" {
     check_utility("DROP INDEX i ON d.t LOCK=NONE ALGORITHM=INSTANT", "mysql")?
     check_utility("DROP INDEX IF EXISTS i ON t WAIT 5", "mariadb")?
+    check_utility("DROP INDEX i ON t ALGORITHM=INPLACE", "mariadb")?
+    check_utility("DROP INDEX i ON t LOCK=SHARED", "mariadb")?
     check_utility("CREATE OR REPLACE UNIQUE INDEX idx ON d.t (id) WAIT 1 COMMENT 'x' ALGORITHM=NOCOPY LOCK=NONE", "mariadb")?
     for dialect in ["mysql", "mariadb"] {
         check_utility("CREATE INDEX i ON d.select (id) ALGORITHM=INPLACE LOCK=SHARED", dialect)?
@@ -71,7 +73,7 @@ test "MySQL and MariaDB indexes have ordered locking and algorithm clauses" {
     check_val_error("DROP INDEX IF EXISTS i ON t", "mysql", "identifier, found: IF")
     check_val_error("CREATE INDEX IF NOT EXISTS i ON t (x)", "mysql", "identifier, found: IF")
     for sql in ["DROP INDEX i ON t ALGORITHM=INSTANT", "DROP INDEX i ON t ALGORITHM=NOCOPY",
-        "DROP INDEX i ON t LOCK=NONE ALGORITHM=DEFAULT", "DROP INDEX i ON t WAIT"] {
+        "DROP INDEX i ON t WAIT"] {
         assert (try parse_sql_input(sql, "mariadb", true)).is_err()
     }
 }
@@ -98,6 +100,9 @@ test "MySQL database options and foreign server definitions validate values" {
     check_utility("ALTER DATABASE d UPGRADE DATA DIRECTORY NAME", "mariadb")?
     check_utility("ALTER SCHEMA comment COMMENT 'a'", "mariadb")?
     check_utility("ALTER DATABASE COMMENT='x'", "mariadb")?
+    check_utility("ALTER DATABASE d READ ONLY=1", "mariadb")?
+    check_utility("CREATE DATABASE d DEFAULT ENCRYPTION='Y'", "mariadb")?
+    check_utility("ALTER TABLE t ALTER CHECK c2_positive NOT ENFORCED", "mariadb")?
     check_val_error("ALTER DATABASE d READ ONLY 1 READ ONLY DEFAULT", "mysql", "Conflicting READ ONLY")
     check_val_error("CREATE DATABASE d ENCRYPTION='YES'", "mysql", "'Y' or 'N'")
     check_val_error("ALTER SERVER s OPTIONS (DATABASE 'd', SCHEMA 'e')", "mariadb", "Duplicate server option")
@@ -110,9 +115,6 @@ test "MySQL and MariaDB SQLFluff object variants stay scoped to lint" {
         ("mysql", "CREATE INDEX idx ON tbl (col) ALGORITHM NOCOPY"),
         ("mariadb", "CREATE OR REPLACE VIEW IF NOT EXISTS v AS SELECT 1"),
         ("mariadb", "CREATE OR REPLACE INDEX IF NOT EXISTS i ON t(c)"),
-        ("mariadb", "ALTER DATABASE d READ ONLY=1"),
-        ("mariadb", "CREATE DATABASE d DEFAULT ENCRYPTION='Y'"),
-        ("mariadb", "DROP INDEX IF EXISTS i ON d.t LOCK=SHARED"),
     ] {
         assert (try parse_sql_with_dialect(sql, dialect)).is_err()
         let _ = parse_sql_input(sql, dialect, true)?

@@ -37,14 +37,20 @@ test "SQL Server checks temporal settings while retaining SQLFluff option spelli
         for sql in [
             "CREATE TABLE t (k INT) WITH (REMOTE_DATA_ARCHIVE=OFF (MIGRATION_STATE=PAUSED), LEDGER=ON (LEDGER_VIEW=dbo.ABC (TRANSACTION_ID_COLUMN_NAME=[ColumnC])))",
             "CREATE TABLE t (k INT) WITH (REMOTE_DATA_ARCHIVE=ON (FILTER_PREDICATE=NULL, MIGRATION_STATE=OUTBOUND), LEDGER=ON (APPEND_ONLY=ON))",
-            "ALTER TABLE t SET (SYSTEM_VERSIONING=OFF (HISTORY_TABLE=hist, DATA_CONSISTENCY_CHECK=ON))",
-            "ALTER TABLE t SET (DATA_DELETION=ON)",
-            "ALTER TABLE t SET (DATA_DELETION=OFF (FILTER_COLUMN=k, RETENTION_PERIOD=7 YEARS))",
-            "ALTER TABLE dbo.Membership ALTER COLUMN LastName ADD MASKED",
         ] {
             assert (try parse_sql_with_dialect(sql, d)).is_err()
             let _ = parse_sql_input(sql, d, true)?
         }
+        for sql in [
+            "ALTER TABLE t SET (SYSTEM_VERSIONING=OFF (HISTORY_TABLE=hist, DATA_CONSISTENCY_CHECK=ON))",
+            "ALTER TABLE t SET (DATA_DELETION=ON)",
+            "ALTER TABLE t SET (DATA_DELETION=OFF (FILTER_COLUMN=k, RETENTION_PERIOD=7 YEARS))",
+        ] {
+            check_val_accept(sql, d)
+            let _ = parse_sql_input(sql, d, true)?
+        }
+        assert (try parse_sql_with_dialect("ALTER TABLE dbo.Membership ALTER COLUMN LastName ADD MASKED", d)).is_err()
+        let _ = parse_sql_input("ALTER TABLE dbo.Membership ALTER COLUMN LastName ADD MASKED", d, true)?
         for option in [
             "SYSTEM_VERSIONING=ON (HISTORY_TABLE=db.dbo.t)",
             "SYSTEM_VERSIONING=ON (HISTORY_TABLE=h, HISTORY_TABLE=h2)",

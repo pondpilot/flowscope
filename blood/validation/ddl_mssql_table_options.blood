@@ -104,9 +104,10 @@ priv fn val_mssql_local_name(mut p: ValParser) fails { ValError } {
 }
 
 priv fn val_mssql_versioning(mut p: ValParser) fails { ValError } {
-    // SQLFluff accepts settings after OFF for the temporal options.
+    // SQL Server permits the temporal settings after either ON or OFF.
+    // Keep the option block optional because `SYSTEM_VERSIONING = OFF`
+    // is valid on its own when dropping versioning from a table.
     if !val_take(mut p, "OFF") { val_need(mut p, "ON")? }
-    else if !p.lint_extensions { return }
     if !val_take(mut p, "(") { return }
     let seen = Set.new<str>()
     loop {
@@ -128,9 +129,9 @@ priv fn val_mssql_versioning(mut p: ValParser) fails { ValError } {
 
 priv fn val_mssql_data_deletion(mut p: ValParser) fails { ValError } {
     if !val_take(mut p, "OFF") { val_need(mut p, "ON")? }
-    else if !p.lint_extensions { return }
-    if p.lint_extensions && !val_matches(p, "(") { return }
-    val_need(mut p, "(")?
+    // DATA_DELETION = ON is a complete SQL Server setting. The option block
+    // is optional and, when present, must include the filter column.
+    if !val_take(mut p, "(") { return }
     let filter = false
     for i in 0..2 {
         if i == 1 && !val_take(mut p, ",") { break }

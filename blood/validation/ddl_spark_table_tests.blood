@@ -27,6 +27,10 @@ test "Spark table paths are string options and supply the location exactly once"
     check_val_error("CREATE TEMPORARY TABLE IF NOT EXISTS t USING csv", "sparksql", "USING and no IF NOT EXISTS")
 }
 
+test "Spark SQL accepts COMMENT and PARTITIONED BY before USING" {
+    check_val_accept("CREATE TABLE blah (col_a INT) COMMENT \"Test comment: blah\" PARTITIONED BY (date STRING) USING ICEBERG TBLPROPERTIES('x' = '1')", "sparksql")
+}
+
 test "Spark validates row formats and storage together in either order" {
     check_val_accept("CREATE TABLE t (c INT) STORED AS custom", "sparksql")
     check_val_accept("CREATE TABLE t (c INT) STORED AS SEQUENCEFILE ROW FORMAT SERDE 'codec'", "sparksql")
@@ -58,7 +62,6 @@ test "Spark lint accepts complete SQLFluff storage and schema extensions" {
         "CREATE TEMPORARY TABLE t USING csv OPTIONS (header=true)",
         "CREATE TEMP VIEW v TBLPROPERTIES (k=1) AS SELECT 1",
         "ALTER TABLE t ALTER COLUMN c TYPE bigint COMMENT 'new'",
-        "ALTER TABLE t CHANGE COLUMN c d INT",
     ] {
         assert (try val_parse_ranges_with_dialect(sql, lex(sql, "sparksql"), "sparksql", mut ranges)).is_err()
         let _ = val_parse_ranges_with_dialect(sql, lex(sql, "sparksql"), "sparksql", mut ranges, true)?

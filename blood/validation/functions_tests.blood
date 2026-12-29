@@ -17,6 +17,11 @@ test "dynamic function names take a separate list of arguments" {
     check_val_error("SELECT IDENTIFIER('fn')(1)", "postgres", "end of statement, found: (")
 }
 
+test "PostgreSQL collations stay on the operand or cast result" {
+    check_val_error("SELECT CAST('a' AS TEXT COLLATE \"de_DE\")", "postgres", "Expected: ), found: COLLATE")
+    check_val_error("SELECT CAST('a' AS VARCHAR COLLATE foo)", "postgres", "Expected: ), found: COLLATE")
+}
+
 test "Spark computed fields require one decoded name while qualified functions preserve labels" {
     check_val_accept("SELECT f(t.v).IDENTIFIER('x'), (t.v).IDENTIFIER('y'), t.a[0].IDENTIFIER('z') FROM t", "sparksql")
     check_val_accept("SELECT q.IDENTIFIER('a.b')(x), q.IDENTIFIER(:fn)(y), q.IDENTIFIER('x' :suffix)(v) FROM t", "sparksql")

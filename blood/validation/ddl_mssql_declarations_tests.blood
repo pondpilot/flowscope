@@ -7,6 +7,7 @@ test "SQL Server checks constraints in the containing table declaration" {
             "ALTER TABLE t ADD x INT DEFAULT 1 WITH VALUES NOT NULL",
             "CREATE TYPE ids AS TABLE (x INT, CHECK(x > 0), INDEX i(x) WITH (PAD_INDEX=ON))",
             "DECLARE @t TABLE (x INT UNIQUE WITH (PAD_INDEX=ON))",
+            "DECLARE @X TABLE (Id INT NOT NULL, CONSTRAINT PK_Id PRIMARY KEY (Id))",
             "CREATE EXTERNAL TABLE t (k INT NOT NULL, v CHAR(5) COLLATE lang NULL) WITH (DATA_SOURCE=d)",
         ] { check_utility(sql, d)? }
         for sql in [
@@ -29,7 +30,8 @@ test "SQL Server checks constraints in the containing table declaration" {
             "CREATE EXTERNAL TABLE t (k INT DEFAULT 1) WITH (DATA_SOURCE=d)",
         ] { assert (try parse_sql_with_dialect(sql, d)).is_err() }
         let sql = "CREATE TABLE t (k VARCHAR(100) NULL NOT FOR REPLICATION)"
-        assert (try parse_sql_with_dialect(sql, d)).is_err()
+        if d == "mssql" { check_val_accept(sql, d) }
+        else { assert (try parse_sql_with_dialect(sql, d)).is_err() }
         let _ = parse_sql_input(sql, d, true)?
     }
     check_val_accept("CREATE TABLE t (id INT IDENTITY(+1.0, -2.5) NOT FOR REPLICATION)", "mssql")

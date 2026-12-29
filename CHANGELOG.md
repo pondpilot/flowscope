@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.2] - 2026-12-29
+
+### Fixed
+
+- Fixed DuckDB exports writing compact edge type names such as `dataflow`, which caused lineage views to omit data-flow edges.
 - Fixed large issue lists in the web editor with virtualized rendering and stabilized graph fitting after layout updates.
 
 ## [0.10.0] - 2026-12-28
@@ -29,6 +34,9 @@ If you installed the CLI with Cargo, switch to a [prebuilt archive](cli/README.m
 
 ### Changed
 
+- Tightened dialect-native parsing for MariaDB database options, inline checks,
+  visible columns, index tails and `ALTER CHECK`, SQL Server filegroups and
+  table-variable constraints, and Spark `COMMENT`/`PARTITIONED BY` placement.
 - Reduced single-file lint startup and reused compatible final diagnostics when reporting fixes. Multi-file fixes now prepare independent files concurrently and replace them in input order.
 - Indexed declared columns on wide tables and reduced repeat WebAssembly calls for large projects and exports.
 - Expanded dialect-aware parsing, statement splitting and completion for queries, DDL, scripts and incomplete SQL. Completions use the visible CTEs, aliases, schema columns and dialect functions at the cursor.

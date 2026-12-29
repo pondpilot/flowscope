@@ -201,7 +201,12 @@ priv fn val_mssql_declare(mut p: ValParser) fails { ValError } {
             else { let _ = val_take(mut p, "NULL") }
             if val_take(mut p, "=") {
                 if val_matches(p, "DEFAULT") { fail val_expected(p, "an expression") }
-                val_mssql_scalar(mut p)?
+                // T-SQL permits a parenthesized scalar subquery in a DECLARE
+                // initializer. Keep ordinary initializers on the scalar path
+                // so predicates remain rejected in variable declarations.
+                if val_matches(p, "(") && (val_next(p) is "SELECT" | "WITH") {
+                    val_expr(mut p)?
+                } else { val_mssql_scalar(mut p)? }
             }
         }
         if !val_take(mut p, ",") { break }

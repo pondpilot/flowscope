@@ -111,7 +111,15 @@ priv fn val_mysql_alter_element(mut p: ValParser) fails { ValError } {
         } else if !val_take(mut p, "VISIBLE") { val_need(mut p, "INVISIBLE")? }
         return
     }
-    if (!maria || p.lint_extensions) && (val_take(mut p, "CHECK") || val_take(mut p, "CONSTRAINT")) {
+    // MariaDB supports ALTER CHECK n [NOT] ENFORCED in the native grammar.
+    // MySQL keeps the existing CHECK/CONSTRAINT path and SQLFluff retry.
+    if val_take(mut p, "CHECK") {
+        val_mysql_identifier(mut p)?
+        let _ = val_take(mut p, "NOT")
+        val_need(mut p, "ENFORCED")?
+        return
+    }
+    if (!maria || p.lint_extensions) && val_take(mut p, "CONSTRAINT") {
         val_mysql_identifier(mut p)?
         let _ = val_take(mut p, "NOT")
         val_need(mut p, "ENFORCED")?

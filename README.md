@@ -263,6 +263,8 @@ These [broader comparisons](docs/dialect-parity.md) use separate inputs from the
 - [docs/guides/quickstart.md](docs/guides/quickstart.md) — TypeScript quickstart guide
 - [docs/guides/schema-metadata.md](docs/guides/schema-metadata.md) — schema metadata setup
 - [docs/dialect-coverage.md](docs/dialect-coverage.md) — dialect and statement coverage
+- [docs/dialect-native-grammar.md](docs/dialect-native-grammar.md) — native engine and vendor-reference grammar verification
+- [docs/dialect-native-live.md](docs/dialect-native-live.md) — live native grammar checks
 - [cli/README.md](cli/README.md) — CLI usage and examples
 - [docs/linter-architecture.md](docs/linter-architecture.md) — linter engine design and rule families
 - [docs/workspace-structure.md](docs/workspace-structure.md) — monorepo layout and build entry points

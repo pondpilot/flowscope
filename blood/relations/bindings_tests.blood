@@ -64,10 +64,10 @@ test "BigQuery shares source cursors for singly and separately quoted paths" {
     assert mixed.nodes[0].name_spans.is_empty()
 }
 
-test "BigQuery unquoted numeric project and hyphenated table names retain the full path" {
-    let ctx = rel_from("project-123.data-set.order-lines o", "bigquery", .None)
+test "BigQuery dashed projects and quoted path components retain the full path" {
+    let ctx = rel_from("project-123.`data-set`.`order-lines` o", "bigquery", .None)
     assert ctx.nodes[0].qualified_name == .Some("project-123.data-set.order-lines")
-    assert ctx.nodes[0].name_spans == [Span { start: 21, end: 32 }]
+    assert ctx.nodes[0].name_spans == [Span { start: 24, end: 35 }]
     assert ctx.scopes[0].relations[0].alias == .Some("o")
 }
 
@@ -76,7 +76,7 @@ test "BigQuery numeric table components end before a spaced or commented alias" 
         ("tbl-1 t", "tbl-1", "tbl-1"), ("t-1/* spaced */t", "t-1", "t-1"),
         ("proj.25events.logs t", "proj.25events.logs", "logs"), ("proj.25.3 t", "proj.25.3", "3"),
         ("proj.25events t", "proj.25events", "25events"), ("proj.ds.25events t", "proj.ds.25events", "25events"),
-        ("proj.ds.t-23 t", "proj.ds.t-23", "t-23"),
+        ("proj.ds.t23 t", "proj.ds.t23", "t23"),
     ] {
         let sql = "SELECT 'λ' AS note, t.x FROM $from"
         assert extract_tables(parse_sql_with_dialect(sql, "bigquery")?) == [name.clone()]
@@ -99,7 +99,6 @@ test "BigQuery numeric table components end before a spaced or commented alias" 
     let ctx = query_test_context("bigquery")
     let _ = query_test_sql(mut ctx, joined)
     assert query_source_flow(ctx, "proj.25events.logs", "x", "l") && query_source_flow(ctx, "proj.25.3", "x", "r")
-    assert (try parse_sql_with_dialect("SELECT * FROM tbl-1t", "bigquery")).is_err()
 }
 
 test "BigQuery backtick paths are fully qualified before schema defaults are applied" {

@@ -122,7 +122,10 @@ priv fn db_edges(mut sql: str, prefix: str, result: AnalyzeResult, ids: Map<u64,
     let joins: Set<((str, str), (str, str), str)> = Set.new()
     for e in result.edges {
         let id = db_text(e.id)
-        let kind = db_text(e.edge_type.replace("_", ""))
+        // Keep the serialized edge type aligned with the JSON contract and
+        // the lineage views. Removing underscores turns `data_flow` into
+        // `dataflow`, which makes those views silently drop the edge.
+        let kind = db_text(e.edge_type)
         let approx = if e.approximate == .Some(true) { "TRUE" } else { "FALSE" }
         sql.push("INSERT INTO ${prefix}edges (id, edge_type, from_node_id, to_node_id, expression, operation, is_approximate) VALUES (")
         sql.push("$id, $kind, ${db_text(e.source)}, ${db_text(e.target)}, ${db_opt(e.expression)}, ${db_opt(e.operation)}, $approx);\n")

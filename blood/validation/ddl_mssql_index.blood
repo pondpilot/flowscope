@@ -25,7 +25,11 @@ priv fn val_mssql_create_index(mut p: ValParser) fails { ValError } {
     val_mssql_source_ident(mut p)?
     val_need(mut p, "ON")?
     val_mssql_object_name(mut p, if columnstore { 4 } else { 3 })?
-    if !columnstore || !clustered { val_mssql_index_keys(mut p, !columnstore, true)? }
+    // A nonclustered columnstore may omit its column list and cover all
+    // columns. When a list is present, keep validating its key shape.
+    if !columnstore || (!clustered && val_matches(p, "(")) {
+        val_mssql_index_keys(mut p, !columnstore, true)?
+    }
     if columnstore && val_take(mut p, "ORDER") { val_mssql_name_list(mut p)? }
     if !columnstore && val_take(mut p, "INCLUDE") { val_mssql_index_keys(mut p, false, true)? }
     if !clustered && val_take(mut p, "WHERE") { val_mssql_index_filter(mut p)? }

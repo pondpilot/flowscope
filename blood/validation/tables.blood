@@ -610,8 +610,12 @@ priv fn val_bigquery_path(mut p: ValParser, kind: BigQueryPath = .Identifier) fa
     }
     let qualified = false
     loop {
-        let dashed = val_kind(p, "word") && (!qualified ||
-            (kind != .Table || p.lint_extensions) && !std.text.is_ascii_digit(p.t[p.i].text.byte(0)))
+        // GoogleSQL permits dashes in the first project component only.
+        // SQLFluff's lint retry intentionally keeps its broader path
+        // production, while strict table and source paths share the
+        // database grammar.
+        let dashed = val_kind(p, "word") && (!qualified || p.lint_extensions) &&
+            !std.text.is_ascii_digit(p.t[p.i].text.byte(0))
         let period = false
         if qualified && val_kind(p, "number") && !val_key(p).starts_with(".") {
             period = val_bigquery_number_part(mut p)?
@@ -639,10 +643,13 @@ priv fn val_bigquery_path(mut p: ValParser, kind: BigQueryPath = .Identifier) fa
                 }
                 p.i += 1
                 if period { break }
-                // Adjacent letters belong to the dash component only in
-                // SQLFluff. A spaced alias is legal in both grammars.
+                // BigQuery project ids may continue with letters after a
+                // numeric dash component, as in `a-1a`. Once a path has
+                // crossed its first dot, keep the stricter component
+                // boundary so a malformed `dataset-1a.table` is not
+                // accepted accidentally.
                 if val_ident_at(p) && p.t[p.i - 1].end == p.t[p.i].start {
-                    if !p.lint_extensions || !val_kind(p, "word") {
+                    if !p.lint_extensions && qualified {
                         fail val_expected(p, "whitespace following hyphenated identifier")
                     }
                     val_bigquery_identifier(mut p, true)?

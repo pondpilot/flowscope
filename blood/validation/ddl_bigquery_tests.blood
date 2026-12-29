@@ -2,6 +2,7 @@ namespace flowscope
 
 test "BigQuery object and column identifiers distinguish keywords, quoted names and values" {
     check_val_accept("CREATE TABLE project-id.ds.select (`order` INT64, _name STRING)", "bigquery")
+    check_val_accept("SELECT * FROM a-1a.b.c", "bigquery")
     check_utility("CREATE SEARCH INDEX `where` ON ds.t(ALL COLUMNS)", "bigquery")?
     check_utility("ALTER VIEW v ALTER COLUMN `group` SET OPTIONS(description='x')", "bigquery")?
     check_val_error("CREATE TABLE t (select INT64)", "bigquery", "identifier, found: select")
