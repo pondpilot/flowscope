@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-29
+
+### Changed
+
+- Kept Spark SQL `ALTER COLUMN ... TYPE ... COMMENT` available to lint recovery while strict parsing follows Spark SQL's one-action-per-column grammar.
+
+### Fixed
+
 - Fixed large issue lists in the web editor with virtualized rendering and stabilized graph fitting after layout updates.
 
 ## [0.10.0] - 2026-12-28
