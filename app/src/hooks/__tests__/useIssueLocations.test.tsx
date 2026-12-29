@@ -7,7 +7,16 @@ describe('useIssueLocations', () => {
   const files = [
     { name: 'query.sql', path: 'sql/query.sql', content: 'SELECT\n  name\nFROM users' },
   ];
-  const statements = [{ sourceName: 'query.sql', span: { start: 0, end: 25 } }];
+  const statements = [
+    {
+      statementIndex: 0,
+      statementType: 'SELECT',
+      sourceName: 'query.sql',
+      span: { start: 0, end: 25 },
+      joinCount: 0,
+      complexityScore: 1,
+    },
+  ];
 
   it('indexes files and resolves issue and statement locations', () => {
     const { result } = renderHook(() => useIssueLocations(files, statements));
